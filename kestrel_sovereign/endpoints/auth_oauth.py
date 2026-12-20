@@ -20,7 +20,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from html import escape
 from ipaddress import ip_address
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 import httpx2
@@ -44,6 +44,9 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 # --- OAuth setup ---
 
+_PROVIDER_ID_PATTERN = r"[a-z][a-z0-9_]{0,31}"
+_BROWSER_AUTH_PATHS = {"/auth/login", "/auth/callback", "/auth/logout", "/auth/token"}
+_PROVIDER_CALLBACK_PATH = re.compile(rf"/auth/callback/{_PROVIDER_ID_PATTERN}")
 _RESERVED_AUTHORIZATION_PARAMS = frozenset({
     "authorization_endpoint",
     "client",
@@ -274,6 +277,26 @@ def get_sign_in_providers(app: FastAPI) -> dict:
     return getattr(app.state, "sign_in_providers", {})
 
 
+def is_browser_auth_path(path: str) -> bool:
+    """Match public auth routes within the owning application."""
+    return path in _BROWSER_AUTH_PATHS or _PROVIDER_CALLBACK_PATH.fullmatch(path) is not None
+
+
+def _application_path(request: Request, path: str) -> str:
+    return quote(request.scope.get("root_path", "").rstrip("/") + path, safe="/:")
+
+
+def _application_route_path(request: Request, route: str, **params) -> str:
+    # request.url_for searches the outer router, which may have another mount
+    # with the same route names. Resolve locally, then add this app's prefix.
+    return _application_path(request, request.app.url_path_for(route, **params))
+
+
+def browser_sign_in_path(request: Request) -> str:
+    """Return the sign-in path for the application serving this request."""
+    return _application_route_path(request, "login")
+
+
 def register_oauth(app: FastAPI) -> None:
     """Load the configured OIDC clients and authorization policy for this app."""
     providers = {}
@@ -283,7 +306,7 @@ def register_oauth(app: FastAPI) -> None:
         names.insert(0, "google")
 
     for provider in dict.fromkeys(names):
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", provider):
+        if not re.fullmatch(_PROVIDER_ID_PATTERN, provider):
             raise ValueError(f"Invalid OIDC provider name: {provider!r}")
         prefix = f"OIDC_{provider.upper()}_"
         legacy_google = provider == "google" and not os.getenv(f"{prefix}METADATA_URL")
@@ -351,9 +374,10 @@ def _callback_uri(request: Request, provider: str, config: dict) -> str:
     if config["redirect_uri"]:
         return config["redirect_uri"]
     if config["legacy_google"]:
-        callback_url = request.url_for("callback")
+        path = _application_route_path(request, "callback")
     else:
-        callback_url = request.url_for("provider_callback", provider=provider)
+        path = _application_route_path(request, "provider_callback", provider=provider)
+    callback_url = request.url.replace(path=path, query="", fragment="")
     proto = request.headers.get("x-forwarded-proto", callback_url.scheme)
     if proto in ("http", "https"):
         callback_url = callback_url.replace(scheme=proto)
@@ -401,8 +425,8 @@ async def login(request: Request, provider: str | None = None):
         callback = URL(config["redirect_uri"])
         if not _on_callback_host(request, callback):
             # The host-only session cookie must be set on the callback host.
-            canonical_login = request.url_for("login").replace(
-                scheme=callback.scheme, netloc=callback.netloc, query=urlencode({"provider": provider})
+            canonical_login = callback.replace(
+                path=browser_sign_in_path(request), query=urlencode({"provider": provider}), fragment=""
             )
             return RedirectResponse(url=str(canonical_login), status_code=302)
     state = secrets.token_urlsafe(32)
@@ -456,7 +480,7 @@ async def provider_callback(request: Request, provider: str):
         email = userinfo.get("email")
     if not isinstance(email, str) or not email or not _email_authorized(email.lower()):
         return HTMLResponse(
-            '<h2>Access denied</h2><p><a href="/auth/login">Try a different account</a></p>',
+            f'<h2>Access denied</h2><p><a href="{escape(browser_sign_in_path(request))}">Try a different account</a></p>',
             status_code=403,
         )
 
@@ -464,7 +488,7 @@ async def provider_callback(request: Request, provider: str):
     request.session["user_email"] = email.lower()
     request.session["user_name"] = _cookie_profile_claim(userinfo.get("name"), _SESSION_NAME_JSON_LIMIT)
     request.session["user_picture"] = _cookie_profile_claim(userinfo.get("picture"), _SESSION_PICTURE_JSON_LIMIT)
-    return RedirectResponse(url="/", status_code=302)
+    return RedirectResponse(url=_application_path(request, "/"), status_code=302)
 
 
 @router.get("/logout")
@@ -473,7 +497,7 @@ async def logout(request: Request):
     email = request.session.get("user_email", "unknown")
     request.session.clear()
     logger.info(f"OAuth logout: {email}")
-    return RedirectResponse(url="/auth/login", status_code=302)
+    return RedirectResponse(url=browser_sign_in_path(request), status_code=302)
 
 
 @router.get("/me")

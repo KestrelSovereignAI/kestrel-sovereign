@@ -1,6 +1,7 @@
 """A child pytest takes nothing from the session that starts it (#3669)."""
 
 import os
+import runpy
 import signal
 import subprocess
 import sys
@@ -69,6 +70,12 @@ def test_the_child_imports_from_the_package_root_only(monkeypatch):
     monkeypatch.setenv("PYTHONPATH", "/somewhere/else")
 
     assert child_pytest_env()["PYTHONPATH"] == str(PROJECT_ROOT)
+
+
+def test_child_runner_import_does_not_require_sighup(monkeypatch):
+    monkeypatch.delattr(signal, "SIGHUP", raising=False)
+
+    assert runpy.run_path(child_pytest.__file__)["PARENT_SIGNALS"] == (signal.SIGTERM,)
 
 
 #: The child starts a grandchild that sleeps for an hour, records its pid and
@@ -184,7 +191,7 @@ PARENT = textwrap.dedent(
         print("handled", number, flush=True)
 
     if sys.argv[2] != "default":
-        for number in (signal.SIGTERM, signal.SIGHUP):
+        for number in child_pytest.PARENT_SIGNALS:
             signal.signal(number, {"resend": resend, "returns": returns}[sys.argv[2]])
     try:
         child_pytest.run_in_own_group(
@@ -220,16 +227,15 @@ def _started_grandchild(pid_file, parent: subprocess.Popen, log) -> int:
 @pytest.mark.parametrize(
     ("number", "handler", "returncode", "printed"),
     [
-        (signal.SIGTERM, "default", -signal.SIGTERM, ""),
-        (signal.SIGHUP, "default", -signal.SIGHUP, ""),
-        (signal.SIGTERM, "resend", -signal.SIGTERM, ""),
-        (signal.SIGHUP, "resend", -signal.SIGHUP, ""),
-        (
+        pytest.param(number, mode, -number, "", id=f"{number.name}-{mode}")
+        for number in child_pytest.PARENT_SIGNALS for mode in ("default", "resend")
+    ] + [
+        pytest.param(
             signal.SIGTERM, "returns", 3,
             f"handled {signal.SIGTERM.value}\nParentSignalled {signal.SIGTERM.value}\n",
+            id="SIGTERM-returns",
         ),
     ],
-    ids=["SIGTERM", "SIGHUP", "SIGTERM-resend", "SIGHUP-resend", "SIGTERM-returns"],
 )
 def test_a_signal_to_the_parent_ends_the_childs_group(
     tmp_path, number, handler, returncode, printed,
@@ -264,7 +270,7 @@ def test_a_signal_to_the_parent_ends_the_childs_group(
 @pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX")
 @pytest.mark.timeout(60)
 def test_the_signal_handlers_are_put_back():
-    before = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGHUP)}
+    before = {number: signal.getsignal(number) for number in child_pytest.PARENT_SIGNALS}
 
     run_in_own_group(
         [sys.executable, "-c", "pass"], cwd=PROJECT_ROOT, env=child_pytest_env(), timeout=30,

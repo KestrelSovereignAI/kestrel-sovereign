@@ -7,7 +7,11 @@ Tests the OAuth flow, email allowlist, and session-based auth.
 import asyncio
 import json
 import os
+from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 import time
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -78,6 +82,37 @@ def _set_provider_transport(monkeypatch, provider_client, handler):
             super().__init__(*args, transport=httpx2.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(provider_client, "client_cls", ProviderHTTPClient)
+
+
+@pytest.mark.parametrize("shell_name", ["bash", "zsh"])
+def test_oidc_json_examples_can_be_sourced(shell_name, tmp_path):
+    shell = shutil.which(shell_name)
+    if shell is None:
+        pytest.skip(f"{shell_name} is not installed")
+    names = (
+        "OIDC_MICROSOFT_SUBJECT_EMAILS",
+        "OIDC_FACEBOOK_AUTHORIZATION_PARAMS",
+        "OIDC_AMAZON_AUTHORIZATION_PARAMS",
+        "OIDC_APPLE_AUTHORIZATION_PARAMS",
+    )
+    example = Path(__file__).resolve().parents[2] / ".env.example"
+    prefixes = tuple(f"# {name}=" for name in names)
+    settings = dict(
+        line[2:].split("=", 1) for line in example.read_text(encoding="utf-8").splitlines()
+        if line.startswith(prefixes)
+    )
+    assert settings.keys() == set(names)
+    env_file = tmp_path / "oidc.env"
+    env_file.write_text("".join(f"{name}={value}\n" for name, value in settings.items()), encoding="utf-8")
+    verify_json = "import json, os, sys\nfor name in sys.argv[1:]:\n    assert isinstance(json.loads(os.environ[name]), dict)"
+    completed = subprocess.run(
+        [
+            shell, "-c", 'set -a && source "$1" && shift && "$@"', "source-oidc-env",
+            str(env_file), sys.executable, "-c", verify_json, *names,
+        ],
+        env={}, capture_output=True, text=True, timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 class TestOAuthEndpoints:
@@ -330,6 +365,105 @@ def test_provider_picker_and_microsoft_redirect(app, client, monkeypatch, mount_
     assert params["code_challenge_method"] == ["S256"]
     assert params["nonce"]
     assert client.get(callback_path + "?code=unused&state=unknown").status_code == 400
+
+
+@pytest.mark.parametrize("named_mounts", [False, True], ids=["unnamed", "named"])
+@pytest.mark.parametrize("fixed_callback", [False, True], ids=["derived", "canonical"])
+def test_browser_sign_in_through_two_mounted_auth_stacks(oauth_env, monkeypatch, named_mounts, fixed_callback):
+    import httpx2
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from joserfc import jwt
+    from joserfc.jwk import RSAKey
+    from starlette.middleware.sessions import SessionMiddleware
+
+    from kestrel_sovereign import server
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth, router
+
+    monkeypatch.setattr(server, "SERVE_UI", True)
+    issuer = "https://issuer.example.test"
+    origin = "https://console.example.test" if fixed_callback else "http://testserver"
+    callback_uri = origin + "/second/auth/callback/microsoft"
+    settings = {
+        "KESTREL_REQUIRE_OAUTH": "true",
+        "OIDC_PROVIDERS": "microsoft",
+        "OIDC_MICROSOFT_METADATA_URL": issuer + "/.well-known/openid-configuration",
+        "OIDC_MICROSOFT_CLIENT_ID": "mounted-client",
+        "OIDC_MICROSOFT_CLIENT_SECRET": "mounted-secret",
+        "OIDC_MICROSOFT_SUBJECT_EMAILS": '{"operator":"allowed@gmail.com"}',
+    }
+    if fixed_callback:
+        settings["OIDC_MICROSOFT_REDIRECT_URI"] = callback_uri
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+
+    def mount_console(name):
+        application = FastAPI()
+        application.middleware("http")(server.auth_middleware)
+        application.add_middleware(SessionMiddleware, secret_key=f"session-{name}")
+        application.include_router(router)
+        register_oauth(application)
+
+        @application.get("/", response_class=HTMLResponse)
+        async def console():
+            return "Owned console"
+
+        host.mount(f"/{name}", application, name=name if named_mounts else None)
+        return application
+
+    host = FastAPI()
+    mount_console("first")
+    second = mount_console("second")
+    browser = TestClient(host, follow_redirects=False)
+    root = browser.get("/second/", headers={"Accept": "text/html"})
+    assert root.status_code == 302 and root.headers["location"] == "/second/auth/login"
+    assert browser.get("/second/auth/me").status_code == 401
+    assert browser.get("/second/auth/callback/microsoft/extra").status_code == 401
+    picker = browser.get(root.headers["location"])
+    assert picker.status_code == 200
+    link = re.search(r'href="([^"]+)">Sign in with Microsoft', picker.text)
+    assert link is not None
+    login_url = urljoin(root.headers["location"], link[1])
+    if fixed_callback:
+        redirect = browser.get(login_url)
+        assert redirect.status_code == 302
+        assert redirect.headers["location"] == origin + login_url
+        assert "set-cookie" not in redirect.headers
+    login_url = origin + login_url
+
+    provider = second.state.sign_in_providers["microsoft"]["client"]
+    key = RSAKey.generate_key(parameters={"kid": "mounted-test"})
+    provider.server_metadata.update(_discovery_document(issuer), _loaded_at=1, jwks={"keys": [key.as_dict()]})
+    nonce = ""
+
+    def issue_token(request):
+        form = parse_qs(request.content.decode())
+        assert form["redirect_uri"] == [callback_uri]
+        now = int(time.time())
+        token = jwt.encode({"alg": "RS256", "kid": "mounted-test"}, {
+            "iss": issuer, "aud": provider.client_id, "sub": form["code"][0],
+            "iat": now, "exp": now + 120, "nonce": nonce,
+        }, key)
+        return httpx2.Response(200, json={"id_token": token})
+
+    _set_provider_transport(monkeypatch, provider, issue_token)
+    for code, status in (("unmapped", 403), ("operator", 302)):
+        start = browser.get(login_url)
+        assert start.status_code == 302
+        query = parse_qs(urlsplit(start.headers["location"]).query)
+        assert query["redirect_uri"] == [callback_uri]
+        nonce = query["nonce"][0]
+        response = browser.get(callback_uri, params={"code": code, "state": query["state"][0]})
+        assert response.status_code == status
+        if status == 403:
+            assert 'href="/second/auth/login"' in response.text
+        else:
+            assert response.headers["location"] == "/second/"
+
+    assert browser.get(origin + "/second/auth/me").json()["auth_method"] == "oauth"
+    logout = browser.get(origin + "/second/auth/logout")
+    assert logout.status_code == 302 and logout.headers["location"] == "/second/auth/login"
+    assert browser.get(origin + "/second/auth/me").status_code == 401
 
 
 @pytest.mark.asyncio
