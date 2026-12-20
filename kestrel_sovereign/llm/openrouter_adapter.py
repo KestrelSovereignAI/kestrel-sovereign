@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 from pydantic import BaseModel
 
-from .adapter import LLMResponse, ReportedUsage
+from .adapter import LLMResponse, ModelKeyedEmbeddingSpace, ReportedUsage
 from kestrel_sdk.llm import ProviderCapabilities
 from kestrel_sdk.llm.decisions import (
     DecisionModelInfo,
@@ -55,7 +55,7 @@ from kestrel_sovereign.kestrel_config.defaults import get_openrouter_api_base
 logger = logging.getLogger(__name__)
 
 
-class OpenRouterAdapter(OpenAIAdapter):
+class OpenRouterAdapter(ModelKeyedEmbeddingSpace, OpenAIAdapter):
     """
     Adapter for OpenRouter - a meta-provider aggregating multiple LLM providers.
 
@@ -118,25 +118,6 @@ class OpenRouterAdapter(OpenAIAdapter):
                 "The adapter can send OpenAI-compatible tools, images, and response_format payloads.",
             ),
         )
-
-    def embedding_space_id(self) -> Optional[str]:
-        """Model-keyed embedding space id for the meta-provider route (#2288).
-
-        OpenRouter is a meta-provider, so the coordinate space a vector lives
-        in is determined by the *upstream* model, not by "openrouter". Two
-        different upstream models reached through the same route are different
-        spaces; the SAME upstream model reached through OpenRouter or directly
-        is the same space. Key on the upstream model id (stripped of the
-        ``vendor/`` routing prefix) plus the served dimension — e.g.
-        ``qwen/qwen3-embedding-0.6b`` at 768 dims → ``qwen3-embedding-0.6b@768``.
-        Matryoshka truncation makes the same model at a different dimension a
-        different space, so the dim is part of the key. Returns ``None`` when no
-        embedding model / dimension is configured (nothing to stamp).
-        """
-        if not self._embedding_model or not self._embedding_dim:
-            return None
-        upstream = self._embedding_model.split("/", 1)[-1]
-        return f"{upstream}@{int(self._embedding_dim)}"
 
     async def aembed(
         self,
