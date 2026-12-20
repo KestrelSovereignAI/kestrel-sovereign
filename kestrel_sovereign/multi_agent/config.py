@@ -10,9 +10,14 @@ Each agent is self-contained in its own directory with:
 The multi_agent.toml file defines which agents exist and how to reach them.
 """
 
+import json
 import logging
+import os
+import re
+import tempfile
+import tomllib
 from pathlib import Path
-from typing import Any, List, Mapping, Optional, Union
+from typing import Any, Callable, List, Mapping, Optional, TextIO, Union
 
 import toml
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -329,6 +334,180 @@ class RemoteAgentConfig(BaseModel):
         if not v.startswith(("http://", "https://")):
             raise ValueError(f"Remote agent URL must start with http:// or https://: {v}")
         return v
+
+
+def registered_agent_name(agents: Mapping[str, Any], name: str) -> Optional[str]:
+    """The entry in ``agents`` that names the same agent as ``name``, or None.
+
+    Compared without case, as the host's roster checks compare names: the
+    registry is the routing namespace, and on a case-insensitive filesystem
+    ``agent_data/Emma`` and ``agent_data/emma`` are one directory.
+    """
+    folded = name.casefold()
+    return next((existing for existing in agents if existing.casefold() == folded), None)
+
+
+#: A TOML key that needs no quotes.
+_BARE_TOML_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _agents_table_header(name: str) -> str:
+    """The ``[agents.<name>]`` header naming an entry, quoted when TOML needs it."""
+    key = name if _BARE_TOML_KEY.fullmatch(name) else json.dumps(name, ensure_ascii=False)
+    return f"[agents.{key}]"
+
+
+class AgentAlreadyRegisteredError(ValueError):
+    """The registry already has an entry for the agent being added (#4599).
+
+    Adding over it would replace the entry with one built from scratch, which
+    drops the operator's settings in it. Losing its ``features`` list is the
+    dangerous part: an entry without one loads every feature.
+    """
+
+    def __init__(self, name: str, existing: str, path: Path):
+        self.name = name
+        self.existing = existing
+        self.path = path
+        same_agent = (
+            ""
+            if existing == name
+            else f", which names the same agent as {name!r} (agent names ignore case)"
+        )
+        super().__init__(
+            f"{path} already has an entry {_agents_table_header(existing)}{same_agent}. "
+            "Remove that entry, or choose another name. Creating the agent would "
+            "replace the entry with one that drops its settings, and an entry "
+            "without a `features` list loads every feature."
+        )
+
+
+def _registry_entry(agent: Union["LocalAgentConfig", "RemoteAgentConfig"]) -> dict:
+    """One agent's table in ``multi_agent.toml``, as every writer renders it."""
+    if isinstance(agent, RemoteAgentConfig):
+        return {"url": agent.url}
+    if not isinstance(agent, LocalAgentConfig):
+        raise TypeError(f"not an agent configuration: {type(agent).__name__}")
+    entry: dict[str, Any] = {
+        "data_dir": str(agent.data_dir),
+        "port": agent.port,
+        "autostart": agent.autostart,
+    }
+    # A missing features key means "all features" on reload — dropping a
+    # configured allowlist here would silently LIFT an agent's feature
+    # restriction on the next boot (codex P1 on #2358: the create-agent
+    # endpoint rewrites the whole file).
+    if agent.features is not None:
+        entry["features"] = list(agent.features)
+    if agent.identity_export_dir is not None:
+        entry["identity_export_dir"] = str(agent.identity_export_dir)
+    # Dropping the descriptor on a rewrite would silently move the agent back
+    # to the packaged source and Safe-Mode it (#2553).
+    if agent.constitution_source_descriptor is not None:
+        entry["constitution_source_descriptor"] = str(agent.constitution_source_descriptor)
+    # Preserve an explicit disabled profile too: its presence is an operator
+    # decision and must not fall back to a legacy per-agent TOML profile after
+    # this config is rewritten.
+    if agent.semantic_inference is not None:
+        entry["semantic_inference"] = agent.semantic_inference
+    if agent.semantic_maintenance is not None:
+        entry["semantic_maintenance"] = agent.semantic_maintenance
+    if agent.semantic_capabilities is not None:
+        entry["semantic_capabilities"] = agent.semantic_capabilities
+    return entry
+
+
+def _write_registry(
+    path: Path,
+    write: Callable[[TextIO], None],
+    *,
+    newline: Optional[str] = None,
+) -> None:
+    """Replace the registry at ``path`` with what ``write`` puts in a text handle.
+
+    Every writer of ``multi_agent.toml`` goes through here, so the file's
+    link, owner, group and mode are kept however it is changed. ``newline``
+    is the handle's (``""`` writes the text's line endings as they are).
+    """
+    # Save ATOMICALLY (codex P2 on #2358): writing the target in place
+    # truncates it first — a failure mid-write (full disk, kill) leaves
+    # multi_agent.toml empty/partial and the whole fleet unregistered on
+    # the next boot. Write a sibling temp file and os.replace() it in.
+    #
+    # Write THROUGH symlinks (codex P2 round 9): os.replace on the link
+    # path would swap the SYMLINK for a regular file, silently severing an
+    # operator-managed config link — the in-place open('w') this replaced
+    # followed the link. Resolve to the real target and replace that.
+    if path.exists():
+        path = path.resolve()
+    # Ownership (codex P2 rounds 8-11): os.replace transfers the temp
+    # file's owner onto the target, and uid can't be preserved without
+    # root. When the file exists but ISN'T ours, write IN PLACE — that
+    # keeps the inode, so owner/group/mode/ACLs all survive untouched;
+    # the atomic strategy is reserved for files we own.
+    try:
+        if path.exists() and hasattr(os, "getuid") and path.stat().st_uid != os.getuid():
+            with open(path, "w", encoding="utf-8", newline=newline) as f:
+                write(f)
+            logger.info(f"Saved multi_agent config to {path} (in-place: preserving foreign ownership)")
+            return
+    except OSError:
+        pass  # stat/uid unavailable — fall through to the atomic path
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+    except OSError:
+        # The parent directory isn't writable but the FILE may be (a
+        # group-writable config under an operator-owned directory) — the
+        # in-place write this strategy replaced handled that fine. Fall
+        # back to it: non-atomic, but strictly better than refusing to
+        # persist at all (codex P2 round 10).
+        with open(path, "w", encoding="utf-8", newline=newline) as f:
+            write(f)
+        logger.info(f"Saved multi_agent config to {path} (in-place: parent dir not writable)")
+        return
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+            write(f)
+        # mkstemp minted 0600 owned by this process — carrying that onto
+        # the target would strip metadata an operator deliberately set
+        # (codex P2 rounds 7-8):
+        #   - EXISTING file: preserve its mode AND its group (another
+        #     service account may read the config via group access);
+        #     chown is best-effort — group changes need membership.
+        #   - NEW file: derive from the process umask exactly like the
+        #     plain open(..., 'w') this replaced (0666 & ~umask) — a
+        #     hardcoded 0644 would bypass restrictive umasks and expose
+        #     fleet topology / remote-agent URLs to other local users.
+        try:
+            if path.exists():
+                st = path.stat()
+                os.chmod(tmp_path, st.st_mode & 0o7777)
+                try:
+                    # uid preservation only works as root; gid works with
+                    # membership — try both, degrade per-field (round 10).
+                    os.chown(tmp_path, st.st_uid, st.st_gid)
+                except (OSError, AttributeError):
+                    try:
+                        os.chown(tmp_path, -1, st.st_gid)
+                    except (OSError, AttributeError):
+                        pass  # non-POSIX or not a member of the group
+            else:
+                current_umask = os.umask(0)
+                os.umask(current_umask)
+                os.chmod(tmp_path, 0o666 & ~current_umask)
+        except OSError:
+            pass  # never fail the save over metadata
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    logger.info(f"Saved multi_agent config to {path}")
 
 
 class MultiAgentConfig(BaseModel):
@@ -717,6 +896,9 @@ class MultiAgentConfig(BaseModel):
         """
         Save multi_agent config to a TOML file.
 
+        Writes the whole model, so the file's comments and formatting are not
+        kept. To add one agent to an existing file, use :meth:`append_agent`.
+
         Args:
             config_path: Path to save to (default: ./multi_agent.toml)
         """
@@ -731,7 +913,9 @@ class MultiAgentConfig(BaseModel):
                 "port": self.host.port,
                 "bind": self.host.bind,
             },
-            "agents": {},
+            "agents": {
+                name: _registry_entry(agent) for name, agent in self.agents.items()
+            },
         }
         # Host-feature configuration is operator policy. Dropping it during a
         # create-agent rewrite would silently disable external host features on
@@ -739,122 +923,112 @@ class MultiAgentConfig(BaseModel):
         if self.host.features:
             data["host"]["features"] = self.host.features
 
-        for name, agent in self.agents.items():
-            if isinstance(agent, LocalAgentConfig):
-                entry = {
-                    "data_dir": str(agent.data_dir),
-                    "port": agent.port,
-                    "autostart": agent.autostart,
-                }
-                # A missing features key means "all features" on reload —
-                # dropping a configured allowlist here would silently LIFT an
-                # agent's feature restriction on the next boot (codex P1 on
-                # #2358: the create-agent endpoint rewrites the whole file).
-                if agent.features is not None:
-                    entry["features"] = list(agent.features)
-                if agent.identity_export_dir is not None:
-                    entry["identity_export_dir"] = str(agent.identity_export_dir)
-                # Dropping the descriptor on a rewrite would silently move the
-                # agent back to the packaged source and Safe-Mode it (#2553).
-                if agent.constitution_source_descriptor is not None:
-                    entry["constitution_source_descriptor"] = str(
-                        agent.constitution_source_descriptor
-                    )
-                # Preserve an explicit disabled profile too: its presence is
-                # an operator decision and must not fall back to a legacy
-                # per-agent TOML profile after this config is rewritten.
-                if agent.semantic_inference is not None:
-                    entry["semantic_inference"] = agent.semantic_inference
-                if agent.semantic_maintenance is not None:
-                    entry["semantic_maintenance"] = agent.semantic_maintenance
-                if agent.semantic_capabilities is not None:
-                    entry["semantic_capabilities"] = agent.semantic_capabilities
-                data["agents"][name] = entry
-            elif isinstance(agent, RemoteAgentConfig):
-                data["agents"][name] = {
-                    "url": agent.url,
-                }
+        _write_registry(path, lambda handle: toml.dump(data, handle))
 
-        # Save ATOMICALLY (codex P2 on #2358): writing the target in place
-        # truncates it first — a failure mid-write (full disk, kill) leaves
-        # multi_agent.toml empty/partial and the whole fleet unregistered on
-        # the next boot. Write a sibling temp file and os.replace() it in.
-        import os
-        import tempfile
-        # Write THROUGH symlinks (codex P2 round 9): os.replace on the link
-        # path would swap the SYMLINK for a regular file, silently severing an
-        # operator-managed config link — the in-place open('w') this replaced
-        # followed the link. Resolve to the real target and replace that.
-        if path.exists():
-            path = path.resolve()
-        # Ownership (codex P2 rounds 8-11): os.replace transfers the temp
-        # file's owner onto the target, and uid can't be preserved without
-        # root. When the file exists but ISN'T ours, write IN PLACE — that
-        # keeps the inode, so owner/group/mode/ACLs all survive untouched;
-        # the atomic strategy is reserved for files we own.
-        try:
-            if path.exists() and hasattr(os, "getuid") and path.stat().st_uid != os.getuid():
-                with open(path, "w", encoding="utf-8") as f:
-                    toml.dump(data, f)
-                logger.info(f"Saved multi_agent config to {path} (in-place: preserving foreign ownership)")
-                return
-        except OSError:
-            pass  # stat/uid unavailable — fall through to the atomic path
-        try:
-            fd, tmp_path = tempfile.mkstemp(
-                dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    @classmethod
+    def append_agent(
+        cls,
+        config_path: Union[str, Path],
+        name: str,
+        agent: Union[LocalAgentConfig, RemoteAgentConfig],
+    ) -> None:
+        """Add ``[agents.<name>]`` to the end of an existing registry file (#4599).
+
+        :meth:`save` writes the whole model, which loses every comment, the
+        operator's formatting, and any key the model does not carry. This
+        appends the one new table instead: the file's current bytes are an
+        exact prefix of what is written, in the file's own line endings.
+
+        Checked as :meth:`check_append_agent` checks, against the file as it
+        is when this runs, and written as :meth:`save` writes.
+
+        Raises:
+            FileNotFoundError: There is no file to append to.
+            AgentAlreadyRegisteredError: The file already has an entry for
+                the name.
+            ValueError: As :meth:`check_append_agent`.
+        """
+        path = Path(config_path)
+        text = cls._registry_text_with_agent(path, name, agent)
+        _write_registry(path, lambda handle: handle.write(text), newline="")
+
+    @classmethod
+    def check_append_agent(
+        cls,
+        config_path: Union[str, Path],
+        name: str,
+        agent: Union[LocalAgentConfig, RemoteAgentConfig],
+    ) -> None:
+        """Raise what :meth:`append_agent` would raise now, writing nothing.
+
+        For a caller that must refuse before work it cannot undo (inception)
+        rather than after it.
+
+        The file must not already have an entry for the name, compared
+        without case (:func:`registered_agent_name`). The result is held to
+        the file's readers: the host's parser and the TOML 1.0 standard must
+        each read it as the current file plus exactly this entry, and
+        :meth:`from_toml` must accept it. So the append can neither change
+        what an existing entry means nor leave a file the next boot rejects.
+
+        Raises:
+            FileNotFoundError: There is no file to append to.
+            AgentAlreadyRegisteredError: The file already has an entry for
+                the name.
+            ValueError: The file does not parse, or the result would not
+                read as the file plus this entry, or would not load.
+        """
+        cls._registry_text_with_agent(Path(config_path), name, agent)
+
+    @classmethod
+    def _registry_text_with_agent(
+        cls,
+        path: Path,
+        name: str,
+        agent: Union[LocalAgentConfig, RemoteAgentConfig],
+    ) -> str:
+        """The registry at ``path`` with ``agent``'s table appended, checked."""
+        # Bytes, decoded as they are: reading as text would translate CRLF.
+        current = path.read_bytes().decode("utf-8")
+        entry = _registry_entry(agent)
+        newline = "\r\n" if "\r\n" in current else "\n"
+        table = toml.dumps({"agents": {name: entry}}).replace("\n", newline)
+        separator = newline if current and not current.endswith("\n") else ""
+        text = current + separator + newline + table
+
+        def not_the_file_plus_entry(reader: str) -> ValueError:
+            return ValueError(
+                f"Appending {_agents_table_header(name)} to {path} would not "
+                f"read, under {reader}, as the file plus that one entry. Add "
+                f"the entry by hand:\n{table}"
             )
-        except OSError:
-            # The parent directory isn't writable but the FILE may be (a
-            # group-writable config under an operator-owned directory) — the
-            # in-place write this strategy replaced handled that fine. Fall
-            # back to it: non-atomic, but strictly better than refusing to
-            # persist at all (codex P2 round 10).
-            with open(path, "w", encoding="utf-8") as f:
-                toml.dump(data, f)
-            logger.info(f"Saved multi_agent config to {path} (in-place: parent dir not writable)")
-            return
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                toml.dump(data, f)
-            # mkstemp minted 0600 owned by this process — carrying that onto
-            # the target would strip metadata an operator deliberately set
-            # (codex P2 rounds 7-8):
-            #   - EXISTING file: preserve its mode AND its group (another
-            #     service account may read the config via group access);
-            #     chown is best-effort — group changes need membership.
-            #   - NEW file: derive from the process umask exactly like the
-            #     plain open(..., 'w') this replaced (0666 & ~umask) — a
-            #     hardcoded 0644 would bypass restrictive umasks and expose
-            #     fleet topology / remote-agent URLs to other local users.
-            try:
-                if path.exists():
-                    st = path.stat()
-                    os.chmod(tmp_path, st.st_mode & 0o7777)
-                    try:
-                        # uid preservation only works as root; gid works with
-                        # membership — try both, degrade per-field (round 10).
-                        os.chown(tmp_path, st.st_uid, st.st_gid)
-                    except (OSError, AttributeError):
-                        try:
-                            os.chown(tmp_path, -1, st.st_gid)
-                        except (OSError, AttributeError):
-                            pass  # non-POSIX or not a member of the group
-                else:
-                    current_umask = os.umask(0)
-                    os.umask(current_umask)
-                    os.chmod(tmp_path, 0o666 & ~current_umask)
-            except OSError:
-                pass  # never fail the save over metadata
-            os.replace(tmp_path, path)
-        except BaseException:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
 
-        logger.info(f"Saved multi_agent config to {path}")
+        # The host reads the file with `toml`, which accepts documents TOML
+        # 1.0 forbids (a table header extending an inline `agents = {...}`
+        # table). Hold the result to both, so neither reads it differently.
+        for parser, reader in ((toml, "the host's TOML parser"), (tomllib, "TOML 1.0")):
+            try:
+                expected = parser.loads(current)
+            except ValueError as exc:  # TomlDecodeError / TOMLDecodeError
+                raise ValueError(
+                    f"{path} does not parse under {reader}: {exc}. Fix the file "
+                    "before adding an agent to it."
+                ) from exc
+            agents = expected.setdefault("agents", {})
+            if not isinstance(agents, dict):
+                raise ValueError(f"Invalid agents table in {path}: expected a TOML table")
+            existing = registered_agent_name(agents, name)
+            if existing is not None:
+                raise AgentAlreadyRegisteredError(name, existing, path)
+            agents[name] = entry
+            try:
+                appended = parser.loads(text)
+            except ValueError as exc:
+                raise not_the_file_plus_entry(reader) from exc
+            if appended != expected:
+                raise not_the_file_plus_entry(reader)
+        cls.from_toml(text, source=path)
+        return text
 
     def get_local_agents(self) -> dict[str, LocalAgentConfig]:
         """Get only local agents."""
