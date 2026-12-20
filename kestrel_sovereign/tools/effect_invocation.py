@@ -1,6 +1,7 @@
 """Durable operation admission inside the canonical live invocation boundary."""
 
 from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 import hashlib
@@ -125,6 +126,38 @@ async def journal_tool_operation(owner, operation: ToolEffectOperation):
         yield
 
 
+# The active-request marker a scheduled tool operation registered, bound for
+# that operation's own task and its children: (agent DID, tool name, request
+# id). Bookkeeping only, never execution authority.
+_scheduled_tool_marker: ContextVar[tuple[str, str, str] | None] = ContextVar(
+    'scheduled_tool_marker', default=None)
+
+
+def current_scheduled_tool_request_id(owner, *, tool_name):
+    """The active-request id ``owner`` holds for this task's scheduled tool.
+
+    ``run_scheduled_tool_operation`` registers its operation as an active
+    request on ``owner`` for as long as the tool runs. A tool that inspects
+    ``owner``'s in-flight requests from inside that operation, as the restart
+    coordinator's idle gate does (#4598), uses this to recognise its own
+    marker by identity. ``None`` unless this task runs inside the scheduled
+    operation of ``tool_name`` on ``owner``: outside any scheduled tool, for
+    another agent or tool, for a scheduled tool that ran inside an existing
+    turn and so registered no marker of its own, and inside a turn the
+    operation started, which binds an invocation of its own.
+    """
+    from kestrel_sovereign.agent.invocation import current_invocation_id
+
+    bound = _scheduled_tool_marker.get()
+    if bound is None:
+        return None
+    agent_id, bound_tool, request_id = bound
+    if (agent_id != owner.did or bound_tool != tool_name
+            or current_invocation_id() != request_id):
+        return None
+    return request_id
+
+
 async def run_scheduled_tool_operation(owner, *, feature_name, tool_name, arguments, operation):
     """Admit a tool from its original durable, revocable scheduler occurrence."""
     from copy import deepcopy
@@ -149,13 +182,19 @@ async def run_scheduled_tool_operation(owner, *, feature_name, tool_name, argume
 
     @bind_async_invocation('invocation_id', track_request_lifecycle=True)
     async def invoke(agent, *, invocation_id):
-        # Transport credentials, recovery attempt numbers and lease tokens
-        # cannot mint another identity for this original scheduled intent.
-        async with _journal_operation(agent, namespace=['scheduler', execution.agent_id],
-            client_key=operation_id,
-            request=dict(owner=feature_name, tool=tool_name,
-                arguments=owned_arguments, session_id='scheduler')):
-            return await operation(owned_arguments)
+        # The lifecycle boundary above registered ``invocation_id`` as an
+        # active request on ``agent``; name it for the tool it runs.
+        marker = _scheduled_tool_marker.set((execution.agent_id, tool_name, invocation_id))
+        try:
+            # Transport credentials, recovery attempt numbers and lease tokens
+            # cannot mint another identity for this original scheduled intent.
+            async with _journal_operation(agent, namespace=['scheduler', execution.agent_id],
+                client_key=operation_id,
+                request=dict(owner=feature_name, tool=tool_name,
+                    arguments=owned_arguments, session_id='scheduler')):
+                return await operation(owned_arguments)
+        finally:
+            _scheduled_tool_marker.reset(marker)
 
     return await invoke(owner, invocation_id=operation_id)
 

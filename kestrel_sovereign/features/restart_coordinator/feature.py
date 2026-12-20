@@ -60,6 +60,9 @@ from kestrel_sovereign.multi_agent.process_manager import (
 )
 from kestrel_sovereign.storage.database_clock import database_clock
 from kestrel_sovereign.storage.db.interface import TransactionError
+from kestrel_sovereign.tools.effect_invocation import (
+    current_scheduled_tool_request_id,
+)
 
 from .authority import (
     RestartAuthorityError,
@@ -122,6 +125,10 @@ _PIN_FETCHED_COMMIT_STEP = "pin_fetched_commit"
 
 # What ``git rev-parse`` prints for a commit: a SHA-1 or SHA-256 object id.
 _COMMIT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+# The coordinator's tool, which is also the name of the cron task that runs it
+# every minute.
+_COORDINATOR_TOOL_NAME = "restart_coordinator"
 
 # Active request ids older than this are treated as abandoned markers
 # (endpoint cleanup never ran — client disconnect, crashed generator)
@@ -1499,7 +1506,7 @@ class RestartCoordinatorFeature(Feature):
             return None
 
     @tool(
-        name="restart_coordinator",
+        name=_COORDINATOR_TOOL_NAME,
         description=(
             "ACTION cron task — scan restart_requests, run safety "
             "checks, and execute pending requests by spawning a "
@@ -2672,18 +2679,25 @@ class RestartCoordinatorFeature(Feature):
     def _idle_exclusions(self, req) -> Dict[str, Any]:
         """The requester's own work an idle check for ``req`` does not count.
 
-        The turn that filed the restart (#1561) and this coordinator's own
-        scheduler occurrence. Both are excluded only on the requesting agent.
+        The turn that filed the restart (#1561), this coordinator's own
+        scheduler occurrence, and the active request that occurrence's tool
+        operation registered (#4598). All three are excluded only on the
+        requesting agent, each by identity.
         """
         return {
             "ignore_request_id": getattr(req, "requester_request_id", "") or "",
             "ignore_scheduled_task": get_current_scheduler_occurrence_task(
-                agent_id=getattr(self.agent, "did", ""), task_name="restart_coordinator",
+                agent_id=getattr(self.agent, "did", ""),
+                task_name=_COORDINATOR_TOOL_NAME,
+            ),
+            "ignore_scheduled_request_id": current_scheduled_tool_request_id(
+                self.agent, tool_name=_COORDINATOR_TOOL_NAME,
             ),
         }
 
     def _settleable_occurrences(
         self, ignore_request_id: str = "", *, ignore_scheduled_task=None,
+        ignore_scheduled_request_id: Optional[str] = None,
     ) -> List[Any]:
         """The blocking tasks a busy idle check may wait out (#3928).
 
@@ -2696,6 +2710,7 @@ class RestartCoordinatorFeature(Feature):
         pending: List[Any] = []
         for _agent, state, _cohosted in self._fleet_agent_states(
             ignore_request_id, ignore_scheduled_task=ignore_scheduled_task,
+            ignore_scheduled_request_id=ignore_scheduled_request_id,
         ):
             if state["idle"]:
                 continue
@@ -2783,6 +2798,7 @@ class RestartCoordinatorFeature(Feature):
 
     def _fleet_agent_states(
         self, ignore_request_id: str = "", *, ignore_scheduled_task=None,
+        ignore_scheduled_request_id: Optional[str] = None,
     ):
         """Each agent a whole-host restart stops, with its idle state (#F235).
 
@@ -2790,8 +2806,8 @@ class RestartCoordinatorFeature(Feature):
         at the first busy agent inspects no further. ``cohosted`` is False
         only for a genuine single-agent host, whose one state is the
         requester-only check. Only the REQUESTING agent excludes its own
-        requester marker and its own scheduler occurrence; a sibling defers
-        the restart on ANY of them.
+        requester marker, its own scheduler occurrence and that occurrence's
+        active request; a sibling defers the restart on ANY of them.
         """
         agents = self._resolve_cohosted_agents()
         if agents is None:
@@ -2799,6 +2815,7 @@ class RestartCoordinatorFeature(Feature):
             # (behaviour-preserving).
             yield self.agent, self._agent_appears_idle(
                 ignore_request_id=ignore_request_id, ignore_scheduled_task=ignore_scheduled_task,
+                ignore_scheduled_request_id=ignore_scheduled_request_id,
             ), False
             return
         for other in agents:
@@ -2817,9 +2834,15 @@ class RestartCoordinatorFeature(Feature):
                 agent=other,
                 name_tasks=(other is self.agent),
                 ignore_scheduled_task=ignore_scheduled_task if other is self.agent else None,
+                ignore_scheduled_request_id=(
+                    ignore_scheduled_request_id if other is self.agent else None
+                ),
             ), True
 
-    def _fleet_idle(self, ignore_request_id: str = "", *, ignore_scheduled_task=None) -> Dict[str, Any]:
+    def _fleet_idle(
+        self, ignore_request_id: str = "", *, ignore_scheduled_task=None,
+        ignore_scheduled_request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Idleness across all agents before a whole-host restart (#F235).
 
         The multi-agent host installs ``agent._cohosted_agents_provider`` (a
@@ -2831,6 +2854,7 @@ class RestartCoordinatorFeature(Feature):
         """
         for other, state, cohosted in self._fleet_agent_states(
             ignore_request_id, ignore_scheduled_task=ignore_scheduled_task,
+            ignore_scheduled_request_id=ignore_scheduled_request_id,
         ):
             if not state["idle"]:
                 if not cohosted:
@@ -2852,6 +2876,7 @@ class RestartCoordinatorFeature(Feature):
         self, ignore_request_id: str = "", agent: Any = None,
         name_tasks: bool = True,
         *, ignore_scheduled_task=None,
+        ignore_scheduled_request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Idle check against an agent's in-flight surface.
 
@@ -2869,6 +2894,12 @@ class RestartCoordinatorFeature(Feature):
         must not block the very restart it requested, so it is excluded
         from the active-request count for that specific row (#1561). All
         other active requests still count as busy.
+
+        ``ignore_scheduled_request_id`` is the active request the coordinator
+        tick running this check registered: a scheduled tool runs inside its
+        own request lifecycle, so without it every tick found its own marker,
+        milliseconds old, and deferred (#4598). ``ignore_scheduled_task`` is
+        that tick's scheduler occurrence task.
 
         ``name_tasks`` is False for a co-hosted sibling: its request ids and
         dispatcher load are withheld, and its background tasks are described
@@ -2948,13 +2979,15 @@ class RestartCoordinatorFeature(Feature):
                         "failed: %s", e,
                     )
             # Count blockers EXCLUDING the requester's own turn — that
-            # marker should not defer the restart it filed (#1561). The
-            # stale-request sweep above is the backstop for abandoned
-            # markers; this is the normal path for requester-self restarts.
+            # marker should not defer the restart it filed (#1561) — and the
+            # tick's own scheduled operation (#4598). The stale-request sweep
+            # above is the backstop for abandoned markers; this is the normal
+            # path for requester-self restarts.
+            ignored = {ignore_request_id}
+            if ignore_scheduled_request_id is not None:
+                ignored.add(ignore_scheduled_request_id)
             try:
-                blockers = [
-                    rid for rid in active_ids if rid != ignore_request_id
-                ]
+                blockers = [rid for rid in active_ids if rid not in ignored]
                 n = len(blockers)
             except TypeError:
                 n = 0
@@ -2966,7 +2999,7 @@ class RestartCoordinatorFeature(Feature):
                         blocker_ages = {
                             str(rid): float(age)
                             for rid, age in ages_fn().items()
-                            if rid != ignore_request_id
+                            if rid not in ignored
                         }
                     except (AttributeError, TypeError, ValueError):
                         blocker_ages = {}
@@ -2975,7 +3008,7 @@ class RestartCoordinatorFeature(Feature):
                     "reason": (
                         (
                             f"{n} active request id(s)"
-                            f"{self._active_request_age_suffix(ignore_request_id, agent=agent)}"
+                            f"{self._active_request_age_suffix(ignored, agent=agent)}"
                         )
                         if name_tasks
                         else "active request(s) in flight"
@@ -3054,16 +3087,17 @@ class RestartCoordinatorFeature(Feature):
         return {"idle": True, "reason": "", "blocker": None}
 
     def _active_request_age_suffix(
-        self, ignore_request_id: str = "", agent: Any = None,
+        self, ignored: set, agent: Any = None,
     ) -> str:
         """Append the oldest active-request age to a busy deferral reason.
 
         Observability for #1558: when a restart defers on ``agent busy``,
         the operator can see how old the in-flight request markers are
         relative to the staleness sweep window, so a near-stale id is
-        visible before it ages out. The requester's own turn is excluded
-        so the reported age reflects only the requests still blocking the
-        restart (#1561).
+        visible before it ages out. The ``ignored`` markers (the requester's
+        own turn, #1561, and the tick's own operation, #4598) are excluded so
+        the reported age reflects only the requests still blocking the
+        restart.
         """
         if agent is None:
             agent = self.agent
@@ -3075,7 +3109,7 @@ class RestartCoordinatorFeature(Feature):
         except Exception:
             return ""
         ages = {
-            rid: age for rid, age in ages.items() if rid != ignore_request_id
+            rid: age for rid, age in ages.items() if rid not in ignored
         }
         if not ages:
             return ""
