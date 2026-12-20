@@ -17263,12 +17263,37 @@ class ProxyFeature(Feature):
             return None
 
         from kestrel_sovereign.features.channels.models import ChannelMessage
+        from kestrel_sovereign.verified_senders import registered_sender_scheme
 
         message = payload
+        if isinstance(payload, ChannelMessage) and payload.verified_sender is not None:
+            # Only the wire shape below carries a host-checked sender proof.
+            payload = payload.to_dict()
         if isinstance(payload, dict):
             # from_dict coerces the wire shape (string direction/timestamp) back
-            # into typed fields and ignores unknown keys.
-            message = ChannelMessage.from_dict(payload)
+            # into typed fields and ignores unknown keys. The only sender-proof
+            # scheme it accepts is the one the host registered for the channel
+            # type the host itself bridged (#4586): never one the payload or
+            # the child's capability names. The SDK refuses any other scheme.
+            try:
+                message = ChannelMessage.from_dict(
+                    payload,
+                    accept_verified_sender_scheme=registered_sender_scheme(
+                        authoritative_channel_type
+                    ),
+                )
+            except ValueError:
+                if payload.get("verified_sender") is None:
+                    raise
+                # The refusal names the channel, never the record's content.
+                logger.warning(
+                    "Inbound notification from %s refused: its sender proof is "
+                    "malformed or not of the scheme the host registered for "
+                    "channel '%s'",
+                    self.name,
+                    authoritative_channel_type,
+                )
+                return None
         authoritative_agent_id = getattr(self.agent, "did", None)
         if not isinstance(authoritative_agent_id, str) or not authoritative_agent_id:
             logger.warning(
