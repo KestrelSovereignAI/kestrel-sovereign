@@ -570,6 +570,34 @@ class TestCmdCreateRegistry:
         assert not (tmp_path / "agent_data" / "Nova").exists(), "no DB written"
         assert not (tmp_path / ".env").exists(), "no data key written"
 
+    def test_create_reports_a_registry_discovery_refuses_without_a_traceback(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """With no multi_agent.toml, the registry is auto-discovered, and the
+        spawn witness refuses a slot it cannot name (ambiguous pending
+        reservations raise RuntimeError). That reached the operator as
+        "Inception failed: ..." before the early check moved it out of the
+        create's error handling; it must still be a message, not a traceback."""
+        from kestrel_sovereign.spawn.authority_registry import SpawnAuthorityRegistry
+
+        discovered = tmp_path / "agent_data" / "Emma"
+        discovered.mkdir(parents=True)
+        (discovered / "kestrel_prime.db").write_bytes(b"")
+
+        def ambiguous(self, *, child_name, config):
+            raise RuntimeError("spawn authority registry has ambiguous pending slots")
+
+        monkeypatch.setattr(SpawnAuthorityRegistry, "pending_for_slot", ambiguous)
+        with patch("kestrel_sovereign.cli._get_project_dir", return_value=tmp_path), \
+             _fake_inception() as incept:
+            rc = cmd_create(self._args("Nova"))
+
+        assert rc == 1
+        assert "ambiguous pending slots" in capsys.readouterr().err
+        incept.assert_not_called()
+        assert not (tmp_path / ".env").exists(), "no data key written"
+        assert not (tmp_path / "multi_agent.toml").exists()
+
 
 # -----------------------------------------------------------------------
 # cmd_list tests

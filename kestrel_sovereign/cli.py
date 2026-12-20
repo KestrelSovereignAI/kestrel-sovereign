@@ -169,11 +169,14 @@ def cmd_create(args) -> int:
     # Refuse a name the file already has an entry for HERE, before the data
     # key below is resolved and persisted, so a refused create writes nothing.
     # create_agent checks again before inception.
+    # RuntimeError: with no multi_agent.toml the registry is auto-discovered,
+    # and the spawn witness refuses a slot it cannot name (ambiguous pending
+    # reservations, spawn/authority_registry.py).
     try:
         plan_registration(
             name=name, project_dir=project_dir, port=args.port, autostart=True,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(f"Cannot create agent '{name}': {exc}", file=sys.stderr)
         return 1
 
