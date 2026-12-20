@@ -2209,6 +2209,55 @@ async def test_list_restart_requests_offset_reaches_every_row(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_list_restart_requests_offset_past_every_row_is_an_empty_page(
+    tmp_path,
+):
+    """An offset beyond the last row is an empty page, however large: it never
+    reaches the query, where 10**20 overflows the database integer and the
+    tool used to hand back the raw SQL error."""
+    feat, backend = await _make_feature(tmp_path)
+    await _seed_restart_rows(backend, agent="did:test:agent", count=3)
+    tool = _restart_tool(feat, "list_restart_requests")
+
+    direct = await feat.list_restart_requests(offset=10**20)
+    chat = await tool.execute(
+        **tool.parse_command_args("!restart list all 5 100000000000000000000")
+    )
+
+    assert direct.status is ToolResultStatus.OK, direct.error
+    assert direct.data["requests"] == []
+    assert direct.data["total"] == 3
+    assert chat["success"] is True, chat
+    assert chat["data"]["requests"] == []
+    assert "SELECT" not in json.dumps(chat)
+
+
+@pytest.mark.asyncio
+async def test_list_restart_requests_cuts_long_free_text_and_get_keeps_it(tmp_path):
+    """A row count bounds a page only if each row is bounded too: ``reason``
+    has no length limit when filed, and ``status_reason`` can name many
+    agents. A listed row cuts both and says where the rest is."""
+    feat, backend = await _make_feature(tmp_path)
+    reason = "r" * 5_000
+    created = await feat.request_restart(reason=reason)
+    request_id = created.data["request"]["id"]
+    why = "s" * 5_000
+    await backend.execute(
+        "UPDATE restart_requests SET status_reason = ? WHERE id = ?",
+        (why, request_id),
+    )
+
+    (row,) = (await feat.list_restart_requests()).data["requests"]
+    full = (await feat.get_restart_request(request_id=request_id)).data["request"]
+
+    for field, text in (("reason", reason), ("status_reason", why)):
+        assert row[field].startswith(text[:500])
+        assert len(row[field]) < 700
+        assert "get_restart_request" in row[field]
+        assert full[field] == text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [0, -1, 101, 10_000, "lots"])
 async def test_list_restart_requests_refuses_a_limit_outside_the_bound(
     tmp_path, limit,
