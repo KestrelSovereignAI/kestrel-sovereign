@@ -236,7 +236,7 @@ async def test_a_feature_outside_the_spawn_mandate_is_refused(store, host, admin
 
 @pytest.mark.asyncio
 async def test_a_mandatory_feature_the_peer_runs_is_already_enabled(store, host, admin):
-    name = sorted(MANDATORY_FEATURES)[0]
+    name = min(MANDATORY_FEATURES)
     loaded = SimpleNamespace(name=name, enabled=True)
     peer = _Peer(store, features={name: loaded})
 
@@ -287,7 +287,7 @@ async def test_an_ordinary_feature_with_new_routes_is_staged(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("feature_name", [*HOST_SCOPE, sorted(MANDATORY_FEATURES)[0]])
+@pytest.mark.parametrize("feature_name", [*HOST_SCOPE, min(MANDATORY_FEATURES)])
 @pytest.mark.parametrize("operation", ["configure", "permissions"])
 async def test_a_protected_feature_still_cannot_be_changed_on_a_peer(
     feature_name, operation, store, host, admin
