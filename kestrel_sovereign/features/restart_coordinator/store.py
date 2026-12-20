@@ -339,6 +339,7 @@ class RestartRequest:
         return {
             "id": self.id,
             "status": self.status,
+            "operation": self.operation,
             "reason": self.reason,
             "urgency": self.urgency,
             "policy": self.policy,
@@ -873,8 +874,9 @@ def _request_filter(
 ) -> Tuple[str, List[Any]]:
     """The WHERE clause ``list_requests`` and ``count_requests`` share.
 
-    One clause for both, so a page and the total it reports can never be
-    counted over different rows.
+    One clause for both, so a page and the total it reports always apply the
+    same filter. They are still two reads: a request filed between them can
+    leave the total one ahead of the page.
     """
     where: List[str] = []
     params: List[Any] = []
@@ -893,8 +895,9 @@ async def list_requests(
     db, *, status: Optional[str] = None,
     agent_id: Optional[str] = None,
     limit: Optional[int] = None,
+    offset: int = 0,
 ) -> List[RestartRequest]:
-    """Rows newest first, optionally filtered, and at most ``limit`` of them.
+    """Rows newest first, optionally filtered: ``limit`` of them from ``offset``.
 
     ``limit=None`` returns every matching row. That is for the coordinator's
     own status-filtered reads, which act on each row; anything that hands
@@ -908,8 +911,10 @@ async def list_requests(
         "ORDER BY requested_at DESC, id DESC"
     )
     if limit is not None:
-        sql += " LIMIT ?"
-        params.append(limit)
+        sql += " LIMIT ? OFFSET ?"
+        params.extend((limit, offset))
+    elif offset:
+        raise ValueError("list_requests: an offset needs a limit")
     rows = await db.fetchall(sql, tuple(params))
     return [RestartRequest.from_row(r) for r in rows]
 
