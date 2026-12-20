@@ -619,3 +619,47 @@ def test_chmod_that_does_not_take_is_refused(private_dir, monkeypatch, family):
 
     with pytest.raises(HostStorageError, match="must have mode 0600; found 0644"):
         _prepare(family, private_dir)
+
+
+# The primitive itself, without the family validation the preparers run after
+# it: ``ensure_private_file`` must not report a file private on its own word.
+
+
+def test_ensure_private_file_refuses_a_chmod_that_does_not_take(
+    tmp_path, monkeypatch
+):
+    from kestrel_sovereign.private_storage import (
+        PrivateStorageError,
+        ensure_private_file,
+    )
+
+    path = tmp_path / "custody-file"
+    path.write_bytes(b"")
+    path.chmod(0o644)
+    monkeypatch.setattr(os, "chmod", lambda path, mode, **kwargs: None)
+
+    with pytest.raises(PrivateStorageError, match="must have mode 0600; found 0644"):
+        ensure_private_file(path, label="probe")
+
+
+def test_ensure_private_file_refuses_a_link_made_while_it_restricts(
+    tmp_path, monkeypatch
+):
+    from kestrel_sovereign.private_storage import (
+        PrivateStorageError,
+        ensure_private_file,
+    )
+
+    path = tmp_path / "custody-file"
+    path.write_bytes(b"")
+    path.chmod(0o644)
+    real_chmod = os.chmod
+
+    def link_then_chmod(target, mode, *args, **kwargs):
+        os.link(path, tmp_path / "second-name")
+        return real_chmod(target, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", link_then_chmod)
+
+    with pytest.raises(PrivateStorageError, match="2 hard links"):
+        ensure_private_file(path, label="probe")
