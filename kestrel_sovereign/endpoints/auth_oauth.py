@@ -20,7 +20,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from html import escape
 from ipaddress import ip_address
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote_to_bytes, urlencode, urlsplit
 
 import httpx
 import httpx2
@@ -385,11 +385,7 @@ def _callback_uri(request: Request, provider: str, config: dict) -> str:
     if config["redirect_uri"]:
         return config["redirect_uri"]
     path = _application_path(request, _callback_route_path(request, provider, legacy_google=config["legacy_google"]))
-    callback_url = request.url.replace(path=path, query="", fragment="")
-    proto = request.headers.get("x-forwarded-proto", callback_url.scheme)
-    if proto in ("http", "https"):
-        callback_url = callback_url.replace(scheme=proto)
-    return str(callback_url)
+    return str(request.url.replace(scheme=_public_request_scheme(request), path=path, query="", fragment=""))
 
 
 def _canonical_login_path(request: Request, callback: URL, provider: str) -> str:
@@ -405,7 +401,7 @@ def _canonical_login_path(request: Request, callback: URL, provider: str) -> str
     return browser_sign_in_path(request)
 
 
-def _fixed_callback_request_scheme(request: Request) -> str:
+def _public_request_scheme(request: Request) -> str:
     # Uvicorn has already applied proxy headers from its configured peers.
     # Cloud Run redirects public HTTP to HTTPS before proxying to the container.
     if os.getenv("K_SERVICE") and os.getenv("K_REVISION"):
@@ -452,11 +448,15 @@ async def login(request: Request, provider: str | None = None):
         return HTMLResponse("<h2>Sign-in provider unavailable</h2>", status_code=404)
     if config["redirect_uri"]:
         callback = URL(config["redirect_uri"])
-        if _fixed_callback_request_scheme(request) != callback.scheme or not _on_callback_host(request, callback):
-            # Set the host-only session cookie on the callback's public origin.
+        canonical_path = _canonical_login_path(request, callback, provider)
+        if (
+            _public_request_scheme(request) != callback.scheme
+            or not _on_callback_host(request, callback)
+            or unquote_to_bytes(browser_sign_in_path(request)) != unquote_to_bytes(canonical_path)
+        ):
+            # Keep the authorization session on the callback's public origin and app.
             canonical_login = callback.replace(
-                path=_canonical_login_path(request, callback, provider),
-                query=urlencode({"provider": provider}), fragment="",
+                path=canonical_path, query=urlencode({"provider": provider}), fragment="",
             )
             return RedirectResponse(url=str(canonical_login), status_code=302)
     state = secrets.token_urlsafe(32)

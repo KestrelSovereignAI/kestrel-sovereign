@@ -23,6 +23,8 @@ To add Microsoft, register a **Web** application in Entra and add the redirect U
 
 When a provider has a fixed callback URL, sign-in uses its public scheme and host so the browser returns with the same session cookie. For a callback using Kestrel’s route layout, sign-in also follows the callback’s mount prefix.
 
+If the reverse proxy strips the public mount prefix, configure the same prefix as the ASGI root path, for example `--root-path /console` in Uvicorn. This lets Kestrel recognize requests that already reached the public sign-in path.
+
 Configure your reverse proxy to preserve the browser's `Host` header. If the proxy rewrites `Host`, set `KESTREL_OAUTH_TRUST_FORWARDED_HOST=true` only when all browser traffic reaches Kestrel through a trusted ingress that replaces any client-supplied `X-Forwarded-Host` with the original public authority. Kestrel uses that header only to match the configured callback host.
 
 For a TLS-terminating reverse proxy, configure Uvicorn to accept `X-Forwarded-Proto` from the proxy's trusted addresses. Cloud Run's managed ingress already redirects public HTTP requests to HTTPS. [Uvicorn proxy settings](https://uvicorn.dev/settings/#http) · [Cloud Run HTTPS requests](https://docs.cloud.google.com/run/docs/triggering/https-request#http-to-https-redirect)

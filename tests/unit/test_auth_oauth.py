@@ -369,8 +369,8 @@ def test_provider_picker_and_microsoft_redirect(app, client, monkeypatch, mount_
 
 
 @pytest.mark.parametrize("named_mounts", [False, True], ids=["unnamed", "named"])
-@pytest.mark.parametrize("fixed_callback", [False, True], ids=["derived", "canonical"])
-def test_browser_sign_in_through_two_mounted_auth_stacks(oauth_env, monkeypatch, named_mounts, fixed_callback):
+@pytest.mark.parametrize("entrypoint", ["derived", "host-alias", "path-alias"])
+def test_browser_sign_in_through_two_mounted_auth_stacks(oauth_env, monkeypatch, named_mounts, entrypoint):
     import httpx2
     from fastapi import FastAPI
     from fastapi.responses import HTMLResponse
@@ -383,6 +383,7 @@ def test_browser_sign_in_through_two_mounted_auth_stacks(oauth_env, monkeypatch,
 
     monkeypatch.setattr(server, "SERVE_UI", True)
     issuer = "https://issuer.example.test"
+    fixed_callback = entrypoint != "derived"
     origin = "https://console.example.test" if fixed_callback else "http://testserver"
     callback_uri = origin + "/second/auth/callback/microsoft"
     settings = {
@@ -401,7 +402,7 @@ def test_browser_sign_in_through_two_mounted_auth_stacks(oauth_env, monkeypatch,
     def mount_console(name):
         application = FastAPI()
         application.middleware("http")(server.auth_middleware)
-        application.add_middleware(SessionMiddleware, secret_key=f"session-{name}")
+        application.add_middleware(SessionMiddleware, secret_key=f"session-{name}", path=f"/{name}")
         application.include_router(router)
         register_oauth(application)
 
@@ -426,7 +427,8 @@ def test_browser_sign_in_through_two_mounted_auth_stacks(oauth_env, monkeypatch,
     assert link is not None
     login_url = urljoin(root.headers["location"], link[1])
     if fixed_callback:
-        redirect = browser.get(login_url)
+        alias_url = login_url if entrypoint == "host-alias" else origin + login_url.replace("/second/", "/first/", 1)
+        redirect = browser.get(alias_url)
         assert redirect.status_code == 302
         assert redirect.headers["location"] == origin + login_url
         assert "set-cookie" not in redirect.headers
@@ -453,6 +455,7 @@ def test_browser_sign_in_through_two_mounted_auth_stacks(oauth_env, monkeypatch,
         assert start.status_code == 302
         query = parse_qs(urlsplit(start.headers["location"]).query)
         assert query["redirect_uri"] == [callback_uri]
+        assert "path=/second" in start.headers["set-cookie"]
         nonce = query["nonce"][0]
         response = browser.get(callback_uri, params={"code": code, "state": query["state"][0]})
         assert response.status_code == status
@@ -533,6 +536,29 @@ def test_fixed_callback_redirects_to_its_public_app_prefix(app, monkeypatch, ali
         assert start.headers["set-cookie"].startswith("kestrel_session=")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("callback_prefix", ["/console", "/%63onsole"])
+async def test_fixed_callback_accepts_an_ingress_stripped_mount_prefix(app, monkeypatch, callback_prefix):
+    import httpx
+
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    origin = "https://console.example.test"
+    callback_uri = origin + callback_prefix + "/auth/callback"
+    monkeypatch.setenv("KESTREL_OAUTH_REDIRECT_URI", callback_uri)
+    register_oauth(app)
+    google = app.state.sign_in_providers["google"]["client"]
+    google.server_metadata.update(_discovery_document("https://issuer.example.test"), _loaded_at=1)
+
+    transport = httpx.ASGITransport(app=app, root_path="/console")
+    async with httpx.AsyncClient(transport=transport, base_url=origin) as browser:
+        start = await browser.get("/auth/login")
+    assert start.status_code == 302
+    assert parse_qs(urlsplit(start.headers["location"]).query)["redirect_uri"] == [callback_uri]
+    assert start.headers["set-cookie"].startswith("kestrel_session=")
+
+
+@pytest.mark.parametrize("fixed_callback", [False, True], ids=["derived", "fixed"])
 @pytest.mark.parametrize(("peer", "forwarded_proto", "cloud_run", "starts_oauth"), [
     pytest.param("192.0.2.10", None, False, False, id="direct-http"),
     pytest.param("192.0.2.10", "https", False, False, id="untrusted-forwarded-proto"),
@@ -540,7 +566,9 @@ def test_fixed_callback_redirects_to_its_public_app_prefix(app, monkeypatch, ali
     pytest.param("192.0.2.10", None, True, True, id="cloud-run-without-proto"),
     pytest.param("192.0.2.10", "http", True, True, id="cloud-run-untrusted-proto"),
 ])
-def test_fixed_https_callback_checks_the_public_scheme(app, monkeypatch, peer, forwarded_proto, cloud_run, starts_oauth):
+def test_callback_checks_the_public_scheme(
+    app, monkeypatch, peer, forwarded_proto, cloud_run, starts_oauth, fixed_callback
+):
     import uvicorn
 
     from kestrel_sovereign.endpoints.auth_oauth import register_oauth
@@ -549,24 +577,32 @@ def test_fixed_https_callback_checks_the_public_scheme(app, monkeypatch, peer, f
     if cloud_run:
         monkeypatch.setenv("K_SERVICE", "console")
         monkeypatch.setenv("K_REVISION", "console-00001")
-    callback_uri = "https://console.example.test/auth/callback"
-    monkeypatch.setenv("KESTREL_OAUTH_REDIRECT_URI", callback_uri)
-    register_oauth(app)
     issuer = "https://issuer.example.test"
-    google = app.state.sign_in_providers["google"]["client"]
-    google.server_metadata.update(_discovery_document(issuer), _loaded_at=1)
+    callback_uri = "https://console.example.test/auth/callback/microsoft"
+    monkeypatch.setenv("OIDC_PROVIDERS", "microsoft")
+    monkeypatch.setenv("OIDC_MICROSOFT_METADATA_URL", issuer + "/.well-known/openid-configuration")
+    monkeypatch.setenv("OIDC_MICROSOFT_CLIENT_ID", "mounted-client")
+    monkeypatch.setenv("OIDC_MICROSOFT_CLIENT_SECRET", "mounted-secret")
+    monkeypatch.setenv("OIDC_MICROSOFT_SUBJECT_EMAILS", '{"operator":"allowed@gmail.com"}')
+    if fixed_callback:
+        monkeypatch.setenv("OIDC_MICROSOFT_REDIRECT_URI", callback_uri)
+    register_oauth(app)
+    microsoft = app.state.sign_in_providers["microsoft"]["client"]
+    microsoft.server_metadata.update(_discovery_document(issuer), _loaded_at=1)
 
     config = uvicorn.Config(app, log_config=None)
     config.load()
     headers = {"X-Forwarded-Proto": forwarded_proto} if forwarded_proto else {}
     with TestClient(config.loaded_app, client=(peer, 55100), follow_redirects=False) as browser:
-        start = browser.get("http://console.example.test/auth/login", headers=headers)
+        start = browser.get("http://console.example.test/auth/login?provider=microsoft", headers=headers)
         assert start.status_code == 302
-        if starts_oauth:
+        if starts_oauth or not fixed_callback:
             assert start.headers["location"].startswith(issuer + "/authorize?")
+            expected_callback = callback_uri if starts_oauth else callback_uri.replace("https://", "http://", 1)
+            assert parse_qs(urlsplit(start.headers["location"]).query)["redirect_uri"] == [expected_callback]
             assert start.headers["set-cookie"].startswith("kestrel_session=")
         else:
-            canonical_login = "https://console.example.test/auth/login?provider=google"
+            canonical_login = "https://console.example.test/auth/login?provider=microsoft"
             assert start.headers["location"] == canonical_login
             assert "set-cookie" not in start.headers
             assert browser.get(canonical_login).headers["location"].startswith(issuer + "/authorize?")
