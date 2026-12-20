@@ -373,6 +373,13 @@ def ensure_private_file(path: Path, *, label: str = "storage") -> None:
     confirms the same inode is now private; a platform that can only follow
     a link to change a mode is refused rather than risk restricting a link's
     target. A file that is already private is only inspected.
+
+    Known limit: unlike a descriptor, a name can be renamed between the check
+    and the ``chmod``. A name replaced or hard-linked in that window is
+    refused afterwards, but the file it then named may already have been
+    restricted to ``0600``. Only whoever can rename entries in the file's
+    directory can do that, and they could equally put a link in place of a
+    database before SQLite opens it by name, so custody already trusts them.
     """
 
     try:

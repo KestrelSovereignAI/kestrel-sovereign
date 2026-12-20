@@ -215,6 +215,34 @@ def test_repeated_preparation_keeps_the_locks_of_an_open_connection(
         connection.close()
 
 
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("family", FAMILIES)
+def test_restricting_a_loosened_member_of_an_open_family_keeps_its_locks(
+    private_dir, family
+):
+    """The chmod branch itself, run against a family this process has open."""
+
+    database = _prepare(family, private_dir)
+    connection = sqlite3.connect(database)
+    try:
+        _commit_wal_write(connection)
+        members = [database, Path(f"{database}-wal"), Path(f"{database}-shm")]
+        for member in members:
+            os.chmod(member, 0o644)
+        _assert_sqlite_locks_held(database, os.getpid(), "after loosening by path")
+
+        assert _prepare(family, private_dir) == database
+
+        assert {member: _mode(member) for member in members} == {
+            member: 0o600 for member in members
+        }
+        _assert_sqlite_locks_held(
+            database, os.getpid(), "after restricting the open family by path"
+        )
+    finally:
+        connection.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(120)
 async def test_server_startup_phases_keep_the_host_and_lease_locks(
