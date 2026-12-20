@@ -25,6 +25,7 @@ from kestrel_sovereign.execution_custody import (
 from kestrel_sovereign.feature_registry import (
     feature_disable_refusal,
     get_installed_feature_runtime,
+    host_scope_feature_classes,
 )
 from kestrel_sovereign.features import (
     agent_profile_includes_feature,
@@ -50,6 +51,14 @@ _APPROVAL_SECONDS = 300
 # Emma's turn owns its own conversation lock. Bound only admission to the
 # peer's locks, so a peer that is waiting on Emma cannot deadlock this turn.
 _ADMISSION_SECONDS = 5
+# Why a load was staged for the target's next restart, as the admin reports it.
+_RESTART_REASONS = {
+    "host_scope": (
+        "It takes part in a host-wide protocol for every agent on this host, "
+        "so it starts only when the agent starts."
+    ),
+    "web_routes": "It adds web routes, which are mounted only when the agent starts.",
+}
 logger = logging.getLogger(__name__)
 
 
@@ -87,14 +96,24 @@ def _resolve_peer(admin, agent_name: str):
     return actor, routing_name, target
 
 
-def _check_target_policy(target, name: str) -> None:
+def _check_target_policy(target, name: str, operation: str) -> None:
     if not name.isidentifier():
         raise PeerFeatureChangeRefused(
             "Use the exact feature class name from the catalog."
         )
-    if feature_disable_refusal(name) or name in get_disabled_features():
+    if name in get_disabled_features():
         raise PeerFeatureChangeRefused(
-            "This feature is protected or disabled by host policy."
+            "This host disables this feature for every agent through "
+            "KESTREL_DISABLED_FEATURES or [features].disabled in kestrel.toml."
+        )
+    # ``feature_disable_refusal`` answers why a class may not be *disabled*
+    # per agent. That is no reason to refuse adding it (#4601), but such a
+    # class protects every agent, so its settings and tool permissions stay
+    # outside the admin's reach on a peer.
+    if operation != "load" and feature_disable_refusal(name) is not None:
+        raise PeerFeatureChangeRefused(
+            "Kestrel protects this feature on every agent, so the admin "
+            "cannot change its settings or permissions on a peer."
         )
     mandate = target._persisted_spawn_mandate
     if mandate and mandate.features_allowed and name not in mandate.features_allowed:
@@ -173,40 +192,36 @@ def _check_public_patch(feature, patch: dict) -> None:
             )
 
 
-def _load_candidate(target, name: str):
+def _load_source(name: str):
+    """The discovered selection or isolated runtime that would provide ``name``."""
     selection = discover_feature_selections().get(name)
     if selection is not None:
-        cls = selection.feature_class
-        if getattr(cls, "requires_explicit_agent_profile", False):
+        if getattr(selection.feature_class, "requires_explicit_agent_profile", False):
             raise PeerFeatureChangeRefused(
                 "This feature requires explicit selection in the host profile."
             )
-        feature = ensure_subagent_dispatch(cls)(target)
-    else:
-        runtime = get_installed_feature_runtime(name)
-        if runtime is None or runtime.runtime != "isolated-venv":
-            raise PeerFeatureChangeRefused("This feature is not installed on the host.")
-        from kestrel_sovereign.features.isolated_runtime import ProxyFeature
-
-        feature = ProxyFeature(target, runtime)
-    return feature
+        return selection, None
+    runtime = get_installed_feature_runtime(name)
+    if runtime is None or runtime.runtime != "isolated-venv":
+        raise PeerFeatureChangeRefused("This feature is not installed on the host.")
+    return None, runtime
 
 
-async def _load(target, name: str, current, actor: str) -> dict:
-    from kestrel_sovereign.kestrel_agent import FeatureRoutesRequireStartup
+def _load_candidate(target, name: str):
+    selection, runtime = _load_source(name)
+    if selection is not None:
+        return ensure_subagent_dispatch(selection.feature_class)(target)
+    from kestrel_sovereign.features.isolated_runtime import ProxyFeature
 
-    if current is not None and getattr(current, "enabled", True):
-        return {"status": "already_enabled"}
-    feature = current if current is not None else _load_candidate(target, name)
-    staged = False
-    try:
-        await target._activate_feature_runtime(
-            feature,
-            notify_ready=False,
-            allow_new_web_routes=current is not None,
-        )
-    except FeatureRoutesRequireStartup:
-        staged = True
+    return ProxyFeature(target, runtime)
+
+
+async def _persist_enabled(target, name: str, actor: str, *, staged: bool) -> bool:
+    """Record the delta the target's boot replays; ``False`` if unconfirmed.
+
+    A staged feature exists only as this delta, so an unconfirmed write is a
+    refusal rather than a partial result.
+    """
     try:
         if target._feature_enablement_store is None:
             raise PeerFeatureChangeRefused(
@@ -224,11 +239,42 @@ async def _load(target, name: str, current, actor: str) -> dict:
             raise PeerFeatureChangeRefused(
                 "The feature needs a restart, but Kestrel could not confirm its startup enablement."
             ) from None
-        return {"status": "persistence_unconfirmed"}
+        return False
+    return True
+
+
+async def _load(target, name: str, current, actor: str) -> dict:
+    from kestrel_sovereign.kestrel_agent import FeatureRoutesRequireStartup
+
+    if current is not None and getattr(current, "enabled", True):
+        return {"status": "already_enabled"}
+    if name in host_scope_feature_classes():
+        # A host-scope class takes part in a host-wide protocol (#3234). It
+        # can never be disabled, so its lifecycle only ever runs at boot:
+        # RestartCoordinatorFeature.initialize, for one, recovers rows on the
+        # premise that any in flight were left by a previous process. Do not
+        # start one live in a running peer; record it for the peer's boot.
+        _load_source(name)
+        await _persist_enabled(target, name, actor, staged=True)
+        return {"status": "pending_restart", "restart_reason": "host_scope"}
+    feature = current if current is not None else _load_candidate(target, name)
+    staged = False
+    try:
+        await target._activate_feature_runtime(
+            feature,
+            notify_ready=False,
+            allow_new_web_routes=current is not None,
+        )
+    except FeatureRoutesRequireStartup:
+        staged = True
+    try:
+        confirmed = await _persist_enabled(target, name, actor, staged=staged)
     finally:
         if not staged:
             await target._notify_feature_runtime_ready(feature)
-    return {"status": "pending_restart" if staged else "enabled"}
+    if staged:
+        return {"status": "pending_restart", "restart_reason": "web_routes"}
+    return {"status": "enabled" if confirmed else "persistence_unconfirmed"}
 
 
 def _permission_store(target, feature, feature_name, changes):
@@ -350,7 +396,7 @@ async def request_peer_feature_change(
 
     try:
         actor, routing_name, target = _resolve_peer(admin, agent_name)
-        _check_target_policy(target, feature_name)
+        _check_target_policy(target, feature_name, operation)
         current = target.features.get(feature_name)
         target_did = target.did
         if current is not None and getattr(
@@ -457,7 +503,7 @@ async def request_peer_feature_change(
                     raise PeerFeatureChangeRefused(
                         "The agent or feature changed while approval was pending. Ask again."
                     )
-                _check_target_policy(target, feature_name)
+                _check_target_policy(target, feature_name, operation)
                 if plan and (
                     admin.agent.did != admin_did
                     or admin.agent.features.get("SecurityFeature") is not security
@@ -575,7 +621,8 @@ async def request_peer_feature_change(
         )
     if result["status"] == "pending_restart":
         return ToolResult.ok(
-            f"{feature_name} will load on {routing_name} at its next restart.",
+            f"{feature_name} will load on {routing_name} at its next restart. "
+            + _RESTART_REASONS[result["restart_reason"]],
             data=result,
         )
     if result["status"] == "persistence_unconfirmed":
