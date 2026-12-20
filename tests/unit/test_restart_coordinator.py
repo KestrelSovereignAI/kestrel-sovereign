@@ -59,6 +59,8 @@ from kestrel_sovereign.features.restart_coordinator.feature import (
     IDLE_SETTLE_POLL_SECONDS,
     IDLE_SETTLE_SECONDS,
     MAX_IDLE_ONLY_DEFERRAL_SECONDS,
+    RESTART_LIST_DEFAULT_LIMIT,
+    RESTART_LIST_MAX_LIMIT,
     _describe_background_tasks,
     _is_infra_background_task,
 )
@@ -1766,6 +1768,17 @@ def test_list_restart_requests_description_includes_updating_and_returns():
     assert "count" in desc and "requests" in desc
     assert "this agent" in desc
     assert "Other agents' requests are never visible" in desc
+
+
+def test_list_restart_requests_description_states_its_bounds():
+    """The description is a literal (the inventory reads it from source), so
+    it spells the bounds out; this holds them to the constants that apply."""
+    desc = _tool_desc(RestartCoordinatorFeature.list_restart_requests)
+    assert f"the newest {RESTART_LIST_DEFAULT_LIMIT} by default" in desc
+    assert f"at most {RESTART_LIST_MAX_LIMIT} per call" in desc
+    assert f"outside 1-{RESTART_LIST_MAX_LIMIT}" in desc
+    assert "get_restart_request" in desc
+    assert "total" in desc
 
 
 def test_cancel_restart_request_description_documents_returns():
