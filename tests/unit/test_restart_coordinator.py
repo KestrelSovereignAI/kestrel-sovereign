@@ -2051,6 +2051,254 @@ async def test_restart_request_list_is_scoped_to_requesting_agent(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Bounded listing (#4607). The list returned every row an agent ever filed:
+# 222 rows on a long-lived agent came back as 1.7M characters, and the
+# post-restart wake turn's subagent was refused by the context-budget guard.
+# ---------------------------------------------------------------------------
+
+# The fields a listed row carries. Everything else (the update log, the
+# constitution checks with every agent's hashes) is what made a row large,
+# and is one get_restart_request away.
+_SUMMARY_FIELDS = {
+    "id", "status", "reason", "urgency", "policy",
+    "requested_at", "completed_at", "status_reason",
+}
+
+# A full row as heavy as a real update_then_restart row: the update log keeps
+# each step's output tail, and the checks carry every agent's hashes.
+_HEAVY_UPDATE_LOG = json.dumps(
+    {"steps": [{"name": "uv_sync", "output": "x" * 4000}]}
+)
+_HEAVY_CHECKS = json.dumps(
+    [{"check": "installed_code", "agents": [{"hash": "h" * 64}] * 20}]
+)
+
+
+async def _seed_restart_rows(
+    backend, *, agent, count, tag="row", status_for=lambda i: "completed",
+):
+    """Store ``count`` rows for ``agent``, one second apart; return their ids.
+
+    Seeded directly rather than through ``request_restart``, which seals each
+    row: 500 seals would make the test slow without exercising anything the
+    listing reads. Each row is heavy, carries a delivered wake (so a
+    post-restart sweep leaves it alone), and is ordered by its index: the
+    last id returned is the newest row.
+    """
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    ids = [f"{tag}-{i:04d}" for i in range(count)]
+    params = []
+    for i, request_id in enumerate(ids):
+        status = status_for(i)
+        params.append((
+            request_id,
+            agent,
+            f"reason for {request_id}",
+            (base + timedelta(seconds=i)).isoformat(),
+            status,
+            (base + timedelta(seconds=i, minutes=5)).isoformat()
+            if status == "completed" else None,
+            _HEAVY_UPDATE_LOG,
+            _HEAVY_CHECKS,
+        ))
+    await backend.execute_many(
+        "INSERT INTO restart_requests (id, requested_by_agent, reason, "
+        "requested_at, status, completed_at, update_log, constitution_checks, "
+        "wake_delivered) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+        params,
+    )
+    return ids
+
+
+@pytest.mark.asyncio
+async def test_list_restart_requests_default_is_a_bounded_newest_first_page(
+    tmp_path,
+):
+    feat, backend = await _make_feature(tmp_path)
+    ids = await _seed_restart_rows(backend, agent="did:test:agent", count=500)
+    # Another agent's rows count toward nothing here.
+    await _seed_restart_rows(
+        backend, agent="did:test:other", count=30, tag="other",
+    )
+
+    result = await feat.list_restart_requests()
+
+    assert result.status is ToolResultStatus.OK
+    # The default bound, pinned as a literal: an unbounded or widened default
+    # fails here, whatever the constant behind it says.
+    assert result.data["count"] == 20
+    assert len(result.data["requests"]) == 20
+    assert result.data["limit"] == 20
+    assert result.data["total"] == 500
+    assert [r["id"] for r in result.data["requests"]] == ids[::-1][:20]
+    assert all(set(r) == _SUMMARY_FIELDS for r in result.data["requests"])
+
+
+@pytest.mark.asyncio
+async def test_list_restart_requests_status_filter_returns_only_that_status(
+    tmp_path,
+):
+    feat, backend = await _make_feature(tmp_path)
+    ids = await _seed_restart_rows(
+        backend, agent="did:test:agent", count=500,
+        status_for=lambda i: "pending" if i % 10 == 0 else "completed",
+    )
+    pending_ids = [rid for i, rid in enumerate(ids) if i % 10 == 0]
+
+    result = await feat.list_restart_requests(status="pending")
+
+    assert result.status is ToolResultStatus.OK
+    assert {r["status"] for r in result.data["requests"]} == {"pending"}
+    assert result.data["total"] == 50
+    assert [r["id"] for r in result.data["requests"]] == pending_ids[::-1][:20]
+
+    # An alias normalizes before it filters, and the count is of that status.
+    done = await feat.list_restart_requests(status="done", limit=5)
+    assert {r["status"] for r in done.data["requests"]} == {"completed"}
+    assert done.data["total"] == 450
+    assert done.data["count"] == 5
+
+
+@pytest.mark.asyncio
+async def test_list_restart_requests_takes_an_explicit_limit_up_to_the_max(
+    tmp_path,
+):
+    feat, backend = await _make_feature(tmp_path)
+    ids = await _seed_restart_rows(backend, agent="did:test:agent", count=150)
+
+    widest = await feat.list_restart_requests(limit=100)
+
+    assert widest.data["count"] == 100
+    assert widest.data["total"] == 150
+    assert [r["id"] for r in widest.data["requests"]] == ids[::-1][:100]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, -1, 101, 10_000, "lots"])
+async def test_list_restart_requests_refuses_a_limit_outside_the_bound(
+    tmp_path, limit,
+):
+    feat, backend = await _make_feature(tmp_path)
+    await _seed_restart_rows(backend, agent="did:test:agent", count=3)
+
+    result = await feat.list_restart_requests(limit=limit)
+
+    assert result.status is not ToolResultStatus.OK
+    assert "limit" in result.error and "100" in result.error
+    assert result.data["requests"] == []
+
+
+@pytest.mark.asyncio
+async def test_list_restart_requests_rows_are_compact(tmp_path):
+    feat, backend = await _make_feature(tmp_path)
+    created = await feat.request_restart(reason="landed config")
+    request_id = created.data["request"]["id"]
+    await record_update_log(backend, request_id, _HEAVY_UPDATE_LOG)
+    await record_constitution_checks(backend, request_id, _HEAVY_CHECKS)
+
+    listed = await feat.list_restart_requests()
+
+    (row,) = listed.data["requests"]
+    assert set(row) == _SUMMARY_FIELDS
+    assert row["id"] == request_id
+    assert row["reason"] == "landed config"
+    assert "x" * 100 not in json.dumps(listed.data)
+
+
+@pytest.mark.asyncio
+async def test_get_restart_request_returns_the_full_row(tmp_path):
+    feat, backend = await _make_feature(tmp_path)
+    created = await feat.request_restart(reason="landed config")
+    request_id = created.data["request"]["id"]
+    await record_update_log(backend, request_id, _HEAVY_UPDATE_LOG)
+    await record_constitution_checks(backend, request_id, _HEAVY_CHECKS)
+
+    result = await feat.get_restart_request(request_id=f"  {request_id} ")
+
+    assert result.status is ToolResultStatus.OK
+    stored = await get_request(backend, request_id)
+    assert result.data["request"] == stored.to_public_dict()
+    assert result.data["request"]["update"] == json.loads(_HEAVY_UPDATE_LOG)
+    assert "authority_signature" not in result.data["request"]
+
+
+@pytest.mark.asyncio
+async def test_get_restart_request_is_scoped_to_the_requesting_agent(tmp_path):
+    owner, backend = await _make_feature(tmp_path, did="did:test:owner")
+    other = RestartCoordinatorFeature(_make_agent(backend, did="did:test:other"))
+    await other.initialize()
+    theirs = await other.request_restart(reason="other private detail")
+
+    refused = await owner.get_restart_request(
+        request_id=theirs.data["request"]["id"],
+    )
+    unknown = await owner.get_restart_request(request_id="no-such-request")
+    empty = await owner.get_restart_request(request_id="   ")
+
+    assert refused.status is not ToolResultStatus.OK
+    assert "other private detail" not in f"{refused.error} {refused.data}"
+    # Another agent's row reads exactly like a missing one: no existence oracle.
+    assert refused.error == unknown.error
+    assert refused.data == {"request": None}
+    assert empty.status is not ToolResultStatus.OK
+    assert "request_id is required" in empty.error
+
+
+def _restart_tool(feat, name):
+    return next(t for t in feat.get_tools() if t.name == name)
+
+
+@pytest.mark.asyncio
+async def test_restart_list_chat_command_binds_status_then_limit(tmp_path):
+    """``parse_command_args`` binds strictly by position, in signature order.
+
+    So the chat form is ``!restart list [status] [limit]``: status stays
+    first, keeping the documented ``!restart list pending``, and ``all``
+    stands in for "no filter" so a count alone is reachable.
+    """
+    feat, backend = await _make_feature(tmp_path)
+    await _seed_restart_rows(
+        backend, agent="did:test:agent", count=30,
+        status_for=lambda i: "pending" if i % 3 == 0 else "completed",
+    )
+    tool = _restart_tool(feat, "list_restart_requests")
+
+    assert tool.parse_command_args("!restart list") == {
+        "status": "", "limit": 20,
+    }
+    assert tool.parse_command_args("!restart list pending 5") == {
+        "status": "pending", "limit": 5,
+    }
+
+    bare = await tool.execute(**tool.parse_command_args("!restart list"))
+    assert bare["data"]["count"] == 20
+    assert bare["data"]["total"] == 30
+
+    pending = await tool.execute(**tool.parse_command_args("!restart list pending"))
+    assert pending["data"]["total"] == 10
+    assert {r["status"] for r in pending["data"]["requests"]} == {"pending"}
+
+    counted = await tool.execute(**tool.parse_command_args("!restart list all 5"))
+    assert counted["data"]["count"] == 5
+    assert counted["data"]["total"] == 30
+
+
+@pytest.mark.asyncio
+async def test_restart_get_chat_command_reads_one_row(tmp_path):
+    feat, _ = await _make_feature(tmp_path)
+    created = await feat.request_restart(reason="landed config")
+    request_id = created.data["request"]["id"]
+    tool = _restart_tool(feat, "get_restart_request")
+
+    result = await tool.execute(
+        **tool.parse_command_args(f"!restart get {request_id}")
+    )
+
+    assert result["data"]["request"]["id"] == request_id
+    assert result["data"]["request"]["reason"] == "landed config"
+
+
+# ---------------------------------------------------------------------------
 # Executor cron task — restart_coordinator
 # ---------------------------------------------------------------------------
 
@@ -3992,6 +4240,39 @@ async def test_post_restart_wake_failure_leaves_row_retryable(tmp_path):
     row = await get_request(backend, req.id)
     assert row.status == "completed"        # restart finished
     assert row.wake_delivered is False      # wake failed → retried later
+
+
+@pytest.mark.asyncio
+async def test_post_restart_wake_renders_only_its_own_request(tmp_path):
+    """The wake turn is about one restart (#4607).
+
+    Its prompt carries that request and names the by-id lookup for the full
+    row. It never carries the agent's history, which on a long-lived agent is
+    hundreds of heavy rows: listing them is what blew the context budget.
+    """
+    feat, backend, agent = await _real_dispatch_feature(tmp_path)
+    history = await _seed_restart_rows(
+        backend, agent="did:test:agent", count=200, tag="history",
+    )
+    req = await insert_request(
+        backend, requested_by_agent="did:test:agent", reason="pre-restart",
+    )
+    await update_status(
+        backend, req.id, status="executing",
+        expected_current_status="pending",
+    )
+
+    await feat.initialize()
+    wake_tasks = await feat.on_agent_ready()
+    assert len(wake_tasks) == 1
+    await asyncio.gather(*wake_tasks)
+
+    (prompt,) = agent.process_input_calls
+    assert req.id in prompt
+    assert "pre-restart" in prompt
+    assert f"get_restart_request` with request_id `{req.id}`" in prompt
+    assert [rid for rid in history if rid in prompt] == []
+    assert "x" * 100 not in prompt
 
 
 @pytest.mark.asyncio
