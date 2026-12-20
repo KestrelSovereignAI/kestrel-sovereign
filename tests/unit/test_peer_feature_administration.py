@@ -223,6 +223,27 @@ async def test_a_host_disabled_feature_is_refused_naming_the_list(
 
 
 @pytest.mark.asyncio
+async def test_a_host_disable_made_during_approval_still_refuses(
+    store, host, admin, monkeypatch
+):
+    approve = admin.queue.request_approval
+
+    async def disable_while_pending(*args, **kwargs):
+        monkeypatch.setenv("KESTREL_DISABLED_FEATURES", "RestartCoordinatorFeature")
+        return await approve(*args, **kwargs)
+
+    admin.queue.request_approval = disable_while_pending
+    peer = _Peer(store)
+
+    result = await _load(admin, peer, "RestartCoordinatorFeature")
+
+    assert result.status is ToolResultStatus.ERROR
+    assert "KESTREL_DISABLED_FEATURES" in result.error
+    assert len(admin.queue.requests) == 1
+    assert await _enabled_deltas(store) == []
+
+
+@pytest.mark.asyncio
 async def test_a_feature_outside_the_spawn_mandate_is_refused(store, host, admin):
     peer = _Peer(store, mandate=SimpleNamespace(features_allowed=["MemoryFeature"]))
 
