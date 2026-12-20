@@ -296,6 +296,14 @@ def _family_exists(path: Path) -> bool:
 
 
 def _harden_existing_family(path: Path, *, label: str) -> None:
+    """Restrict every existing member of one SQLite family to ``0600``.
+
+    The family may be open in this very process: server startup opens the
+    host database for Stop receipts and then prepares it again for the host
+    control context. :func:`ensure_private_file` therefore works by path and
+    never opens a member, because closing any descriptor on a member releases
+    the POSIX locks SQLite holds on it for the whole process (#4459).
+    """
     existing = [member for member in sqlite_family(path) if path_exists(member)]
     if not existing:
         return
@@ -435,6 +443,9 @@ def _copy_database_across_filesystems(source: Path, destination: Path) -> None:
 
     source_fd: Optional[int] = None
     try:
+        # The one descriptor this module opens on an existing SQLite file:
+        # migration readiness has already refused a source with sidecars, so
+        # no WAL connection anywhere can hold this file's locks (#4459).
         source_fd = open_private_file(
             source,
             os.O_RDONLY,
@@ -674,6 +685,9 @@ def prepare_host_database(
     Pre-creating the main file as ``0600`` is the secure-at-creation boundary
     for SQLite on POSIX. The standard Unix VFS creates WAL/journal/SHM files
     with the main database's exact mode, independent of the process umask.
+
+    Safe to repeat while this process has the database open: no step opens
+    a descriptor on an existing member of its family (#4459).
     """
     if db_path is not None and launch_context is not None:
         raise ValueError("db_path and launch_context are mutually exclusive")
@@ -749,7 +763,8 @@ def prepare_stop_owner_lease_database(host_database: Path) -> Path:
     private-file rules as the host database: the directory must already be
     private, an existing family is restricted to ``0600``, and the main file
     is pre-created ``0600`` before SQLite opens it, so the WAL and SHM files
-    SQLite creates take that mode.
+    SQLite creates take that mode. Like :func:`prepare_host_database`, it is
+    safe to repeat while the lease file is open in this process (#4459).
     """
 
     path = stop_owner_lease_database_path(host_database)
