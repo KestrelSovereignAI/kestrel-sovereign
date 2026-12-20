@@ -542,8 +542,9 @@ def test_prod_instance_cap_matches_provisioned_database(live_config):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("discovery_url", ["https://login.example.com/.well-known/openid-configuration", ""])
 async def test_prod_deploy_accepts_resolved_durable_custody(
-    live_config, monkeypatch
+    live_config, monkeypatch, discovery_url
 ):
     """A resolved DID plus pinned custody reaches the provider offline."""
     monkeypatch.setenv("KESTREL_ALLOWED_EMAILS", "ops@example.com")
@@ -552,7 +553,7 @@ async def test_prod_deploy_accepts_resolved_durable_custody(
         "did:web:agents.kestrelsovereign.com:kestrel",
     )
     monkeypatch.setenv("KESTREL_MICROSOFT_CLIENT_ID", "configured-client-id")
-    monkeypatch.setenv("KESTREL_MICROSOFT_TENANT_ID", "configured-tenant-id")
+    monkeypatch.setenv("KESTREL_MICROSOFT_METADATA_URL", discovery_url)
     callback = "https://kestrel.example.com/auth/callback/microsoft"
     monkeypatch.setenv("KESTREL_MICROSOFT_REDIRECT_URI", callback)
     operator_map = '{"configured-object-id":"ops@example.com"}'
@@ -562,11 +563,18 @@ async def test_prod_deploy_accepts_resolved_durable_custody(
 
     result = await manager.deploy_profile("prod", tag="v1.2.3")
 
+    if not discovery_url:
+        assert result["success"] is False
+        assert "KESTREL_MICROSOFT_METADATA_URL" in result["error"]
+        assert not stub.deploy_calls
+        return
+
     assert result["success"] is True
     assert len(stub.deploy_calls) == 1
     deployed = stub.deploy_calls[0]["profile"]
     assert deployed.env_vars["KESTREL_EXPECTED_DID"].startswith("did:web:")
     assert deployed.env_vars["OIDC_PROVIDERS"] == "microsoft"
+    assert deployed.env_vars["OIDC_MICROSOFT_METADATA_URL"] == discovery_url
     assert deployed.env_vars["OIDC_MICROSOFT_REDIRECT_URI"] == callback
     assert deployed.env_vars["OIDC_MICROSOFT_SUBJECT_EMAILS"] == operator_map
     assert deployed.secrets["OIDC_MICROSOFT_CLIENT_SECRET"] == "kestrel-prod-microsoft-oidc-client-secret:1"

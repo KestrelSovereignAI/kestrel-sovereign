@@ -19,6 +19,7 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from html import escape
+from ipaddress import ip_address
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -32,6 +33,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from joserfc.errors import JoseError
 from joserfc.jwk import KeySet
 from pydantic import BaseModel, EmailStr
+from starlette.datastructures import URL
 
 from kestrel_sovereign.api_errors import api_error_response
 from kestrel_sovereign.rate_limit import limiter
@@ -134,7 +136,18 @@ def _authorization_params(setting: str) -> dict[str, str]:
     return params
 
 
-def _require_https_url(value: object, field: str, *, allow_query: bool = True) -> None:
+def _loopback_host(hostname: str) -> bool:
+    if hostname == "localhost":
+        return True
+    try:
+        return ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _require_https_url(
+    value: object, field: str, *, allow_query: bool = True, allow_loopback_http: bool = False
+) -> None:
     message = f"{field} must be a valid HTTPS URL"
     if not isinstance(value, str) or any(char.isspace() or char in "{}#" for char in value):
         raise ValueError(message)
@@ -145,8 +158,11 @@ def _require_https_url(value: object, field: str, *, allow_query: bool = True) -
         httpx2.URL(value)
     except (httpx2.InvalidURL, ValueError) as exc:
         raise ValueError(message) from exc
+    loopback_http = (
+        allow_loopback_http and url.scheme == "http" and url.hostname and _loopback_host(url.hostname)
+    )
     if (
-        url.scheme != "https"
+        (url.scheme != "https" and not loopback_http)
         or not url.hostname
         or url.username is not None
         or port == 0
@@ -301,6 +317,12 @@ def register_oauth(app: FastAPI) -> None:
             raise ValueError(f"{prefix}SCOPES must include openid")
         if legacy_google and not subjects and "email" not in scopes:
             raise ValueError(f"{prefix}SCOPES must include email for legacy Google email-based sign-in")
+        redirect_setting = f"{prefix}REDIRECT_URI"
+        redirect_uri = os.getenv(
+            redirect_setting, os.getenv("KESTREL_OAUTH_REDIRECT_URI") if provider == "google" else None
+        )
+        if redirect_uri:
+            _require_https_url(redirect_uri, redirect_setting, allow_loopback_http=True)
         client = oauth.register(
             name=provider,
             client_cls=_OIDCBrowserClient,
@@ -320,10 +342,7 @@ def register_oauth(app: FastAPI) -> None:
             "subjects": subjects,
             "subject_claim": os.getenv(f"{prefix}SUBJECT_CLAIM", "sub"),
             "legacy_google": legacy_google,
-            "redirect_uri": os.getenv(
-                f"{prefix}REDIRECT_URI",
-                os.getenv("KESTREL_OAUTH_REDIRECT_URI") if provider == "google" else None,
-            ),
+            "redirect_uri": redirect_uri,
         }
     app.state.sign_in_providers = providers
 
@@ -358,6 +377,14 @@ async def login(request: Request, provider: str | None = None):
     config = providers.get(provider)
     if config is None:
         return HTMLResponse("<h2>Sign-in provider unavailable</h2>", status_code=404)
+    if config["redirect_uri"]:
+        callback = URL(config["redirect_uri"])
+        if request.url.hostname != callback.hostname:
+            # The host-only session cookie must be set on the callback host.
+            canonical_login = request.url_for("login").replace(
+                scheme=callback.scheme, netloc=callback.netloc, query=urlencode({"provider": provider})
+            )
+            return RedirectResponse(url=str(canonical_login), status_code=302)
     state = secrets.token_urlsafe(32)
     try:
         redirect = await config["client"].authorize_redirect(

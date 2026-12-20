@@ -318,6 +318,39 @@ def test_provider_picker_and_microsoft_redirect(app, client, monkeypatch):
     assert client.get("/auth/callback/microsoft?code=unused&state=unknown").status_code == 400
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("origin", "callback_uri", "headers"), [
+    ("http://console.example.test", "https://console.example.test/auth/callback", {"X-Forwarded-Proto": "https"}),
+    ("http://127.0.0.1:4990", "http://127.0.0.1:4990/auth/callback", {}),
+    ("http://[::1]:4990", "http://[::1]:4990/auth/callback", {}),
+])
+async def test_explicit_callback_on_current_proxy_or_loopback_host(app, monkeypatch, origin, callback_uri, headers):
+    import httpx
+
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    monkeypatch.setenv("KESTREL_OAUTH_REDIRECT_URI", callback_uri)
+    register_oauth(app)
+    google = app.state.sign_in_providers["google"]["client"]
+    google.server_metadata.update(_discovery_document("https://issuer.example.test"), _loaded_at=1)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=origin) as browser:
+        start = await browser.get("/auth/login", headers=headers, follow_redirects=False)
+    assert start.status_code == 302
+    assert parse_qs(urlsplit(start.headers["location"]).query)["redirect_uri"] == [callback_uri]
+    assert start.headers["set-cookie"].startswith("kestrel_session=")
+
+
+@pytest.mark.parametrize("callback_uri", ["/auth/callback", "http://console.example.test/auth/callback"])
+def test_explicit_callback_requires_https_outside_loopback(app, monkeypatch, callback_uri):
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    monkeypatch.setenv("OIDC_GOOGLE_REDIRECT_URI", callback_uri)
+    with pytest.raises(ValueError, match="OIDC_GOOGLE_REDIRECT_URI must be a valid HTTPS URL"):
+        register_oauth(app)
+
+
 def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatch):
     from kestrel_sovereign.endpoints.auth_oauth import register_oauth
 
@@ -413,6 +446,7 @@ def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatc
             "microsoft", {"oid": "operator-id", "name": [], "picture": {}},
             302, id="non-string-profile-claims",
         ),
+        pytest.param("microsoft_canonical", {"oid": "operator-id"}, 302, id="canonical-host-session"),
     ],
 )
 def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypatch, profile, claims, status):
@@ -424,8 +458,11 @@ def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypa
     from kestrel_sovereign.endpoints.auth_oauth import register_oauth
 
     issuer = "https://issuer.example.test"
-    provider = "google" if profile == "google_mapped" else profile
+    provider = profile.split("_", 1)[0]
     broker_context = "r" * 5000 if provider == "microsoft" and status == 302 else None
+    canonical_host = profile == "microsoft_canonical"
+    if canonical_host:
+        monkeypatch.setenv("OIDC_MICROSOFT_REDIRECT_URI", "https://console.example.test/auth/callback/microsoft")
     if provider == "microsoft":
         settings = {
             "OIDC_PROVIDERS": "microsoft",
@@ -454,7 +491,15 @@ def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypa
     configured.server_metadata.update(
         _discovery_document(issuer), _loaded_at=1, jwks={"keys": [signing_key.as_dict()]}
     )
-    start = client.get(f"/auth/login?provider={provider}", follow_redirects=False)
+    login_url = f"/auth/login?provider={provider}"
+    if canonical_host:
+        for origin in ("https://service.example.test", "http://service.example.test"):
+            normalized = client.get(origin + login_url, follow_redirects=False)
+            assert normalized.status_code == 302
+            assert normalized.headers["location"] == "https://console.example.test" + login_url
+            assert "set-cookie" not in normalized.headers
+        login_url = normalized.headers["location"]
+    start = client.get(login_url, follow_redirects=False)
     query = parse_qs(urlsplit(start.headers["location"]).query)
     if broker_context:
         assert query["login_hint"] == [broker_context]
@@ -478,12 +523,16 @@ def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypa
 
     _set_provider_transport(monkeypatch, configured, issue_token)
     callback = urlsplit(query["redirect_uri"][0]).path
+    profile_url = "/auth/me"
+    if canonical_host:
+        callback = query["redirect_uri"][0]
+        profile_url = "https://console.example.test" + profile_url
     if provider == "google":
         assert callback == "/auth/callback"
     result = client.get(callback, params={"state": query["state"][0], "code": "test-code"},
                         follow_redirects=False)
     assert result.status_code == status
-    profile_response = client.get("/auth/me")
+    profile_response = client.get(profile_url)
     if status == 302:
         assert len(result.headers["set-cookie"]) < 4096
         assert profile_response.json()["email"] == "allowed@gmail.com"

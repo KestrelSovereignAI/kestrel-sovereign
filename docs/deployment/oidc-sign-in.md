@@ -21,6 +21,8 @@ The Kestrel sign-in page lists the configured OpenID Connect providers. The exis
 
 To add Microsoft, register a **Web** application in Entra and add the redirect URI `https://<kestrel-host>/auth/callback/microsoft`. Supply the Microsoft settings in [.env.example](../../.env.example) through the deployment environment and store the client secret in your secret manager. Use your directory's tenant ID for work or school accounts. For an app registered for personal Microsoft accounts, use `consumers` in the metadata URL.
 
+When a provider has a fixed callback URL, sign-in starts on that URL’s host so the browser returns with the same session cookie.
+
 Add each Microsoft user's Entra object ID and Kestrel email to `OIDC_MICROSOFT_SUBJECT_EMAILS`. In a directory, use the **Object ID** on the user's Entra record.
 
 With `KESTREL_REQUIRE_OAUTH=true`, list each authorized operator's Kestrel email in `KESTREL_ALLOWED_EMAILS`. An empty allowlist denies every login in this mode. Use `KESTREL_ALLOWED_EMAILS=*` to admit any user who satisfies their provider's identity requirements. Kestrel applies the same allowlist across providers.
@@ -31,7 +33,7 @@ Kestrel requests `openid email profile` by default. Set `OIDC_<ID>_SCOPES` to a 
 
 You can expose work or school and personal Microsoft sign-in together with two provider IDs, fixed issuers, and distinct button labels. Microsoft’s `common` and `organizations` discovery endpoints use a tenant-dependent issuer. For a single sign-in option covering multiple issuers, configure a broker that issues tokens from a fixed issuer.
 
-The production Cloud Run profile reads `KESTREL_MICROSOFT_CLIENT_ID`, `KESTREL_MICROSOFT_TENANT_ID`, and `KESTREL_MICROSOFT_REDIRECT_URI` from the GitHub `production` environment variables. Store `KESTREL_MICROSOFT_OPERATOR_MAP` and `KESTREL_ALLOWED_EMAILS` in that environment's secrets. The deployment pins the Microsoft client secret in Secret Manager. For an attended CLI deploy, supply the same values in the operator environment.
+The production Cloud Run profile reads `KESTREL_MICROSOFT_CLIENT_ID`, `KESTREL_MICROSOFT_METADATA_URL`, and `KESTREL_MICROSOFT_REDIRECT_URI` from the GitHub `production` environment variables. Store `KESTREL_MICROSOFT_OPERATOR_MAP` and `KESTREL_ALLOWED_EMAILS` in that environment's secrets. The deployment pins the Microsoft client secret in Secret Manager. For an attended CLI deploy, supply the same values in the operator environment.
 
 ## Facebook, Amazon, Apple, and other brokered sign-ins
 
