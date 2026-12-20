@@ -78,7 +78,7 @@ class FakeCodexAppServer:
         if method == "config/read":
             return {"config": {}}
         if method == "model/list":
-            return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
+            return {"data": [{"model": "gpt-5.5", "isDefault": True}], "nextCursor": None}
         if method == "thread/start":
             thread_id = f"thread-{len(self.threads) + 1}"
             self.threads.append(thread_id)

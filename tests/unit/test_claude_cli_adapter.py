@@ -9,6 +9,7 @@ from kestrel_sovereign.llm.claude_cli_adapter import (
     _HISTORY_GUIDANCE,
     _TOOL_SELECTION_CORRECTION,
     ClaudeCliAdapter,
+    _describe_unadvertised_selection,
     _prompt_content,
     _tool_specifications,
 )
@@ -173,9 +174,32 @@ for line in sys.stdin:
 """
 
 
+@pytest.mark.parametrize(("selected", "expected"), [
+    ("Bash", "Claude Code built-in or unknown tool: Bash; 2 advertised"),
+    ("mcp__kestrel__talon_claim", "Kestrel tool not advertised on this attempt: mcp__kestrel__talon_claim; 2 advertised"),
+    ("feature_status", "advertised tool without the mcp__kestrel__ prefix: feature_status; 2 advertised"),
+    ("mcp__github__create_issue", "tool from another MCP server: mcp__github__create_issue; 2 advertised"),
+    ("say hello to Jason", "Claude Code built-in or unknown tool: <18-character name>; 2 advertised"),
+    ("x" * 97, "Claude Code built-in or unknown tool: <97-character name>; 2 advertised"),
+    ("evil.com:443", "Claude Code built-in or unknown tool: <12-character name>; 2 advertised"),
+    ("Jasonさん", "Claude Code built-in or unknown tool: <7-character name>; 2 advertised"),
+])
+def test_unadvertised_selection_is_described_for_diagnostics(selected, expected):
+    assert _describe_unadvertised_selection(selected, {"feature_status", "mcp_list_servers"}) == expected
+
+
+def test_an_unprefixed_mcp_feature_tool_is_named_as_an_advertised_tool():
+    # kestrel-feature-mcp mounts tools as mcp__<server>__<tool>; dropping the
+    # Kestrel prefix from one of those is the realistic production mistake.
+    advertised = {"mcp__github__create_issue", "feature_status"}
+    assert _describe_unadvertised_selection("mcp__github__create_issue", advertised) == (
+        "advertised tool without the mcp__kestrel__ prefix: mcp__github__create_issue; 2 advertised"
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["recover", "reject", "bad-stop", "no-tools"])
-async def test_cli_recovers_one_unadvertised_selection(tmp_path, case):
+async def test_cli_recovers_one_unadvertised_selection(tmp_path, case, caplog):
     pytest.importorskip("claude_agent_sdk")
     cli = tmp_path / "claude-fixture"
     cli.write_text(f"#!{sys.executable}\n" + _WIRE_REPLAY)
@@ -223,6 +247,12 @@ async def test_cli_recovers_one_unadvertised_selection(tmp_path, case):
         call, = response.tool_calls
         assert (call.id, call.name) == ("repair-id", "mcp_list_servers")
 
+    if case in ("recover", "reject"):
+        assert (
+            "Claude Code selected a tool outside the approved palette "
+            "(Claude Code built-in or unknown tool: Bash; 1 advertised)"
+        ) in caplog.text
+
     attempts = [json.loads(line) for line in cli.with_suffix(".attempts").read_text().splitlines()]
     expected = [False, True] if case in ("recover", "reject") else [False]
     assert [attempt.pop("repair") for attempt in attempts] == expected
@@ -238,3 +268,61 @@ async def test_cli_recovers_one_unadvertised_selection(tmp_path, case):
     transcript = json.dumps(original["content"])
     assert "previous-id" in transcript and "Previous tool receipt" in transcript
     assert all(attempt == original for attempt in attempts)
+
+
+@pytest.mark.asyncio
+async def test_budget_covers_native_transcript_and_tool_selection_correction(monkeypatch):
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.agent import token_counter
+    from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
+    from kestrel_sovereign.agent.context_manager import ContextResult
+    from kestrel_sovereign.agent.streaming import TurnPrompt, append_security_addendum
+    from kestrel_sovereign.agent.system_prompt_assembler import PromptPreamble
+    from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE
+    from kestrel_sovereign.llm.streaming import PromptAttempt
+
+    adapter = ClaudeCliAdapter()
+    system = "Operator instructions"
+    quoted = '"path\\file"\n' * 500
+    rows = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "Read the quoted evidence"},
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "toolu_1", "function": {"name": "read", "arguments": "{}"},
+        }]},
+        {"role": "tool", "tool_call_id": "toolu_1", "content": quoted},
+    ]
+    tools = [{"type": "function", "function": {"name": "read", "parameters": {}}}]
+    attempt = PromptAttempt("anthropic:plan", "anthropic", "claude-test")
+    counter = token_counter.get_token_counter(attempt.budget_model)
+    schemas = _count_tool_schema_tokens(counter, tools)
+
+    def corrected_wire(messages):
+        history, native_system = adapter._convert_messages_to_anthropic(messages)
+        return [
+            {"role": "system", "content": "\n\n".join(
+                (native_system, _HISTORY_GUIDANCE, _TOOL_SELECTION_CORRECTION),
+            )},
+            {"role": "user", "content": _prompt_content(history)},
+        ]
+
+    full = [{"role": "system", "content": append_security_addendum(system)}, *rows[1:]]
+    raw_tokens = counter.count_messages(full) + schemas
+    native_tokens = counter.count_messages(corrected_wire(full)) + schemas
+    assert native_tokens > raw_tokens + 100
+    limit = (raw_tokens + native_tokens) // 2
+    monkeypatch.setitem(token_counter._discovered_context_limits, attempt.budget_model, RESPONSE_RESERVE + limit)
+    context = ContextResult(system, [], 0, {}, budget_model=attempt.budget_model)
+    boundary = PromptPreamble.from_sections(system, [("constitution", system)])
+    agent = SimpleNamespace(_assemble_post_build_system_prompt=lambda text, _, **kwargs: append_security_addendum(text))
+    prepared = await TurnPrompt(agent, context, boundary, "", None, frozenset()).prepare(
+        attempt, {"name": attempt.route, "adapter": adapter}, rows, tools,
+    )
+    projected = adapter.prompt_budget_messages(
+        attempt.model, prepared.messages, keep_trailing_system=False, tools=tools,
+    )
+    assert projected == corrected_wire(prepared.messages)
+    assert counter.count_messages(projected) + schemas <= limit
+    assert prepared.messages[-1]["content"] != quoted
+    assert rows[-1]["content"] == quoted

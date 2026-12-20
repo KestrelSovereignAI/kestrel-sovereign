@@ -443,7 +443,9 @@ class ProviderRegistry:
         # The CLI owns its subscription login. Keep the SDK/API route independent.
         if adapter_cls is ClaudeCliAdapter:
             cli = resolve_claude_cli(route_cfg.get("cli_path"))
-            return cli, adapter_cls(cli_path=cli, route=f"{vendor}:{route}")
+            return cli, adapter_cls(
+                cli_path=cli, route=f"{vendor}:{route}", selection_hints=route_cfg.get("selection_hints") or (),
+            )
 
         # --- Anthropic SDK (api key or OAuth) ---
         if adapter_cls in (AnthropicAdapter, ClaudeMaxAdapter):
@@ -627,6 +629,7 @@ class ProviderRegistry:
                 discovery_timeout_seconds=discovery_route_deadline_seconds(
                     self.config
                 ),
+                embedding_keep_alive=route_cfg.get("embedding_keep_alive"),
             )
 
         # --- Google Gemini (maintained google-genai SDK) ---

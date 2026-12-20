@@ -13,6 +13,7 @@ from contextlib import aclosing
 import asyncio
 import json
 import logging
+import re
 from contextlib import asynccontextmanager
 from kestrel_sovereign._async_ownership import await_owned_task
 from kestrel_sovereign.execution_custody import (
@@ -283,6 +284,53 @@ def _ollama_tools(tools: List[Dict[str, Any]]) -> List[Any]:
     return projected
 
 
+
+# Go's time.ParseDuration grammar, which Ollama applies to a string
+# keep_alive: "0", or signed number-and-unit pairs such as "24h" or "1h30m".
+# A bare number in a string ("-1", "3600") is refused by the server.
+_KEEP_ALIVE_UNIT_NS = {
+    "ns": 1, "us": 1_000, "\u00b5s": 1_000, "\u03bcs": 1_000, "ms": 1_000_000,
+    "s": 1_000_000_000, "m": 60_000_000_000, "h": 3_600_000_000_000,
+}
+_KEEP_ALIVE_PART = r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)"
+_KEEP_ALIVE_DURATION = re.compile(rf"([-+]?)(0|(?:{_KEEP_ALIVE_PART})+)")
+_KEEP_ALIVE_PARTS = re.compile(_KEEP_ALIVE_PART)
+# Go's time.Duration is an int64 count of nanoseconds; Ollama refuses more.
+_MAX_KEEP_ALIVE_NS = 2**63 - 1
+
+
+def _validated_keep_alive(value):
+    """Return ``value`` as Ollama accepts ``keep_alive``, or raise.
+
+    A number is seconds, and a negative number keeps the model loaded
+    indefinitely. A string must be a Go duration such as ``"24h"`` or
+    ``"1h30m"``: Ollama refuses a bare number in a string, so ``"-1"`` is
+    refused here too, as are non-finite numbers and durations past Go's
+    limit. Anything else fails the route at construction, because a request
+    Ollama refuses would fail every embedding.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        # abs(inf) and nan both fail this bound, so it also refuses non-finite values.
+        if abs(value) * 1_000_000_000 <= _MAX_KEEP_ALIVE_NS:
+            return value
+    elif isinstance(value, str):
+        text = value.strip()
+        match = _KEEP_ALIVE_DURATION.fullmatch(text)
+        if match:
+            total = sum(
+                float(number) * _KEEP_ALIVE_UNIT_NS[unit]
+                for number, unit in _KEEP_ALIVE_PARTS.findall(match.group(2))
+            )
+            if total <= _MAX_KEEP_ALIVE_NS:
+                return text
+    raise ValueError(
+        f"Ollama embedding_keep_alive must be a number of seconds (-1 keeps the model "
+        f"loaded) or a duration string such as '24h', got {value!r}"
+    )
+
+
 class OllamaAdapter(LLMAdapter):
     """
     Adapter for interacting with a local Ollama instance.
@@ -306,6 +354,7 @@ class OllamaAdapter(LLMAdapter):
         embedding_dim: Optional[int] = None,
         max_output_tokens: Optional[int] = None,
         discovery_timeout_seconds: Optional[float] = None,
+        embedding_keep_alive: Optional[Union[int, float, str]] = None,
     ):
         """Ollama is a local runtime; embeddings default to nomic-embed-text.
 
@@ -318,6 +367,14 @@ class OllamaAdapter(LLMAdapter):
         ``max_output_tokens`` is the route's output cap (#3552). Ollama itself
         applies none, so without one a small model stuck in a repetition loop
         generates until its context is exhausted while the turn waits on it.
+
+        ``embedding_keep_alive`` is sent as Ollama's ``keep_alive`` on every
+        embedding request: how long the server keeps the embedding model loaded
+        after the request (a duration string such as ``"24h"``, seconds as a
+        number, or the number ``-1`` for indefinitely). Every turn embeds its query, and Ollama's default of five
+        minutes lets a model shared with other workloads be evicted between
+        turns, so the next turn waits for a reload (#4578). Unset leaves the
+        server default.
 
         ``discovery_timeout_seconds`` bounds each listing operation (the chat,
         embedding and decision catalogs), defaulting to the per-route discovery
@@ -352,6 +409,7 @@ class OllamaAdapter(LLMAdapter):
         self._embedding_configured = (
             embedding_model is not None or embedding_dim is not None
         )
+        self._embedding_keep_alive = _validated_keep_alive(embedding_keep_alive)
         self._discovery_clients = {}
         self._discovery_borrowers = {}
         self._discovery_closed = False
@@ -685,7 +743,10 @@ class OllamaAdapter(LLMAdapter):
             dim = self._embedding_dim
         else:
             dim = None
-        return {"dimensions": int(dim)} if dim else {}
+        embed_kwargs: Dict[str, Any] = {"dimensions": int(dim)} if dim else {}
+        if self._embedding_keep_alive is not None:
+            embed_kwargs["keep_alive"] = self._embedding_keep_alive
+        return embed_kwargs
 
     @staticmethod
     def _report_embedding_usage(

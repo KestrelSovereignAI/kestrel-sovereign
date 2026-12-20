@@ -24,9 +24,10 @@ from kestrel_sovereign.security.input_guardrails import wrap_user_input
 
 from .system_prompt_assembler import (
     LEGACY_MANDATORY_SYSTEM_SUBSECTIONS,
+    LEGACY_PROMPT_ADAPTATION,
     legacy_bootstrap_audit_name,
 )
-from .token_counter import TokenCounter, get_token_counter
+from .token_counter import _MODEL_FOR_BUDGET, TokenCounter, get_token_counter
 
 # Per-message overhead used by format_conversation_history and the
 # effective-history estimator.
@@ -266,6 +267,9 @@ class ContextBuilder:
         ``total_budget`` would still come from the bare model's 128K+
         window.
         """
+        budget_model = _MODEL_FOR_BUDGET.get()
+        if budget_model:
+            return budget_model
         if self._llm_service:
             if hasattr(self._llm_service, "get_active_model_selection"):
                 try:
@@ -889,7 +893,7 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
 
         if prompt_adaptation and prompt_adaptation.preamble:
             groups.append(
-                ("prompt_adaptation", [prompt_adaptation.preamble.strip()])
+                (LEGACY_PROMPT_ADAPTATION, [prompt_adaptation.preamble.strip()])
             )
 
         groups.append(

@@ -6,6 +6,7 @@ Enriches results with manual overrides from model_catalog.toml.
 Provides in-memory caching and disk-based cache for fast startup.
 """
 import asyncio
+from contextlib import nullcontext
 import contextlib
 import dataclasses
 import logging
@@ -1948,15 +1949,15 @@ class ModelDiscoveryMixin:
         # caller for a live model/list RPC. Async discovery fills it later.
         self._ensure_route_catalogs_sync()
         route_catalogs = getattr(self, "_route_catalogs", None) or {}
+        harness_routes = {route for route, _ in self._route_specific_catalog_adapters()}
         for provider in targets:
             if provider.get("model") != "auto":
                 continue
             vendor = provider.get("vendor") or provider.get("name", "").split(":", 1)[0]
             route_key = provider.get("name")
-            if route_key == "openai:plan" and route_key in route_catalogs:
-                # A mutable account catalog must not turn an automatic choice
-                # into a persistent pin. Leave Codex's native default in charge
-                # for auto; explicit Kestrel mandates are checked per turn.
+            if route_key in harness_routes:
+                # The subscription harness resolves its current default at
+                # dispatch. Discovery publishes its inventory separately.
                 continue
             if route_key in route_catalogs:
                 # Route-scoped (e.g. codex/openai:plan): resolve ONLY against the
@@ -2037,12 +2038,13 @@ class ModelDiscoveryMixin:
             logger.warning("route %s: catalog build failed: %s", route_key, exc)
             return []
 
-    async def _read_route_catalog(self, route_key: str, adapter) -> list[ModelInfo]:
+    async def _read_route_catalog(self, route_key: str, adapter, *, discovery: bool = True) -> list[ModelInfo]:
         vendor = route_key.partition(":")[0]
         shared_cache = get_shared_model_cache()
         shared_cache.snapshot()
         try:
-            async with self._discovery_deadline(vendor, route_key, "route catalog", scoped=True):
+            deadline = self._discovery_deadline(vendor, route_key, "route catalog", scoped=True) if discovery else nullcontext()
+            async with deadline:
                 models = await await_execution_work(self, adapter.list_models)
             shared_cache.snapshot()
         except Exception as exc:
