@@ -59,7 +59,6 @@ import pytest
 import pytest_asyncio
 
 from kestrel_sovereign import paths
-from kestrel_sovereign.agent import token_counter
 from kestrel_sovereign.host_features.discovery import (
     DEFAULT_ENABLED_KEY,
     HOST_MANIFEST_FILENAME,
@@ -228,10 +227,9 @@ def kestrel_toml_catalog(request, monkeypatch):
             ),
             encoding="utf-8",
         )
-        # Both modules memoize the service; drop each so the next lookup
-        # loads the file above, and let monkeypatch restore them after.
+        # The next catalog lookup loads the file above. Restore the original
+        # service when the test ends.
         monkeypatch.setattr(model_catalog, "_catalog_service", None)
-        monkeypatch.setattr(token_counter, "_catalog_service", None)
 
     return publish
 
