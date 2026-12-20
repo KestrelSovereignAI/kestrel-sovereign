@@ -16,7 +16,7 @@ import numpy as np
 from kestrel_sovereign.kestrel_config.defaults import get_ollama_url
 from kestrel_sovereign.execution_custody import await_execution_work, bind_execution_cleanup, bind_execution_runtime, require_execution_work, is_execution_control_error, execution_terminal_error
 
-from .adapter import ReportedUsage
+from .adapter import ModelKeyedEmbeddingSpace, ReportedUsage
 from .modality_recording import ModalityCall
 
 if TYPE_CHECKING:
@@ -597,11 +597,14 @@ class ProviderEmbeddingService:
         # the same upstream model (rare). Default profile uses
         # ``"<provider>:<model>"``.
         self._space_id = capabilities.get("embedding_space_id")
-        # Meta-providers (OpenRouter) key the space on the *upstream* model,
-        # not on the route vendor, so the same upstream model reached through
-        # different routes shares a coordinate space (#2288). When capabilities
-        # carry no explicit override, let the adapter declare its space id.
-        if not self._space_id:
+        # Match the values sent by _dispatch_owned. The adapter can be
+        # shared by agents with different model and dimension preferences.
+        if not self._space_id and isinstance(self.adapter, ModelKeyedEmbeddingSpace):
+            self._space_id = self.adapter.embedding_space_id(
+                model=self.model, dimensions=self.embedding_dim
+            )
+        elif not self._space_id:
+            # Other adapters can declare a fixed space via the no-argument hook.
             adapter_space_id = getattr(self.adapter, "embedding_space_id", None)
             if callable(adapter_space_id):
                 try:

@@ -438,6 +438,28 @@ def messages_for(
     return build_messages(user_prompt=user_prompt, system_prompt=system_prompt)
 
 
+class ModelKeyedEmbeddingSpace:
+    """Model and vector width identify an upstream embedding space.
+
+    Ollama and OpenRouter accept per-request overrides. A route's startup
+    defaults only describe requests that did not select their own values.
+    """
+
+    _embedding_model: Optional[str]
+    _embedding_dim: Optional[int]
+
+    def embedding_space_id(
+        self, *, model: Optional[str] = None, dimensions: Optional[int] = None
+    ) -> Optional[str]:
+        """Strip the routing prefix and keep the actual served width."""
+        served_model = model or self._embedding_model
+        width = self._embedding_dim if dimensions is None else dimensions
+        if not served_model or not width:
+            return None
+        upstream = served_model.split("/", 1)[-1]
+        return f"{upstream}@{int(width)}"
+
+
 class LLMAdapter(_SDKLLMAdapter):
     """Framework-enriched LLM adapter base.
 

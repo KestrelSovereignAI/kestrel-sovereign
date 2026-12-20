@@ -36,6 +36,7 @@ from .completion_protocol import decode_tool_arguments
 from .adapter import (
     LLMAdapter,
     LLMResponse,
+    ModelKeyedEmbeddingSpace,
     ReportedUsage,
     ThinkingContentSplitter,
     ThinkingDelta,
@@ -331,7 +332,7 @@ def _validated_keep_alive(value):
     )
 
 
-class OllamaAdapter(LLMAdapter):
+class OllamaAdapter(ModelKeyedEmbeddingSpace, LLMAdapter):
     """
     Adapter for interacting with a local Ollama instance.
 
@@ -710,23 +711,6 @@ class OllamaAdapter(LLMAdapter):
             if is_execution_control_error(error):
                 raise
             return False
-
-    def embedding_space_id(self) -> Optional[str]:
-        """Model-identity embedding-space key for this local route (#2290).
-
-        Keyed on the served open-weight model + dimension (``<model>@<dim>``),
-        NOT on ``"ollama"``. This is what lets a locally-served open-weight
-        model (e.g. ``qwen3-embedding-0.6b`` at 768 dims →
-        ``qwen3-embedding-0.6b@768``) share a coordinate space with the SAME
-        weights served in the cloud (OpenRouter emits the identical key).
-        Matryoshka truncation makes the same model at a different dimension a
-        different space, so the dim is part of the key. Returns ``None`` when no
-        embedding model / dimension is configured (nothing to stamp).
-        """
-        if not self._embedding_model or not self._embedding_dim:
-            return None
-        upstream = self._embedding_model.split("/", 1)[-1]
-        return f"{upstream}@{int(self._embedding_dim)}"
 
     def _embed_kwargs(self, dimensions: Optional[int]) -> Dict[str, Any]:
         """Build optional embed kwargs, forwarding ``dimensions`` for Matryoshka.
