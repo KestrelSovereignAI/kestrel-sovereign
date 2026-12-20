@@ -1777,6 +1777,7 @@ def test_list_restart_requests_description_states_its_bounds():
     assert f"the newest {RESTART_LIST_DEFAULT_LIMIT} by default" in desc
     assert f"at most {RESTART_LIST_MAX_LIMIT} per call" in desc
     assert f"outside 1-{RESTART_LIST_MAX_LIMIT}" in desc
+    assert "offset" in desc
     assert "get_restart_request" in desc
     assert "total" in desc
 
@@ -2073,7 +2074,7 @@ async def test_restart_request_list_is_scoped_to_requesting_agent(tmp_path):
 # constitution checks with every agent's hashes) is what made a row large,
 # and is one get_restart_request away.
 _SUMMARY_FIELDS = {
-    "id", "status", "reason", "urgency", "policy",
+    "id", "status", "operation", "reason", "urgency", "policy",
     "requested_at", "completed_at", "status_reason",
 }
 
@@ -2187,6 +2188,27 @@ async def test_list_restart_requests_takes_an_explicit_limit_up_to_the_max(
 
 
 @pytest.mark.asyncio
+async def test_list_restart_requests_offset_reaches_every_row(tmp_path):
+    """Bounding a page must not strand the rows behind it: every row the
+    unbounded listing returned is still reachable, a page at a time."""
+    feat, backend = await _make_feature(tmp_path)
+    ids = await _seed_restart_rows(backend, agent="did:test:agent", count=150)
+
+    first = await feat.list_restart_requests(limit=100)
+    second = await feat.list_restart_requests(limit=100, offset=100)
+    past_the_end = await feat.list_restart_requests(offset=150)
+
+    assert second.data["offset"] == 100
+    assert second.data["count"] == 50
+    assert second.data["total"] == 150
+    paged = first.data["requests"] + second.data["requests"]
+    assert [r["id"] for r in paged] == ids[::-1]
+    assert past_the_end.status is ToolResultStatus.OK
+    assert past_the_end.data["requests"] == []
+    assert past_the_end.data["total"] == 150
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [0, -1, 101, 10_000, "lots"])
 async def test_list_restart_requests_refuses_a_limit_outside_the_bound(
     tmp_path, limit,
@@ -2198,6 +2220,21 @@ async def test_list_restart_requests_refuses_a_limit_outside_the_bound(
 
     assert result.status is not ToolResultStatus.OK
     assert "limit" in result.error and "100" in result.error
+    assert result.data["requests"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [-1, "later", True])
+async def test_list_restart_requests_refuses_an_offset_that_is_not_a_count(
+    tmp_path, offset,
+):
+    feat, backend = await _make_feature(tmp_path)
+    await _seed_restart_rows(backend, agent="did:test:agent", count=3)
+
+    result = await feat.list_restart_requests(offset=offset)
+
+    assert result.status is not ToolResultStatus.OK
+    assert "offset" in result.error
     assert result.data["requests"] == []
 
 
@@ -2265,23 +2302,29 @@ def _restart_tool(feat, name):
 async def test_restart_list_chat_command_binds_status_then_limit(tmp_path):
     """``parse_command_args`` binds strictly by position, in signature order.
 
-    So the chat form is ``!restart list [status] [limit]``: status stays
-    first, keeping the documented ``!restart list pending``, and ``all``
-    stands in for "no filter" so a count alone is reachable.
+    So the chat form is ``!restart list [status] [limit] [offset]``: status
+    stays first, keeping the documented ``!restart list pending``, and
+    ``all`` stands in for "no filter" so a count alone is reachable.
     """
     feat, backend = await _make_feature(tmp_path)
-    await _seed_restart_rows(
+    ids = await _seed_restart_rows(
         backend, agent="did:test:agent", count=30,
         status_for=lambda i: "pending" if i % 3 == 0 else "completed",
     )
     tool = _restart_tool(feat, "list_restart_requests")
 
     assert tool.parse_command_args("!restart list") == {
-        "status": "", "limit": 20,
+        "status": "", "limit": 20, "offset": 0,
     }
     assert tool.parse_command_args("!restart list pending 5") == {
-        "status": "pending", "limit": 5,
+        "status": "pending", "limit": 5, "offset": 0,
     }
+    assert tool.parse_command_args("!restart list all 5 10") == {
+        "status": "all", "limit": 5, "offset": 10,
+    }
+
+    paged = await tool.execute(**tool.parse_command_args("!restart list all 5 10"))
+    assert [r["id"] for r in paged["data"]["requests"]] == ids[::-1][10:15]
 
     bare = await tool.execute(**tool.parse_command_args("!restart list"))
     assert bare["data"]["count"] == 20
