@@ -132,6 +132,50 @@ async def test_unrelated_turn_tool_does_not_revoke_scheduled_effect(scheduled_ca
         await runner.stop()
 
 
+async def test_scheduled_tool_names_its_own_active_request_marker(scheduled_case, monkeypatch):
+    """#4598: inside its operation a scheduled tool can name the exact marker
+    the operation registered, and nothing else answers to that name."""
+    from kestrel_sovereign.agent.invocation import invocation_scope
+    from kestrel_sovereign.tools.effect_invocation import current_scheduled_tool_request_id
+
+    case = scheduled_case
+    owner = case.owner
+    original_claim = owner.tool_effect_store.claim
+    inside = []
+
+    async def claim_inside_operation(*args, **kwargs):
+        # A turn the operation starts inherits its context but binds an
+        # invocation of its own.
+        with invocation_scope('turn-started-by-the-tool'):
+            nested_turn = current_scheduled_tool_request_id(owner, tool_name='scheduled_file_effect')
+        inside.append(dict(
+            markers=set(owner._active_request_ids),
+            own=current_scheduled_tool_request_id(owner, tool_name='scheduled_file_effect'),
+            other_tool=current_scheduled_tool_request_id(owner, tool_name='restart_coordinator'),
+            other_agent=current_scheduled_tool_request_id(
+                SimpleNamespace(did='did:test:other-agent'), tool_name='scheduled_file_effect'),
+            nested_turn=nested_turn,
+        ))
+        return await original_claim(*args, **kwargs)
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_inside_operation)
+    runner = SchedulerRunner(case.database, owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-native-marker-scheduler')
+    try:
+        await seed_occurrence(case, runner, 'scheduled_file_effect', {})
+        await tick_and_settle(runner)
+    finally:
+        await runner.stop()
+
+    [seen] = inside
+    assert seen['own'] is not None and seen['markers'] == {seen['own']}, seen
+    assert seen['other_tool'] is None
+    assert seen['other_agent'] is None
+    assert seen['nested_turn'] is None
+    assert current_scheduled_tool_request_id(owner, tool_name='scheduled_file_effect') is None
+    assert not owner._active_request_ids
+
+
 async def test_executing_scheduled_tool_changed_after_claim_is_refused(scheduled_case, monkeypatch):
     case = scheduled_case
     original_claim = case.owner.tool_effect_store.claim
