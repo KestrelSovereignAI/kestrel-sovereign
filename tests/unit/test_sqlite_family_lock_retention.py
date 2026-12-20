@@ -528,11 +528,11 @@ def test_member_owned_by_another_user_is_refused(
 
 
 @pytest.mark.parametrize("family", FAMILIES)
-@pytest.mark.parametrize("replacement", ["symlink", "regular"])
+@pytest.mark.parametrize("replacement", ["symlink", "regular", "hardlink"])
 def test_member_replaced_while_it_is_restricted_is_refused(
     private_dir, tmp_path, monkeypatch, family, replacement
 ):
-    """A name swapped between inspection and chmod is not taken as hardened."""
+    """A name swapped or linked between inspection and chmod is not taken as hardened."""
 
     database = _family_path(family, private_dir)
     database.write_bytes(b"original")
@@ -546,17 +546,20 @@ def test_member_replaced_while_it_is_restricted_is_refused(
     def swap_then_chmod(path, mode, *args, **kwargs):
         if not swaps and Path(os.fspath(path)) == database:
             swaps.append(database)
-            database.rename(tmp_path / "moved-aside")
+            if replacement == "hardlink":
+                os.link(database, tmp_path / "second-name")
+            else:
+                database.rename(tmp_path / "moved-aside")
             if replacement == "symlink":
                 database.symlink_to(outside)
-            else:
+            elif replacement == "regular":
                 database.write_bytes(b"replacement")
                 database.chmod(0o644)
         return real_chmod(path, mode, *args, **kwargs)
 
     monkeypatch.setattr(os, "chmod", swap_then_chmod)
 
-    with pytest.raises(HostStorageError, match="replaced|not regular"):
+    with pytest.raises(HostStorageError, match="replaced|not regular|hard links"):
         _prepare(family, private_dir)
 
     assert swaps == [database]
