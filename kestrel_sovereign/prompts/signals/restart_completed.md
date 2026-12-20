@@ -10,6 +10,8 @@ Urgency `{payload[urgency]}`, policy `{payload[policy]}`. Requested `{payload[re
 
 Operation `{payload[operation]}`. For `update_then_restart` this restart also ran the `{payload[update_profile]}` update profile to bring the local checkout to target ref `{payload[target_ref]}`; the update resolved to commit `{payload[resolved_ref]}`. Verify you booted into that ref — most directly by comparing your running `git rev-parse HEAD` (or reported version) against `{payload[resolved_ref]}`. For `restart_only` no code was updated; only runtime state was reset.
 
+Everything above is this one request. If you need more of it (the update log, or the constitution checks the restart passed), read the full row with `get_restart_request` with request_id `{payload[request_id]}`. You do not need your restart history to verify this restart.
+
 If your reason for restarting was a code or config change, verify the new behaviour now — most commonly:
   * a new feature surface should appear in your tool listing,
   * a kestrel.toml value should reflect its new setting via the relevant runtime introspection tool,
