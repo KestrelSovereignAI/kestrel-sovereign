@@ -273,10 +273,14 @@ jobs:
           GCP_PROJECT_ID: ${{ env.PROJECT_ID }}
           KESTREL_ALLOWED_EMAILS: ${{ secrets.KESTREL_ALLOWED_EMAILS }}
           KESTREL_PROD_EXPECTED_DID: ${{ secrets.KESTREL_PROD_EXPECTED_DID }}
+          KESTREL_MICROSOFT_CLIENT_ID: ${{ vars.KESTREL_MICROSOFT_CLIENT_ID }}
+          KESTREL_MICROSOFT_TENANT_ID: ${{ vars.KESTREL_MICROSOFT_TENANT_ID }}
+          KESTREL_MICROSOFT_REDIRECT_URI: ${{ vars.KESTREL_MICROSOFT_REDIRECT_URI }}
+          KESTREL_MICROSOFT_OPERATOR_MAP: ${{ secrets.KESTREL_MICROSOFT_OPERATOR_MAP }}
         run: uv run kestrel deploy prod --tag ${{ needs.build.outputs.tag }}
 
       - name: Show prod URL
         run: |
-          echo "Prod deployment complete! Sign in with authorized Google account."
+          echo "Production deployment complete. Sign in with an authorized operator account."
           URL=$(gcloud run services describe kestrel-prod --region=${{ env.REGION }} --format='value(status.url)')
           echo "Service URL: $URL"

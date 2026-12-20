@@ -402,6 +402,17 @@ def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatc
             "google_mapped", {"sub": "unknown-id", "email": "allowed@gmail.com", "email_verified": True},
             403, id="google-unmapped-subject-with-verified-email",
         ),
+        pytest.param(
+            "microsoft", {
+                "oid": "operator-id",
+                "name": "🚀" * 100,
+                "picture": "https://issuer.example.test/avatar?data=" + "x" * 3000,
+            }, 302, id="oversized-profile-claims",
+        ),
+        pytest.param(
+            "microsoft", {"oid": "operator-id", "name": [], "picture": {}},
+            302, id="non-string-profile-claims",
+        ),
     ],
 )
 def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypatch, profile, claims, status):
@@ -449,10 +460,11 @@ def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypa
         assert query["login_hint"] == [broker_context]
         assert len(start.headers["set-cookie"]) < 4096
     now = int(time.time())
+    display_name, picture = "Opérator", "https://issuer.example.test/avatar.png"
     id_token = jwt.encode(
         {"alg": "RS256", "kid": "provider-test"},
         {"iss": issuer, "aud": configured.client_id, "sub": "test-subject", "iat": now,
-         "exp": now + 120, "nonce": query["nonce"][0], **claims},
+         "exp": now + 120, "nonce": query["nonce"][0], "name": display_name, "picture": picture, **claims},
         signing_key,
     )
 
@@ -473,8 +485,11 @@ def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypa
     assert result.status_code == status
     profile_response = client.get("/auth/me")
     if status == 302:
+        assert len(result.headers["set-cookie"]) < 4096
         assert profile_response.json()["email"] == "allowed@gmail.com"
         assert profile_response.json()["auth_method"] == "oauth"
+        assert profile_response.json()["name"] == ("" if "name" in claims else display_name)
+        assert profile_response.json()["picture"] == ("" if "picture" in claims else picture)
     else:
         assert profile_response.status_code == 401
 

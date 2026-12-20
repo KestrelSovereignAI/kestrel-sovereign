@@ -551,6 +551,12 @@ async def test_prod_deploy_accepts_resolved_durable_custody(
         "KESTREL_PROD_EXPECTED_DID",
         "did:web:agents.kestrelsovereign.com:kestrel",
     )
+    monkeypatch.setenv("KESTREL_MICROSOFT_CLIENT_ID", "configured-client-id")
+    monkeypatch.setenv("KESTREL_MICROSOFT_TENANT_ID", "configured-tenant-id")
+    callback = "https://kestrel.example.com/auth/callback/microsoft"
+    monkeypatch.setenv("KESTREL_MICROSOFT_REDIRECT_URI", callback)
+    operator_map = '{"configured-object-id":"ops@example.com"}'
+    monkeypatch.setenv("KESTREL_MICROSOFT_OPERATOR_MAP", operator_map)
     manager = DeployManager(config=live_config)
     stub = _install_offline_stubs(manager, monkeypatch)
 
@@ -560,6 +566,12 @@ async def test_prod_deploy_accepts_resolved_durable_custody(
     assert len(stub.deploy_calls) == 1
     deployed = stub.deploy_calls[0]["profile"]
     assert deployed.env_vars["KESTREL_EXPECTED_DID"].startswith("did:web:")
+    assert deployed.env_vars["OIDC_PROVIDERS"] == "microsoft"
+    assert deployed.env_vars["OIDC_MICROSOFT_REDIRECT_URI"] == callback
+    assert deployed.env_vars["OIDC_MICROSOFT_SUBJECT_EMAILS"] == operator_map
+    assert deployed.secrets["OIDC_MICROSOFT_CLIENT_SECRET"] == "kestrel-prod-microsoft-oidc-client-secret:1"
+    assert deployed.secrets["GOOGLE_CLIENT_SECRET"] == "kestrel-google-client-secret"
+    assert "OIDC_PROVIDERS" not in manager.get_profile("dev").env_vars
 
 
 @pytest.mark.asyncio

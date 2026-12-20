@@ -64,6 +64,10 @@ _RESERVED_AUTHORIZATION_PARAMS = frozenset({
 _OIDC_DISCOVERY_URLS = ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri")
 _OIDC_SIGNING_ALGORITHMS_FIELD = "id_token_signing_alg_values_supported"
 _OIDC_DISCOVERY_FIELDS = frozenset((*_OIDC_DISCOVERY_URLS, _OIDC_SIGNING_ALGORITHMS_FIELD, "_loaded_at"))
+# Reserve cookie space for the operator identity, sign-in state, and Starlette's
+# Base64 encoding and signature. These limits include JSON escape characters.
+_SESSION_NAME_JSON_LIMIT = 512
+_SESSION_PICTURE_JSON_LIMIT = 1536
 
 def _oauth_required() -> bool:
     """Whether OAuth is required (same env flag as server.py/host.py)."""
@@ -377,6 +381,12 @@ async def callback(request: Request):
     return await provider_callback(request, "google")
 
 
+def _cookie_profile_claim(value: object, json_limit: int) -> str:
+    if isinstance(value, str) and len(value) <= json_limit and len(json.dumps(value)) <= json_limit:
+        return value
+    return ""
+
+
 @router.get("/callback/{provider}")
 async def provider_callback(request: Request, provider: str):
     """Validate the OIDC response and apply the existing operator allowlist."""
@@ -405,8 +415,8 @@ async def provider_callback(request: Request, provider: str):
 
     request.session.pop("oidc_attempt", None)
     request.session["user_email"] = email.lower()
-    request.session["user_name"] = userinfo.get("name", "")
-    request.session["user_picture"] = userinfo.get("picture", "")
+    request.session["user_name"] = _cookie_profile_claim(userinfo.get("name"), _SESSION_NAME_JSON_LIMIT)
+    request.session["user_picture"] = _cookie_profile_claim(userinfo.get("picture"), _SESSION_PICTURE_JSON_LIMIT)
     return RedirectResponse(url="/", status_code=302)
 
 

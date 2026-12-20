@@ -31,6 +31,8 @@ Kestrel requests `openid email profile` by default. Set `OIDC_<ID>_SCOPES` to a 
 
 You can expose work or school and personal Microsoft sign-in together with two provider IDs, fixed issuers, and distinct button labels. Microsoft’s `common` and `organizations` discovery endpoints use a tenant-dependent issuer. For a single sign-in option covering multiple issuers, configure a broker that issues tokens from a fixed issuer.
 
+The production Cloud Run profile reads `KESTREL_MICROSOFT_CLIENT_ID`, `KESTREL_MICROSOFT_TENANT_ID`, and `KESTREL_MICROSOFT_REDIRECT_URI` from the GitHub `production` environment variables. Store `KESTREL_MICROSOFT_OPERATOR_MAP` and `KESTREL_ALLOWED_EMAILS` in that environment's secrets. The deployment pins the Microsoft client secret in Secret Manager. For an attended CLI deploy, supply the same values in the operator environment.
+
 ## Facebook, Amazon, Apple, and other brokered sign-ins
 
 You can configure separate sign-in options that share one broker. Enable the upstream providers in the broker, register each option’s Kestrel callback URL, and use the broker’s metadata, client credentials, and subject IDs. Set `OIDC_<ID>_AUTHORIZATION_PARAMS` to a JSON object with string keys and values when the broker needs a routing hint. The Kestrel client owns the protocol parameters, and authorization hints are visible in the browser URL. Keep secrets in `OIDC_<ID>_CLIENT_SECRET`.

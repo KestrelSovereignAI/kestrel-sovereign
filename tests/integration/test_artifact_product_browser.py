@@ -17,9 +17,13 @@ from kestrel_sovereign.testing.native_shutdown_budget import shutdown_fixture_ag
 def test_disposable_host_clears_preloaded_sign_in_providers(monkeypatch, prepare_disposable_host):
     from fastapi import FastAPI
 
+    monkeypatch.setenv('OIDC_PROVIDERS', 'unconfigured')
+    monkeypatch.setenv('KESTREL_SERVE_UI', 'false')
+    prepare_disposable_host()
     from kestrel_sovereign import server
     from kestrel_sovereign.endpoints.auth_oauth import get_sign_in_providers, register_oauth
 
+    assert server.SERVE_UI
     monkeypatch.setenv('OIDC_PROVIDERS', 'fixture')
     monkeypatch.setenv('OIDC_FIXTURE_METADATA_URL', 'https://issuer.example.test/.well-known/openid-configuration')
     monkeypatch.setenv('OIDC_FIXTURE_CLIENT_ID', 'fixture-client')

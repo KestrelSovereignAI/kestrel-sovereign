@@ -18,11 +18,13 @@ def prepare_disposable_host(tmp_path, monkeypatch):
     """Apply the CLI smoke's isolated environment before importing the server."""
     from kestrel_sovereign.cli_demo import _build_smoke_env, _ephemeral_data_key
 
+    home, data = tmp_path / "home", tmp_path / "data"
+    data_key = _ephemeral_data_key()
+
     def prepare():
-        home, data = tmp_path / "home", tmp_path / "data"
-        home.mkdir()
-        data.mkdir()
-        isolated = _build_smoke_env(os.environ, home, data, _ephemeral_data_key())
+        home.mkdir(exist_ok=True)
+        data.mkdir(exist_ok=True)
+        isolated = _build_smoke_env(os.environ, home, data, data_key)
         for name in os.environ.keys() - isolated.keys():
             monkeypatch.delenv(name)
         for name, value in isolated.items():
