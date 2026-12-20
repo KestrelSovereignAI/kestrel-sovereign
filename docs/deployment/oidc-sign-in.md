@@ -23,6 +23,8 @@ To add Microsoft, register a **Web** application in Entra and add the redirect U
 
 When a provider has a fixed callback URL, sign-in starts on that URL’s host so the browser returns with the same session cookie.
 
+Configure your reverse proxy to preserve the browser's `Host` header. If the proxy rewrites `Host`, set `KESTREL_OAUTH_TRUST_FORWARDED_HOST=true` only when all browser traffic reaches Kestrel through a trusted ingress that replaces any client-supplied `X-Forwarded-Host` with the original public authority. Kestrel uses that header only to match the configured callback host.
+
 Add each Microsoft user's Entra object ID and Kestrel email to `OIDC_MICROSOFT_SUBJECT_EMAILS`. In a directory, use the **Object ID** on the user's Entra record.
 
 With `KESTREL_REQUIRE_OAUTH=true`, list each authorized operator's Kestrel email in `KESTREL_ALLOWED_EMAILS`. An empty allowlist denies every login in this mode. Use `KESTREL_ALLOWED_EMAILS=*` to admit any user who satisfies their provider's identity requirements. Kestrel applies the same allowlist across providers.

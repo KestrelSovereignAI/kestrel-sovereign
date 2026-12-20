@@ -7,9 +7,10 @@ Tests the OAuth flow, email allowlist, and session-based auth.
 import asyncio
 import json
 import os
+import re
 import time
 from unittest.mock import AsyncMock, patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,7 +20,9 @@ from fastapi.testclient import TestClient
 def oauth_env(monkeypatch):
     """Set OAuth environment variables for testing."""
     for name in tuple(os.environ):
-        if name.startswith("OIDC_") or name in {"KESTREL_OAUTH_REDIRECT_URI", "KESTREL_REQUIRE_OAUTH"}:
+        if name.startswith("OIDC_") or name in {
+            "KESTREL_OAUTH_REDIRECT_URI", "KESTREL_OAUTH_TRUST_FORWARDED_HOST", "KESTREL_REQUIRE_OAUTH"
+        }:
             monkeypatch.delenv(name)
     env = {
         "GOOGLE_CLIENT_ID": "test-client-id.apps.googleusercontent.com",
@@ -289,7 +292,10 @@ class TestJwtAlgorithmConfusion:
             assert _verify_jwt(forged) is None
 
 
-def test_provider_picker_and_microsoft_redirect(app, client, monkeypatch):
+@pytest.mark.parametrize("mount_prefix", ["", "/mounted"])
+def test_provider_picker_and_microsoft_redirect(app, client, monkeypatch, mount_prefix):
+    from fastapi import FastAPI
+
     from kestrel_sovereign.endpoints.auth_oauth import register_oauth
 
     issuer = "https://login.microsoftonline.com/example-tenant/v2.0"
@@ -303,19 +309,27 @@ def test_provider_picker_and_microsoft_redirect(app, client, monkeypatch):
     microsoft = app.state.sign_in_providers["microsoft"]["client"]
     microsoft.server_metadata.update(_discovery_document(issuer), _loaded_at=1, scopes_supported=["openid"])
 
-    picker = client.get("/auth/login")
+    if mount_prefix:
+        host = FastAPI()
+        host.mount(mount_prefix, app)
+        client = TestClient(host)
+
+    picker_path = mount_prefix + "/auth/login"
+    picker = client.get(picker_path)
     assert "Sign in with Google" in picker.text
-    assert "Sign in with Microsoft" in picker.text
-    start = client.get("/auth/login?provider=microsoft", follow_redirects=False)
+    microsoft_link = re.search(r'href="([^"]+)">Sign in with Microsoft', picker.text)
+    assert microsoft_link is not None
+    start = client.get(urljoin(picker_path, microsoft_link[1]), follow_redirects=False)
     assert start.status_code == 302
     url = urlsplit(start.headers["location"])
     assert url.netloc == "login.microsoftonline.com"
     params = parse_qs(url.query)
     assert params["scope"] == ["openid"]
-    assert params["redirect_uri"] == ["http://testserver/auth/callback/microsoft"]
+    callback_path = mount_prefix + "/auth/callback/microsoft"
+    assert params["redirect_uri"] == ["http://testserver" + callback_path]
     assert params["code_challenge_method"] == ["S256"]
     assert params["nonce"]
-    assert client.get("/auth/callback/microsoft?code=unused&state=unknown").status_code == 400
+    assert client.get(callback_path + "?code=unused&state=unknown").status_code == 400
 
 
 @pytest.mark.asyncio
@@ -340,6 +354,42 @@ async def test_explicit_callback_on_current_proxy_or_loopback_host(app, monkeypa
     assert start.status_code == 302
     assert parse_qs(urlsplit(start.headers["location"]).query)["redirect_uri"] == [callback_uri]
     assert start.headers["set-cookie"].startswith("kestrel_session=")
+
+
+@pytest.mark.parametrize(("trust", "backend_host", "forwarded_hosts", "starts_oauth"), [
+    pytest.param("true", "proxy.internal", ("console.example.test:443",), True, id="trusted-rewriting-proxy"),
+    pytest.param("false", "proxy.internal", ("console.example.test",), False, id="untrusted-forwarded-host"),
+    pytest.param("true", "console.example.test", ("alias.example.test",), False, id="public-alias"),
+    pytest.param("true", "proxy.internal", ("console.example.test, alias.example.test",), False, id="host-list"),
+    pytest.param("true", "proxy.internal", ("console.example.test", "alias.example.test"), False, id="duplicates"),
+    pytest.param("true", "proxy.internal", ("console.example.test:invalid",), False, id="invalid-authority"),
+    pytest.param("true", "console.example.test", (), True, id="direct-host-without-forwarded-header"),
+])
+def test_fixed_callback_behind_host_rewriting_proxy(
+    app, client, monkeypatch, trust, backend_host, forwarded_hosts, starts_oauth
+):
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    canonical_origin = "https://console.example.test"
+    callback_uri = canonical_origin + "/auth/callback"
+    monkeypatch.setenv("KESTREL_OAUTH_REDIRECT_URI", callback_uri)
+    monkeypatch.setenv("KESTREL_OAUTH_TRUST_FORWARDED_HOST", trust)
+    register_oauth(app)
+    issuer = "https://issuer.example.test"
+    google = app.state.sign_in_providers["google"]["client"]
+    google.server_metadata.update(_discovery_document(issuer), _loaded_at=1)
+
+    headers = [("Host", backend_host), *(("X-Forwarded-Host", host) for host in forwarded_hosts)]
+    result = client.get(canonical_origin + "/auth/login", headers=headers, follow_redirects=False)
+    assert result.status_code == 302
+    location = result.headers["location"]
+    if starts_oauth:
+        assert location.startswith(issuer + "/authorize?")
+        assert parse_qs(urlsplit(location).query)["redirect_uri"] == [callback_uri]
+        assert result.headers["set-cookie"].startswith("kestrel_session=")
+    else:
+        assert location == canonical_origin + "/auth/login?provider=google"
+        assert "set-cookie" not in result.headers
 
 
 @pytest.mark.parametrize("callback_uri", ["/auth/callback", "http://console.example.test/auth/callback"])

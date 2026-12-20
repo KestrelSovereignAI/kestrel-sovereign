@@ -360,6 +360,26 @@ def _callback_uri(request: Request, provider: str, config: dict) -> str:
     return str(callback_url)
 
 
+def _on_callback_host(request: Request, callback: URL) -> bool:
+    # The trusted ingress must overwrite this header with one authority.
+    # Use it only to match the fixed callback, never to build a redirect URL.
+    trust_forwarded = os.getenv("KESTREL_OAUTH_TRUST_FORWARDED_HOST", "").lower() in {"1", "true", "yes", "on"}
+    forwarded = request.headers.getlist("x-forwarded-host") if trust_forwarded else []
+    if not forwarded:
+        return request.url.hostname == callback.hostname
+    if len(forwarded) != 1:
+        return False
+    authority = forwarded[0].strip()
+    if not authority or any(char.isspace() or char in "/\\?#@," for char in authority):
+        return False
+    try:
+        external = urlsplit(f"//{authority}")
+        port = external.port
+        return external.hostname == callback.hostname and port != 0
+    except ValueError:
+        return False
+
+
 @router.get("/login")
 async def login(request: Request, provider: str | None = None):
     """Choose or start a configured sign-in flow."""
@@ -368,7 +388,7 @@ async def login(request: Request, provider: str | None = None):
         return HTMLResponse("<h2>Sign-in is not configured</h2>", status_code=503)
     if provider is None and len(providers) > 1:
         links = "".join(
-            f'<li><a href="/auth/login?{urlencode({"provider": name})}">'
+            f'<li><a href="?{urlencode({"provider": name})}">'
             f"Sign in with {escape(config['label'])}</a></li>"
             for name, config in providers.items()
         )
@@ -379,7 +399,7 @@ async def login(request: Request, provider: str | None = None):
         return HTMLResponse("<h2>Sign-in provider unavailable</h2>", status_code=404)
     if config["redirect_uri"]:
         callback = URL(config["redirect_uri"])
-        if request.url.hostname != callback.hostname:
+        if not _on_callback_host(request, callback):
             # The host-only session cookie must be set on the callback host.
             canonical_login = request.url_for("login").replace(
                 scheme=callback.scheme, netloc=callback.netloc, query=urlencode({"provider": provider})
