@@ -4697,7 +4697,7 @@ async def test_profile_checkout_lands_on_fetched_branch_commit(tmp_path):
     )
     # Not `uv sync` or a real `kestrel feature sync` in a unit test. The
     # suite's project directory carries a host manifest, so the profile
-    # includes the sync step.
+    # includes the preflight and sync steps; the helper skips both.
     outcomes = await _run_profile_git_steps(feat, steps, work)
     for name, outcome in outcomes.items():
         assert outcome["ok"], f"step {name!r} failed: {outcome}"
@@ -6180,8 +6180,14 @@ def _git_out(repo, *args):
     ).stdout.strip()
 
 
+#: The profile's steps that run ``uv sync`` or a real ``kestrel`` child, which
+#: a unit test must not: the preflight is ``kestrel feature sync --preflight``
+#: (#3702), and the live-host guard refuses an unmarked kestrel child (#4605).
+_STEPS_NOT_RUN_IN_A_UNIT_TEST = ("install", "feature_preflight", "feature_sync")
+
+
 async def _run_profile_git_steps(feat, steps, repo):
-    """Run *steps* as the coordinator does, skipping install/feature_sync.
+    """Run *steps* as the coordinator does, skipping install and the feature steps.
 
     The commit the fetch landed is pinned right after it, and every later
     step that names it runs against that commit (#3832).
@@ -6189,7 +6195,7 @@ async def _run_profile_git_steps(feat, steps, repo):
     outcomes = {}
     fetched = ""
     for step in steps:
-        if step.name in ("install", "feature_sync"):
+        if step.name in _STEPS_NOT_RUN_IN_A_UNIT_TEST:
             continue
         if step.names_fetched_commit:
             step = step.bound(fetched)
@@ -6203,7 +6209,7 @@ async def _run_profile_git_steps(feat, steps, repo):
 
 async def _run_git_steps(feat, repo, target_ref):
     """Run the profile's git steps (fetch/checkout/reattach) for real,
-    skipping install/feature_sync which need a real project."""
+    skipping install and the feature steps, which need a real project."""
     profile = get_update_profile("sovereign_local_uv_sync")
     steps = profile.build_steps(
         repo_path=str(repo), target_ref=target_ref, allow_migrations=False
