@@ -261,6 +261,11 @@ class _OIDCBrowserClient(StarletteOAuth2App):
         id_token = token.get("id_token")
         if not isinstance(id_token, str) or not id_token.strip():
             raise ValueError("OIDC token response must include an ID token")
+        for field in ("access_token", "refresh_token", "token_type"):
+            if field in token:
+                value = token[field]
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"OIDC token response has an invalid {field}")
         if isinstance(token.get("expires_in"), (dict, list)):
             raise ValueError("OIDC token response has an invalid expiry")
         return token
@@ -370,18 +375,42 @@ def register_oauth(app: FastAPI) -> None:
     app.state.sign_in_providers = providers
 
 
+def _callback_route_path(request: Request, provider: str, *, legacy_google: bool = False) -> str:
+    if legacy_google:
+        return request.app.url_path_for("callback")
+    return request.app.url_path_for("provider_callback", provider=provider)
+
+
 def _callback_uri(request: Request, provider: str, config: dict) -> str:
     if config["redirect_uri"]:
         return config["redirect_uri"]
-    if config["legacy_google"]:
-        path = _application_route_path(request, "callback")
-    else:
-        path = _application_route_path(request, "provider_callback", provider=provider)
+    path = _application_path(request, _callback_route_path(request, provider, legacy_google=config["legacy_google"]))
     callback_url = request.url.replace(path=path, query="", fragment="")
     proto = request.headers.get("x-forwarded-proto", callback_url.scheme)
     if proto in ("http", "https"):
         callback_url = callback_url.replace(scheme=proto)
     return str(callback_url)
+
+
+def _canonical_login_path(request: Request, callback: URL, provider: str) -> str:
+    callback_path = callback.path.rstrip("/")
+    local_callbacks = [_callback_route_path(request, provider)]
+    if provider == "google":
+        local_callbacks.append(_callback_route_path(request, provider, legacy_google=True))
+    for local_callback in local_callbacks:
+        if callback_path.endswith(local_callback):
+            prefix = callback_path[:-len(local_callback)]
+            return prefix + request.app.url_path_for("login")
+    # A custom ingress may rewrite the callback to an unrelated public path.
+    return browser_sign_in_path(request)
+
+
+def _fixed_callback_request_scheme(request: Request) -> str:
+    # Uvicorn has already applied proxy headers from its configured peers.
+    # Cloud Run redirects public HTTP to HTTPS before proxying to the container.
+    if os.getenv("K_SERVICE") and os.getenv("K_REVISION"):
+        return "https"
+    return request.url.scheme
 
 
 def _on_callback_host(request: Request, callback: URL) -> bool:
@@ -423,10 +452,11 @@ async def login(request: Request, provider: str | None = None):
         return HTMLResponse("<h2>Sign-in provider unavailable</h2>", status_code=404)
     if config["redirect_uri"]:
         callback = URL(config["redirect_uri"])
-        if not _on_callback_host(request, callback):
-            # The host-only session cookie must be set on the callback host.
+        if _fixed_callback_request_scheme(request) != callback.scheme or not _on_callback_host(request, callback):
+            # Set the host-only session cookie on the callback's public origin.
             canonical_login = callback.replace(
-                path=browser_sign_in_path(request), query=urlencode({"provider": provider}), fragment=""
+                path=_canonical_login_path(request, callback, provider),
+                query=urlencode({"provider": provider}), fragment="",
             )
             return RedirectResponse(url=str(canonical_login), status_code=302)
     state = secrets.token_urlsafe(32)

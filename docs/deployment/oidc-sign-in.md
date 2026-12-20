@@ -21,9 +21,11 @@ The Kestrel sign-in page lists the configured OpenID Connect providers. The exis
 
 To add Microsoft, register a **Web** application in Entra and add the redirect URI `https://<kestrel-host>/auth/callback/microsoft`. Supply the Microsoft settings in [.env.example](../../.env.example) through the deployment environment and store the client secret in your secret manager. Use your directory's tenant ID for work or school accounts. For an app registered for personal Microsoft accounts, use `consumers` in the metadata URL.
 
-When a provider has a fixed callback URL, sign-in starts on that URL’s host so the browser returns with the same session cookie.
+When a provider has a fixed callback URL, sign-in uses its public scheme and host so the browser returns with the same session cookie. For a callback using Kestrel’s route layout, sign-in also follows the callback’s mount prefix.
 
 Configure your reverse proxy to preserve the browser's `Host` header. If the proxy rewrites `Host`, set `KESTREL_OAUTH_TRUST_FORWARDED_HOST=true` only when all browser traffic reaches Kestrel through a trusted ingress that replaces any client-supplied `X-Forwarded-Host` with the original public authority. Kestrel uses that header only to match the configured callback host.
+
+For a TLS-terminating reverse proxy, configure Uvicorn to accept `X-Forwarded-Proto` from the proxy's trusted addresses. Cloud Run's managed ingress already redirects public HTTP requests to HTTPS. [Uvicorn proxy settings](https://uvicorn.dev/settings/#http) · [Cloud Run HTTPS requests](https://docs.cloud.google.com/run/docs/triggering/https-request#http-to-https-redirect)
 
 Add each Microsoft user's Entra object ID and Kestrel email to `OIDC_MICROSOFT_SUBJECT_EMAILS`. In a directory, use the **Object ID** on the user's Entra record.
 
