@@ -88,6 +88,7 @@ from .store import (
     cancel_request_if_owned,
     claim_request_for_execution,
     clear_deferral_started,
+    count_requests,
     ensure_restart_requests_table,
     get_request,
     get_request_for_agent,
@@ -286,6 +287,20 @@ _STATUS_ALIASES = {
     "in-progress": "executing",
     "denied": "rejected",
 }
+# The ``list_restart_requests`` status value that asks for every status. The
+# chat command binds by position, status first, so ``!restart list all 50`` is
+# how a count is asked for without a filter.
+_ALL_STATUSES = "all"
+
+# Bounds on one ``list_restart_requests`` page (#4607). The table only grows:
+# on a long-lived agent, 222 rows came back as 1.7M characters in one call,
+# and the post-restart wake turn's subagent reading them was refused by the
+# context-budget guard twice. Any row outside a page is still one
+# ``get_restart_request`` away. The tool description states both numbers
+# literally (the feature inventory reads it from source), and a test holds
+# the two together.
+RESTART_LIST_DEFAULT_LIMIT = 20
+RESTART_LIST_MAX_LIMIT = 100
 
 
 def _lock_findings_fields(report: Path) -> Dict[str, Any]:
@@ -1001,7 +1016,7 @@ class RestartCoordinatorFeature(Feature):
             "never an implicit side effect of a plain restart.\n\n"
             "Returns: data={created: bool, request: <public dict>}. The "
             "filed request's id is at data.request.id (NOT a top-level "
-            "request_id) — pass it to list_restart_requests or "
+            "request_id) — pass it to get_restart_request or "
             "cancel_restart_request."
         ),
         category=ToolCategory.SYSTEM,
@@ -1240,57 +1255,165 @@ class RestartCoordinatorFeature(Feature):
     @tool(
         name="list_restart_requests",
         description=(
-            "List restart requests filed by this agent, optionally filtered "
-            "by status. Other agents' requests are never visible. Valid "
-            "statuses: pending|approved|updating|executing|completed|"
-            "rejected|refused|canceled (omit status for all). refused means "
-            "the restart would have booted agents into constitution Safe "
-            "Mode, or onto code that requires an offline migration an agent "
-            "database has not had (only an operator can run it); "
-            "status_reason names them. constitution_checks records "
-            "each check the gate ran, passed or refused, with every agent's "
-            "anchored and governing hash. An unknown status is "
-            "rejected with the valid set rather than silently returning no "
-            "rows.\n\n"
-            "Returns: data={count: int, requests: [<public dict>, ...]}."
+            "List restart requests filed by this agent, newest first, one "
+            "page at a time: the newest 20 by default, at most 100 per call "
+            "(limit); pass offset (how many newer rows to skip) to page "
+            "further back. Other agents' requests are never visible. Filter by "
+            "status, one of pending|approved|updating|executing|completed|"
+            "rejected|refused|canceled; omit it, or pass 'all', for every "
+            "status. refused means the restart would have booted agents into "
+            "constitution Safe Mode, or onto code that requires an offline "
+            "migration an agent database has not had (only an operator can "
+            "run it); status_reason names them. An unknown status, or a "
+            "limit outside 1-100, is rejected with the valid values rather "
+            "than silently returning no rows.\n\n"
+            "Each row is a summary, with reason and status_reason cut at 500 "
+            "characters. For one request's full row (the whole text, its "
+            "update log, and constitution_checks: each check the gate ran, "
+            "passed or refused, with every agent's anchored and governing "
+            "hash), call get_restart_request with its id.\n\n"
+            "Returns: data={count: int, total: int, limit: int, offset: int, "
+            "requests: [{id, status, operation, reason, urgency, policy, "
+            "requested_at, completed_at, status_reason}, ...]}. count is the "
+            "rows returned; total is every row the filter matches."
         ),
         category=ToolCategory.DATA_ACCESS,
         command_prefix="!restart list",
     )
     async def list_restart_requests(
-        self, status: str = "",
+        self,
+        status: str = "",
+        limit: int = RESTART_LIST_DEFAULT_LIMIT,
+        offset: int = 0,
     ) -> ToolResult:
+        """List this agent's restart requests, newest first.
+
+        ``status`` comes first because the chat command binds by position:
+        ``!restart list [status] [limit] [offset]``.
+
+        Args:
+            status: Only requests in this status; empty or 'all' for every status.
+            limit: The most requests to return, 1-100 (default 20).
+            offset: How many newer requests to skip before this page (default 0).
+        """
+        empty_page = {"count": 0, "total": 0, "requests": []}
         if self._db is None:
             return ToolResult.failed(
-                "Restart coordinator storage unavailable",
-                data={"requests": []},
+                "Restart coordinator storage unavailable", data=empty_page,
             )
-        status_filter = status.strip()
-        if status_filter:
-            status_filter = _normalize_choice(status_filter, _STATUS_ALIASES)
-            if status_filter not in KNOWN_STATUSES:
-                return ToolResult.failed(
-                    f"status must be one of {sorted(KNOWN_STATUSES)}; "
-                    f"got {status!r}",
-                    data={"count": 0, "requests": []},
-                )
+        # ``bool`` is an ``int``; ``True`` is not a page size or a position.
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= RESTART_LIST_MAX_LIMIT
+        ):
+            return ToolResult.failed(
+                f"limit must be an integer from 1 to {RESTART_LIST_MAX_LIMIT}; "
+                f"got {limit!r}. For one request's full row, use "
+                "get_restart_request.",
+                data=empty_page,
+            )
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            return ToolResult.failed(
+                f"offset must be an integer of 0 or more; got {offset!r}",
+                data=empty_page,
+            )
+        status_filter = _normalize_choice(status, _STATUS_ALIASES)
+        if status_filter == _ALL_STATUSES:
+            status_filter = ""
+        if status_filter and status_filter not in KNOWN_STATUSES:
+            return ToolResult.failed(
+                f"status must be one of {sorted(KNOWN_STATUSES)}, or "
+                f"{_ALL_STATUSES!r}; got {status!r}",
+                data=empty_page,
+            )
         requester = self._agent_requester_id()
         if requester is None:
             return ToolResult.failed(
                 "Restart request access requires this agent's durable identity",
-                data={"count": 0, "requests": []},
+                data=empty_page,
             )
-        rows = await list_requests(
+        total = await count_requests(
             self._db,
             status=(status_filter or None),
             agent_id=requester,
         )
+        # An offset at or past the last row is an empty page, decided here:
+        # handed to the query, a large enough offset overflows the database
+        # integer and the error carries the raw SQL.
+        rows = (
+            await list_requests(
+                self._db,
+                status=(status_filter or None),
+                agent_id=requester,
+                limit=limit,
+                offset=offset,
+            )
+            if offset < total
+            else []
+        )
         return ToolResult.ok(
-            confirmation=f"{len(rows)} restart request(s)",
+            confirmation=(
+                f"{len(rows)} of {total} restart request(s), newest first"
+                + (f", after the newest {offset}" if offset else "")
+            ),
             data={
                 "count": len(rows),
-                "requests": [r.to_public_dict() for r in rows],
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "requests": [r.to_summary_dict() for r in rows],
             },
+        )
+
+    @tool(
+        name="get_restart_request",
+        description=(
+            "Read one restart request filed by this agent, whole: what "
+            "list_restart_requests summarizes, plus the operation and its "
+            "update bounds, the update log (update), the post-restart wake's "
+            "delivery record, and constitution_checks: each check the "
+            "constitution adoption gate ran, passed or refused, with every "
+            "agent's anchored and governing hash. Another agent's request "
+            "reads as unavailable, exactly like one that does not exist. "
+            "Pass request_id from data.request.id of request_restart, or "
+            "data.requests[].id of list_restart_requests.\n\n"
+            "Returns: data={request: <public dict>}."
+        ),
+        category=ToolCategory.DATA_ACCESS,
+        command_prefix="!restart get",
+    )
+    async def get_restart_request(self, request_id: str) -> ToolResult:
+        """Read one of this agent's restart requests in full.
+
+        Args:
+            request_id: The request's id.
+        """
+        if self._db is None:
+            return ToolResult.failed(
+                "Restart coordinator storage unavailable",
+                data={"request": None},
+            )
+        normalized = (request_id or "").strip()
+        if not normalized:
+            return ToolResult.failed(
+                "request_id is required", data={"request": None},
+            )
+        requester = self._agent_requester_id()
+        if requester is None:
+            return ToolResult.failed(
+                "Restart request access requires this agent's durable identity",
+                data={"request": None},
+            )
+        row = await get_request_for_agent(self._db, normalized, requester)
+        if row is None:
+            return ToolResult.failed(
+                "Restart request is unavailable or not authorized",
+                data={"request": None},
+            )
+        return ToolResult.ok(
+            confirmation=f"Restart request {row.id}: {row.status}",
+            data={"request": row.to_public_dict()},
         )
 
     @tool(

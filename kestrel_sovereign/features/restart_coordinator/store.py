@@ -17,7 +17,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from kestrel_sovereign.storage.database_clock import database_clock
 
@@ -214,6 +214,23 @@ _COLUMNS = (
     "authority_signature, constitution_checks"
 )
 
+# The most characters of ``reason`` or ``status_reason`` a listed row carries
+# (#4607). Neither is bounded where it is written, and a page of rows is only
+# as small as its rows. The listing tool's description states this number.
+SUMMARY_TEXT_CHARS = 500
+
+
+def _summary_text(text: str) -> str:
+    """``text`` cut to ``SUMMARY_TEXT_CHARS``, saying how much was cut and where
+    the whole of it is."""
+    if len(text) <= SUMMARY_TEXT_CHARS:
+        return text
+    cut = len(text) - SUMMARY_TEXT_CHARS
+    return (
+        f"{text[:SUMMARY_TEXT_CHARS]}… [{cut} more characters; "
+        "get_restart_request has the whole text]"
+    )
+
 
 @dataclass
 class RestartRequest:
@@ -327,6 +344,27 @@ class RestartRequest:
         except (ValueError, TypeError):
             return []
         return data if isinstance(data, list) else []
+
+    def to_summary_dict(self) -> dict:
+        """The row as a listing shows it: what it was, and how it ended.
+
+        A listing hands many rows to a model at once, so it leaves out what
+        makes a row large: the update log, which keeps each step's output
+        tail, and the constitution checks, which carry every agent's hashes
+        (#4607). The free text it keeps is cut to ``SUMMARY_TEXT_CHARS``.
+        ``to_public_dict`` is the whole row, one at a time.
+        """
+        return {
+            "id": self.id,
+            "status": self.status,
+            "operation": self.operation,
+            "reason": _summary_text(self.reason),
+            "urgency": self.urgency,
+            "policy": self.policy,
+            "requested_at": self.requested_at,
+            "completed_at": self.completed_at,
+            "status_reason": _summary_text(self.status_reason),
+        }
 
     def to_public_dict(self) -> dict:
         return {
@@ -849,11 +887,15 @@ async def insert_request(
     return inserted
 
 
-async def list_requests(
-    db, *, status: Optional[str] = None,
-    agent_id: Optional[str] = None,
-) -> List[RestartRequest]:
-    """Return all rows, optionally filtered."""
+def _request_filter(
+    *, status: Optional[str], agent_id: Optional[str],
+) -> Tuple[str, List[Any]]:
+    """The WHERE clause ``list_requests`` and ``count_requests`` share.
+
+    One clause for both, so a page and the total it reports always apply the
+    same filter. They are still two reads: a request filed between them can
+    leave the total one ahead of the page.
+    """
     where: List[str] = []
     params: List[Any] = []
     if status:
@@ -862,12 +904,49 @@ async def list_requests(
     if agent_id:
         where.append("requested_by_agent = ?")
         params.append(agent_id)
-    sql = f"SELECT {_COLUMNS} FROM restart_requests"
-    if where:
-        sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY requested_at DESC"
+    if not where:
+        return "", params
+    return " WHERE " + " AND ".join(where), params
+
+
+async def list_requests(
+    db, *, status: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[RestartRequest]:
+    """Rows newest first, optionally filtered: ``limit`` of them from ``offset``.
+
+    ``limit=None`` returns every matching row. That is for the coordinator's
+    own status-filtered reads, which act on each row; anything that hands
+    rows to a model passes a limit, since the table only grows (#4607).
+    """
+    where, params = _request_filter(status=status, agent_id=agent_id)
+    # ``id`` breaks ties, so a page boundary between equal timestamps is the
+    # same on every read.
+    sql = (
+        f"SELECT {_COLUMNS} FROM restart_requests{where} "
+        "ORDER BY requested_at DESC, id DESC"
+    )
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params.extend((limit, offset))
+    elif offset:
+        raise ValueError("list_requests: an offset needs a limit")
     rows = await db.fetchall(sql, tuple(params))
     return [RestartRequest.from_row(r) for r in rows]
+
+
+async def count_requests(
+    db, *, status: Optional[str] = None,
+    agent_id: Optional[str] = None,
+) -> int:
+    """How many rows ``list_requests`` would return with no limit."""
+    where, params = _request_filter(status=status, agent_id=agent_id)
+    total = await db.fetchval(
+        f"SELECT COUNT(*) FROM restart_requests{where}", tuple(params),
+    )
+    return int(total)
 
 
 async def list_requests_needing_wake(
