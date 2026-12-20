@@ -455,6 +455,10 @@ def test_every_refusal_is_audited(live_host_guard_refusals):
         [sys.executable, "-mkestrel_sovereign.cli", "update"],
         ["/bin/sh", "-c", "cd /tmp && kestrel restart"],
         ["bash", "-lc", "PYTHONPATH=x python -P -m kestrel_sovereign.cli update"],
+        ["setsid", "kestrel", "restart"],
+        ["timeout", "30", "kestrel", "restart"],
+        ["nice", "-n", "5", "kestrel", "stop"],
+        ["xargs", "kestrel"],
     ],
 )
 def test_every_way_to_start_the_cli_is_recognised(argv, sequence):
@@ -613,6 +617,18 @@ PROBE = textwrap.dedent(
         sys.audit({SIGNAL_REFUSED_AUDIT_EVENT!r}, 1, "probe reason")
 
 
+    @pytest.fixture(scope="module")
+    def swallowed_outside_a_test():
+        try:
+            echo_as_kestrel()
+        except Exception:
+            pass
+
+
+    def test_after_a_fixture_swallowed_a_refusal(swallowed_outside_a_test):
+        pass
+
+
     @pytest.mark.{SPAWNS_KESTREL_CLI_MARKER}
     def test_marked_spawn():
         assert echo_as_kestrel().stdout == "restart\\n"
@@ -644,8 +660,11 @@ def test_a_test_that_starts_the_cli_fails_even_when_it_swallows_the_refusal(tmp_
         "test_unmarked_spawn": {"failure", "error"},
         "test_swallowed_spawn": {"error"},
         "test_swallowed_signal_refusal": {"error"},
+        # Recorded before the test began, so no teardown could see it.
+        "test_after_a_fixture_swallowed_a_refusal": {"error"},
         "test_marked_spawn": set(),
     }, completed.stdout
     assert "refused to start a real kestrel CLI child" in completed.stdout
     assert "swallowed on its way up" in completed.stdout
+    assert "refused something outside any test" in completed.stdout
     assert "PID 1: probe reason" in completed.stdout

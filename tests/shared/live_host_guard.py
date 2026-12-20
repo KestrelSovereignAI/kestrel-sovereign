@@ -32,7 +32,15 @@ starts a program. A real ``kestrel`` CLI child, the console script or
 ``@pytest.mark.spawns_kestrel_cli``; even then its environment must carry both
 variables above, so a scrubbed environment cannot take the child out from
 under the other two guards. A refusal, or a refused signal, that a broad
-``except`` swallowed still fails the test at teardown.
+``except`` swallowed still fails the test at teardown; one recorded outside any
+test fails the next test at setup.
+
+The child guard reads argv, so it knows the CLI only by those two names, run
+directly, through a launcher (:data:`_LAUNCHERS`) or from a shell's ``-c``
+line. A child that reaches the CLI through Python code instead, such as
+``runpy`` or ``python -c "from kestrel_sovereign.cli import main; main()"``, is
+not recognised. Such a child still inherits both variables, so the port and
+signal guards hold it unless its environment is also scrubbed.
 
 Per-test seams that predate these guards stay: ``tests/conftest.py`` still runs
 ``kestrel update``'s fresh-interpreter continuation in process (#3702), so its
@@ -80,7 +88,10 @@ CLI_MODULE = "kestrel_sovereign.cli"
 CONSOLE_SCRIPT = "kestrel"
 
 #: Programs that run the program their arguments name.
-_LAUNCHERS = frozenset({"caffeinate", "env", "exec", "nohup", "time", "uv", "uvx"})
+_LAUNCHERS = frozenset({
+    "caffeinate", "env", "exec", "nice", "nohup", "setsid", "stdbuf", "sudo",
+    "time", "timeout", "uv", "uvx", "xargs",
+})
 
 #: Shells whose ``-c`` argument is a command line.
 _SHELLS = frozenset({"bash", "dash", "ksh", "sh", "zsh"})
@@ -217,6 +228,8 @@ def argv_starts_kestrel_cli(argv: Sequence[str]) -> bool:
     The console script (``kestrel``, ``kestrel.exe``), directly or through a
     launcher such as ``uv run``; an interpreter given
     ``-m kestrel_sovereign.cli``; or a shell's ``-c`` line that does either.
+    Not a CLI that Python code in the child starts (``runpy``, ``-c``): argv
+    does not name it, and the inherited port and signal guards hold it instead.
     """
     if not argv:
         return False
@@ -386,9 +399,17 @@ class LiveHostGuard:
 GUARD = LiveHostGuard()
 
 
-def refusal_failure_message(refusals: list[Refusal]) -> str:
+def refusal_failure_message(
+    refusals: list[Refusal], *, outside_a_test: bool = False
+) -> str:
+    refused = (
+        "something outside any test (in a fixture, or in a thread an earlier "
+        "test left running)"
+        if outside_a_test
+        else "this test something"
+    )
     lines = [
-        "The live-host guard refused this test something, and the refusal was "
+        f"The live-host guard refused {refused}, and the refusal was "
         "swallowed on its way up (#4605):"
     ]
     lines.extend(f"  - {refusal.what}: {refusal.detail}" for refusal in refusals)
@@ -403,8 +424,14 @@ def register(config: pytest.Config) -> None:
 
 @pytest.fixture(autouse=True)
 def _live_host_guard(request: pytest.FixtureRequest):
-    """Allow a ``kestrel`` child only to a marked test; fail any swallowed refusal."""
-    GUARD.drain()
+    """Allow a ``kestrel`` child only to a marked test; fail any swallowed refusal.
+
+    A refusal already recorded at setup happened outside any test, where no
+    teardown could see it. It fails this test rather than being discarded.
+    """
+    stale = GUARD.drain()
+    if stale:
+        pytest.fail(refusal_failure_message(stale, outside_a_test=True), pytrace=False)
     allowed = request.node.get_closest_marker(SPAWNS_KESTREL_CLI_MARKER) is not None
     with GUARD.spawns_allowed(allowed):
         yield
