@@ -238,6 +238,33 @@ variable, a test that must start without one the code under test may write
 uses `unset_environment(monkeypatch, name)` from
 `tests.shared.environment_guard`.
 
+### Lifecycle Commands and `kestrel` Children
+
+A developer machine often runs the live host on :8888 while the suite runs.
+A test's temporary project has no `multi_agent.toml`, and `kestrel terminate`
+finds a host it holds no record of by its port, so a test that reached the
+real stop path used to reap whatever listened on :8888 (#3702, #4605). Three
+guards in [`tests/shared/live_host_guard.py`](../../../tests/shared/live_host_guard.py),
+installed for every test by `tests/conftest.py`, close that class of failure:
+
+- **Port.** A registry that names no host port gets the session's
+  (`KESTREL_TEST_SESSION_HOST_PORT`, a port that was free when the session
+  started), never :8888. A test of the production default unsets it with
+  `unset_environment`.
+- **Signal.** Under a test session, `ProcessManager.kill_process` and the
+  Phoenix reap refuse to signal any process that does not descend from the
+  pytest process (`KESTREL_TEST_SESSION_PROCESS`), and raise
+  `SignalOutsideTestSessionError`. A test may stop only what it started.
+- **Child.** Starting a real `kestrel` CLI child (the console script, or
+  `python -m kestrel_sovereign.cli`) fails the test unless it is marked
+  `@pytest.mark.spawns_kestrel_cli`. A marked test's child must keep both
+  variables above in its environment: a test that builds the child's
+  environment from scratch adds `session_guard_environment()`.
+
+Children inherit both variables, so a `kestrel` child is held to the same
+port and the same signal rule. A refusal that a broad `except` swallows still
+fails the test at teardown.
+
 ### Test Organization
 
 ```

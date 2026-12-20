@@ -43,6 +43,17 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_HOST_BIND = "0.0.0.0"
 DEFAULT_HOST_PORT = 8888
+#: The range ``HostConfig.port`` accepts.
+MIN_HOST_PORT = 1024
+MAX_HOST_PORT = 65535
+#: Test-harness seam (#4605): the host port a registry that names none gets.
+#: Unset in production, where it is :data:`DEFAULT_HOST_PORT`.
+#: ``tests/conftest.py`` sets it to a port that was free when the session
+#: started, and spawned children inherit it. A test's temporary project has no
+#: ``multi_agent.toml``, and the lifecycle commands find the host by its port,
+#: so without this a test that reached ``kestrel terminate`` probed :8888 and
+#: reaped whatever listened there: on a developer machine, the live host.
+TEST_SESSION_HOST_PORT_ENV = "KESTREL_TEST_SESSION_HOST_PORT"
 DEFAULT_AGENT_START_PORT = 8801
 MULTI_AGENT_CONFIG_FILENAME = "multi_agent.toml"
 AGENT_DATA_DIR = "agent_data"
@@ -120,14 +131,47 @@ MANDATORY_FEATURE_MODULES = {
 MANDATORY_FEATURES = frozenset(MANDATORY_FEATURE_MODULES)
 
 
+def default_host_port(*, environ: Optional[Mapping[str, str]] = None) -> int:
+    """The host port when nothing names one.
+
+    :data:`DEFAULT_HOST_PORT`, unless :data:`TEST_SESSION_HOST_PORT_ENV` is set
+    in ``environ`` (this process's environment by default): then the test
+    session's port.
+
+    Raises:
+        ValueError: The variable is set to something that is not a host port,
+            or to the production default. Falling back would put the test
+            session back on :8888, which is what the seam exists to prevent.
+    """
+    source = os.environ if environ is None else environ
+    configured = source.get(TEST_SESSION_HOST_PORT_ENV)
+    if configured is None:
+        return DEFAULT_HOST_PORT
+    try:
+        port = int(configured)
+    except ValueError:
+        port = None
+    if (
+        port is None
+        or not MIN_HOST_PORT <= port <= MAX_HOST_PORT
+        or port == DEFAULT_HOST_PORT
+    ):
+        raise ValueError(
+            f"{TEST_SESSION_HOST_PORT_ENV}={configured!r} must name a port in "
+            f"{MIN_HOST_PORT}-{MAX_HOST_PORT} other than the production "
+            f"default {DEFAULT_HOST_PORT} (#4605)"
+        )
+    return port
+
+
 class HostConfig(BaseModel):
     """Configuration for the Kestrel Host."""
 
     port: int = Field(
-        default=DEFAULT_HOST_PORT,
+        default_factory=default_host_port,
         description="Port for the host UI/API",
-        ge=1024,
-        le=65535,
+        ge=MIN_HOST_PORT,
+        le=MAX_HOST_PORT,
     )
     bind: str = Field(
         default=DEFAULT_HOST_BIND,

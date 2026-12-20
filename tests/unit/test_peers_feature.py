@@ -24,6 +24,23 @@ def test_discover_host_url_from_env(monkeypatch):
     assert _discover_host_url() == "http://localhost:9999"
 
 
+def test_a_registry_without_a_host_port_names_the_default_host_port(
+    monkeypatch, tmp_path
+):
+    """The default the host itself takes: under the suite, the session's port,
+    never the live host's :8888 (#4605)."""
+    from kestrel_sovereign.multi_agent.config import default_host_port
+
+    from tests.shared.environment_guard import unset_environment
+
+    unset_environment(monkeypatch, "KESTREL_HOST_URL")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "multi_agent.toml").write_text("[host]\n", encoding="utf-8")
+
+    assert _discover_host_url() == f"http://localhost:{default_host_port()}"
+    assert default_host_port() != 8888
+
+
 @pytest.mark.asyncio
 async def test_managed_subprocess_installs_scoped_inbound_policy(monkeypatch):
     """A fleet child transport key is admission, never sender authority."""

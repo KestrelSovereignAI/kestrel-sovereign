@@ -319,6 +319,7 @@ def test_an_action_it_cannot_render_is_refused_not_dropped(monkeypatch):
 # --- the spawn itself --------------------------------------------------------
 
 
+@pytest.mark.spawns_kestrel_cli
 def test_the_continuation_is_this_venvs_kestrel_with_inherited_stdio(monkeypatch):
     """The real spawn, minus ``update``: ``--version`` exits before any step."""
     monkeypatch.setattr(
@@ -363,6 +364,7 @@ def test_an_interpreter_that_will_not_start_says_how_to_finish(monkeypatch, caps
     assert "kestrel update --no-pull" in capsys.readouterr().err
 
 
+@pytest.mark.spawns_kestrel_cli
 def test_the_continuation_ignores_a_checkout_in_the_working_directory(
     monkeypatch, tmp_path,
 ):

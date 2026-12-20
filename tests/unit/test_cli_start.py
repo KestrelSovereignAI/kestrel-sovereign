@@ -8,7 +8,6 @@ from kestrel_sovereign.cli import build_parser, cmd_start
 from kestrel_sovereign.cli_lifecycle import _start_inprocess_mode
 from kestrel_sovereign.multi_agent.config import (
     DEFAULT_AGENT_START_PORT,
-    DEFAULT_HOST_PORT,
     DEFAULT_HOST_BIND,
     LocalAgentConfig,
     MultiAgentConfig,
@@ -48,14 +47,15 @@ def test_host_start_output_uses_configured_host_port(tmp_path, capsys):
     result = _start_inprocess_mode(tmp_path, config, process_manager)
 
     assert result == 0
+    port = config.host.port
     process_manager.wait_for_health.assert_called_once_with(
-        DEFAULT_HOST_PORT,
+        port,
         timeout=DEFAULT_STARTUP_HEALTH_TIMEOUT_SECONDS,
     )
     output = capsys.readouterr().out
-    assert f"URL:      http://localhost:{DEFAULT_HOST_PORT}" in output
-    assert f"Starting server on :{DEFAULT_HOST_PORT}" in output
-    assert f"MultiAgent ready: http://localhost:{DEFAULT_HOST_PORT}" in output
+    assert f"URL:      http://localhost:{port}" in output
+    assert f"Starting server on :{port}" in output
+    assert f"MultiAgent ready: http://localhost:{port}" in output
     assert "host-test-key" not in output
 
 
@@ -74,7 +74,7 @@ def test_host_start_launches_the_server_command(tmp_path):
     assert _start_inprocess_mode(tmp_path, config, process_manager) == 0
 
     cmd = process_manager._spawn_detached.call_args.args[0]
-    assert cmd == server_command(DEFAULT_HOST_BIND, DEFAULT_HOST_PORT)
+    assert cmd == server_command(DEFAULT_HOST_BIND, config.host.port)
 
 
 def test_host_start_rejects_missing_out_of_band_api_key(tmp_path, capsys):
@@ -147,7 +147,7 @@ def test_already_running_host_ignores_credentials_for_a_future_launch(
         PidStatus.LIVE,
         4242,
         str(tmp_path),
-        DEFAULT_HOST_PORT,
+        config.host.port,
         "verified live host",
         123.0,
     )

@@ -23,7 +23,10 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 from kestrel_sovereign import paths
+from tests.shared.live_host_guard import session_guard_environment
 
 
 def _run(script: str, cwd: str = "/tmp") -> subprocess.CompletedProcess:
@@ -96,6 +99,7 @@ def test_setup_package_init_is_minimal():
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.spawns_kestrel_cli
 def test_kestrel_doctor_cli_runs_without_circular_import(tmp_path):
     """End-to-end: invoke `kestrel doctor` cold via the module entry point."""
     result = subprocess.run(
@@ -113,6 +117,7 @@ def test_kestrel_doctor_cli_runs_without_circular_import(tmp_path):
     assert "kestrel_data_key" in combined or "ready" in combined
 
 
+@pytest.mark.spawns_kestrel_cli
 def test_kestrel_setup_check_cli_runs_without_circular_import(tmp_path):
     """`kestrel setup --check` is the other entry that hits the cycle path."""
     result = subprocess.run(
@@ -124,13 +129,15 @@ def test_kestrel_setup_check_cli_runs_without_circular_import(tmp_path):
         # A scrubbed environment would drop HOME and KESTREL_HOME (so the
         # child resolves the checkout or the operator's real ~/.kestrel) and
         # the harness's storage-root guard; `setup --check` then read the live
-        # host database (#3286).
+        # host database (#3286). It would drop the live-host guard's port and
+        # session too, which the spawn guard refuses (#4605).
         env={
             "KESTREL_NONINTERACTIVE": "1",
             "PATH": "/usr/bin:/bin",
             "HOME": str(tmp_path / "home"),
             paths.HOME_ENV: str(tmp_path),
             paths.STORAGE_ROOTS_ENV: os.environ[paths.STORAGE_ROOTS_ENV],
+            **session_guard_environment(),
         },
     )
     combined = (result.stdout + result.stderr).lower()

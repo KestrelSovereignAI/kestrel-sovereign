@@ -19,6 +19,8 @@ from kestrel_sovereign.multi_agent import (
     MultiAgentConfig,
     RemoteAgentConfig,
 )
+from kestrel_sovereign.multi_agent.config import TEST_SESSION_HOST_PORT_ENV
+from tests.shared.environment_guard import unset_environment
 
 
 @pytest.fixture
@@ -46,8 +48,12 @@ def temp_multi_agent_config(tmp_path):
 class TestHostConfig:
     """Tests for HostConfig model."""
 
-    def test_default_values(self):
-        """Test default host config values."""
+    def test_default_values(self, monkeypatch):
+        """Test default host config values.
+
+        The production default: the suite moves it off :8888 (#4605).
+        """
+        unset_environment(monkeypatch, TEST_SESSION_HOST_PORT_ENV)
         config = HostConfig()
         assert config.port == 8888
         assert config.bind == "0.0.0.0"
@@ -261,8 +267,12 @@ class TestRemoteAgentConfig:
 class TestMultiAgentConfig:
     """Tests for MultiAgentConfig model."""
 
-    def test_empty_config(self):
-        """Test creating an empty multi_agent config."""
+    def test_empty_config(self, monkeypatch):
+        """Test creating an empty multi_agent config.
+
+        The production default: the suite moves it off :8888 (#4605).
+        """
+        unset_environment(monkeypatch, TEST_SESSION_HOST_PORT_ENV)
         config = MultiAgentConfig()
         assert config.host.port == 8888
         assert config.host.bind == "0.0.0.0"

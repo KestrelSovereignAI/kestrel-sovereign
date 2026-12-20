@@ -713,7 +713,18 @@ class PhoenixSupervisor:
             self._terminate_pid(pid)
 
     def _terminate_pid(self, pid: int, *, timeout: float = 10.0) -> None:
-        """Reap a leaked/zombie Phoenix child by PID (SIGTERM, then SIGKILL)."""
+        """Reap a leaked/zombie Phoenix child by PID (SIGTERM, then SIGKILL).
+
+        Raises:
+            SignalOutsideTestSessionError: Under a test session, ``pid`` is
+                not a process that session started. Reconcile finds its
+                targets by port, like the host's orphan reap (#4605).
+        """
+        from kestrel_sovereign.multi_agent.process_manager import (
+            refuse_signal_outside_test_session,
+        )
+
+        refuse_signal_outside_test_session(pid)
         logger.info("Reaping leaked Phoenix child (PID %s)", pid)
         try:
             if sys.platform == "win32":
