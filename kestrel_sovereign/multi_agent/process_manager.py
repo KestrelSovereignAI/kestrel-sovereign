@@ -288,6 +288,136 @@ def recorded_start_time(value: object) -> Optional[float]:
     return start
 
 
+#: Test-harness seam (#4605): the test session's own process, as
+#: :func:`session_process_marker` writes it. Unset in production, where a
+#: signal goes wherever the caller aims it. ``tests/conftest.py`` sets it to
+#: the pytest process, and spawned children inherit it, so a stop or orphan
+#: reap that a test reaches, in process or through a real ``kestrel`` child,
+#: may signal only a process that session started. Orphan reaping finds its
+#: targets by port, and a port names whatever listens on it: on a developer
+#: machine, the live host on :8888 (#3702, #4605).
+TEST_SESSION_PROCESS_ENV = "KESTREL_TEST_SESSION_PROCESS"
+
+#: Audit event (PEP 578) raised on every refusal, so a harness can see one
+#: that a broad ``except`` swallowed on its way up.
+SIGNAL_REFUSED_AUDIT_EVENT = "kestrel.process.signal_refused"
+
+
+class SignalOutsideTestSessionError(RuntimeError):
+    """A test session tried to signal a process it did not start."""
+
+    def __init__(self, pid: int, reason: str) -> None:
+        self.pid = pid
+        self.reason = reason
+        super().__init__(
+            f"refusing to signal PID {pid}: {reason}. {TEST_SESSION_PROCESS_ENV} "
+            "is set, so this process runs under a test session, and a test "
+            "session may signal only the processes it started. A test reached "
+            "a real stop or orphan reap aimed at a process it does not own, "
+            "such as a live Kestrel host (#4605)"
+        )
+
+
+def session_process_marker(pid: int, started_at: float) -> str:
+    """The :data:`TEST_SESSION_PROCESS_ENV` value naming ``pid``, started at ``started_at``."""
+    return f"{pid}@{started_at!r}"
+
+
+def _parse_session_process_marker(marker: str) -> Optional[tuple[int, float]]:
+    """``(pid, started_at)`` from a :func:`session_process_marker` value, or None."""
+    pid_text, separator, started_text = marker.partition("@")
+    if not separator or not pid_text.isascii() or not pid_text.isdecimal():
+        return None
+    try:
+        started_value = float(started_text)
+    except ValueError:
+        return None
+    pid = recorded_pid(int(pid_text))
+    started_at = recorded_start_time(started_value)
+    if pid is None or started_at is None:
+        return None
+    return pid, started_at
+
+
+def _signal_refusal_reason(pid: int, marker: str) -> Optional[str]:
+    """Why the test session ``marker`` names may not signal ``pid``; None if it may.
+
+    It may when ``pid`` descends from the session's process, re-identified by
+    its start time so a recycled number cannot stand in for it. Nothing else
+    qualifies: not the session's process itself, not its ancestors, and not a
+    process whose ancestry cannot be read.
+    """
+    parsed = _parse_session_process_marker(marker)
+    if parsed is None:
+        return (
+            f"{TEST_SESSION_PROCESS_ENV}={marker!r} does not name a process "
+            "as <pid>@<start time>"
+        )
+    session_pid, session_started_at = parsed
+    try:
+        import psutil
+    except ImportError:
+        return "psutil is not installed, so the process's ancestry is unknown"
+    try:
+        process = psutil.Process(pid)
+        ancestors = process.parents()
+    except psutil.NoSuchProcess:
+        # Nothing is there to signal: the signal itself reports that, and a
+        # caller asking about a process that has just exited is not an error.
+        return None
+    except psutil.Error as exc:
+        return f"its ancestry cannot be read ({type(exc).__name__})"
+    for ancestor in ancestors:
+        if ancestor.pid != session_pid:
+            continue
+        try:
+            started_at = ancestor.create_time()
+        except psutil.Error as exc:
+            return (
+                f"its ancestor PID {session_pid} cannot be identified "
+                f"({type(exc).__name__})"
+            )
+        if abs(started_at - session_started_at) <= _PID_START_TIME_TOLERANCE_S:
+            return None
+        return (
+            f"its ancestor PID {session_pid} is not the test session's process "
+            f"(started {started_at!r}, the session's started "
+            f"{session_started_at!r})"
+        )
+    try:
+        name = process.name()
+    except psutil.Error:
+        name = "name unreadable"
+    return (
+        f"it ({name}) does not descend from the test session's process, "
+        f"PID {session_pid}"
+    )
+
+
+def refuse_signal_outside_test_session(pid: int) -> None:
+    """Raise unless this process may signal ``pid``.
+
+    A no-op in production, where :data:`TEST_SESSION_PROCESS_ENV` is unset.
+    Under a test session only a descendant of the session's process may be
+    signalled. A process the session started whose parent then exited has
+    been adopted by init and no longer descends from it, so it is refused
+    too: the test fails, which costs less than a guess.
+
+    Raises:
+        SignalOutsideTestSessionError: The variable is set and ``pid`` is
+            not a process its session started. The refusal is also raised
+            as :data:`SIGNAL_REFUSED_AUDIT_EVENT`.
+    """
+    marker = os.environ.get(TEST_SESSION_PROCESS_ENV)
+    if marker is None:
+        return
+    reason = _signal_refusal_reason(pid, marker)
+    if reason is None:
+        return
+    sys.audit(SIGNAL_REFUSED_AUDIT_EVENT, pid, reason)
+    raise SignalOutsideTestSessionError(pid, reason)
+
+
 class PidStatus(str, Enum):
     """What a PID file establishes about the process it names.
 
@@ -890,6 +1020,11 @@ class ProcessManager:
         Checked here rather than only at the call site because the gap between
         reading a PID file and signalling is precisely where the number can
         change hands.
+
+        Raises:
+            SignalOutsideTestSessionError: Under a test session, ``pid`` is
+                not a process that session started
+                (:func:`refuse_signal_outside_test_session`).
         """
         if started_at is not None:
             live_start = ProcessManager.process_start_time(pid)
@@ -905,6 +1040,10 @@ class ProcessManager:
                     pid, live_start, started_at,
                 )
                 return False
+        # Here rather than at each caller: an orphan reap aims this at
+        # whatever holds a port, and under a test session that can be the
+        # operator's live host (#4605).
+        refuse_signal_outside_test_session(pid)
         try:
             if sys.platform == "win32":
                 subprocess.run(
