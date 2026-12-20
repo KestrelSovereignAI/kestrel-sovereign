@@ -1228,6 +1228,22 @@ class TestMultiAgentConfigAppendAgent:
             MultiAgentConfig.append_agent(config_path, "Nova", self._nova())
         assert config_path.read_bytes() == original
 
+    def test_an_entry_toml_cannot_hold_is_refused(self, tmp_path):
+        """TOML has no null, and the renderer drops a None value without a
+        word: the written entry would not be the one asked for."""
+        config_path = tmp_path / "multi_agent.toml"
+        original = _HAND_WRITTEN_REGISTRY.encode("utf-8")
+        config_path.write_bytes(original)
+        nova = LocalAgentConfig(
+            data_dir=Path("agent_data/Nova"),
+            port=8802,
+            semantic_inference={"enabled": True, "ontology": None},
+        )
+
+        with pytest.raises(ValueError, match="as the file plus that one entry"):
+            MultiAgentConfig.append_agent(config_path, "Nova", nova)
+        assert config_path.read_bytes() == original
+
     def test_a_result_the_loader_rejects_is_refused(self, tmp_path):
         """A port another agent holds would brick the next boot."""
         config_path = tmp_path / "multi_agent.toml"
