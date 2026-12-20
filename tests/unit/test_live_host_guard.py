@@ -61,6 +61,7 @@ from tests.shared.live_host_guard import (
     SPAWNS_KESTREL_CLI_MARKER,
     KestrelCliSpawnRefused,
     argv_starts_kestrel_cli,
+    command_line_starts_kestrel_cli,
     free_port,
     session_guard_environment,
     spawn_of,
@@ -476,6 +477,21 @@ def test_every_way_to_start_the_cli_is_recognised(argv, sequence):
 )
 def test_other_programs_are_not_mistaken_for_the_cli(argv):
     assert not argv_starts_kestrel_cli(argv)
+
+
+@pytest.mark.parametrize(
+    ("line", "starts_the_cli"),
+    [
+        # A POSIX split reads each backslash as an escape and loses the path.
+        (r"C:\venv\Scripts\kestrel.exe restart", True),
+        (r'"C:\Program Files\venv\Scripts\kestrel.exe" restart', True),
+        (r"C:\venv\Scripts\python.exe -P -m kestrel_sovereign.cli update", True),
+        (r"C:\venv\Scripts\python.exe -c pass", False),
+    ],
+)
+def test_a_windows_command_line_is_read_as_windows_splits_it(line, starts_the_cli):
+    """On Windows the audit hook gets the argv joined into one string."""
+    assert command_line_starts_kestrel_cli(line, posix=False) is starts_the_cli
 
 
 def test_every_spawn_event_is_read():

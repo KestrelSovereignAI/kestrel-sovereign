@@ -136,8 +136,16 @@ def session_guard_environment() -> dict[str, str]:
     return {name: os.environ[name] for name in GUARD_ENVIRONMENT}
 
 
+def _unquoted(token: str) -> str:
+    """``token`` without the quotes a non-POSIX split leaves around it."""
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+        return token[1:-1]
+    return token
+
+
 def _program_name(token: str) -> str:
     """The program ``token`` names, as its basename without a Windows suffix."""
+    token = _unquoted(token)
     path = PureWindowsPath(token) if "\\" in token else PurePosixPath(token)
     name = path.name.lower()
     for suffix in _EXECUTABLE_SUFFIXES:
@@ -172,16 +180,19 @@ def _shell_command_line(argv: Sequence[str]) -> Optional[str]:
     return None
 
 
-def command_line_starts_kestrel_cli(command: str) -> bool:
-    """Whether a shell command line starts the CLI in any of its commands.
+def command_line_starts_kestrel_cli(command: str, *, posix: bool = os.name != "nt") -> bool:
+    """Whether a command line starts the CLI in any of its commands.
 
-    A line the shell lexer cannot split is judged by its words alone, so an
-    unbalanced quote cannot hide a ``kestrel`` from the guard.
+    ``posix`` splits it as ``sh`` would; otherwise as a Windows command line,
+    where a backslash is a path separator, not an escape (``subprocess`` hands
+    the audit hook a Windows argv already joined into one string). A line the
+    lexer cannot split is judged by its words alone, so an unbalanced quote
+    cannot hide a ``kestrel`` from the guard.
     """
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer = shlex.shlex(command, posix=posix, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
-        words = list(lexer)
+        words = [_unquoted(word) for word in lexer]
     except ValueError:
         return CLI_MODULE in command or any(
             _program_name(word) == CONSOLE_SCRIPT for word in command.split()
