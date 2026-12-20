@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-19
-**Scope:** 4132 tracked files (3183 `.py`, 416 `.md`, 533 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-20
+**Scope:** 4139 tracked files (3188 `.py`, 418 `.md`, 533 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -209,7 +209,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/agent/context_builder.py** — Context Builder for Kestrel Agent.
   - `class ContextBuilder`
 - **kestrel_sovereign/agent/context_manager.py** — Unified Context Manager for Kestrel Agent.
-  - `def get_current_injection_tracking()`; `def reset_injection_tracking()`; `def reset_retrieval_config_cache()`; `class ContextResult`; `class ContextManager`
+  - `def get_current_injection_tracking()`; `def record_serving_prompt_clauses(injected, dropped)`; `def reset_injection_tracking()`; `def reset_retrieval_config_cache()`; `class ContextResult`; `class ContextManager`
 - **kestrel_sovereign/agent/context_stages.py** — Typed section results and the canonical context-build plan.
   - `def wrap_memories(text)`; `def wrap_documents(text)`; `def assemble_dynamic_user_context(blocks)`; `def count_memory_blocks(text)`; `def count_rag_chunks(text)`; `def build_reflection_guidance_block(items)`; `class ContextBuildMode`; `class SectionStatus`; `…`
 - **kestrel_sovereign/agent/conversation_manager.py** — Conversation Manager for Kestrel Agent.
@@ -229,7 +229,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/agent/model_preference.py** — Model preference and solvency mixin for KestrelAgent.
   - `class ModelPreferenceMixin`; `def replay_model_preference(llm_service, model, vendor, route)`; `def resolve_replayed_model_preference(llm_service, model, vendor, route)`; `async def apply_persisted_model_preference(llm_service, db, agent_id)`
 - **kestrel_sovereign/agent/operator_signals.py** — Operator-signal producer seam for turn-time LLM delivery.
-  - `class OperatorSignalProducer`; `class OperatorNoticeLifecycle`; `class OperatorSignalEvent`; `class OperatorSignalBatch`; `class OperatorTurnInjectionResult`; `async def inject_operator_turn(agent, messages, context_result, session_id, …)`; `def supports_inline_system_for_next_route(llm_service)`; `def state_of_mind_snapshot(state)`
+  - `class OperatorSignalProducer`; `class OperatorNoticeLifecycle`; `class OperatorSignalEvent`; `class OperatorSignalBatch`; `class OperatorTurnInjectionResult`; `async def inject_operator_turn(agent, messages, context_result, session_id, …)`; `async def persist_operator_notice(agent, batch, session_id)`; `def supports_inline_system_for_next_route(llm_service)`; `…`
 - **kestrel_sovereign/agent/orchestrator_engine.py** — Orchestrator engine mixin for tool execution and response handling.
   - `class LLMCallInactivityTimeout`; `class LLMCallWatchdog`; `class IterationTracker`; `class ContextStats`; `class ToolNotRegisteredError`; `def is_failure_envelope(result)`; `class OrchestratorEngineMixin`
 - **kestrel_sovereign/agent/parts.py** — In-band typed-part emission for first-class console components (#1914).
@@ -251,9 +251,9 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/agent/sleep.py** — Sleep functionality for Kestrel Agent.
   - `class SleepHookPhase`; `class PrerequisiteFailurePolicy`; `class SleepHookStatus`; `class SleepHookContract`; `class SleepHookExecution`; `class SleepReport`; `class SleepMixin`
 - **kestrel_sovereign/agent/streaming.py** — Streaming response handling for Kestrel Agent.
-  - `def resolve_turn_invocation_context(llm_service, invocation_context, session_id)`; `def is_only_sentinels(text)`; `def strip_revise_sentinels(chunk)`; `class PostResponseHookSnapshotError`; `class StreamingMixin`
+  - `class PreparedTurnAttempt`; `class TurnPrompt`; `def resolve_turn_invocation_context(llm_service, invocation_context, session_id)`; `def is_only_sentinels(text)`; `def strip_revise_sentinels(chunk)`; `class PostResponseHookSnapshotError`; `class StreamingMixin`
 - **kestrel_sovereign/agent/system_prompt_assembler.py** — System-prompt assembler — priority-ordered clause composition.
-  - `def legacy_bootstrap_audit_name(filename)`; `class SystemPromptNamespaceError`; `class MandatorySystemPromptBudgetError`; `def validate_anchored_doctrine_names(names)`; `class SystemPromptResult`; `def section_name_for_anchored_file(filename)`; `def assemble_system_prompt()`
+  - `def legacy_bootstrap_audit_name(filename)`; `class SystemPromptNamespaceError`; `class MandatorySystemPromptBudgetError`; `def validate_anchored_doctrine_names(names)`; `class RenderedAttemptPrompt`; `class PromptPreamble`; `class SystemPromptResult`; `def section_name_for_anchored_file(filename)`; `…`
 - **kestrel_sovereign/agent/token_budget.py** — Token budget allocation for context management.
   - `class DegradedModeError`; `class TokenAllocation`; `class TokenBudget`; `class AdaptiveTokenBudget`; `class ElasticTokenBudget`; `def create_budget(model, message_count, adaptive)`
 - **kestrel_sovereign/agent/token_counter.py** — Token counting for context management.
@@ -1138,7 +1138,7 @@ Repo entry points and standard project files.
   - `class NoLLMProvidersError`; `class NoReachableProvidersError`; `class IdentityIsolationError`; `def is_isolated_nonproduction_kite_environment(env)`; `def verify_llm_providers_initialized(llm_service)`; `async def verify_llm_providers_reachable(llm_service)`; `def verify_identity_isolation(db_did, expected_did)`; `async def warn_stale_bootstrap_pending(agent)`
 - **kestrel_sovereign/llm/LLM_SERVICE_HARDENING.md** — LLM Service Hardening Implementation — ## Overview
 - **kestrel_sovereign/llm/adapter.py** — Framework-side LLM adapter base.
-  - `def response_usage_available(response)`; `def provider_usage_cost(usage)`; `class ReportedUsage`; `class ToolCallWithExtraContent`; `class InlineToolOutcome`; `class ToolInputSuspensionResponse`; `def inline_tool_dispatch_id(outcome)`; `def tool_call_history_entry(tool_call)`; `…`
+  - `class OperatorInstruction`; `class RepairInstruction`; `def response_usage_available(response)`; `def provider_usage_cost(usage)`; `class ReportedUsage`; `class ToolCallWithExtraContent`; `class InlineToolOutcome`; `class ToolInputSuspensionResponse`; `…`
 - **kestrel_sovereign/llm/anthropic_adapter.py** — Anthropic Claude Adapter
   - `def anthropic_model_info(model_data)`; `class ResponseHeaderSlot`; `class AnthropicAdapter`
 - **kestrel_sovereign/llm/anthropic_oauth.py** — Claude subscription (Claude Pro/Max) OAuth token lifecycle.
@@ -1152,7 +1152,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/llm/claude_max_adapter.py** — Claude Max Subscription Adapter
   - `class ClaudeMaxAdapter`
 - **kestrel_sovereign/llm/codex_adapter.py** — Codex Provider Adapter — OpenAI ChatGPT subscription via the official ``@openai/codex`` app-server.
-  - `def classify_and_render_failure(raw_error)`; `class CodexAdapter`
+  - `class CodexPromptTurn`; `class CodexRetriedPromptTurn`; `def classify_and_render_failure(raw_error)`; `class CodexAdapter`
 - **kestrel_sovereign/llm/codex_app_server.py** — Codex app-server JSON-RPC client.
   - `class CodexAppServerError`; `class CodexProtocolRefusal`; `class CodexNativeItemRefusal`; `def codex_item_refusal(item)`; `def codex_turn_items_refusal(turn)`; `class CodexChatGPTAccountRequired`; `class CodexAppServerTransportError`; `class CodexAppServerConnectionClosed`; `…`
 - **kestrel_sovereign/llm/codex_decline_events.py** — Typed event log for codex sandbox-approval declines (#1581).
@@ -1213,7 +1213,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/llm/gpt5_overlay.py** — GPT-5 system-prompt overlay.
   - `def is_gpt5_model_id(model_id)`; `def prepend_gpt5_overlay(base, model_id)`
 - **kestrel_sovereign/llm/image_utils.py** — Centralized image handling utilities for LLM adapters.
-  - `class ProcessedImage`; `def detect_mime_type_from_bytes(data)`; `def detect_mime_type_from_base64(data)`; `def detect_mime_type_from_extension(path)`; `def resize_image_if_needed(image_bytes, max_dimensions, output_format)`; `def process_image(image, max_dimensions, provider)`; `def process_images(images, max_dimensions, provider)`; `def get_base64_only(images, max_dimensions, provider)`; `…`
+  - `def project_image_budget(messages)`; `class ProcessedImage`; `def detect_mime_type_from_bytes(data)`; `def detect_mime_type_from_base64(data)`; `def detect_mime_type_from_extension(path)`; `def resize_image_if_needed(image_bytes, max_dimensions, output_format)`; `def process_image(image, max_dimensions, provider)`; `def process_images(images, max_dimensions, provider)`; `…`
 - **kestrel_sovereign/llm/inference_leases.py** — Provider-neutral orchestration for owner-scoped inference leases.
   - `class InferenceLeaseProviderDiscoveryError`; `class PreparedInferenceLeaseOffer`; `class InferenceLeaseRecord`; `def discover_inference_lease_providers()`; `class InferenceLeaseCoordinator`
 - **kestrel_sovereign/llm/invocation_context.py** — Request-scoped identity for LLM invocation telemetry.
@@ -1261,7 +1261,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/llm/sponsor_transport.py** — Request-owned sponsor credentials and wire-level accounting for OpenRouter.
   - `class SponsorTransport`
 - **kestrel_sovereign/llm/streaming.py** — Streaming response logic for LLM Service.
-  - `class RoutingMeta`; `class RoutingResolution`; `def is_harness_owned_stall(provider, exc)`; `class LLMStreamingError`; `class StreamInterruptedError`; `class StreamingMixin`
+  - `class PromptAttempt`; `class PreparePromptAttempt`; `class RoutingMeta`; `class RoutingResolution`; `def is_harness_owned_stall(provider, exc)`; `def is_harness_owned_failure(provider, exc)`; `class LLMStreamingError`; `class StreamInterruptedError`; `…`
 - **kestrel_sovereign/llm/streaming_errors.py** — One shared user-safe streaming-error formatting boundary (#2674 findings 3 & 4).
   - `def safe_streaming_error_message(exc)`; `def agent_stream_error_block(exc)`; `def bridge_sse_error_event(exc)`
 - **kestrel_sovereign/llm/usage_tracking.py** — Usage tracking and model management for LLM Service.
@@ -1862,8 +1862,12 @@ Repo entry points and standard project files.
   - `def load_trash_config()`; `def resolve_retention_days()`; `def load_forgetting_config()`; `def agent_privacy_mode(agent)`; `class TelemetryRetention`; `def load_telemetry_retention()`; `def resolve_telemetry_retention(section)`; `async def delete_rows_in_batches(db)`
 - **kestrel_sovereign/storage/retirement.py** — Whether an agent's storage has let go, asked before any irreversible release.
   - `class StorageRetirementHandle`; `def agent_raw_storage(agent)`; `def agent_storage_retirement_handle(agent)`
+- **kestrel_sovereign/storage/saved_item_identity.py** — The identity of a saved item, as the database enforces it (#4532).
+  - `def create_identity_index_sql(backend_type)`; `def identity_where(values)`
+- **kestrel_sovereign/storage/saved_item_quarantine.py** — Quarantine for saved items removed as duplicates (#4532, ruling rv-4532b).
+  - `async def saved_items_columns(db, table)`; `async def ensure_quarantine_tables(db)`; `def now_text()`; `async def copy_into_quarantine(db, columns, row_id)`
 - **kestrel_sovereign/storage/saved_items_store.py** — Saved Items Store for Kestrel.
-  - `class SavedItemType`; `class SourceType`; `def get_schema(schema_id)`; `def list_schemas()`; `def validate_structured_content(content, schema_id)`; `class SavedItem`; `class SavedItemsStore`
+  - `class SavedItemType`; `class SourceType`; `def get_schema(schema_id)`; `def list_schemas()`; `def validate_structured_content(content, schema_id)`; `class SavedItem`; `class DuplicateSavedItemError`; `class SavedItemsStore`
 - **kestrel_sovereign/storage/schema_router.py** — Schema-aware routing: promote extracted structure to typed storage.
   - `class ActionItem`; `class PersonMatch`; `class PersonResolver`; `def claim_confidence(text, source)`; `class ActionItemExtractor`; `class DecisionExtractor`; `def extract_interaction_sentiment(content)`; `class SchemaRouter`
 - **kestrel_sovereign/storage/semantic_binding.py** — Non-authorizing semantic metadata emitted by agent-bound storage facades.
@@ -1892,7 +1896,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/storage/sqla/episode.py** — SQLAlchemy mapping of the ``memory_episodes`` table.
   - `class MemoryEpisodeRow`; `def build_episode_spec(dimension)`
 - **kestrel_sovereign/storage/sqla/migrations.py** — One-time data migrations for sovereign-core SQLAlchemy entities.
-  - `async def migrate_semantic_assertion_store(db)`; `async def migrate_semantic_vector_projection(db)`; `async def migrate_semantic_governed_artifacts(db)`; `async def migrate_semantic_validation_reports(db)`; `async def migrate_semantic_maintenance(db)`; `async def migrate_saved_items_add_embedding_vec(db)`; `async def migrate_document_chunks_add_embedding_vec(db)`; `async def migrate_backfill_legacy_embedding_vec(db, table)`; `…`
+  - `async def migrate_semantic_assertion_store(db)`; `async def migrate_semantic_vector_projection(db)`; `async def migrate_semantic_governed_artifacts(db)`; `async def migrate_semantic_validation_reports(db)`; `async def migrate_semantic_maintenance(db)`; `async def migrate_saved_items_add_embedding_vec(db)`; `class SavedItemsIdentityMigrationAborted`; `async def migrate_saved_items_identity_unique(db)`; `…`
 - **kestrel_sovereign/storage/sqla/saved_item.py** — SQLAlchemy mapping of the ``saved_items`` table.
   - `class SavedItem`; `def build_saved_item_spec(dimension)`
 - **kestrel_sovereign/storage/sqla/session.py** — Construct async SQLAlchemy session factories that connect to the same database as a given :class:`AsyncDatabase`.
@@ -2691,6 +2695,8 @@ Repo entry points and standard project files.
 - **docs/releases/v0.66.9.md** — 0.66.9 — Native MCP Task controls — - Govern Task input updates and cancellations through the original tool registration, operator permission and durable effect journal.
 - **docs/releases/v0.67.0.md** — 0.67.0 — Private channels and sponsored delivery — The webhooks feature can send to configured destinations, including Teams Workflows.
 - **docs/releases/v0.68.0.md** — 0.68.0 — Sponsor spending before dispatch — Use SDK 0.60.0 or later.
+- **docs/releases/v0.69.0.md** — 0.69.0 — December audit fixes — Use SDK 0.61.0 or later.
+- **docs/releases/v0.69.1.md** — 0.69.1 — A sponsored conversation now selects the eligible OpenRouter route configured by its host.
 - **docs/research/4097-plan-allowance-step0.md** — Plan allowance, step 0: what the anthropic:plan route and the Claude CLI report — **Issue:** #4097, step 0 only.
 - **docs/research/DEVELOPMENT_THROUGHPUT.md** — Development Throughput: Scion, CI, and Parallel Lanes — **Started:** 2026-10-16.
 - **docs/research/FLUX2_TRAINING_CONFIG.md** — FLUX.2 LoRA Training Configuration — **Source**: [SimpleTuner FLUX2.md Quickstart](https://github.com/bghira/SimpleTuner/blob/main/documentation/quickstart/FLUX2.md)
@@ -3721,6 +3727,8 @@ Repo entry points and standard project files.
   - `async def native_pg_scope()`; `async def native_pg(native_pg_scope)`; `def native_pg_url(native_pg, native_pg_scope)`; `async def test_retained_debt_without_a_cognition_lease_keeps_the_owner_live(native_pg)`; `async def test_ordinary_work_holding_every_pool_connection_does_not_stop_renewal(native_pg, native_pg_url, monkeypatch)`; `async def test_closing_the_backend_joins_a_renewal_in_flight(native_pg_url, monkeypatch)`; `async def test_cancelling_close_while_it_joins_a_renewal_still_closes_every_pool(native_pg_url, monkeypatch)`
 - **tests/integration/test_saved_item_public_original_control.py** — Actual native public stash/excerpt/recall consumers, no model/IPFS calls.
   - `async def test_public_saved_item_consumers_keep_original_native_control(native_recall, native_pg, monkeypatch, door)`
+- **tests/integration/test_saved_items_identity.py** — A saved item's identity is unique, and a save is one transaction (#4532).
+  - `def backend(request)`; `async def test_concurrent_identical_saves_produce_one_row(backend, tmp_path)`; `async def test_a_new_save_of_an_existing_item_updates_it(backend, tmp_path)`; `async def test_items_that_differ_only_in_null_versus_empty_stay_apart(backend, tmp_path)`; `async def test_deduplicate_false_refuses_a_second_row(backend, tmp_path)`; `async def test_a_conflicting_row_deleted_before_the_lookup_is_retried(backend, tmp_path)`; `async def test_a_failure_after_the_insert_leaves_no_row(backend, tmp_path, monkeypatch)`; `async def test_a_tolerated_vector_failure_still_commits_the_row(backend, tmp_path, monkeypatch)`; `…`
 - **tests/integration/test_saved_items_original_control.py** — Actual native retrieval factories and public save/recall tools; no models.
   - `async def native_recall(native_pg, tmp_path, monkeypatch)`; `async def test_native_bound_vector_factory_selects_original_native_reads(native_recall, monkeypatch, door)`; `async def test_public_saved_item_tool_keeps_native_read_ack_control(native_recall, monkeypatch, door)`
 - **tests/integration/test_saved_items_rag_smoke.py** — End-to-end smoke for saved_items + async_rag_store on real data (#1491).
@@ -3826,7 +3834,7 @@ Repo entry points and standard project files.
 - **tests/integration/test_spawned_by_restart_authority.py** — Durable spawned-by authority crosses a real SQLite restart boundary.
   - `async def test_spawned_by_restart_descendant_authority_round_trip_sqlite(tmp_path)`; `async def test_host_witness_repairs_crash_before_signed_child_edge_sqlite(tmp_path)`
 - **tests/integration/test_sponsor_budget.py** — —
-  - `async def ledger(native_pg, request)`; `async def test_two_hosts_race_for_last_funds_and_replay(ledger)`; `async def test_partial_costs_restart_expiry_and_unknown_outcomes(ledger)`; `async def test_missing_window_expired_future_and_rollback(ledger)`; `async def test_fixed_exposure_and_withdrawal_protect_claimed_work(ledger)`; `async def test_ten_people_fixed_hold_concurrent_statements_and_nonrenewal(ledger, underreport)`; `async def test_attempts_partition_one_claim_across_workers_retries_and_restart(ledger)`; `async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)`; `…`
+  - `async def ledger(native_pg, request)`; `async def test_two_hosts_race_for_last_funds_and_replay(ledger)`; `async def test_partial_costs_restart_expiry_and_unknown_outcomes(ledger)`; `async def test_missing_window_expired_future_and_rollback(ledger)`; `async def test_fixed_exposure_and_withdrawal_protect_claimed_work(ledger)`; `async def test_ten_people_fixed_hold_concurrent_statements_and_nonrenewal(ledger, underreport)`; `async def test_attempts_partition_one_claim_across_workers_retries_and_restart(ledger)`; `async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger, tmp_path)`; `…`
 - **tests/integration/test_sqlite_close_join_observation.py** — Actual cancelled-write drain and worker close retain join control/local C.
   - `async def test_sqlite_close_keeps_original_drain_observation_and_actual_withdrawal(native_pg, tmp_path, monkeypatch, remove)`
 - **tests/integration/test_sqlite_deadline_drain_withdrawals.py** — Close timeout and the earlier native drain retain every delivered caller C.
@@ -4632,7 +4640,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_claim_extraction_precision.py** — Action items and decisions must be commitments, not conversation (#2852).
   - `class TestInterrogativesAreNotCommitments`; `class TestNegationIsNotCommitment`; `class TestFillerTailIsNotCommitment`; `class TestDecisionsUseTheSameGuard`; `class TestConfidenceCarriesInformation`; `class TestProductionFalsePositivesAreGone`; `class TestNegationVetoIsScopedToTheCommitment`; `class TestConfidenceOnTheProductionPath`; `…`
 - **tests/unit/test_claude_cli_adapter.py** — —
-  - `def test_plan_registry_is_provider_specific()`; `def test_message_projection_keeps_historical_roles_and_tool_reference()`; `async def test_cli_tool_only_records_selection()`; `def test_duplicate_cli_tools_fail_before_registration()`; `def test_cli_plan_owns_its_model_catalog_alongside_codex()`; `def test_cli_environment_removes_ambient_credentials(monkeypatch)`; `async def test_generation_failure_logs_adapter_reason_without_tool_payload(caplog)`; `async def test_cli_recovers_one_unadvertised_selection(tmp_path, case)`
+  - `def test_plan_registry_is_provider_specific()`; `def test_message_projection_keeps_historical_roles_and_tool_reference()`; `async def test_cli_tool_only_records_selection()`; `def test_duplicate_cli_tools_fail_before_registration()`; `def test_cli_plan_owns_its_model_catalog_alongside_codex()`; `def test_cli_environment_removes_ambient_credentials(monkeypatch)`; `async def test_generation_failure_logs_adapter_reason_without_tool_payload(caplog)`; `def test_unadvertised_selection_is_described_for_diagnostics(selected, expected)`; `…`
 - **tests/unit/test_clean_install_genesis.py** — Release rehearsal may defer test genesis, never synthesize a pass.
   - `def test_defer_predicate_requires_test_marker_and_no_auditor(test_instance, mode, injected, expected)`; `async def test_test_instance_pending_genesis_never_calls_embedding_model(tmp_path, monkeypatch)`
 - **tests/unit/test_clean_install_local.py** — The local clean-install rehearsal refuses unsafe state and cleans up fail-closed.
@@ -5567,6 +5575,8 @@ Repo entry points and standard project files.
   - `async def test_sign_and_export_creates_private_file_under_permissive_umask(tmp_path, monkeypatch)`; `async def test_sign_and_export_refuses_implicit_clobber(tmp_path, monkeypatch)`; `async def test_sign_and_export_explicit_replacement_is_root_scoped(tmp_path, monkeypatch)`; `async def test_sign_and_export_replacement_outside_configured_roots_is_refused(tmp_path, monkeypatch)`
 - **tests/unit/test_identity_substrate_resolution.py** — Canonical active-substrate resolution contracts (#2603).
   - `def test_adapter_family_maps_to_identity_substrate(vendor, route, model, family, …)`; `def test_composite_preference_selects_matching_route()`; `def test_heterogeneous_route_uses_active_model_family(vendor, model, expected)`; `def test_heterogeneous_route_keeps_explicit_fallback_when_model_is_auto(vendor, expected)`; `def test_plugin_family_is_preserved_without_framework_vendor_branch()`; `def test_missing_runtime_is_explicit_unknown()`; `async def test_exporter_uses_its_agent_llm_service_not_process_global_config()`
+- **tests/unit/test_image_budget.py** — —
+  - `def test_budget_projects_native_images_without_mutating_the_outbound_message(message)`
 - **tests/unit/test_implicit_sessions.py** — Tests for implicit session_id derivation in AsyncConversationStore.
   - `async def store()`; `class TestImplicitSessionDerivation`; `class TestSessionGapBoundary`; `class TestSessionIdRetrieval`; `class TestErrorIsolation`; `class TestSessionGapMinutesCentralized`; `class TestSearchHistorySessionScoping`
 - **tests/unit/test_import_time_home_paths.py** — Paths derived from the home directory resolve when called, not at import (#3104).
@@ -5913,6 +5923,8 @@ Repo entry points and standard project files.
   - `async def test_stop_abandons_a_call_the_daemon_has_sent_nothing_of(path)`; `async def test_stop_between_streamed_tokens_abandons_the_stream()`; `async def test_stop_before_the_daemon_answers_drops_the_connection(path)`; `async def test_a_call_stopped_before_it_starts_sends_nothing(path)`; `async def test_a_token_that_never_fires_changes_nothing(path)`
 - **tests/unit/test_ollama_capped_attempt_usage.py** — #3577: an Ollama attempt cut at its output cap still records its usage.
   - `async def test_a_capped_attempt_fails_and_records_the_tokens_ollama_reported(service, store, prometheus, entry)`; `async def test_a_stream_cut_by_the_guard_without_counts_invents_no_usage(service, store, prometheus)`
+- **tests/unit/test_ollama_embedding_keep_alive.py** — An Ollama route can keep its embedding model loaded between turns (#4578).
+  - `async def test_a_configured_keep_alive_rides_every_embedding_request(keep_alive)`; `async def test_an_unset_keep_alive_leaves_the_server_default()`; `def test_a_keep_alive_ollama_would_not_understand_fails_the_route(value)`; `def test_the_route_setting_reaches_the_adapter()`
 - **tests/unit/test_ollama_native_progress.py** — Actual Ollama SDK/native HTTP/watchdog; synthetic protocol, never inference.
   - `class Peer`; `async def peer(request, tmp_path)`; `async def test_original_logical_completion_survives_continued_native_payload(peer, entry)`; `async def test_existing_native_stream_control_survives_beyond_idle_window(peer)`; `async def test_logical_raw_stream_options_keep_final_shape(peer, stream)`; `async def test_unparsed_or_absent_wire_bytes_do_not_report_progress(peer, mode)`; `async def test_no_logical_result_before_original_native_body_closes(peer)`; `async def test_aggregate_preserves_complete_tool_order_usage_and_private_progress(peer)`; `…`
 - **tests/unit/test_ollama_output_cap.py** — #3552: an Ollama chat call always carries an output cap, and a generation that stops on it is a failed attempt, never an answer.
@@ -5938,7 +5950,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_operator_runtime.py** — Focused contract tests for Sovereign's generic operator runtime registry.
   - `def test_service_exact_and_highest_compatible_semver_resolution()`; `def test_zero_major_compatibility_is_confined_to_required_minor()`; `def test_service_host_and_agent_namespaces_never_fall_back()`; `def test_conflicting_batch_rolls_back_every_registry_kind()`; `def test_duplicate_names_inside_batch_are_rejected_without_mutation()`; `def test_target_registration_reuses_strict_sdk_owner_identity()`; `def test_teardown_requires_exact_set_registration_and_implementation_identity()`; `def test_quarantine_removes_exact_survivors_from_a_drifted_set()`; `…`
 - **tests/unit/test_operator_signals.py** — —
-  - `async def test_auto_mode_uses_inline_system_when_route_and_model_support_it()`; `async def test_auto_mode_falls_back_to_visible_user_notice_on_unsupported_route()`; `async def test_budget_notice_emits_only_when_crossing_low_threshold()`; `async def test_budget_notice_counts_external_provider_payload_reservation()`; `async def test_governance_delta_emits_initial_state_and_dedupes_unchanged_state()`; `def test_supports_inline_system_requires_route_and_model_capability()`
+  - `async def test_auto_mode_uses_inline_system_when_route_and_model_support_it()`; `async def test_auto_mode_falls_back_to_visible_user_notice_on_unsupported_route()`; `async def test_attempt_budget_notice_uses_final_size_and_commits_on_acceptance()`; `async def test_budget_notice_emits_only_when_crossing_low_threshold()`; `async def test_budget_notice_counts_external_provider_payload_reservation()`; `async def test_governance_delta_emits_initial_state_and_dedupes_unchanged_state()`; `def test_supports_inline_system_requires_route_and_model_capability()`; `def test_replay_strips_legacy_governance_without_losing_other_operator_events()`
 - **tests/unit/test_operator_turn_injection.py** — Shared transport contract for operator-notice turn injection (#2531).
   - `async def test_operator_injection_shared_transport_contract(transport, role, fail_operator_persistence)`
 - **tests/unit/test_orchestrator_engine.py** — Tool continuations must carry the turn's conversation history (#2841).
@@ -6224,7 +6236,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_route_credentials.py** — Tests for the centralized route-credential resolver.
   - `def test_primary_api_key_only()`; `def test_local_route_needs_no_credential()`; `def test_openrouter_alt_key_applies_without_declared_management_env()`; `def test_declared_management_env_not_duplicated()`; `def test_management_key_only_route()`; `def test_inline_api_key_needs_no_env()`; `def test_inline_management_key_needs_no_env()`; `def test_custom_management_env_suppresses_vendor_default()`
 - **tests/unit/test_route_scoped_model_catalogs.py** — Route-scoped model catalogs (#2262).
-  - `async def test_plan_route_list_excludes_api_only_models()`; `async def test_route_without_own_catalog_inherits_vendor_set()`; `async def test_empty_route_catalog_does_not_leak_vendor_models()`; `async def test_plan_only_discovery_cannot_seed_another_services_api_catalog(tmp_path, monkeypatch)`; `async def test_plan_only_general_catalog_applies_catalog_visibility(tmp_path, monkeypatch)`; `async def test_general_plan_listing_refreshes_its_expired_catalog_even_with_a_warm_shared_cache(monkeypatch)`; `async def test_cold_plan_listing_excludes_shared_api_rows_while_refreshing(monkeypatch)`; `async def test_alternating_partial_refreshes_preserve_each_vendors_expiration(tmp_path, monkeypatch)`; `…`
+  - `async def test_claude_plan_auto_attempt_refreshes_a_changed_default(monkeypatch)`; `async def test_claude_plan_catalog_does_not_treat_an_unresolved_latest_alias_as_a_pin(monkeypatch)`; `async def test_plan_route_list_excludes_api_only_models()`; `async def test_route_without_own_catalog_inherits_vendor_set()`; `async def test_empty_route_catalog_does_not_leak_vendor_models()`; `async def test_plan_only_discovery_cannot_seed_another_services_api_catalog(tmp_path, monkeypatch)`; `async def test_plan_only_general_catalog_applies_catalog_visibility(tmp_path, monkeypatch)`; `async def test_general_plan_listing_refreshes_its_expired_catalog_even_with_a_warm_shared_cache(monkeypatch)`; `…`
 - **tests/unit/test_router_inclusion.py** — The one rollback shared by agent and host feature router mounts (#3926).
   - `def test_a_failed_block_restores_routes_handlers_and_lifespan()`; `def test_a_completed_block_keeps_everything_it_registered()`; `def test_routes_registered_before_the_block_survive_its_failure()`
 - **tests/unit/test_run_script_approval_failclosed.py** — F126: run_script approval gate must fail CLOSED when no queue is reachable.
