@@ -13,6 +13,10 @@ from kestrel_sovereign.multi_agent.liveness import ServingRecord
 from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
 from tests.unit.test_a2a_legacy_cutover import legacy, ownership
 
+# Every test but one runs the real CLI in a child; ``migrate-a2a`` stops and
+# starts nothing, and the child inherits the live-host guard (#4605).
+pytestmark = pytest.mark.spawns_kestrel_cli
+
 
 @pytest_asyncio.fixture
 async def draft(tmp_path):
