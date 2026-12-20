@@ -2463,6 +2463,241 @@ async def test_executor_defers_for_unrelated_active_request(tmp_path):
     assert "busy" in result.data["deferred"][0]["reason"]
 
 
+# ---------------------------------------------------------------------------
+# The coordinator tick's own active-request marker (#4598). A cron tick runs
+# the ``restart_coordinator`` tool through ``run_scheduled_tool_operation``,
+# which registers the scheduled operation as an active request on the agent
+# for the length of the tick. Every tick therefore saw its own marker,
+# milliseconds old, and every idle_agents_only restart waited out
+# MAX_IDLE_ONLY_DEFERRAL_SECONDS.
+# ---------------------------------------------------------------------------
+
+
+async def _scheduled_restart_host(tmp_path, native_tool_effect_agent):
+    """A native agent carrying the restart feature, idle, with a pending row."""
+    backend = await _backend(tmp_path)
+    agent = await _InlineRestartAgent(
+        backend, native_tool_effect_agent=native_tool_effect_agent,
+    )
+    feat = RestartCoordinatorFeature(agent)
+    await feat.initialize()
+    # The mock child never exits, so the dispatch watchdog would follow it
+    # for its whole window before the agent's tasks drain.
+    feat._restart_dispatch_grace = 0
+    agent.features = {feat.name: feat}
+    # Filed outside any turn: the requester's original marker is long gone,
+    # as on the host in #4598.
+    created = await feat.request_restart(reason="deploy")
+    request_id = created.data["request"]["id"]
+    assert (await get_request(backend, request_id)).requester_request_id == ""
+    return agent, backend, request_id
+
+
+async def _start_live_turn(agent, request_id):
+    """Register an in-flight turn the way an endpoint does: on its own task,
+    so its task-local request binding does not leak into the scheduler's."""
+
+    async def register():
+        agent.register_active_request(request_id)
+
+    await asyncio.create_task(register())
+
+
+async def _restart_coordinator_cron_tick(agent, *, observe_spawn):
+    """Run one real scheduler occurrence of the ``restart_coordinator`` task.
+
+    The production chain below the dispatcher: SchedulerRunner admits the
+    occurrence onto a task the agent tracks, and SchedulerFeature resolves the
+    tool and runs it through ``_run_tool_hook_gated`` and
+    ``run_scheduled_tool_operation``. The dispatcher's ACTION handler reaches
+    the same ``_lookup_raw_tool_result``.
+    """
+    from kestrel_sovereign.features.scheduler.feature import SchedulerFeature
+    from tests.unit.test_scheduler_durability import _seed_due
+    from tests.utils.scheduler_ticks import tick_and_settle
+
+    database = agent.tool_effect_store.database
+    scheduler = SchedulerFeature(agent)
+    scheduler._db, scheduler._agent_id = database, agent.did
+    results = []
+
+    async def executor(task_name, args):
+        result = await scheduler._lookup_and_run_tool(task_name, args)
+        results.append(json.loads(result))
+        return result
+
+    runner = SchedulerRunner(
+        database, agent.did, executor, owner_id="restart-tick-4598",
+        occurrence_task_factory=agent._track_background_task,
+    )
+    try:
+        await runner._ensure_tables()
+        await _seed_due(
+            database, task_id="restart-tick", agent_id=agent.did,
+            task_name="restart_coordinator",
+        )
+        with patch.object(
+            RestartCoordinatorFeature, "_spawn_restart_subprocess",
+            side_effect=observe_spawn,
+        ) as spawn:
+            await tick_and_settle(runner)
+        status = await database.fetchone(
+            "SELECT status FROM task_execution_log WHERE task_id='restart-tick'"
+        )
+        assert status == ("success",), (status, results)
+        [result] = results
+        return result, spawn
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topology", ["single_agent", "requester_in_fleet"])
+async def test_cron_tick_own_active_request_does_not_defer_its_restart(
+    tmp_path, native_tool_effect_agent, topology,
+):
+    """#4598: an idle host restarts on the first tick, not after the cap."""
+    agent, backend, request_id = await _scheduled_restart_host(
+        tmp_path, native_tool_effect_agent,
+    )
+    if topology == "requester_in_fleet":
+        agent._cohosted_agents_provider = lambda: [
+            agent, _idle_sibling("did:test:sibling"),
+        ]
+    markers_at_spawn = []
+
+    def observe_spawn():
+        markers_at_spawn.append(set(agent._active_request_ids))
+        return MagicMock(pid=4598)
+
+    result, spawn = await _restart_coordinator_cron_tick(
+        agent, observe_spawn=observe_spawn,
+    )
+
+    assert result["data"]["deferred"] == [], result["data"]["deferred"]
+    spawn.assert_called_once()
+    assert result["data"]["executed"] == [{"request_id": request_id}]
+    row = await get_request(backend, request_id)
+    assert row.status == "executing"
+    assert row.first_blocked_at == ""
+    # Not vacuous: the tick's own operation marker was registered on the
+    # requesting agent while the gate passed, and it was the only one.
+    [markers] = markers_at_spawn
+    assert len(markers) == 1, markers
+    assert not agent._active_request_ids, "the tick's marker outlived the tick"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topology", ["single_agent", "requester_in_fleet"])
+async def test_cron_tick_still_defers_for_a_live_turn_on_the_requester(
+    tmp_path, native_tool_effect_agent, topology,
+):
+    """Only the tick's own marker is excluded: a genuine in-flight turn on the
+    requesting agent (not its original filing turn) still defers, and it is
+    the only request the deferral counts."""
+    agent, backend, request_id = await _scheduled_restart_host(
+        tmp_path, native_tool_effect_agent,
+    )
+    if topology == "requester_in_fleet":
+        agent._cohosted_agents_provider = lambda: [
+            agent, _idle_sibling("did:test:sibling"),
+        ]
+    await _start_live_turn(agent, "live-turn")
+
+    result, spawn = await _restart_coordinator_cron_tick(
+        agent, observe_spawn=lambda: MagicMock(pid=4598),
+    )
+
+    spawn.assert_not_called()
+    assert result["data"]["executed"] == []
+    [deferred] = result["data"]["deferred"]
+    assert deferred["request_id"] == request_id
+    assert deferred["blocker"]["scope"] == "requesting_agent"
+    assert deferred["blocker"]["kind"] == "active_requests"
+    assert deferred["blocker"]["count"] == 1, deferred
+    assert "1 active request id(s)" in deferred["reason"]
+    row = await get_request(backend, request_id)
+    assert row.status == "pending"
+    assert row.first_blocked_at
+    assert agent._active_request_ids == {"live-turn"}
+
+
+@pytest.mark.asyncio
+async def test_cron_tick_own_marker_on_a_sibling_still_defers(
+    tmp_path, native_tool_effect_agent,
+):
+    """The tick's marker is excluded on the requesting agent only. A sibling
+    holding the identical id is a different agent's work and still defers."""
+    agent, backend, request_id = await _scheduled_restart_host(
+        tmp_path, native_tool_effect_agent,
+    )
+    sibling = _idle_sibling("did:test:sibling")
+    # The very set the requester registers into, so the sibling carries the
+    # tick's exact operation id while the tick runs.
+    sibling._active_request_ids = agent._active_request_ids
+    agent._cohosted_agents_provider = lambda: [agent, sibling]
+
+    result, spawn = await _restart_coordinator_cron_tick(
+        agent, observe_spawn=lambda: MagicMock(pid=4598),
+    )
+
+    spawn.assert_not_called()
+    [deferred] = result["data"]["deferred"]
+    assert deferred["request_id"] == request_id
+    assert deferred["blocker"]["scope"] == "cohosted_agent"
+    assert "did:test:sibling" in deferred["reason"]
+    assert (await get_request(backend, request_id)).status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_cron_tick_settles_a_young_occurrence_beside_its_own_marker(
+    tmp_path, native_tool_effect_agent, monkeypatch,
+):
+    """The #3928 settle wait judges blockers with the same exclusions: the
+    tick's own marker must not turn a young occurrence, which the tick may
+    wait out, into an active request it cannot."""
+    from kestrel_sovereign.features.restart_coordinator import (
+        feature as feature_module,
+    )
+
+    agent, backend, request_id = await _scheduled_restart_host(
+        tmp_path, native_tool_effect_agent,
+    )
+    release = asyncio.Event()
+    blocker = agent._track_background_task(
+        release.wait(), name="scheduler-occurrence:young",
+    )
+    settle_polls = []
+    real_sleep = asyncio.sleep
+
+    async def settle_poll(delay, result=None):
+        # The occurrence finishes while the coordinator waits for it.
+        settle_polls.append(delay)
+        release.set()
+        return await real_sleep(delay, result)
+
+    monkeypatch.setattr(
+        feature_module,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "sleep": settle_poll}),
+    )
+    try:
+        result, spawn = await _restart_coordinator_cron_tick(
+            agent, observe_spawn=lambda: MagicMock(pid=4598),
+        )
+    finally:
+        monkeypatch.setattr(feature_module, "asyncio", asyncio)
+        release.set()
+        await blocker
+
+    assert settle_polls, "the tick never waited for the young occurrence"
+    assert result["data"]["deferred"] == [], result["data"]["deferred"]
+    spawn.assert_called_once()
+    row = await get_request(backend, request_id)
+    assert row.status == "executing"
+    assert row.first_blocked_at == ""
+
+
 @pytest.mark.asyncio
 async def test_executor_executes_on_busy_with_timeout_policy(
     tmp_path,
