@@ -728,6 +728,29 @@ class MultiAgentConfig(BaseModel):
                     f"Hold custody at {host_control_dir}. Move the agent or set "
                     "KESTREL_HOST_DB_PATH to a dedicated non-overlapping path"
                 )
+        # The Sovereign identity record decides who the Sovereign is (#4586), so
+        # no turn of this agent may be able to write it.
+        from kestrel_sovereign.features.computer_use.policy import (
+            load_computer_use_config,
+            path_policy_from_config,
+        )
+        from kestrel_sovereign.verified_senders import (
+            configured_sender_identities_path,
+            refuse_agent_owned_record_path,
+        )
+
+        computer_use = path_policy_from_config(
+            load_computer_use_config(
+                agent.resolve_data_dir(target_base) / "kestrel_prime.db"
+            )
+        )
+        refuse_agent_owned_record_path(
+            configured_sender_identities_path(environ=target_env),
+            agent=name,
+            agent_owned=agent_owned_paths,
+            computer_use_allow=computer_use.allow,
+            computer_use_deny=computer_use.deny,
+        )
 
     @classmethod
     def auto_discover(

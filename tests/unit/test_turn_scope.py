@@ -208,6 +208,7 @@ def test_every_turn_scoped_value_is_declared_at_its_definition_site():
     from kestrel_sovereign.llm import invocation_context
     from kestrel_sovereign.signals import context
     from kestrel_sovereign.storage import privacy_wrapper
+    from kestrel_sovereign.verified_senders import standing
 
     declared = {
         carrier.name: {var.name for var in carrier.variables}
@@ -228,6 +229,7 @@ def test_every_turn_scoped_value_is_declared_at_its_definition_site():
         "flattened_outcome_unknown": {
             feature_base._flattened_outcome_unknown.name
         },
+        "turn_sender": {standing._TURN_SENDER.name},
     }
     for name, var_names in expected.items():
         assert declared.get(name) == var_names, name
@@ -834,6 +836,7 @@ def test_no_closure_re_presents_turn_scoped_state_by_hand():
             "llm_turn_invocation",
             "tool_call_in_flight",
             "flattened_outcome_unknown",
+            "turn_sender",
         }
     }
     assert "<lambda>" not in bind_owners, (

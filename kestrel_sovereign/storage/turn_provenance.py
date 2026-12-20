@@ -67,6 +67,10 @@ LATEST_TURN_SCAN_ROWS = 50
 #: with. Its value is the wake's signal id.
 SIGNAL_WAKE_REPLY_KEY = "signal_wake_reply"
 
+#: Metadata key a turn's opening row records its verified sender under (#4586):
+#: the principal, standing, channel, scheme and method the host resolved.
+TURN_SENDER_KEY = "sender"
+
 
 @dataclass
 class WakeReplyReceipt:
@@ -91,16 +95,26 @@ def wake_reply_metadata(signal_id: str) -> Dict[str, Any]:
     return {SIGNAL_WAKE_REPLY_KEY: signal_id}
 
 
-def turn_opener_metadata(signal_wake: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def turn_opener_metadata(
+    signal_wake: Optional[Dict[str, Any]],
+    *,
+    sender: Any = None,
+) -> Dict[str, Any]:
     """The provenance a turn's opening ``user`` row is persisted with.
 
     ``signal_wake`` is what the dispatcher passed to ``process_input`` for a
-    signal wake, and ``None`` for a turn that was sent to the agent. Returns a
-    new dict on every call, so a caller may add its own keys to it.
+    signal wake, and ``None`` for a turn that was sent to the agent. ``sender``
+    is the turn's own resolved sender
+    (:func:`~kestrel_sovereign.verified_senders.current_turn_sender`): a
+    verified one is recorded under :data:`TURN_SENDER_KEY`, an unverified one
+    records nothing. Returns a new dict on every call, so a caller may add its
+    own keys to it.
     """
+    attribution = sender.attribution() if sender is not None else None
+    extra = {TURN_SENDER_KEY: attribution} if attribution is not None else {}
     if signal_wake:
-        return {"signal_wake": signal_wake}
-    return {TURN_OPENER_KEY: PERSON_OPENER}
+        return {"signal_wake": signal_wake, **extra}
+    return {TURN_OPENER_KEY: PERSON_OPENER, **extra}
 
 
 def opened_by_person(role: Optional[str], metadata: Dict[str, Any]) -> bool:

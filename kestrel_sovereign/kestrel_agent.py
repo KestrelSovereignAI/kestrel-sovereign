@@ -337,6 +337,13 @@ from kestrel_sovereign.storage.turn_provenance import (
     turn_opener_metadata,
     wake_reply_metadata,
 )
+from kestrel_sovereign.verified_senders import (
+    AgentMetadataRecordAnnouncements,
+    SenderIdentityResolver,
+    announce_record_change,
+    current_turn_sender,
+    open_turn_sender,
+)
 from kestrel_sovereign.telemetry import (
     KESTREL_AGENT_NAME,
     KESTREL_SESSION_ID,
@@ -1580,6 +1587,8 @@ class KestrelAgent(
             else None
         )
         self._sovereign_trust_root_path = sovereign_trust_root_path
+        # Built at initialize, once the agent's DID is known (#4586).
+        self.sender_identity_resolver = None
         self._constitution_source_descriptor_path = (
             constitution_source_descriptor_path
         )
@@ -4581,6 +4590,22 @@ class KestrelAgent(
             privacy_transition_lock=self._get_privacy_transition_lock(),
         )
         logging.info("BootstrapService initialized")
+
+        # The host's Sovereign identity record (#4586): read now so its digest,
+        # or the reason it verifies nobody, is in the boot log. It verifies a
+        # sender only once the Sovereign has been shown it, which this agent
+        # records in its own metadata.
+        self.sender_identity_resolver = SenderIdentityResolver(
+            agent_name=str(self._agent_name or self.agent_id),
+            agent_did=str(self.did or self.agent_id),
+            storage_path=self.storage_path,
+            announcements=AgentMetadataRecordAnnouncements(
+                self._raw_storage.db, self.agent_id
+            ),
+            identity_export_dir=getattr(self, "identity_export_dir", None),
+            trust_root_path=getattr(self, "_sovereign_trust_root_path", None),
+        )
+        await self.sender_identity_resolver.refresh()
         from kestrel_sovereign.lifecycle_checks import warn_stale_bootstrap_pending
 
         await warn_stale_bootstrap_pending(
@@ -8172,7 +8197,7 @@ Expected Duration: {expected_duration}
             # path.
             user_message_id = await self.privacy_agent.add_conversation(
                 "user", user_input,
-                metadata=turn_opener_metadata(signal_wake),
+                metadata=turn_opener_metadata(signal_wake, sender=current_turn_sender()),
                 session_id=session_id,
             )
             assistant_message_id = await self._persist_assistant_conversation(
@@ -8262,7 +8287,7 @@ Expected Duration: {expected_duration}
             # Store user message and response in conversation history
             user_message_id = await self.privacy_agent.add_conversation(
                 "user", user_input,
-                metadata=turn_opener_metadata(signal_wake),
+                metadata=turn_opener_metadata(signal_wake, sender=current_turn_sender()),
                 session_id=session_id,
             )
             assistant_message_id = await self._persist_assistant_conversation(
@@ -8361,7 +8386,7 @@ Expected Duration: {expected_duration}
 
     @bind_async_invocation("invocation_id", track_request_lifecycle=True)
     @journal_async_invocation
-    async def process_input(self, user_input: str, model_override: str = None, session_id: str = None, include_memories: bool = True, caller=None, system_prompt_addendum: str = None, system_prompt_budget_bytes: int = None, anchored_doctrine=None, user_passphrase: str = None, signal_wake: Optional[dict] = None, invocation_context: Optional[LLMInvocationContext] = None, pre_turn_guard=None, *, invocation_id: Optional[str] = None, invocation_provenance=None, wake_reply: Optional[WakeReplyReceipt] = None) -> str:
+    async def process_input(self, user_input: str, model_override: str = None, session_id: str = None, include_memories: bool = True, caller=None, system_prompt_addendum: str = None, system_prompt_budget_bytes: int = None, anchored_doctrine=None, user_passphrase: str = None, signal_wake: Optional[dict] = None, invocation_context: Optional[LLMInvocationContext] = None, pre_turn_guard=None, *, invocation_id: Optional[str] = None, invocation_provenance=None, wake_reply: Optional[WakeReplyReceipt] = None, turn_sender=None) -> str:
         """
         Processes user input by consulting the constitution, retrieving context,
         and generating a response using tool calling for features.
@@ -8413,6 +8438,11 @@ Expected Duration: {expected_duration}
                 (#3655). The row holding this turn's reply is stamped with the
                 receipt's signal id, and the receipt records that row's id, so
                 the ``signal_completed`` event can name the stored reply.
+            turn_sender: The host's resolution of who sent the input that
+                opens this turn (#4586), supplied only by the SignalDispatcher
+                for a channel message carrying a sender proof. The turn binds
+                it, or explicitly no sender, so its standing comes from this
+                opener alone and never from an earlier turn or the session.
         """
         from kestrel_sovereign.hold import require_turn_start_allowed
 
@@ -8509,7 +8539,7 @@ Expected Duration: {expected_duration}
             # #2652: a model the caller passed is the caller's choice for this
             # turn; any other override the turn makes is the agent's.
             model_override, caller, via="model_override",
-        ):
+        ), open_turn_sender(turn_sender):
             try:
                 # #2658: its handler reads agent state only, so it takes no
                 # turn lock and sets no turn state. It mints no turn id and
@@ -8573,6 +8603,7 @@ Expected Duration: {expected_duration}
                         # window. The traced-locked bodies re-affirm it for the
                         # streaming-delegation path.
                         self._active_session_id = session_id
+                        await self._show_sender_record_change(session_id)
 
                         # BOOTSTRAP CHECK: Handle first-time agent wake-up and discovery
                         if self.bootstrap_service and await self.bootstrap_service.is_bootstrap_needed():
@@ -8657,6 +8688,30 @@ Expected Duration: {expected_duration}
                 raise
             finally:
                 settle_turn_outcome(self, _otel_span, _turn_ids, _turn_error)
+
+    async def _show_sender_record_change(self, session_id: Optional[str]) -> None:
+        """Show the Sovereign a change to the sender identity record (#4586).
+
+        Runs inside the turn lifecycle on every turn; only a turn whose caller
+        is the Sovereign by API key shows anything
+        (:func:`~kestrel_sovereign.verified_senders.announce_record_change`).
+        A failure is logged and leaves the change to be shown on the
+        Sovereign's next such turn, with the changed record verifying nobody
+        meanwhile; it never fails the turn.
+        """
+        resolver = getattr(self, "sender_identity_resolver", None)
+        if resolver is None:
+            return
+        try:
+            await announce_record_change(self, resolver, session_id=session_id)
+        except Exception as error:  # noqa: BLE001 - tamper evidence never fails a turn
+            if is_execution_control_error(error):
+                raise
+            logging.error(
+                "Could not show the Sovereign a sender identity record change "
+                "(%s); it will be shown on their next turn",
+                type(error).__name__,
+            )
 
     def _assemble_post_build_system_prompt(
         self, base_system_prompt: str, context_result, *,
@@ -9261,7 +9316,7 @@ Expected Duration: {expected_duration}
         user_meta = {
             "sent_form": True,
             **semantic_recall_metadata,
-            **turn_opener_metadata(signal_wake),
+            **turn_opener_metadata(signal_wake, sender=current_turn_sender()),
         }
         user_message_id = None
         try:

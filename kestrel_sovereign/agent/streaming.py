@@ -15,7 +15,6 @@ from kestrel_sdk.hooks.base import HookEvent, HookInput
 from kestrel_sovereign._async_ownership import (
     OwnedTaskHandoff,
     await_owned_task,
-    raise_owned_outcome,
 )
 from kestrel_sovereign.command_policy import bypasses_turn_queue
 from kestrel_sovereign.hooks.decision_gate import evaluate_blocking_decision
@@ -68,6 +67,7 @@ from kestrel_sovereign.security.input_guardrails import (
 )
 from kestrel_sovereign.agent.turn_outcome import settle_turn_outcome
 from kestrel_sovereign.storage.turn_provenance import turn_opener_metadata
+from kestrel_sovereign.verified_senders import current_turn_sender, open_turn_sender
 from kestrel_sovereign.telemetry import (
     KESTREL_AGENT_NAME,
     KESTREL_SESSION_ID,
@@ -1576,10 +1576,19 @@ class StreamingMixin:
                             # #2652: the caller's model is the caller's choice
                             # for this turn, as in process_input.
                             model_override, caller, via="model_override",
-                        ):
+                        ), open_turn_sender(None):
+                            # A streaming turn is sent by its authenticated
+                            # caller, never by a channel sender proof, so it
+                            # binds no sender: nothing an earlier turn bound
+                            # carries into this one (#4586).
                             # Establish the live session before capturing the
                             # task-relative turn binding for the source task.
                             self._active_session_id = session_id
+                            show_record_change = getattr(
+                                self, "_show_sender_record_change", None
+                            )
+                            if show_record_change is not None:
+                                await show_record_change(session_id)
                             async with owned_execution_stream(self, self._process_input_streaming_traced_locked(
                                 user_input, model_override, session_id, _otel_span,
                                 request_id=request_id, attachments=attachments,
@@ -1816,7 +1825,7 @@ class StreamingMixin:
         _user_meta = {
             "sent_form": True,
             **semantic_recall_metadata,
-            **turn_opener_metadata(None),
+            **turn_opener_metadata(None, sender=current_turn_sender()),
         }
         if attachments:
             _user_meta["attachments"] = attachments

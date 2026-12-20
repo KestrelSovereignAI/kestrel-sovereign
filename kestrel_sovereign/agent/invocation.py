@@ -106,6 +106,10 @@ class InvocationProvenance:
     # after a fenced attempt (#4091). Only the durable A2A cognition route
     # attaches it; ``request_provenance`` cannot.
     readmission: ClaimFreeReadmission | None = dataclass_field(default=None, compare=False, repr=False)
+    # Who the host verified sent the input that opened this invocation: the
+    # principal, channel, scheme and method (#4586). Only the dispatcher sets
+    # it, from its own resolution. It attributes; it grants nothing.
+    sender: Mapping[str, str] | None = dataclass_field(default=None, compare=False)
 
 
 _current_invocation_provenance: ContextVar[InvocationProvenance | None] = ContextVar(

@@ -22985,3 +22985,142 @@ async def test_fenced_recovery_cancellation_does_not_restore_proven_stopped_faca
                 await recovery
         if not feature._stopping:
             await feature.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Verified senders (#4586): the isolated runtime accepts a sender proof only of
+# the scheme the host registered for the channel type it bridged.
+# ---------------------------------------------------------------------------
+
+_VERIFIED_EVIDENCE_SECRET = "evidence-value-that-must-not-reach-logs"
+
+
+def _verified_sender_payload(*, scheme: str, channel_type: str) -> dict:
+    from kestrel_sdk.channels import ChannelMessage, MessageDirection, VerifiedSender
+
+    message = ChannelMessage(
+        channel_type=channel_type,
+        direction=MessageDirection.INBOUND,
+        sender="123456789",
+        recipient="agent",
+        content="status please",
+        verified_sender=VerifiedSender(
+            scheme=scheme,
+            identity="123456789",
+            method="test_transport_proof",
+            evidence={"proof": _VERIFIED_EVIDENCE_SECRET},
+        ),
+    )
+    return message.to_dict()
+
+
+async def _bridged_proxy(monkeypatch, tmp_path, *, capability: dict):
+    channel_feature = FakeChannelFeature()
+    agent = Mock(did=_TEST_AGENT_DID)
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    agent.features = {"ChannelFeature": channel_feature}
+    monkeypatch.setenv("KESTREL_FEATURE_WHATSAPPFEATURE_BIN", "/bin/channel-service")
+
+    class ChannelClient(FakeIsolatedClient):
+        capabilities = {"channel": capability}
+
+    feature = ProxyFeature(agent, _isolated_runtime(), client_factory=ChannelClient)
+    await feature.initialize()
+    return feature, channel_feature
+
+
+@pytest.mark.asyncio
+async def test_isolated_inbound_accepts_the_sender_proof_of_the_registered_scheme(
+    monkeypatch, tmp_path
+):
+    feature, channel_feature = await _bridged_proxy(
+        monkeypatch,
+        tmp_path,
+        capability={"channel_type": "telegram", "send_tool": "telegram_send"},
+    )
+    try:
+        await feature._route_inbound(
+            _verified_sender_payload(scheme="telegram", channel_type="telegram")
+        )
+        [message] = channel_feature.inbound
+        assert message.verified_sender is not None
+        assert message.verified_sender.scheme == "telegram"
+        assert message.verified_sender.identity == "123456789"
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_isolated_inbound_refuses_another_scheme_and_logs_no_record_content(
+    monkeypatch, tmp_path, caplog
+):
+    feature, channel_feature = await _bridged_proxy(
+        monkeypatch,
+        tmp_path,
+        capability={"channel_type": "telegram", "send_tool": "telegram_send"},
+    )
+    try:
+        with caplog.at_level("WARNING", logger=isolated_runtime.__name__):
+            result = await feature._route_inbound(
+                _verified_sender_payload(scheme="email", channel_type="telegram")
+            )
+        assert result is None
+        assert channel_feature.inbound == []
+        assert "sender proof" in caplog.text
+        assert _VERIFIED_EVIDENCE_SECRET not in caplog.text
+        assert "123456789" not in caplog.text
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_isolated_inbound_scheme_comes_from_host_registration_not_the_child(
+    monkeypatch, tmp_path
+):
+    """The child names another scheme in its capability and its payload; the
+    host still accepts only the scheme it registered for the channel type."""
+
+    feature, channel_feature = await _bridged_proxy(
+        monkeypatch,
+        tmp_path,
+        capability={
+            "channel_type": "telegram",
+            "send_tool": "telegram_send",
+            "verified_sender_scheme": "email",
+        },
+    )
+    try:
+        # The payload claims the email channel and an email proof.
+        refused = await feature._route_inbound(
+            _verified_sender_payload(scheme="email", channel_type="email")
+        )
+        assert refused is None
+        assert channel_feature.inbound == []
+
+        await feature._route_inbound(
+            _verified_sender_payload(scheme="telegram", channel_type="email")
+        )
+        [message] = channel_feature.inbound
+        assert message.channel_type == "telegram"
+        assert message.verified_sender.scheme == "telegram"
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_isolated_inbound_strips_a_proof_on_a_channel_with_no_registered_scheme(
+    monkeypatch, tmp_path
+):
+    feature, channel_feature = await _bridged_proxy(
+        monkeypatch,
+        tmp_path,
+        capability={"channel_type": "whatsapp", "send_tool": "whatsapp_send"},
+    )
+    try:
+        await feature._route_inbound(
+            _verified_sender_payload(scheme="telegram", channel_type="whatsapp")
+        )
+        [message] = channel_feature.inbound
+        assert message.verified_sender is None
+    finally:
+        await feature.shutdown()

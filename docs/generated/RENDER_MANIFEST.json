@@ -742,6 +742,8 @@
         "kestrel_sovereign/kestrel_agent.py",
         "kestrel_sovereign/signals/registry.py",
         "kestrel_sovereign/signals/sources",
+        "kestrel_sovereign/verified_senders/record.py",
+        "kestrel_sovereign/verified_senders/resolution.py",
         "server.py",
         "tests/unit/test_signals_no_raw_create_task.py",
         "tests/unit/test_signals_stripe_source.py"

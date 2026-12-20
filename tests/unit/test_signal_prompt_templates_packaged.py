@@ -32,7 +32,9 @@ def _all_signal_source_templates():
     keyword arguments (e.g. ``heartbeat`` needs interval / active-hours
     config). Every source we ship today exposes its template path as
     a module-level ``PROMPT_TEMPLATE`` constant — that's the contract
-    we pin.
+    we pin. A source with more than one template (``channel.message``'s
+    verified-Sovereign prompt, #4586) names each in a module-level
+    ``*_PROMPT_TEMPLATE`` constant.
     """
     import importlib
     import pkgutil
@@ -42,9 +44,12 @@ def _all_signal_source_templates():
     triples = []
     for info in pkgutil.iter_modules(sources_pkg.__path__):
         mod = importlib.import_module(f"{sources_pkg.__name__}.{info.name}")
-        tmpl = getattr(mod, "PROMPT_TEMPLATE", None)
-        if tmpl is not None:
-            triples.append((mod.__name__, "PROMPT_TEMPLATE", tmpl))
+        for attr in sorted(vars(mod)):
+            if attr != "PROMPT_TEMPLATE" and not attr.endswith("_PROMPT_TEMPLATE"):
+                continue
+            tmpl = getattr(mod, attr)
+            if isinstance(tmpl, Path):
+                triples.append((mod.__name__, attr, tmpl))
     return triples
 
 
