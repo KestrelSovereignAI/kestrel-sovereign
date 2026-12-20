@@ -65,6 +65,7 @@ from kestrel_sovereign.features.restart_coordinator.feature import (
     _is_infra_background_task,
 )
 from kestrel_sovereign.features.restart_coordinator.store import (
+    SUMMARY_TEXT_CHARS,
     claim_request_for_execution,
     clear_deferral_started,
     ensure_restart_requests_table,
@@ -1778,6 +1779,7 @@ def test_list_restart_requests_description_states_its_bounds():
     assert f"at most {RESTART_LIST_MAX_LIMIT} per call" in desc
     assert f"outside 1-{RESTART_LIST_MAX_LIMIT}" in desc
     assert "offset" in desc
+    assert f"cut at {SUMMARY_TEXT_CHARS} characters" in desc
     assert "get_restart_request" in desc
     assert "total" in desc
 
@@ -2251,7 +2253,7 @@ async def test_list_restart_requests_cuts_long_free_text_and_get_keeps_it(tmp_pa
     full = (await feat.get_restart_request(request_id=request_id)).data["request"]
 
     for field, text in (("reason", reason), ("status_reason", why)):
-        assert row[field].startswith(text[:500])
+        assert row[field].startswith(text[:SUMMARY_TEXT_CHARS])
         assert len(row[field]) < 700
         assert "get_restart_request" in row[field]
         assert full[field] == text

@@ -214,6 +214,23 @@ _COLUMNS = (
     "authority_signature, constitution_checks"
 )
 
+# The most characters of ``reason`` or ``status_reason`` a listed row carries
+# (#4607). Neither is bounded where it is written, and a page of rows is only
+# as small as its rows. The listing tool's description states this number.
+SUMMARY_TEXT_CHARS = 500
+
+
+def _summary_text(text: str) -> str:
+    """``text`` cut to ``SUMMARY_TEXT_CHARS``, saying how much was cut and where
+    the whole of it is."""
+    if len(text) <= SUMMARY_TEXT_CHARS:
+        return text
+    cut = len(text) - SUMMARY_TEXT_CHARS
+    return (
+        f"{text[:SUMMARY_TEXT_CHARS]}… [{cut} more characters; "
+        "get_restart_request has the whole text]"
+    )
+
 
 @dataclass
 class RestartRequest:
@@ -334,18 +351,19 @@ class RestartRequest:
         A listing hands many rows to a model at once, so it leaves out what
         makes a row large: the update log, which keeps each step's output
         tail, and the constitution checks, which carry every agent's hashes
-        (#4607). ``to_public_dict`` is the whole row, one at a time.
+        (#4607). The free text it keeps is cut to ``SUMMARY_TEXT_CHARS``.
+        ``to_public_dict`` is the whole row, one at a time.
         """
         return {
             "id": self.id,
             "status": self.status,
             "operation": self.operation,
-            "reason": self.reason,
+            "reason": _summary_text(self.reason),
             "urgency": self.urgency,
             "policy": self.policy,
             "requested_at": self.requested_at,
             "completed_at": self.completed_at,
-            "status_reason": self.status_reason,
+            "status_reason": _summary_text(self.status_reason),
         }
 
     def to_public_dict(self) -> dict:

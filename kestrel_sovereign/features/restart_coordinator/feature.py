@@ -1267,10 +1267,11 @@ class RestartCoordinatorFeature(Feature):
             "run it); status_reason names them. An unknown status, or a "
             "limit outside 1-100, is rejected with the valid values rather "
             "than silently returning no rows.\n\n"
-            "Each row is a summary. For one request's full row (its update "
-            "log, and constitution_checks: each check the gate ran, passed "
-            "or refused, with every agent's anchored and governing hash), "
-            "call get_restart_request with its id.\n\n"
+            "Each row is a summary, with reason and status_reason cut at 500 "
+            "characters. For one request's full row (the whole text, its "
+            "update log, and constitution_checks: each check the gate ran, "
+            "passed or refused, with every agent's anchored and governing "
+            "hash), call get_restart_request with its id.\n\n"
             "Returns: data={count: int, total: int, limit: int, offset: int, "
             "requests: [{id, status, operation, reason, urgency, policy, "
             "requested_at, completed_at, status_reason}, ...]}. count is the "
@@ -1332,17 +1333,24 @@ class RestartCoordinatorFeature(Feature):
                 "Restart request access requires this agent's durable identity",
                 data=empty_page,
             )
-        rows = await list_requests(
-            self._db,
-            status=(status_filter or None),
-            agent_id=requester,
-            limit=limit,
-            offset=offset,
-        )
         total = await count_requests(
             self._db,
             status=(status_filter or None),
             agent_id=requester,
+        )
+        # An offset at or past the last row is an empty page, decided here:
+        # handed to the query, a large enough offset overflows the database
+        # integer and the error carries the raw SQL.
+        rows = (
+            await list_requests(
+                self._db,
+                status=(status_filter or None),
+                agent_id=requester,
+                limit=limit,
+                offset=offset,
+            )
+            if offset < total
+            else []
         )
         return ToolResult.ok(
             confirmation=(
