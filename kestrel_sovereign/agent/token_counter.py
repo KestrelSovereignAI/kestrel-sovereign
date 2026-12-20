@@ -31,19 +31,14 @@ from kestrel_sovereign.paths import CONTEXT_LIMITS_CACHE_FILE_ENV, runtime_path_
 
 logger = logging.getLogger(__name__)
 
-# Lazy import to avoid circular dependency
-_catalog_service = None
-
 def _get_catalog_service():
     """Get catalog service lazily to avoid circular imports."""
-    global _catalog_service
-    if _catalog_service is None:
-        try:
-            from kestrel_sovereign.llm.model_catalog import get_catalog_service
-            _catalog_service = get_catalog_service()
-        except ImportError:
-            logger.debug("ModelCatalogService not available")
-    return _catalog_service
+    try:
+        from kestrel_sovereign.llm.model_catalog import get_catalog_service
+        return get_catalog_service()
+    except ImportError:
+        logger.debug("ModelCatalogService not available")
+        return None
 
 # Try to import tiktoken, but don't fail if unavailable
 try:

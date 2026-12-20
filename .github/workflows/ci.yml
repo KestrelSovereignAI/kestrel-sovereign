@@ -498,6 +498,16 @@ jobs:
         run: uv sync --python ${{ matrix.python-version }} --locked --extra phoenix
       - name: Import the native SDK and tracing integrations together
         run: uv run --no-sync python -c "from mcp import Client; import phoenix, pydantic_ai, openai"
+      # A locked source install can import while the published extra resolves
+      # an incompatible dependency. Exercise the wheel without the host lock.
+      - name: Import Phoenix and MCP from a clean wheel install
+        if: matrix.python-version == '3.14'
+        run: |
+          set -euo pipefail
+          uv build --wheel --out-dir "$RUNNER_TEMP/phoenix-wheel"
+          wheels=("$RUNNER_TEMP"/phoenix-wheel/kestrel_sovereign-*.whl)
+          uv run --no-project --isolated --python ${{ matrix.python-version }} --with "${wheels[0]}[phoenix]" \
+            python -I -c "from mcp import Client; import phoenix, pydantic_ai, openai"
       - name: Check tracing, native router lifecycle and provider behavior
         run: >-
           uv run --no-sync python -m pytest

@@ -362,6 +362,24 @@ async def test_disabled_service_does_not_prepare_a_plan_turn():
     service.discover_models_for_route.assert_not_awaited()
 
 
+def test_existing_token_counter_uses_the_current_route_catalog(tmp_path, monkeypatch):
+    from kestrel_sovereign.agent.token_counter import TokenCounter
+    from kestrel_sovereign.llm import model_catalog
+
+    monkeypatch.delenv("KESTREL_OPENAI_PLAN_CONTEXT_CAP", raising=False)
+    config = tmp_path / "catalog.toml"
+    old_catalog = model_catalog.ModelCatalogService(config_path=config)
+    old_catalog.set_discovered_route_context_cap("openai:plan", 200_000)
+    monkeypatch.setattr(model_catalog, "_catalog_service", old_catalog)
+    counter = TokenCounter("openai:plan/gpt-5.5")
+    assert counter.resolved_context_limit() == 200_000
+
+    current_catalog = model_catalog.ModelCatalogService(config_path=config)
+    current_catalog.set_discovered_route_context_cap("openai:plan", 4096)
+    monkeypatch.setattr(model_catalog, "_catalog_service", current_catalog)
+    assert counter.resolved_context_limit() == 4096
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("override", [None, "openai", "openai:plan", "openai:plan/auto"])
 async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp_path, monkeypatch, override):
@@ -374,7 +392,7 @@ async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp
     config = tmp_path / "catalog.toml"
     config.write_text("[context_limits_override]\nplan-window-test = 128000\n")
     catalog = model_catalog.ModelCatalogService(config_path=config, cache_path=tmp_path / "models.json")
-    monkeypatch.setattr(token_counter, "_catalog_service", catalog)
+    monkeypatch.setattr(model_catalog, "_catalog_service", catalog)
     adapter = CodexAdapter()
     configured = "plan-window-test"
 
