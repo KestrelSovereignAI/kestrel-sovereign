@@ -243,6 +243,60 @@ def test_restricting_a_loosened_member_of_an_open_family_keeps_its_locks(
         connection.close()
 
 
+@pytest.mark.owns_host_paths
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("selection", ["default", "agent-data-root"])
+def test_repeated_preparation_through_the_migration_check_keeps_the_locks(
+    tmp_path, monkeypatch, selection
+):
+    """A store chosen without an explicit path is re-checked for prior stores.
+
+    That is the selection a launched host uses, and every preparation runs the
+    migration block over the open destination family, here loosened so its
+    restricting branch runs too.
+    """
+
+    from kestrel_sovereign.paths import AGENT_DB_PATH_ENV, HOME_ENV
+
+    project_home = tmp_path / "kestrel-home"
+    project_home.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv(HOME_ENV, str(project_home))
+    root = project_home
+    if selection == "agent-data-root":
+        root = tmp_path / "agent-data"
+        monkeypatch.setenv(AGENT_DB_PATH_ENV, str(root))
+
+    host = prepare_host_database()
+    assert host == root / "host-data" / HOST_FEATURE_DB_FILENAME
+    lease = prepare_stop_owner_lease_database(host)
+    connections = [sqlite3.connect(host), sqlite3.connect(lease)]
+    try:
+        for connection in connections:
+            _commit_wal_write(connection)
+        members = [
+            Path(f"{database}{suffix}")
+            for database in (host, lease)
+            for suffix in ("", "-wal", "-shm")
+        ]
+        for member in members:
+            os.chmod(member, 0o644)
+
+        assert prepare_host_database() == host
+        assert prepare_stop_owner_lease_database(host) == lease
+
+        for database in (host, lease):
+            _assert_sqlite_locks_held(
+                database, os.getpid(), "after preparing through the migration check"
+            )
+        assert {member: _mode(member) for member in members} == {
+            member: 0o600 for member in members
+        }
+    finally:
+        for connection in connections:
+            connection.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(120)
 async def test_server_startup_phases_keep_the_host_and_lease_locks(
