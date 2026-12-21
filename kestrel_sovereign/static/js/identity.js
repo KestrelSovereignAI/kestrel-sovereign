@@ -1545,6 +1545,10 @@ export function _pickMostRecentConversation(conversations) {
     let bestTs = -Infinity;
     for (const conv of conversations) {
         if (!conv || conv.has_human_turn !== true) continue;
+        // A session another principal opened (Claude Code or Codex by its own
+        // key, a known channel principal) is theirs: auto-opening it would
+        // file the Sovereign's next message under it (#4613).
+        if (conv.sender && conv.sender.standing === 'principal') continue;
         const raw = conv.last_message_at || conv.started_at || 0;
         const ts = new Date(raw).getTime();
         if (!Number.isFinite(ts)) continue;

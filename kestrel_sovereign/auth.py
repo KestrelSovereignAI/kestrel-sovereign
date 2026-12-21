@@ -44,6 +44,14 @@ class CallerRole(str, Enum):
     ANONYMOUS = "anonymous"      # No identity resolved
 
 
+#: Namespace of a delegated operator caller's identity (#4613).
+DELEGATED_IDENTITY_PREFIX = "delegated:"
+
+#: The environment variable ``kestrel ask`` reads a delegated operator key from.
+#: Only that client reads it; no agent server needs it.
+ASK_API_KEY_ENV = "KESTREL_ASK_API_KEY"
+
+
 @dataclass(frozen=True)
 class CallerContext:
     """Identity and authority of the caller making a request.
@@ -52,7 +60,7 @@ class CallerContext:
     """
     role: CallerRole = CallerRole.ANONYMOUS
     auth_method: AuthMethod = AuthMethod.INTERNAL
-    identity: Optional[str] = None  # email, "api_key", or None
+    identity: Optional[str] = None  # email, "api_key", "delegated:<principal>", or None
     # Present only when the endpoint authenticated an actual sovereign API-key
     # credential. It binds later mutation authority to that entry credential
     # without retaining the secret itself.
@@ -83,11 +91,17 @@ class CallerContext:
 
     @staticmethod
     def delegated_operator(principal: str, fingerprint: str) -> "CallerContext":
-        """Keep operator standing and bind authority to the credential presented."""
+        """Keep operator standing and bind authority to the credential presented.
+
+        The identity carries the ``delegated:`` namespace, which no principal
+        name can spell (names are ``[a-z][a-z0-9_-]*``), so a delegated caller
+        never shares an identity, or an identity digest, with the Sovereign
+        (``"api_key"``) or a transport caller, whatever its principal is named.
+        """
         return CallerContext(
             role=CallerRole.SOVEREIGN,
             auth_method=AuthMethod.API_KEY,
-            identity=principal,
+            identity=DELEGATED_IDENTITY_PREFIX + principal,
             credential_fingerprint=fingerprint,
             delegated_api_key=True,
         )
@@ -115,6 +129,13 @@ class CallerContext:
     @property
     def is_sovereign(self) -> bool:
         return self.role == CallerRole.SOVEREIGN
+
+    @property
+    def delegated_principal(self) -> Optional[str]:
+        """The record principal a delegated operator key resolved to, else ``None``."""
+        if not self.delegated_api_key or self.identity is None:
+            return None
+        return self.identity.removeprefix(DELEGATED_IDENTITY_PREFIX)
 
 
 def caller_identity_digest(caller: CallerContext) -> str:

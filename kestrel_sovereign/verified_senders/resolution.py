@@ -210,7 +210,7 @@ def api_key_sender(caller: CallerContext | None) -> SenderResolution | None:
         channel="api",
         scheme=API_KEY_SCHEME,
         method=API_KEY_SCHEME,
-        principal=caller.identity if caller.delegated_api_key else SOVEREIGN_PRINCIPAL,
+        principal=caller.delegated_principal if caller.delegated_api_key else SOVEREIGN_PRINCIPAL,
     )
 
 

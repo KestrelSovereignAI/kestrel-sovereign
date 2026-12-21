@@ -1293,3 +1293,28 @@ def test_the_verified_prompt_does_not_promise_tool_standing_the_turn_lacks():
     assert "use your tools as you would in a chat turn" not in text
     assert "It is still a channel turn" in text
     assert "no API key and no console" in text
+
+
+@pytest.mark.parametrize("name", ["api_key", "a2a_transport", "mcp_transport", "sovereign-ops"])
+def test_a_delegated_caller_never_shares_an_identity_with_a_built_in_caller(name):
+    """Whatever a principal is named, its delegated caller's identity, and the
+    digest durable state keys on, differ from the Sovereign's and from every
+    transport caller's; its attribution still names the principal (#4613)."""
+
+    from kestrel_sovereign.auth import CallerContext, caller_identity_digest
+    from kestrel_sovereign.verified_senders.resolution import api_key_sender
+
+    delegated = CallerContext.delegated_operator(name, "f" * 64)
+    built_in = [
+        CallerContext.sovereign(),
+        CallerContext.a2a_transport(),
+        CallerContext.mcp_transport(),
+    ]
+    assert delegated.identity not in {caller.identity for caller in built_in}
+    assert caller_identity_digest(delegated) not in {
+        caller_identity_digest(caller) for caller in built_in
+    }
+    assert delegated.delegated_principal == name
+    sender = api_key_sender(delegated)
+    assert sender.principal == name and sender.standing is SenderStanding.PRINCIPAL
+    assert CallerContext.sovereign().delegated_principal is None

@@ -51,6 +51,20 @@ test('auto-load falls back to started_at when last_message_at is missing', async
 });
 
 
+test('auto-load never picks a session another principal opened (#4613)', async () => {
+    const pick = await loadPicker();
+    const codex = { principal: 'codex', standing: 'principal', channel: 'api', scheme: 'api_key', method: 'api_key' };
+    const sovereign = { principal: 'sovereign', standing: 'sovereign', channel: 'api', scheme: 'api_key', method: 'api_key' };
+    const result = pick([
+        { session_id: 'mine', has_human_turn: true, sender: sovereign, last_message_at: '2026-01-01T12:00:00Z' },
+        { session_id: 'console', has_human_turn: true, last_message_at: '2026-01-02T12:00:00Z' },
+        { session_id: 'codex', has_human_turn: true, sender: codex, last_message_at: '2026-01-03T12:00:00Z' },
+    ]);
+    assert.equal(result.session_id, 'console');
+    assert.equal(pick([{ session_id: 'codex', has_human_turn: true, sender: codex, last_message_at: '2026-01-03T12:00:00Z' }]), null);
+});
+
+
 test('auto-load returns null for an empty list', async () => {
     const pick = await loadPicker();
     assert.equal(pick([]), null);

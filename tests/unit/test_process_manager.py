@@ -702,6 +702,32 @@ class TestStartAgent:
         assert env["KESTREL_A2A_TRANSPORT_ONLY"] == "false"
         assert env["KESTREL_SERVE_UI"] == "true"
 
+    @pytest.mark.parametrize("standalone", [False, True])
+    @pytest.mark.parametrize("source", ["environment", "dotenv"])
+    def test_a_launched_agent_never_holds_a_delegated_ask_key(
+        self, pm, project_dir, monkeypatch, standalone, source
+    ):
+        """A delegated operator key is a ``kestrel ask`` client credential with
+        operator standing: an agent server started from a shell, or a project,
+        that holds one gets a blank in its place (#4613)."""
+
+        monkeypatch.delenv("KESTREL_API_KEY", raising=False)
+        if source == "environment":
+            monkeypatch.setenv("KESTREL_ASK_API_KEY", "delegated-ask-secret")
+        else:
+            monkeypatch.delenv("KESTREL_ASK_API_KEY", raising=False)
+            (project_dir / ".env").write_text(
+                "KESTREL_ASK_API_KEY=delegated-ask-secret\n", encoding="utf-8"
+            )
+        cfg = LocalAgentConfig(data_dir=Path("agent_data/claw"), port=8801)
+
+        with patch("subprocess.Popen", return_value=MagicMock(pid=12345)) as mock_popen:
+            pm.start_agent("claw", cfg, standalone=standalone)
+
+        env = mock_popen.call_args.kwargs["env"]
+        assert env["KESTREL_ASK_API_KEY"] == ""
+        assert "delegated-ask-secret" not in env.values()
+
     def test_named_agents_share_host_database_resolved_before_agent_override(
         self,
         pm,
