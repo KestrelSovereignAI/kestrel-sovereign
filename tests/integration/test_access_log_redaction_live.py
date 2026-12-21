@@ -36,6 +36,7 @@ def test_real_uvicorn_logs_redact_direct_and_multi_agent_sse_keys(monkeypatch):
     routed_agent = SimpleNamespace(agent_id="did:test:kite")
     manager = SimpleNamespace(
         get_agent=lambda name: routed_agent if name.casefold() == "kite" else None,
+        list_agents=lambda: {"kite": routed_agent},
     )
     app.state.agent_manager = manager
 

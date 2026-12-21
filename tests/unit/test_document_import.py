@@ -82,7 +82,10 @@ async def document_host(
     monkeypatch.setattr(agent.llm_service, "get_embedding_service", lambda: embeddings)
     monkeypatch.setattr(server, "get_api_key", lambda: _KEY)
     app = FastAPI()
-    app.state.agent_manager = SimpleNamespace(get_agent={"kite": agent}.get)
+    # The manager contract auth relies on: get_agent and list_agents (#4613).
+    app.state.agent_manager = SimpleNamespace(
+        get_agent={"kite": agent}.get, list_agents=lambda: {"kite": agent}
+    )
     app.include_router(router)
     app.add_middleware(server.MultiAgentAgentRoutingMiddleware)
     app.middleware("http")(server.auth_middleware)
