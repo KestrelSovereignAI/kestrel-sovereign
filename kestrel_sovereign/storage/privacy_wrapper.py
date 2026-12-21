@@ -5951,6 +5951,15 @@ class PrivacyEnforcingStorage:
             raise PrivacyViolationError(
                 "Document import requires persistent storage, which the current privacy mode forbids."
             )
+        # An anonymizing mode promises stored content has PII removed. An import
+        # is stored verbatim and indexed as plaintext chunks under its source's
+        # provenance, so redacting it would no longer be the attributed document:
+        # refuse instead of storing it unredacted.
+        if self._policy.require_anonymization:
+            raise PrivacyViolationError(
+                "Document import stores the document verbatim, which the current privacy mode forbids: "
+                "it requires stored content to be anonymized."
+            )
 
     async def import_document(
         self, content: bytes, original_name: str, *, mime_type: str, provenance: dict,

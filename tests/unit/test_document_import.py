@@ -177,9 +177,10 @@ async def test_document_import_accepts_provenance_without_a_source_session(
 
 
 @pytest.mark.parametrize(
-    "mode", [PrivacyMode.EPHEMERAL, PrivacyMode.ISOLATED, PrivacyMode.DEIDENTIFIED]
+    "mode",
+    [PrivacyMode.EPHEMERAL, PrivacyMode.ISOLATED, PrivacyMode.DEIDENTIFIED, PrivacyMode.ANONYMOUS],
 )
-async def test_document_import_refuses_volatile_privacy(document_host, mode):
+async def test_document_import_refuses_privacy_modes_that_forbid_verbatim_storage(document_host, mode):
     storage = document_host.agent.storage
     storage.set_privacy_mode(mode)
     response = await _upload(document_host)
