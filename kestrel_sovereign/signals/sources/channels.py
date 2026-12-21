@@ -6,7 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from kestrel_sdk.channels import ChannelMessage, MessageDirection
+from kestrel_sdk.channels import ChannelMessage, MessageDirection, VerifiedSender
 from kestrel_sdk.signals import (
     AttentionPolicy,
     RateLimit,
@@ -44,6 +44,15 @@ PROMPT_TEMPLATE = (
     / "signals"
     / "channel_message.md"
 )
+#: The prompt for a message whose sender the host resolved to the Sovereign
+#: (#4586). The dispatcher chooses it from its own resolution, never from the
+#: signal: a producer cannot select it.
+VERIFIED_SOVEREIGN_PROMPT_TEMPLATE = PROMPT_TEMPLATE.with_name(
+    "channel_message_verified_sovereign.md"
+)
+#: Payload key carrying the adapter's transport proof. Present only when the
+#: message itself carries a ``VerifiedSender``; it is a proof, not a verdict.
+VERIFIED_SENDER_KEY = "verified_sender"
 
 
 def _cap_text(value: str, limit: int = 2000) -> str:
@@ -68,7 +77,31 @@ def _channel_schema(payload: dict) -> dict:
     metadata = payload.get("metadata", {})
     if metadata is not None and not isinstance(metadata, dict):
         raise ValueError("channel payload metadata must be a dict")
+    if VERIFIED_SENDER_KEY in payload:
+        # Refuses a malformed record or one carrying anything but the proof.
+        VerifiedSender.from_dict(payload[VERIFIED_SENDER_KEY])
     return payload
+
+
+def channel_payload_verified_sender(payload: Any) -> VerifiedSender | None:
+    """The transport proof a channel signal's payload carries, or ``None``."""
+
+    if not isinstance(payload, dict) or payload.get(VERIFIED_SENDER_KEY) is None:
+        return None
+    return VerifiedSender.from_dict(payload[VERIFIED_SENDER_KEY])
+
+
+def channel_prompt_payload(payload: dict) -> dict:
+    """The payload a channel turn's prompt shows the model.
+
+    It never shows the adapter's proof. The proof is evidence for the host to
+    resolve, not a verdict: a turn whose sender resolved to nobody must not be
+    shown a field named ``verified_sender``. The prompt for a verified
+    Sovereign names the sender from the host's resolution instead. The signal
+    keeps the proof for resolution and durable replay.
+    """
+
+    return {key: value for key, value in payload.items() if key != VERIFIED_SENDER_KEY}
 
 
 def _channel_sanitize(payload: dict) -> dict:
@@ -88,6 +121,11 @@ def _channel_sanitize(payload: dict) -> dict:
         for key, value in metadata.items()
         if isinstance(key, str)
     }
+    if VERIFIED_SENDER_KEY in payload:
+        # Re-emit only the validated proof's own fields; it is already bounded.
+        payload[VERIFIED_SENDER_KEY] = VerifiedSender.from_dict(
+            payload[VERIFIED_SENDER_KEY]
+        ).to_dict()
     return payload
 
 
@@ -167,6 +205,10 @@ def build_signal_for_channel_message(
         "content": message.content,
         "metadata": message.metadata,
     }
+    if message.verified_sender is not None:
+        # The proof travels with the event; who the sender is gets decided by
+        # the host when the turn is dispatched, against the record as it is then.
+        payload[VERIFIED_SENDER_KEY] = message.verified_sender.to_dict()
     if durable_cognition:
         payload[DURABLE_COGNITION_MARKER] = DURABLE_COGNITION_MARKER_VALUE
     return Signal(
@@ -194,6 +236,10 @@ __all__ = [
     "DURABLE_TERMINAL_MARKER_VALUE",
     "PROMPT_TEMPLATE",
     "SOURCE_NAME",
+    "VERIFIED_SENDER_KEY",
+    "VERIFIED_SOVEREIGN_PROMPT_TEMPLATE",
     "build_channel_message_registration",
     "build_signal_for_channel_message",
+    "channel_payload_verified_sender",
+    "channel_prompt_payload",
 ]

@@ -15,7 +15,6 @@ from kestrel_sdk.hooks.base import HookEvent, HookInput
 from kestrel_sovereign._async_ownership import (
     OwnedTaskHandoff,
     await_owned_task,
-    raise_owned_outcome,
 )
 from kestrel_sovereign.command_policy import bypasses_turn_queue
 from kestrel_sovereign.hooks.decision_gate import evaluate_blocking_decision
@@ -68,6 +67,11 @@ from kestrel_sovereign.security.input_guardrails import (
 )
 from kestrel_sovereign.agent.turn_outcome import settle_turn_outcome
 from kestrel_sovereign.storage.turn_provenance import turn_opener_metadata
+from kestrel_sovereign.verified_senders import (
+    current_turn_sender,
+    open_turn_sender,
+    show_record_change_on_turn,
+)
 from kestrel_sovereign.telemetry import (
     KESTREL_AGENT_NAME,
     KESTREL_SESSION_ID,
@@ -1576,7 +1580,11 @@ class StreamingMixin:
                             # #2652: the caller's model is the caller's choice
                             # for this turn, as in process_input.
                             model_override, caller, via="model_override",
-                        ):
+                        ), open_turn_sender(None):
+                            # A streaming turn is sent by its authenticated
+                            # caller, never by a channel sender proof, so it
+                            # binds no sender: nothing an earlier turn bound
+                            # carries into this one (#4586).
                             # Establish the live session before capturing the
                             # task-relative turn binding for the source task.
                             self._active_session_id = session_id
@@ -1694,6 +1702,12 @@ class StreamingMixin:
         # Build full context using context_manager (same as process_input)
         force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
         privacy_mode = self.privacy_agent.privacy_mode.name
+
+        # A sender identity record change is shown here, where the turn reads
+        # the history its model call is built from: a turn that ends earlier
+        # (a rejected prompt, a command delegated to process_input) must not
+        # mark the change as shown (#4586).
+        await show_record_change_on_turn(self, session_id=session_id)
 
         # Get session-filtered conversation history
         history = await self.privacy_agent.get_conversation_history(
@@ -1816,7 +1830,7 @@ class StreamingMixin:
         _user_meta = {
             "sent_form": True,
             **semantic_recall_metadata,
-            **turn_opener_metadata(None),
+            **turn_opener_metadata(None, sender=current_turn_sender()),
         }
         if attachments:
             _user_meta["attachments"] = attachments

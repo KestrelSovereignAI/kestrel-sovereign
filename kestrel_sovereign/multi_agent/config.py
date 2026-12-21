@@ -336,6 +336,20 @@ class LocalAgentConfig(BaseModel):
             resolved = (self.resolve_data_dir(base_dir) / configured).resolve()
         return guard_storage_path(resolved, source="agent identity_export_dir")
 
+    def resolve_effective_identity_export_dir(
+        self,
+        base_dir: Optional[Path] = None,
+    ) -> Path:
+        """The identity export directory this agent actually runs with.
+
+        The configured override, or the agent's data directory when there is
+        none. The in-process manager, the process launcher (which hands it to
+        the child as ``KESTREL_IDENTITY_EXPORT_DIR``) and configuration
+        validation all use this one resolution.
+        """
+
+        return self.resolve_identity_export_dir(base_dir) or self.resolve_data_dir(base_dir)
+
     def validate_runtime(self, base_dir: Optional[Path] = None) -> list[str]:
         """Validate that data_dir exists and contains a database.
 
@@ -772,6 +786,38 @@ class MultiAgentConfig(BaseModel):
                     f"Hold custody at {host_control_dir}. Move the agent or set "
                     "KESTREL_HOST_DB_PATH to a dedicated non-overlapping path"
                 )
+        # The Sovereign identity record decides who the Sovereign is (#4586), so
+        # no turn of this agent may be able to write it.
+        from kestrel_sovereign.features.computer_use.policy import (
+            load_computer_use_config,
+            path_policy_from_config,
+        )
+        from kestrel_sovereign.verified_senders import (
+            agent_owned_record_roots,
+            configured_sender_identities_path,
+            refuse_agent_owned_record_path,
+        )
+
+        computer_use = path_policy_from_config(
+            load_computer_use_config(
+                agent.resolve_data_dir(target_base) / "kestrel_prime.db"
+            )
+        )
+        # The same roots the runtime check refuses, resolved under the
+        # environment the agent will run with.
+        refuse_agent_owned_record_path(
+            configured_sender_identities_path(environ=target_env),
+            agent=name,
+            agent_owned=agent_owned_record_roots(
+                data_dir=agent.resolve_data_dir(target_base),
+                identity_export_override=agent.resolve_effective_identity_export_dir(
+                    target_base
+                ),
+                env=target_env,
+            ),
+            computer_use_allow=computer_use.allow,
+            computer_use_deny=computer_use.deny,
+        )
 
     @classmethod
     def auto_discover(

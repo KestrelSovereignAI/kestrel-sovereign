@@ -615,6 +615,72 @@ the event can arrive before the row is readable), and keeps the label with a
 "Load full message" action if the row cannot be read. Every source gets both
 fields from the dispatcher; no per-source change is needed.
 
+### Verified channel senders (#4585, #4586)
+
+A channel adapter can prove who sent a message by setting the SDK's
+`ChannelMessage.verified_sender` (a `VerifiedSender`: scheme, identity,
+method, evidence). The proof is a fact about the transport, never a verdict.
+The host decides who the sender is:
+
+- **Only the registered adapter's proof is accepted.** The isolated runtime
+  passes `ChannelMessage.from_dict` the one scheme the host registered for the
+  channel type it bridged (`CHANNEL_SENDER_SCHEMES` in
+  `kestrel_sovereign/verified_senders/resolution.py`; today `telegram`). The
+  scheme never comes from the payload or the child's capability. A proof of
+  any other scheme is refused, and the refusal is logged without the proof's
+  content. Every other ingress (bridge, webhook, API JSON) never names a
+  scheme, so the SDK strips the proof.
+- **The Sovereign identity record decides.** It is host configuration at
+  `KESTREL_SENDER_IDENTITIES_PATH`, else `<host data>/sender-identities.json`
+  (`kestrel_sovereign/verified_senders/record.py` documents the format). Each
+  section is bound to a pinned Sovereign identity document by its DID and its
+  `sovereign_document_fingerprint`, so one host can serve agents of more than
+  one Sovereign. Configuration validation refuses a record path inside any
+  agent's data directory, identity export directory or computer-use
+  allow-list, and each agent refuses the same at runtime, so a record moved
+  inside one of its own roots verifies nobody. The record is not signed yet,
+  and a record carrying a `signature` is refused rather than read as verified.
+- **It fails closed.** A missing, malformed or unbound record verifies nobody,
+  and the boot log says why. An identity listed under two principals verifies
+  neither. The record's digest is logged at boot and whenever it changes.
+- **A change is shown to the Sovereign before it is used.** A changed record,
+  including the first one an agent sees, verifies nobody until it has been
+  shown to the Sovereign as an operator notice. Only a turn whose caller is
+  the Sovereign by API key shows it. A verified channel sender never does,
+  even one verified as the Sovereign, because their standing comes from the
+  record: otherwise whoever edited the record could add their own identity
+  and be the one shown the change. So after editing the record, open one
+  API-key chat turn with the agent; the notice appears there, and from then on
+  the record is in force. The marker of the record last shown is kept in the
+  agent's `agent_metadata` (`sender_identity_record_marker`).
+- **Three outcomes.** The dispatcher resolves a `channel.message` proof when
+  the turn is dispatched: the Sovereign, a known non-Sovereign principal, or
+  unverified. Only the Sovereign's turn gets the
+  `channel_message_verified_sovereign.md` prompt, which names the sender and
+  how they were verified and tells the model the message is the Sovereign's
+  own words. A known principal keeps today's untrusted prompt until its
+  standing is decided. Text the message quotes or forwards, and its
+  attachments, stay untrusted; that rule is a prompt instruction, not a
+  guarantee. No prompt shows the model the adapter's proof
+  (`payload.verified_sender`): only the host's resolution of it reaches the
+  model, through the verified template.
+- **What the standing covers, and what it does not.** A verified Sovereign
+  sender changes how the turn is attributed and what its prompt tells the
+  model. It does not change what the turn may do: it is still a signal-driven
+  channel turn, with no API key and no console behind it. An approval-gated
+  tool asks for an approver and is refused with `no_approver` when no
+  interactive channel is open; tools that require the Sovereign's console
+  session (peer feature administration, MCP Task actions) refuse it; and an
+  action gated on the Sovereign's key still needs the key. The verified
+  prompt says so. Giving a verified Sovereign channel turn the tool reach of
+  a console chat turn is a separate decision, not part of S1.
+- **Standing is per turn.** `process_input` binds the turn's sender
+  (`current_turn_sender()`) from its opener alone, so an unverified message in
+  a session a verified turn opened inherits nothing. The opening row records
+  the attribution under `metadata.sender` (principal, standing, channel,
+  scheme, method), and the turn's `InvocationProvenance.sender` carries the
+  same facts.
+
 ### Session-bound wakes (routing authority is local)
 
 A COGNITION wake with no `Signal.session_id` opens a *fresh* chat

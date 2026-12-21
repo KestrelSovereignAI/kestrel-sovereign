@@ -49,6 +49,10 @@ NOT_STORAGE_ROOTS: dict[str, str] = {
     # The Sovereign-signed corpus exclusion manifest (#3893): read-only,
     # signature-verified configuration every corpus build reads, never written.
     "KESTREL_CORPUS_EXCLUSIONS_PATH": "read-only signed exclusion manifest",
+    # The host's Sovereign identity record (#4586): read-only host
+    # configuration that decides who a verified channel sender is, never
+    # written by Kestrel.
+    "KESTREL_SENDER_IDENTITIES_PATH": "read-only sender identity record",
     # The Kite release-evidence tool's pinned signing-key root: read-only
     # verification material the evidence runner exports to its own child.
     "KESTREL_KITE_RELEASE_EVIDENCE_ROOT": "read-only evidence trust root",

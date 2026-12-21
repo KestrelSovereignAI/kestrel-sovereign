@@ -1,0 +1,82 @@
+"""The sender of the live turn, from that turn's opener only (#4586).
+
+A turn's sender is never a property of its session. The turn lifecycle binds
+this carrier unconditionally when a turn starts, to the
+:class:`~kestrel_sovereign.verified_senders.resolution.SenderResolution` its
+opener supplied, or to ``None``. Nothing a previous turn bound survives into
+the next one: an unverified message joining a thread a verified Sovereign turn
+opened inherits nothing, and neither does a turn started from inside another.
+
+The sender decides the turn's attribution and what its prompt tells the model.
+It grants no authority the turn does not already have.
+"""
+
+from __future__ import annotations
+
+import contextvars
+from contextlib import AbstractContextManager, contextmanager
+from typing import Iterator, Optional
+
+from kestrel_sovereign.turn_scope import turn_scoped
+
+from .resolution import SenderResolution
+
+_TURN_SENDER: contextvars.ContextVar[Optional[SenderResolution]] = contextvars.ContextVar(
+    "kestrel_turn_sender", default=None
+)
+
+
+def current_turn_sender() -> Optional[SenderResolution]:
+    """The resolved sender of the live turn, or ``None`` when none opened it."""
+
+    return _TURN_SENDER.get()
+
+
+@contextmanager
+def _turn_sender_scope(sender: Optional[SenderResolution]) -> Iterator[None]:
+    if sender is not None and type(sender) is not SenderResolution:
+        raise TypeError("a turn sender must be a host SenderResolution or None")
+    token = _TURN_SENDER.set(sender)
+    try:
+        yield
+    finally:
+        _TURN_SENDER.reset(token)
+
+
+def open_turn_sender(
+    sender: Optional[SenderResolution],
+) -> AbstractContextManager[None]:
+    """Publish the sender of the turn being entered, or explicitly none.
+
+    The turn entry points call this unconditionally, so an inherited value
+    never survives into a new turn.
+    """
+
+    return _turn_sender_scope(sender)
+
+
+def bind_turn_sender(
+    sender: Optional[SenderResolution],
+) -> AbstractContextManager[None]:
+    """Re-present a captured turn sender on a foreign task of the same turn.
+
+    This is the carrier's ``bind``; only the turn scope calls it. A turn entry
+    point publishes its sender with :func:`open_turn_sender` instead.
+    """
+
+    return _turn_sender_scope(sender)
+
+
+turn_scoped(
+    "turn_sender",
+    variables=(_TURN_SENDER,),
+    capture=lambda _agent: _TURN_SENDER.get(),
+    bind=bind_turn_sender,
+)
+
+
+__all__ = [
+    "bind_turn_sender",
+    "current_turn_sender",
+    "open_turn_sender",
+]

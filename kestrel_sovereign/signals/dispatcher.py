@@ -92,6 +92,7 @@ import weakref
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import InitVar, dataclass, replace
+from types import MappingProxyType
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
 from enum import Enum
@@ -171,6 +172,10 @@ from kestrel_sovereign.signals.sources.channels import (
     DURABLE_TERMINAL_CONSUMER_ID,
     DURABLE_TERMINAL_MARKER,
     DURABLE_TERMINAL_MARKER_VALUE,
+    SOURCE_NAME as CHANNEL_SOURCE_NAME,
+    VERIFIED_SOVEREIGN_PROMPT_TEMPLATE,
+    channel_payload_verified_sender,
+    channel_prompt_payload,
 )
 from kestrel_sovereign.signals.store import SignalLogStore
 from kestrel_sovereign.storage.db.write_audit import (
@@ -577,6 +582,17 @@ def elides_durable_payloads(config: Any) -> bool:
             "requires_deidentification",
         )
     )
+
+
+def _sender_prompt_fields(turn_sender: Any) -> dict[str, str]:
+    """The verified-sender placeholders a prompt template may name (#4586)."""
+
+    attribution = turn_sender.attribution() if turn_sender is not None else None
+    attribution = attribution or {}
+    return {
+        f"sender_{name}": str(attribution.get(name) or "")
+        for name in ("principal", "channel", "scheme", "method")
+    }
 
 
 def _agent_accepts_kwarg(callable_: Any, name: str) -> bool:
@@ -7785,7 +7801,14 @@ class SignalDispatcher:
                         signal.id,
                     )
 
-        prompt = self._render_prompt(signal, registration)
+        # Who sent a channel message is decided here, by the host, against the
+        # Sovereign identity record as it is now (#4586). The standing it
+        # yields is bound to this one turn by the turn lifecycle; a turn whose
+        # entry point cannot take it gets neither the standing nor the prompt.
+        turn_sender = None
+        if _agent_accepts_kwarg(process_input, "turn_sender"):
+            turn_sender = await self._resolve_turn_sender(signal)
+        prompt = self._render_prompt(signal, registration, turn_sender=turn_sender)
 
         # Constitution delivery is format-conditional:
         #
@@ -8059,9 +8082,21 @@ class SignalDispatcher:
             if _agent_accepts_kwarg(process_input, 'invocation_provenance'):
                 from kestrel_sovereign.signals.effect_provenance import signal_effect_provenance
 
-                process_input_kwargs['invocation_provenance'] = (
+                provenance = (
                     self._original_signal_effect_provenance.get()
                     or signal_effect_provenance(signal, agent_id=self._agent.did))
+                attribution = (
+                    turn_sender.attribution() if turn_sender is not None else None
+                )
+                if attribution is not None:
+                    # The turn's provenance carries the same facts its opening
+                    # row records: who sent it, on which channel, proved how.
+                    provenance = replace(
+                        provenance, sender=MappingProxyType(attribution)
+                    )
+                process_input_kwargs['invocation_provenance'] = provenance
+            if turn_sender is not None:
+                process_input_kwargs["turn_sender"] = turn_sender
             if pre_turn_guard is not None:
                 # Bind the signal now; evaluate inside the turn's span. The turn
                 # decides an admission, it does not read signal envelopes, so what
@@ -8460,10 +8495,63 @@ class SignalDispatcher:
         else:
             audit.echo_canary_status = CanaryStatus.MISSING
 
+    async def _resolve_turn_sender(self, signal: Signal) -> Optional[Any]:
+        """Resolve the sender proof a channel signal carries, or ``None``.
+
+        Only ``channel.message`` carries one, put there by the channel feature
+        from a message whose proof the isolated runtime accepted for the
+        scheme the host registered for that runtime. The host's registration
+        also bounds any in-process producer that never passed through
+        ``from_dict``: a proof whose scheme no registered runtime may prove on
+        the payload's channel type resolves to nobody. That bound is a
+        consistency check, not the ingress guard.
+        """
+
+        from kestrel_sovereign.verified_senders import (
+            SenderResolution,
+            SenderStanding,
+            channel_accepts_sender_scheme,
+        )
+
+        if signal.source != CHANNEL_SOURCE_NAME:
+            return None
+        try:
+            proof = channel_payload_verified_sender(signal.payload)
+        except ValueError:
+            logger.warning(
+                "Channel signal %s carries a malformed sender proof; its sender "
+                "is unverified",
+                signal.id,
+            )
+            return None
+        if proof is None:
+            return None
+        channel = signal.payload.get("channel_type")
+        unverified = SenderResolution(
+            SenderStanding.UNVERIFIED,
+            str(channel),
+            scheme=proof.scheme,
+            method=proof.method,
+        )
+        if not channel_accepts_sender_scheme(channel, proof.scheme):
+            logger.warning(
+                "Channel signal %s carries a sender proof whose scheme the host "
+                "did not register for channel '%s'; its sender is unverified",
+                signal.id,
+                channel,
+            )
+            return unverified
+        resolver = getattr(self._agent, "sender_identity_resolver", None)
+        if resolver is None:
+            return unverified
+        return await resolver.resolve(proof, channel_type=channel)
+
     def _render_prompt(
         self,
         signal: Signal,
         registration: SourceRegistration,
+        *,
+        turn_sender: Optional[Any] = None,
     ) -> str:
         # Minimal template render for v1: read the file and substitute
         # known placeholders. Fenced UNTRUSTED payload is the source's
@@ -8479,6 +8567,13 @@ class SignalDispatcher:
         # `_run_cognition_with_audit`). This avoids the
         # template-forgot-the-placeholder bypass codex round-5 caught.
         template_path = self._select_prompt_template(signal, registration)
+        payload = signal.payload
+        if signal.source == CHANNEL_SOURCE_NAME:
+            # The adapter's sender proof is never shown to the model (#4586);
+            # only the host's resolution of it is, through the template.
+            payload = channel_prompt_payload(payload)
+            if turn_sender is not None and turn_sender.is_sovereign:
+                template_path = VERIFIED_SOVEREIGN_PROMPT_TEMPLATE
         assert template_path is not None
         template = template_path.read_text(encoding="utf-8")
         setattr(
@@ -8490,10 +8585,11 @@ class SignalDispatcher:
             source=signal.source,
             kind=signal.kind,
             target_agent=signal.target_agent,
-            payload=signal.payload,
+            payload=payload,
             urgency=signal.urgency.value,
             arrived_at=signal.arrived_at.isoformat(),
             constitution="",
+            **_sender_prompt_fields(turn_sender),
         )
 
     @staticmethod

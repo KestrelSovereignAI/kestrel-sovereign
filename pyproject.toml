@@ -122,7 +122,9 @@ dependencies = [
     # 0.60.0 adds the inference tariff and incremental hosting bounds.
     # 0.61.0 keeps an isolated feature's connection open when a JSON-RPC frame
     # exceeds 64 KiB, up to 1 MiB (SDK #155).
-    "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.61.0,<1",
+    # 0.62.0 adds ChannelMessage's typed VerifiedSender, which from_dict strips
+    # unless the caller names the scheme it accepts (SDK #168, #4586).
+    "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.62.0,<1",
     # Captured native action schemas use the fixed 2020-12 validator and an
     # explicit no-network reference registry before and after policy hooks.
     "jsonschema>=4.26.0",
@@ -370,7 +372,7 @@ phoenix = [
 # deploy feature still owns CloudRunProvider directly.
 cloud = [
     # The deploy lock's object store backends (#4412 L4).
-    "kestrel-sovereign-sdk[azure,gcs]>=0.61.0,<1",
+    "kestrel-sovereign-sdk[azure,gcs]>=0.62.0,<1",
     "google-cloud-run>=0.15.0",
     "azure-mgmt-appcontainers>=3.0.0",
     "azure-identity>=1.15.0",

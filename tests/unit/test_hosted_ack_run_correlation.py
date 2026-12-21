@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from kestrel_sovereign.features import isolated_runtime as runtime
+from tests.shared.channel_runtime import telegram_channel_runtime
 
 
 @pytest.mark.asyncio
@@ -65,6 +66,7 @@ async def test_ack_context_is_task_local_and_restored_after_every_exit(outcome):
 async def test_actual_proxy_route_passes_only_host_session_to_terminal_producer():
     feature = object.__new__(runtime.ProxyFeature)
     feature.agent = SimpleNamespace(did="did:test:ack-run")
+    feature.runtime = telegram_channel_runtime()
     feature._require_event_ingress_work = lambda: None
     feature._authoritative_inbound_channel_type = lambda: "telegram"
     observed = []

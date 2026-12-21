@@ -23,6 +23,7 @@ from kestrel_sovereign.execution_custody import (
 from kestrel_sovereign.llm.cancellation import anext_or_cancelled, await_or_cancelled
 from kestrel_sovereign.llm.openai_adapter import OpenAIAdapter
 from kestrel_sovereign.llm.openrouter_adapter import OpenRouterAdapter
+from tests.shared.channel_runtime import telegram_channel_runtime
 from tests.unit.test_execution_custody_review29 import native_owner, retire
 from tests.unit.test_execution_custody_review32 import receipt
 from tests.unit.test_host_context_native_cleanup import _actual_operation
@@ -305,6 +306,7 @@ async def test_host_care_ack_fans_out_native_delivery_without_cognition_or_upgra
     proxy = object.__new__(ProxyFeature)
     proxy.agent = agent
     proxy.name = "TelegramFeature"
+    proxy.runtime = telegram_channel_runtime()
     proxy._is_telegram_runtime = lambda: True
     proxy._hosted_telegram_startup_attested = True
     proxy._require_event_ingress_work = lambda: None
