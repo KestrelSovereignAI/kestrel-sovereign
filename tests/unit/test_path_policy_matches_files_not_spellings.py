@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import unicodedata
 from pathlib import Path
 
@@ -81,6 +82,31 @@ def test_a_glob_written_through_a_firmlink_matches_the_files_it_names(tree):
     assert _decisions(deny_policy, tree / "proj" / "secret" / "k") == {Decision.DENY}
     allow_policy = PathPolicy(allow=[firmlinked + "/proj/*"], deny=[])
     assert allow_policy.evaluate(tree / "proj" / "notes.md", write=False).decision is Decision.ALLOW
+
+
+def test_a_glob_through_a_symlink_treats_the_targets_name_as_literal(tree):
+    target = tree / "data[old]"
+    (target / "sec").mkdir(parents=True)
+    (target / "sec" / "f").write_text("secret")
+    (tree / "datao").mkdir()
+    (tree / "link").symlink_to(target)
+    allow = PathPolicy(allow=[str(tree / "link") + "/*"], deny=[])
+    assert allow.evaluate(tree / "datao" / "x", write=False).decision is Decision.REQUIRE_APPROVAL
+    assert allow.evaluate(target / "x", write=False).decision is Decision.ALLOW
+    deny = PathPolicy(allow=[str(tree)], deny=[str(tree / "link") + "/sec/*"])
+    assert _decisions(deny, target / "sec" / "f") == {Decision.DENY}
+
+
+def test_a_path_that_names_a_file_by_inode_is_refused(tree):
+    if sys.platform != "darwin" or not os.path.isdir("/.vol"):
+        pytest.skip("macOS volfs only")
+    secret = tree / "proj" / "secret" / "k"
+    info = os.stat(secret)
+    by_inode = Path(f"/.vol/{info.st_dev}/{info.st_ino}")
+    if not _names_same_file(by_inode, secret):
+        pytest.skip("volfs does not resolve this file here")
+    policy = PathPolicy(allow=["/"], deny=[str(tree / "proj" / "secret")])
+    assert _decisions(policy, by_inode) == {Decision.DENY}
 
 
 def test_a_planted_dangling_link_does_not_weaken_a_case_alias_deny(tree):

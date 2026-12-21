@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import sys
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from glob import escape as escape_glob
 from pathlib import Path, PurePosixPath
 
 from kestrel_sovereign.security.path_identity import stored_spelling
@@ -129,6 +131,8 @@ def match_allow_list(
     """
     given = str(candidate)
     stored = str(stored_spelling(candidate))
+    if _names_a_file_by_inode(given) or _names_a_file_by_inode(stored):
+        return MatchResult(False, f"deny:{_VOLFS_ROOT} (names a file by inode)")
     for pat in deny:
         if _matches(given, stored, pat, caseless=True):
             return MatchResult(False, f"deny:{pat}")
@@ -170,6 +174,16 @@ def _matches(given: str, stored: str, pattern: str | Path, *, caseless: bool) ->
     return [_caseless(part) for part in head] == [_caseless(part) for part in root]
 
 
+# macOS volfs: ``/.vol/<device>/<inode>`` opens a file by inode number, so no
+# name-based entry can tell what it names. Such a path is refused outright.
+_VOLFS_ROOT = "/.vol"
+
+
+def _names_a_file_by_inode(path: str) -> bool:
+    parts = Path(path).parts
+    return sys.platform == "darwin" and len(parts) > 1 and parts[0] == "/" and _caseless(parts[1]) == ".vol"
+
+
 def _fnmatch_entry(candidate: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(candidate, pattern) or fnmatch.fnmatchcase(
         candidate, pattern.rstrip("/") + "/*"
@@ -187,7 +201,10 @@ def _stored_glob(pattern: str) -> str:
     )
     if literal <= 1:
         return pattern
-    respelled = str(Path(stored_spelling(Path(*parts[:literal])), *parts[literal:]))
+    # The stored prefix is a literal location: a ``[``, ``*`` or ``?`` in a
+    # symlink target's name must not become a wildcard.
+    prefix = escape_glob(str(stored_spelling(Path(*parts[:literal]))))
+    respelled = str(Path(prefix, *parts[literal:]))
     return respelled + "/" if pattern.endswith("/") else respelled
 
 
