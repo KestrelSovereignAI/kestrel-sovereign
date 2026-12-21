@@ -1583,6 +1583,27 @@
     },
     {
       "existing_code_refs": [
+        "kestrel_sovereign/auth.py",
+        "kestrel_sovereign/endpoints/agent.py",
+        "kestrel_sovereign/endpoints/auth_oauth.py",
+        "kestrel_sovereign/endpoints/conversations.py",
+        "kestrel_sovereign/endpoints/models.py",
+        "kestrel_sovereign/mcp_server/grants.py",
+        "kestrel_sovereign/mcp_server/oauth.py",
+        "kestrel_sovereign/server.py"
+      ],
+      "findings": [],
+      "missing_code_refs": [],
+      "missing_links": [],
+      "path": "docs/architecture/security/STANDALONE_MOBILE_AUTH.md",
+      "privacy": "public",
+      "render": "public",
+      "status": "draft",
+      "title": "Scoped authentication for standalone Kestrel Mobile",
+      "type": "Architecture Spec"
+    },
+    {
+      "existing_code_refs": [
         "kestrel_sovereign/identity/rotation_ceremony.py",
         "kestrel_sovereign/identity/succession.py",
         "kestrel_sovereign/identity/succession_chain.py",
