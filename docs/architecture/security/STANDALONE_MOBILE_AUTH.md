@@ -36,6 +36,12 @@ The lane is disabled by default. The first upstream provider is Google's configu
 OpenID Connect integration; a standards-conformant local issuer may stand in for it
 in the isolated proof, without qualifying a production provider deployment.
 
+The app is a client of the selected Kestrel host. For example, it drives agents
+running on a Mac over trusted HTTPS on the local network or a supported secure
+remote path. The host runs the agents, retains their state, and applies its own
+approved model routing (on that host or to a configured provider). No phone
+model, cloud copy of the Mac's agents, or unauthenticated public relay is required.
+
 Do not add QR/device pairing for the first slice. It would solve an additional
 providerless-host bootstrap problem and still need the same host trust, account
 binding, consent, credential lifecycle and resource authorization. A later
@@ -92,9 +98,12 @@ This design also does not change Frinz auth or depend on [Frinz #916](https://gi
    with library verification of issuer, audience, nonce and expiry; construct the
    upstream redirect from the configured HTTPS origin, not forwarding headers.
    The console's email cookie or email allowlist (including wildcard/default)
-   cannot authorize mobile. Enroll by verified issuer and subject only; there is
-   no email bootstrap in the first slice. Email is display data and never merges
-   accounts. Browser consent is a CSRF-protected, authenticated, one-use POST.
+   cannot authorize mobile. Enroll by verified issuer and subject only in a
+   host-operator-managed mobile account policy; turns and clients cannot edit it.
+   This is distinct from the verified-sender record, and admission never grants
+   sender standing. There is no email bootstrap in the first slice. Email is
+   display data and never merges accounts. Browser consent is a CSRF-protected,
+   authenticated, one-use POST.
    The approval record preserves the verified account, installation, issuer,
    resource, registered client, exact redirect and exact requested permission
    combinations. Recheck eligibility and the identical transaction at redemption;
@@ -142,7 +151,7 @@ this authority; never substitute a server operator credential.
 | Discover agents/capabilities | Return only agents the grant and **current** host policy allow. Advertise actions effectively available to this account on that agent; unknown/omitted capabilities are off. No console inventory as a fallback. |
 | List/search/read history | Filter by the authorized account and agent in the store before ordering/paging or exposing previews/counts. Bind cursors to that scope. For an explicit ID, prove canonical existing-session membership and current account access before returning any messages. |
 | Continue a conversation | Require the exact explicit canonical ID and check current grant and access generations in the canonical store before runtime admission or content delivery. Do not accept row-number/time-gap aliases or perform implicit lookup or creation. An echoed header is a binding check only. Missing and inaccessible sessions share the same 404 shape. |
-| Start/stop | A first-slice `new` operation, if enabled, is separate and creates a session plus its account-access record together. Continue never creates one. Stream cancellation is limited to the caller's own authorized invocation; the existing host Stop control is not granted. |
+| Cancel | Only the caller's own authorized invocation. The existing host Stop control is not granted. New conversation creation is not admitted in this slice; sessions are provisioned explicitly by the isolated fixture. |
 
 Add a server-owned, versioned session-access relation in the canonical store.
 Scope each record by host, stable account, stable agent ID and exact canonical
@@ -158,11 +167,19 @@ cancellation, replay or Stop namespace.
 
 **Session-only context.** Core's current memory retriever is agent-wide; its
 session argument is attribution, not isolation. The first slice reads only the
-authorized conversation and an explicitly safe shared agent profile. Disable
+authorized conversation and operator-authored profile content that cannot be
+derived or updated by any session or agent task. Inventory every context source
+in the #4639 proof. Disable
 cross-session recall, consolidated/agent-private memory, unscoped context sources,
 and background memory/reflection writes for this lane. Do not try to sanitize
 already assembled context. If a pipeline cannot run without these sources, do
-not admit mobile sends on it.
+not admit mobile sends on it. Isolation is two-way: persist mobile transcript
+rows in a separately authorized partition not reachable by agent-wide retrieval,
+reflection, consolidation, background indexing, unscoped history or derivation
+on any lane. Do not opt those rows into the existing agent-wide history store
+before its read paths demonstrably enforce the same boundary. For this slice,
+no ordinary operator-console transcript access is implied; any future privileged
+access must be separately designed and audited.
 
 **No tools or commands in the first slice.** Default-deny before ordinary
 agent tool permission or approval lookup and before command dispatch. No
@@ -231,7 +248,9 @@ not pass the gate.
 Also prove same-email/different-subject separation, one-use consent, exact
 approval binding through redemption, asymmetric agent permissions and restricted
 values after policy narrowing. Prove another account's and the operator's fixture
-memory never enters context; default-denied tool/command and deferred paths
+memory never enters mobile context. Prove mobile rows cannot flow in the other
+direction into another account, an unrelated console/channel turn, agent-wide
+recall or derived reflection/consolidation output. Default-denied tool/command and deferred paths
 produce no tool invocation, side effect or approval row. Prove request replay
 and cancellation cannot cross the grant/session boundary. These are acceptance
 tests, not assumptions about existing Core behavior.
