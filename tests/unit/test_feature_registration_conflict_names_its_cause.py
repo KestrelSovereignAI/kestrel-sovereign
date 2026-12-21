@@ -68,19 +68,71 @@ def test_a_feature_bound_to_no_agent():
     assert _refusal(host, feature).endswith("is bound to no agent")
 
 
-@pytest.mark.parametrize("enabled", [False, 1, "true"])
-def test_a_feature_not_enabled_exactly(enabled):
+@pytest.mark.parametrize(
+    ("enabled", "described"),
+    [(False, "enabled=False"), (1, "enabled is a int, not True"),
+     ("true", "enabled is a str, not True")],
+)
+def test_a_feature_not_enabled_exactly(enabled, described):
     host = _host()
     feature = _ProbeFeature(host, enabled=enabled)
     host.features["probe"] = feature
-    assert _refusal(host, feature).endswith(f"is not enabled (enabled={enabled!r})")
+    assert _refusal(host, feature).endswith(f"is not enabled ({described})")
 
 
-def test_a_feature_with_activation_pending():
+class _Revealing:
+    """A value whose repr and comparison are hostile: describing a refusal
+    must neither print it nor run it."""
+
+    def __repr__(self):
+        raise RuntimeError("repr ran")
+
+    def __str__(self):
+        return "sk-secret-value"
+
+    def __eq__(self, other):
+        raise ValueError("eq ran")
+
+    __hash__ = None
+
+
+def test_a_non_bool_enabled_is_described_by_type_only():
+    host = _host()
+    feature = _ProbeFeature(host, enabled=_Revealing())
+    host.features["probe"] = feature
+    message = _refusal(host, feature)
+    assert message.endswith("is not enabled (enabled is a _Revealing, not True)")
+    assert "sk-secret" not in message
+
+
+class _AgentWithDidProperty:
+    @property
+    def did(self):
+        raise RuntimeError("did property ran")
+
+
+@pytest.mark.parametrize(
+    "bound",
+    [SimpleNamespace(), _AgentWithDidProperty(), SimpleNamespace(did=_Revealing())],
+    ids=["no-did", "did-property", "did-not-a-string"],
+)
+def test_an_agent_without_a_plain_did_is_still_refused_as_a_conflict(bound):
+    host = _host()
+    feature = _ProbeFeature(bound)
+    host.features["probe"] = feature
+    assert _refusal(host, feature).endswith(
+        "is bound to a different agent object (no DID to compare)"
+    )
+
+
+def test_a_feature_marked_activation_pending():
     host = _host()
     feature = _ProbeFeature(host, pending=True)
     host.features["probe"] = feature
-    assert _refusal(host, feature).endswith("has an activation still pending")
+    assert _refusal(host, feature).endswith(
+        "is marked activation-pending (an activation or disable in progress, "
+        "or one that failed)"
+    )
 
 
 def test_a_feature_activated_again_after_selection():

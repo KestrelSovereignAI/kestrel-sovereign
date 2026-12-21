@@ -8,6 +8,7 @@ individual tools with LRU eviction.
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import re
 import time
@@ -52,22 +53,30 @@ def _require_original_feature_registration(host, feature, *, registered, activat
 def _feature_registration_change(host, feature, *, registered, activation_token):
     """Which registration check ``feature`` fails against ``host``, or ``None``.
 
-    An agent is told apart only as "same DID" or "another DID", never by its
-    identifier, so the text is safe to log and to record on a schedule.
+    The text carries no value from the feature or either agent: an agent is
+    told apart only as "same DID" or "another DID", and a non-bool ``enabled``
+    only by its type. Nothing here runs a feature's or agent's own code
+    (no ``__repr__``, no property, no ``__eq__``), so describing a failed
+    check cannot raise anything but the refusal.
     """
     bound = getattr(feature, "agent", None)
     if bound is not host:
         if bound is None:
             return "is bound to no agent"
-        same_did = (getattr(bound, "did", None) is not None
-                    and getattr(bound, "did", None) == getattr(host, "did", None))
+        bound_did = inspect.getattr_static(bound, "did", None)
+        host_did = inspect.getattr_static(host, "did", None)
+        if type(bound_did) is not str or type(host_did) is not str:
+            return "is bound to a different agent object (no DID to compare)"
         return ("is bound to a different agent object with the same DID"
-                if same_did else "is bound to an agent with another DID")
+                if bound_did == host_did else "is bound to an agent with another DID")
     enabled = getattr(feature, "enabled", True)
     if enabled is not True:
-        return f"is not enabled (enabled={enabled!r})"
+        if type(enabled) is bool:
+            return "is not enabled (enabled=False)"
+        return f"is not enabled (enabled is a {type(enabled).__name__}, not True)"
     if getattr(feature, "_kestrel_activation_pending", False) is True:
-        return "has an activation still pending"
+        return ("is marked activation-pending (an activation or disable in "
+                "progress, or one that failed)")
     if getattr(feature, "_kestrel_activation_token", None) is not activation_token:
         return "was activated again after the tool was selected"
     if registered and not any(value is feature
