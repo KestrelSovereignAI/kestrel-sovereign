@@ -69,6 +69,12 @@ class VertexAIAdapter(LLMAdapter):
     - Provides API-based model discovery via client.aio.models.list()
     """
 
+    @staticmethod
+    def document_embedding_batch_limit(model: Optional[str]) -> int:
+        # The legacy text prediction API accepts five inputs. Gemini and
+        # Model-as-a-Service embeddings can require one input per request.
+        return 5 if (model or "").rsplit("/", 1)[-1].startswith("text-") else 1
+
     def provider_capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
             supports_tools=True,

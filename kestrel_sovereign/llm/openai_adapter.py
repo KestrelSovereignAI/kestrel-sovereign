@@ -276,6 +276,12 @@ class OpenAIAdapter(LLMAdapter):
     DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
     DEFAULT_EMBEDDING_DIM = 1536
 
+    @staticmethod
+    def document_embedding_batch_limit(model: Optional[str]) -> int:
+        # Leave headroom under the request's 300k-token cap even for
+        # 500-character chunks composed of four-byte UTF-8 characters.
+        return 100
+
     def __init__(
         self,
         name: str = "openai",

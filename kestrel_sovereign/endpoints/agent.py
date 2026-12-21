@@ -9,12 +9,13 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import (
     APIRouter,
     Depends,
     File,
+    Form,
     HTTPException,
     Query,
     Request,
@@ -22,6 +23,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import StreamingResponse
+from pydantic import AwareDatetime
 
 from kestrel_sovereign._async_ownership import create_owned_iterator
 from kestrel_sovereign.agent.invocation import (
@@ -49,6 +51,7 @@ from kestrel_sovereign.auth import AuthMethod, CallerContext
 from kestrel_sovereign.endpoints.agent_helpers import (
     caller_is_sovereign,
     get_agent,
+    get_caller,
     invocation_was_self_fenced,
     prime_durable_stop_fence,
     reject_reserved_session_id,
@@ -95,9 +98,12 @@ from kestrel_sovereign.stop.runtime_target import (
     build_runtime_stop_target,
     resolve_runtime_stop_identity,
 )
+from kestrel_sovereign.storage.async_rag_store import DocumentIndexingError
 from kestrel_sovereign.storage.privacy_wrapper import (
     PRIVACY_TRANSITION_RETRY_MESSAGE,
+    PrivacyTransitionGuardUnavailableError,
     PrivacyViolationError,
+    require_durable_persistence_gate,
 )
 from kestrel_sovereign.streams.tap import AgentStreamTap
 
@@ -870,11 +876,13 @@ async def invoke_agent(request: Request, http_response: Response):
 # enforces the mode (EPHEMERAL rejects, ISOLATED buffers) so an attachment
 # inherits the message's privacy automatically.
 _ATTACHMENT_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
-_ATTACHMENT_DOC_TYPES = {"application/pdf", "text/plain", "text/markdown"}
+_ATTACHMENT_TEXT_TYPES = {"text/plain", "text/markdown"}
+_ATTACHMENT_DOC_TYPES = {"application/pdf"} | _ATTACHMENT_TEXT_TYPES
 _ATTACHMENT_TYPES = _ATTACHMENT_IMAGE_TYPES | _ATTACHMENT_DOC_TYPES
-_ATTACHMENT_MAX_SIZE = 10 * 1024 * 1024  # 10 MB
+_ATTACHMENT_MAX_SIZE = 10 * 1024 * 1024  # 10 MiB
 # SHA-256 hex (the file store's content hash) — the only id we accept back.
 _ATTACHMENT_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+_NON_TEXT_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]")
 
 
 def _sanitize_attachments(raw) -> list:
@@ -914,6 +922,25 @@ def _sanitize_attachments(raw) -> list:
     return out
 
 
+def _attachment_content_type(file: UploadFile) -> str:
+    return (file.content_type or "").split(";")[0].strip().lower()
+
+
+async def _read_attachment(file: UploadFile) -> tuple[bytes, str]:
+    # Read at most cap+1 bytes so an oversized upload (allowed content-type)
+    # can't force materializing an arbitrarily large body in memory.
+    data = await file.read(_ATTACHMENT_MAX_SIZE + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file.")
+    if len(data) > _ATTACHMENT_MAX_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"File too large. Maximum {_ATTACHMENT_MAX_SIZE // (1024 * 1024)} MB.",
+        )
+
+    return data, (file.filename or "attachment")[:255]
+
+
 @router.post("/attachments")
 @limiter.limit("30/minute")
 async def upload_attachment(request: Request, file: UploadFile = File(...)):
@@ -927,7 +954,7 @@ async def upload_attachment(request: Request, file: UploadFile = File(...)):
     if not storage or not hasattr(storage, "store_file"):
         raise HTTPException(status_code=503, detail="File storage not available.")
 
-    ctype = (file.content_type or "").split(";")[0].strip().lower()
+    ctype = _attachment_content_type(file)
     if ctype not in _ATTACHMENT_TYPES:
         raise HTTPException(
             status_code=400,
@@ -936,18 +963,7 @@ async def upload_attachment(request: Request, file: UploadFile = File(...)):
                 "(jpeg/png/webp/gif) and documents (pdf/text/markdown)."
             ),
         )
-    # Read at most cap+1 bytes so an oversized upload (allowed content-type)
-    # can't force materializing an arbitrarily large body in memory.
-    data = await file.read(_ATTACHMENT_MAX_SIZE + 1)
-    if not data:
-        raise HTTPException(status_code=400, detail="Empty file.")
-    if len(data) > _ATTACHMENT_MAX_SIZE:
-        raise HTTPException(
-            status_code=400,
-            detail=f"File too large. Maximum {_ATTACHMENT_MAX_SIZE // (1024 * 1024)} MB.",
-        )
-
-    name = (file.filename or "attachment")[:255]
+    data, name = await _read_attachment(file)
     kind = "image" if ctype in _ATTACHMENT_IMAGE_TYPES else "document"
     try:
         content_hash = await storage.store_file(
@@ -982,6 +998,72 @@ async def upload_attachment(request: Request, file: UploadFile = File(...)):
         "size": len(data),
         "url": f"/api/files/{content_hash}",
     }
+
+
+def _require_document_import_key(request: Request) -> None:
+    caller = get_caller(request)
+    if (
+        not isinstance(caller, CallerContext)
+        or not caller.is_sovereign
+        or caller.auth_method is not AuthMethod.API_KEY
+        or not caller.credential_fingerprint
+    ):
+        raise HTTPException(
+            status_code=403, detail="A Sovereign API key is required for document import.",
+        )
+
+
+@router.post("/attachments/import", dependencies=[Depends(_require_document_import_key)])
+@limiter.limit("30/minute")
+async def import_attachment_document(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    source: Annotated[str, Form(min_length=1, max_length=1024, pattern=r"\S")],
+    imported_by: Annotated[str, Form(min_length=1, max_length=255, pattern=r"\S")],
+    imported_at: Annotated[AwareDatetime, Form()],
+    marked_imported: Annotated[bool, Form()],
+    source_session_id: Annotated[str | None, Form(min_length=1, max_length=255, pattern=r"\S")] = None,
+):
+    """Import operator-supplied text into the selected agent's document index."""
+    ctype = _attachment_content_type(file)
+    if ctype not in _ATTACHMENT_TEXT_TYPES:
+        raise HTTPException(status_code=400, detail="Document import accepts UTF-8 text or Markdown.")
+    if not marked_imported:
+        raise HTTPException(status_code=400, detail="marked_imported must be true.")
+    data, name = await _read_attachment(file)
+    try:
+        content = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Document import requires valid UTF-8 text.") from exc
+    if _NON_TEXT_CONTROLS.search(content) or not content.removeprefix("\ufeff").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Document import requires nonempty text without binary control characters.",
+        )
+
+    agent = get_agent(request)
+    storage = getattr(agent, "storage", None)
+    if storage is None:
+        raise HTTPException(status_code=503, detail="File storage not available.")
+    provenance = {
+        "source": source,
+        "imported_by": imported_by,
+        "imported_at": imported_at.isoformat(),
+        "marked_imported": marked_imported,
+    }
+    if source_session_id is not None:
+        provenance["source_session_id"] = source_session_id
+
+    try:
+        content_hash, chunks = await storage.import_document(
+            data, name, mime_type=ctype, provenance=provenance,
+            persistence_gate=require_durable_persistence_gate(agent),
+        )
+    except PrivacyViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (DocumentIndexingError, PrivacyTransitionGuardUnavailableError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"success": True, "hash": content_hash, "chunks": chunks}
 
 
 @router.post("/stream")

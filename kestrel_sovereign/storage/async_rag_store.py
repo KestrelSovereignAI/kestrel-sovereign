@@ -25,20 +25,36 @@ Memory = "what did we experience together?"
 See docs/architecture/MEMORY_SYSTEM.md for the full decision matrix.
 """
 import logging
+import math
 import struct
+from array import array
+from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Dict, List, Optional, Sequence, Tuple
+
+from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.llm.embedding_service import DEFAULT_EMBEDDING_BATCH_SIZE
 
 from .async_database import AsyncDatabase
-from kestrel_sovereign.execution_custody import is_execution_control_error
 from .bm25_index import AsyncBM25Index, BM25_AVAILABLE
+from .db.interface import TransactionError
 from .embedding_column import (
     decode_stored_embedding,
     ensure_embedding_vec_column,
     stored_embedding_column,
 )
 
+if TYPE_CHECKING:
+    from kestrel_sovereign.llm.embedding_service import EmbeddingProfile, ProviderEmbeddingService
+
 logger = logging.getLogger(__name__)
+
+
+class DocumentIndexingError(RuntimeError):
+    """A document could not be indexed for import."""
+
+
+_DOCUMENT_CHUNK_SIZE = 500
 
 
 @dataclass(frozen=True)
@@ -51,8 +67,52 @@ class IndexedChunk:
     """
 
     content: str
-    embedding: List[float] = field(default_factory=list)
+    embedding: Sequence[float] = field(default_factory=list)
     profile_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PreparedDocumentIndex:
+    """An import's chunks and the profile they were prepared against."""
+
+    file_hash: str
+    profile: "EmbeddingProfile"
+    chunks: List[str]
+    # None means an existing complete index was observed during preparation.
+    indexed: Optional[List[IndexedChunk]]
+
+
+def _document_chunks(content: str, chunk_size: int) -> List[str]:
+    chunks = []
+    step = chunk_size - chunk_size // 5  # 20% overlap
+    for start in range(0, len(content), step):
+        chunk = content[start:start + chunk_size]
+        if chunk.strip():
+            chunks.append(chunk)
+    return chunks
+
+
+def _prepare_document_batch(
+    chunks: List[str], vectors: Any, profile: "EmbeddingProfile",
+) -> List[IndexedChunk]:
+    message = "The embedding provider returned incomplete document vectors. Retry the import."
+    if not isinstance(vectors, (list, tuple)) or len(vectors) != len(chunks) or any(
+        not isinstance(vector, (list, tuple)) or len(vector) != profile.dim
+        for vector in vectors
+    ):
+        raise DocumentIndexingError(message)
+    try:
+        # Both backends store float32. Keep the accumulated index compact and
+        # check for overflow after converting to its stored precision.
+        indexed = [
+            IndexedChunk(chunk, array("f", vector), profile.profile_id)
+            for chunk, vector in zip(chunks, vectors)
+        ]
+    except (TypeError, OverflowError) as exc:
+        raise DocumentIndexingError(message) from exc
+    if any(not all(map(math.isfinite, row.embedding)) for row in indexed):
+        raise DocumentIndexingError(message)
+    return indexed
 
 
 def _get_embedding_service(llm_service: Optional[Any] = None):
@@ -68,7 +128,7 @@ def _get_embedding_service(llm_service: Optional[Any] = None):
         return None
 
 
-def _serialize_embedding(embedding: List[float]) -> bytes:
+def _serialize_embedding(embedding: Sequence[float]) -> bytes:
     """Serialize embedding to little-endian float32 bytes for SQLite storage.
 
     Explicit little-endian (``<``) so the bytes round-trip on big-endian
@@ -140,13 +200,44 @@ class AsyncRAGStore:
         if llm_service is not None:
             return _get_embedding_service(llm_service)
         return _get_embedding_service()
+
+    def _document_embedding_profile(
+        self,
+    ) -> Tuple["ProviderEmbeddingService", "EmbeddingProfile"]:
+        if not self.agent_id:
+            raise DocumentIndexingError("Document import requires agent-bound storage.")
+        service = self._get_embedding_service()
+        if service is None or (profile := service.describe()) is None:
+            raise DocumentIndexingError("No active embedding profile for document import.")
+        return service, profile
+
+    def validate_document_import_profile(
+        self, prepared: PreparedDocumentIndex,
+    ) -> "ProviderEmbeddingService":
+        """Resolve the current search profile and match it to the prepared vectors."""
+        service, profile = self._document_embedding_profile()
+        if profile.profile_id != prepared.profile.profile_id:
+            raise DocumentIndexingError("The active embedding profile changed. Retry the import.")
+        return service
+
+    async def _require_owned_file(self, file_hash: str, *, lock: bool = False) -> None:
+        if self.agent_id:
+            suffix = " FOR UPDATE" if lock and self.db.backend_type == "postgres" else ""
+            owned = await self.db.fetchone(
+                "SELECT 1 FROM file_owners WHERE content_hash = ? AND agent_id = ?" + suffix,
+                (file_hash, self.agent_id),
+            )
+            if not owned:
+                raise ValueError("Cannot index a file outside the bound agent")
     
     async def chunk_document(
         self,
         file_hash: str,
-        content: str,
-        chunk_size: int = 500,
-        compute_embeddings: bool = True
+        content: str = "",
+        chunk_size: int = _DOCUMENT_CHUNK_SIZE,
+        compute_embeddings: bool = True,
+        *,
+        prepared_index: Optional[PreparedDocumentIndex] = None,
     ) -> int:
         """
         Chunk a document and store the chunks with optional embeddings.
@@ -156,31 +247,16 @@ class AsyncRAGStore:
             content: Document content to chunk
             chunk_size: Target chunk size in characters
             compute_embeddings: Whether to compute and store embeddings
+            prepared_index: Already prepared chunks for an idempotent import.
 
         Returns:
             Number of chunks created
         """
-        if self.agent_id:
-            owned = await self.db.fetchone(
-                "SELECT 1 FROM file_owners "
-                "WHERE content_hash = ? AND agent_id = ?",
-                (file_hash, self.agent_id),
-            )
-            if not owned:
-                raise ValueError("Cannot index a file outside the bound agent")
+        if prepared_index is not None:
+            return await self._store_import_index(file_hash, prepared_index)
 
-        # Simple chunking by character count with overlap
-        chunks = []
-        overlap = chunk_size // 5  # 20% overlap
-        start = 0
-
-        while start < len(content):
-            end = start + chunk_size
-            chunk = content[start:end]
-            if chunk.strip():  # Skip empty chunks
-                chunks.append(chunk)
-            start = end - overlap
-
+        await self._require_owned_file(file_hash)
+        chunks = _document_chunks(content, chunk_size)
         if not chunks:
             return 0
 
@@ -293,6 +369,84 @@ class AsyncRAGStore:
 
         return len(chunks)
 
+    async def _has_import_index(
+        self, file_hash: str, chunks: List[str], profile: "EmbeddingProfile",
+    ) -> bool:
+        count = 0
+        async with aclosing(self._iter_indexed_chunks(
+            file_hash, page_size=DEFAULT_EMBEDDING_BATCH_SIZE,
+        )) as stored:
+            async for row in stored:
+                if (
+                    count == len(chunks)
+                    or row.content != chunks[count]
+                    or row.profile_id != profile.profile_id
+                    or len(row.embedding) != profile.dim
+                    or not all(map(math.isfinite, row.embedding))
+                ):
+                    return False
+                count += 1
+        return count == len(chunks)
+
+    async def prepare_document_import(
+        self, file_hash: str, content: str, *, check_privacy: Callable[[], None],
+    ) -> PreparedDocumentIndex:
+        """Prepare the index before acquiring write custody or the privacy gate."""
+        service, profile = self._document_embedding_profile()
+        chunks = _document_chunks(content, _DOCUMENT_CHUNK_SIZE)
+        if not chunks:
+            raise DocumentIndexingError("Document import requires nonempty text.")
+        if await self._has_import_index(file_hash, chunks, profile):
+            return PreparedDocumentIndex(file_hash, profile, chunks, None)
+
+        indexed = []
+        batch_size = service.document_batch_size
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start:start + batch_size]
+            check_privacy()
+            try:
+                vectors = await service.aembed_batch(batch)
+            except Exception as exc:
+                if is_execution_control_error(exc):
+                    raise
+                raise DocumentIndexingError(
+                    "The embedding provider could not index the document. Retry the import."
+                ) from exc
+            indexed.extend(_prepare_document_batch(batch, vectors, profile))
+        return PreparedDocumentIndex(file_hash, profile, chunks, indexed)
+
+    async def _store_import_index(self, file_hash: str, prepared: PreparedDocumentIndex) -> int:
+        from .sqla.embedding_profile import upsert_embedding_profile
+
+        if file_hash != prepared.file_hash:
+            raise DocumentIndexingError("The stored document does not match the prepared index.")
+        chunks, profile = prepared.chunks, prepared.profile
+        try:
+            async with self.db.transaction():
+                # SQLite reserves its writer on entry. PostgreSQL serializes
+                # competing imports of this agent's file on the ownership row.
+                await self._require_owned_file(file_hash, lock=True)
+                service = self.validate_document_import_profile(prepared)
+                if not await self._has_import_index(file_hash, chunks, profile):
+                    if prepared.indexed is None:
+                        raise DocumentIndexingError(
+                            "The existing document index changed. Retry the import."
+                        )
+                    await upsert_embedding_profile(self.db, service, profile.profile_id)
+                    await self.store_precomputed_chunks(file_hash, prepared.indexed)
+                    if not await self._has_import_index(file_hash, chunks, profile):
+                        raise DocumentIndexingError(
+                            "Document vectors could not be stored. Retry the import."
+                        )
+                self.validate_document_import_profile(prepared)
+        except TransactionError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, DocumentIndexingError) and not is_execution_control_error(exc):
+                raise cause from cause.__cause__
+            raise
+        self._bm25_built = False
+        return len(chunks)
+
     async def read_indexed_chunks(self, file_hash: str) -> List[IndexedChunk]:
         """Return this tenant's chunks for ``file_hash`` with their embeddings.
 
@@ -310,6 +464,11 @@ class AsyncRAGStore:
         profile id, so the copy never pairs the new profile with the legacy
         bytes of the previous model.
         """
+        return [chunk async for chunk in self._iter_indexed_chunks(file_hash)]
+
+    async def _iter_indexed_chunks(
+        self, file_hash: str, *, page_size: Optional[int] = None,
+    ) -> AsyncGenerator[IndexedChunk, None]:
         owner_scope, owner_params = self._owner_scope()
         # Ask whether the column exists rather than letting a SELECT fail to
         # find out. A failed statement aborts the whole transaction on
@@ -322,29 +481,29 @@ class AsyncRAGStore:
             "document_chunks", "embedding_profile_id",
         )
         stored = await stored_embedding_column(self.db, "document_chunks")
-        columns = (
-            f"content, {stored.select}, embedding_profile_id"
-            if has_profile_id
-            else f"content, {stored.select}"
+        profile_column = "embedding_profile_id" if has_profile_id else "NULL"
+        sql = (
+            f"SELECT chunk_id, content, {stored.select}, {profile_column} FROM document_chunks "
+            f"WHERE file_hash = ? AND {owner_scope}"
         )
-        rows = await self.db.fetchall(
-            f"SELECT {columns} FROM document_chunks "
-            f"WHERE file_hash = ? AND {owner_scope} ORDER BY chunk_id",
-            (file_hash,) + owner_params,
-        )
-
-        chunks: List[IndexedChunk] = []
-        for row in rows:
-            embedding = decode_stored_embedding(row[1]) or []
-            profile_id = row[2] if len(row) > 2 else None
-            chunks.append(
-                IndexedChunk(
-                    content=row[0],
-                    embedding=embedding,
-                    profile_id=profile_id,
-                )
+        limit = " LIMIT ?" if page_size is not None else ""
+        after = None
+        while True:
+            params = (file_hash,) + owner_params
+            cursor = ""
+            if after is not None:
+                cursor = " AND chunk_id > ?"
+                params += (after,)
+            if page_size is not None:
+                params += (page_size,)
+            rows = await self.db.fetchall(
+                sql + cursor + " ORDER BY chunk_id" + limit, params,
             )
-        return chunks
+            for _, content, vector, profile_id in rows:
+                yield IndexedChunk(content, decode_stored_embedding(vector) or [], profile_id)
+            if page_size is None or len(rows) < page_size:
+                return
+            after = rows[-1][0]
 
     async def store_precomputed_chunks(
         self, file_hash: str, chunks: Sequence[IndexedChunk],
@@ -362,14 +521,7 @@ class AsyncRAGStore:
         replaced, so re-running after a partial or interrupted copy converges
         on exactly ``len(chunks)`` chunks rather than accumulating duplicates.
         """
-        if self.agent_id:
-            owned = await self.db.fetchone(
-                "SELECT 1 FROM file_owners "
-                "WHERE content_hash = ? AND agent_id = ?",
-                (file_hash, self.agent_id),
-            )
-            if not owned:
-                raise ValueError("Cannot index a file outside the bound agent")
+        await self._require_owned_file(file_hash)
 
         await self.delete_chunks_for_file(file_hash)
 
@@ -426,7 +578,7 @@ class AsyncRAGStore:
     async def _write_embedding_vec(
         self,
         chunk_id: int,
-        embedding: List[float],
+        embedding: Sequence[float],
         profile_id: Optional[str] = None,
     ) -> None:
         """Write the embedding (+ #1477 profile id) to ``embedding_vec``,

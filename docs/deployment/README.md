@@ -1521,6 +1521,18 @@ Two agents ship in the default multi_agent image:
 
 The `/webhooks/github-app` endpoint is served by `server:app` and dispatched to the target agent in-process.
 
+To import a document into a running agent, send a multipart `POST` to
+`/api/agent/attachments/import` (single agent) or
+`/api/agents/<name>/api/agent/attachments/import` (multi-agent host) with the
+Sovereign `X-API-Key` header. Set `file` to a UTF-8 `text/plain` or
+`text/markdown` upload of up to 10 MiB, and supply the form fields `source`,
+`imported_by`, `imported_at` (ISO 8601 with a timezone), `marked_imported=true`,
+and optionally `source_session_id`. The agent needs an active embedding profile
+and a privacy mode that permits persistent writes. Search with `!memory docs`
+or `search_documents` to see the content and provenance. If indexing fails,
+submit the same bytes again. The content hash identifies the file, the first
+import's provenance is retained, and a retry repairs an incomplete index.
+
 ## Troubleshooting
 
 ### Webhook returns 401 with `{"detail": "Invalid or missing API Key"}`

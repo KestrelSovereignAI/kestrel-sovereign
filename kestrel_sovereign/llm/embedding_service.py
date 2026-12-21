@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_EMBEDDING_BATCH_SIZE = 500
+
 
 MEMORY_RETRIEVAL_INSTRUCTION = (
     "Retrieve conversation memories that are relevant to the query"
@@ -795,6 +797,14 @@ class ProviderEmbeddingService:
     def requires_answerability_gate(self) -> bool:
         """Return the route capability or calibrated model default."""
         return _requires_answerability_gate(self.model, self._answerability_gate)
+
+    @property
+    def document_batch_size(self) -> int:
+        """Bound a document chunk batch by the adapter's request limit."""
+        limit = getattr(self.adapter, "document_embedding_batch_limit", None)
+        if callable(limit):
+            return min(DEFAULT_EMBEDDING_BATCH_SIZE, limit(self.model))
+        return DEFAULT_EMBEDDING_BATCH_SIZE
 
     async def aembed_batch(self, texts: List[str]) -> List[Optional[List[float]]]:
         prepared = [
