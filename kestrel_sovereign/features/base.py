@@ -2002,6 +2002,9 @@ class Feature(_SdkFeature):
         # dispatching orchestrator by contract instead of ContextVar
         # happenstance.
         subagent_parts: List[dict] = []
+        # Every model call this subagent makes carries the same output cap
+        # (#4582), read once so one run never mixes two.
+        output_cap = SUBAGENT_MAX_OUTPUT_TOKENS
         # One ref per tool result over the orchestrator's cap whose tool
         # declares a paged, revision-pinned read (#4582). Both tool doors
         # (the loop and the inline executor) deposit here.
@@ -2110,9 +2113,6 @@ class Feature(_SdkFeature):
             # system prompt travels beside the user prompt, and the only model
             # known before a response is ``model_override``.
             first_tools = feature_tools if feature_tools else None
-            # Every model call this subagent makes carries the same output
-            # cap (#4582), read once so one run never mixes two.
-            output_cap = SUBAGENT_MAX_OUTPUT_TOKENS
             first_check = self._subagent_gate_send(
                 [{"role": "user", "content": user_prompt}],
                 model_override,
@@ -2234,7 +2234,7 @@ class Feature(_SdkFeature):
                     "reason": SUBAGENT_OUTPUT_CAP_REASON,
                     "error": (
                         f"The {self.name} subagent's reply reached its output cap "
-                        f"of {SUBAGENT_MAX_OUTPUT_TOKENS:,} tokens "
+                        f"of {output_cap:,} tokens "
                         "(KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS) before it finished. "
                         "It was not retried. Ask a narrower question, or read "
                         "what it read yourself."
@@ -2487,6 +2487,9 @@ class Feature(_SdkFeature):
             return _shape(effective_args_value, result_value)
 
         effective_args = args
+        # The completed call a ref is made from (#4582), filled inside the
+        # effect operation and read only after it returns.
+        ref_source: List[tuple] = []
 
         async def operation():
             nonlocal args, feature_registration, effective_args
@@ -2690,15 +2693,6 @@ class Feature(_SdkFeature):
                     envelope_parts = serialized.get("parts")
                     if isinstance(envelope_parts, list) and envelope_parts:
                         parts_sink.extend(envelope_parts)
-                if refs_sink is not None and not deferred:
-                    declaration = declared_paged_read(selected_tool)
-                    if declaration is not None:
-                        ref = result_ref(
-                            tool_name, effective_args, serialized, declaration,
-                            cap=orchestrator_result_cap(),
-                        )
-                        if ref is not None:
-                            refs_sink.append(ref)
                 if deferred:
                     # Its POST_TOOL_USE, required dispatch row and publication
                     # all run at the main completion boundary. The subagent's
@@ -2734,6 +2728,10 @@ class Feature(_SdkFeature):
                     )
                 recorded = await _recorded(effective_args, serialized)
                 require_execution_work(host)
+                if refs_sink is not None:
+                    declaration = declared_paged_read(selected_tool)
+                    if declaration is not None:
+                        ref_source.append((declaration, effective_args, serialized))
                 return recorded
 
         async def failed(error, unknown):
@@ -2744,7 +2742,7 @@ class Feature(_SdkFeature):
             else _dispatch_journal.child(execution)
         )
         with journal_scope:
-            return await _run_tool_execution(host, operation,
+            completed = await _run_tool_execution(host, operation,
                 execution=execution, dispatch_meta=dispatch_meta, session_id=session_id,
                 on_failure=failed,
                 on_terminal=lambda error: _record_terminal_tool_dispatch(
@@ -2752,6 +2750,17 @@ class Feature(_SdkFeature):
                     adapter=dispatch_adapter, args=effective_args, session_id=session_id,
                     dispatch_start=dispatch_start, dispatch_id=dispatch_id,
                     parent_dispatch_id=parent_dispatch_id))
+        # Made once the call is complete, recorded and confirmed, so a result
+        # the ref cannot measure fails as the loop's own serialization of it
+        # would, never as an unconfirmed effect (#4582).
+        for declaration, ref_args, ref_result in ref_source:
+            ref = result_ref(
+                tool_name, ref_args, ref_result, declaration,
+                cap=orchestrator_result_cap(),
+            )
+            if ref is not None:
+                refs_sink.append(ref)
+        return completed
 
     def _compose_subagent_runtime_tools(
         self, denied_tools: Optional[Any] = None

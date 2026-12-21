@@ -508,3 +508,25 @@ def test_an_external_feature_borrows_the_same_prompt():
 
     feature = ensure_subagent_dispatch(External)(agent=None)
     assert ANSWER_LINE in feature._get_subagent_prompt([])
+
+
+@pytest.mark.asyncio
+async def test_a_ref_that_cannot_be_made_never_costs_the_call_its_row(pinned_reader, monkeypatch):
+    """The ref is made after the call is recorded and confirmed: a ref that
+    cannot be made fails the subagent as a known failure, not an unknown
+    outcome, and the call keeps its dispatch row."""
+
+    def unmeasurable(*args, **kwargs):
+        raise TypeError("not JSON serializable")
+
+    monkeypatch.setattr(feature_base, "result_ref", unmeasurable)
+
+    envelope = await _run(pinned_reader, _EchoAdapter())
+
+    assert envelope["success"] is False
+    assert "not JSON serializable" in envelope["error"]
+    backend = pinned_reader.agent._raw_storage.db.backend
+    row = await backend.fetch_one(
+        "SELECT COUNT(*) FROM a2a_tool_dispatches WHERE tool_name = ?", ("read_big",),
+    )
+    assert row[0] == 1, "the call's dispatch row was not written"

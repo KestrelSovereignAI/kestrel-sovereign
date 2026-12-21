@@ -2887,8 +2887,21 @@ class OrchestratorEngineMixin:
         because the provider refused requests carrying its tool definitions.
         The failure path still mounted those 11 tools, and every later request
         from that agent was refused until a restart.
+
+        One failure still mounts: a subagent reply cut at its output cap
+        (#4582). The provider accepted the feature's tool definitions and
+        answered; only the reply was too long. Its refs, when it has any, name
+        a tool the turn reads itself, and its error tells the turn to read
+        what the subagent read, so the feature's tools must be callable.
         """
-        if is_failure_envelope(result):
+        from kestrel_sovereign.features.base import SUBAGENT_OUTPUT_CAP_REASON
+
+        cut_at_output_cap = (
+            isinstance(result, dict)
+            and result.get("incomplete") is True
+            and result.get("reason") == SUBAGENT_OUTPUT_CAP_REASON
+        )
+        if is_failure_envelope(result) and not cut_at_output_cap:
             logging.info(
                 "[DYNAMIC-TOOLS] Not mounting tools for %r: its dispatch failed",
                 getattr(feature, "tool_name", feature),
