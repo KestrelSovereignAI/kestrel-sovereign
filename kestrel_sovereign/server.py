@@ -35,6 +35,7 @@ from starlette.routing import (
 from starlette.routing import (
     Route as StarletteRoute,
 )
+from starlette.routing import get_route_path
 from starlette.routing import (
     WebSocketRoute as StarletteWebSocketRoute,
 )
@@ -743,7 +744,7 @@ def _oauth_required(environ: Mapping[str, str] | None = None) -> bool:
     """Return whether OAuth is the required auth mode.
 
     Set KESTREL_REQUIRE_OAUTH=true in Cloud Run deploy scripts to force
-    Google sign-in. When false (default, local dev), API key bootstrap
+    browser sign-in. When false (default, local dev), API key bootstrap
     is available and the frontend won't redirect to OAuth.
 
     This is the single source of truth for auth mode.
@@ -4863,7 +4864,12 @@ from kestrel_sovereign.endpoints import (
     task_inbox_router,
     ui_router,
 )
-from kestrel_sovereign.endpoints.auth_oauth import oauth, register_oauth
+from kestrel_sovereign.endpoints.auth_oauth import (
+    browser_sign_in_path,
+    get_sign_in_providers,
+    is_browser_auth_path,
+    register_oauth,
+)
 from kestrel_sovereign.endpoints.auth_oauth import router as auth_oauth_router
 from kestrel_sovereign.endpoints.rasa_shim import router as rasa_shim_router
 
@@ -5108,7 +5114,7 @@ async def auth_middleware(request: Request, call_next):
         "/oauth/mcp/callback",
         "/oauth/mcp/client-metadata.json",
     ]
-    auth_paths = ["/auth/login", "/auth/callback", "/auth/logout", "/auth/token"]
+    app_path = get_route_path(request.scope)
     # `/api/github/` was previously here — that exempted the GitHub-API
     # proxy at server.py:498 from auth, which let any unauthenticated
     # caller spend the server's GITHUB_TOKEN. Removed per the post-launch
@@ -5137,7 +5143,7 @@ async def auth_middleware(request: Request, call_next):
         return await call_next(request)
     if request.url.path in public_paths or is_mcp_oauth_issuer_callback(request.url.path):
         return await call_next(request)
-    if request.url.path in auth_paths:
+    if is_browser_auth_path(app_path):
         if transport_only_process:
             return api_error_response(
                 status_code=404,
@@ -5315,11 +5321,11 @@ async def auth_middleware(request: Request, call_next):
                 )
 
         # No valid auth — for the root page in a browser:
-        if caller is None and request.url.path == "/" and SERVE_UI:
+        if caller is None and app_path == "/" and SERVE_UI:
             accept = request.headers.get("accept", "")
             if "text/html" in accept:
-                if _oauth_required() and "google" in oauth._clients:
-                    return RedirectResponse(url="/auth/login", status_code=302)
+                if _oauth_required() and get_sign_in_providers(request.app):
+                    return RedirectResponse(url=browser_sign_in_path(request), status_code=302)
                 unauthenticated_root_dispatch = True
 
     except Exception as exc:

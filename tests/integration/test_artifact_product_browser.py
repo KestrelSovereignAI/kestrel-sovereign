@@ -8,43 +8,69 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sys
 
-from cryptography.fernet import Fernet
 import pytest
 
 from kestrel_sovereign.testing.native_shutdown_budget import shutdown_fixture_agent
+from tests.shared.child_pytest import run_in_own_group
 
 
-@pytest.mark.asyncio
-async def test_production_console_artifact_upload_edit_recovery_discovery_and_conflict(tmp_path, monkeypatch):
-    project_root = Path(__file__).resolve().parents[2]
-    if not shutil.which('node') or not (project_root / 'node_modules/playwright/package.json').exists():
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_disposable_host_clears_preloaded_sign_in_providers(monkeypatch, prepare_disposable_host):
+    from fastapi import FastAPI
+
+    monkeypatch.setenv('OIDC_PROVIDERS', 'unconfigured')
+    monkeypatch.setenv('KESTREL_SERVE_UI', 'false')
+    prepare_disposable_host()
+    from kestrel_sovereign import server
+    from kestrel_sovereign.endpoints.auth_oauth import get_sign_in_providers, register_oauth
+
+    assert 'KESTREL_SERVE_UI' not in os.environ
+    monkeypatch.setenv('OIDC_PROVIDERS', 'fixture')
+    monkeypatch.setenv('OIDC_FIXTURE_METADATA_URL', 'https://issuer.example.test/.well-known/openid-configuration')
+    monkeypatch.setenv('OIDC_FIXTURE_CLIENT_ID', 'fixture-client')
+    monkeypatch.setenv('OIDC_FIXTURE_CLIENT_SECRET', 'fixture-secret')
+    monkeypatch.setenv('OIDC_FIXTURE_SUBJECT_EMAILS', '{"operator-id":"operator@example.test"}')
+    configured_app = FastAPI()
+    register_oauth(configured_app)
+    providers = get_sign_in_providers(configured_app)
+    assert 'fixture' in providers
+    monkeypatch.setattr(server.app.state, 'sign_in_providers', providers)
+
+    prepare_disposable_host()
+
+    assert not any(name.startswith('OIDC_') for name in os.environ)
+    assert not get_sign_in_providers(server.app)
+
+
+def test_production_console_artifact_upload_edit_recovery_discovery_and_conflict(tmp_path, prepare_disposable_host):
+    if not shutil.which('node') or not (PROJECT_ROOT / 'node_modules/playwright/package.json').exists():
         pytest.skip('Browser evidence requires the project Node/Playwright runtime')
-    # The test conftest owns all runtime paths. Drop deployment and provider
-    # configuration before initializing this disposable host; preserve HOME.
-    for name in tuple(os.environ):
-        if name.startswith(('KESTREL_', 'OTEL_')) or name.endswith(('_API_KEY', '_TOKEN', '_SECRET')):
-            monkeypatch.delenv(name, raising=False)
-    from kestrel_sovereign.cli_demo import _build_smoke_env
+    prepare_disposable_host()
+    # Route availability and provider registration are both fixed at server import.
+    result = run_in_own_group(
+        [sys.executable, '-m', 'tests.integration.test_artifact_product_browser', str(tmp_path)],
+        cwd=PROJECT_ROOT, env=os.environ.copy(), timeout=135,
+    )
+    assert result.returncode == 0, result.stdout
+    print(result.stdout, end='')
+
+
+async def _run_artifact_browser(tmp_path):
+    key = 'artifact-browser-disposable-test-key'
+    os.environ['KESTREL_API_KEY'] = key
+    if os.environ.get('ARTIFACT_TEST_RENDERER_IMAGE'):
+        os.environ['KESTREL_ARTIFACT_RENDERER_IMAGE'] = os.environ['ARTIFACT_TEST_RENDERER_IMAGE']
+
     from kestrel_sovereign import server
     from kestrel_sovereign.kestrel_agent import KestrelAgent
     from kestrel_sovereign.llm.service import LLMService
     from kestrel_sdk.payer_policy import PayerKind, PayerPolicy, PayerSpec
     import uvicorn
 
-    (tmp_path / 'home').mkdir()
-    (tmp_path / 'data').mkdir()
-    isolated = _build_smoke_env(os.environ, home=tmp_path / 'home', data_dir=tmp_path / 'data', data_key=Fernet.generate_key().decode())
-    for name, value in isolated.items():
-        monkeypatch.setenv(name, value)
-    key = 'artifact-browser-disposable-test-key'
-    monkeypatch.setenv('KESTREL_API_KEY', key)
-    if os.environ.get('ARTIFACT_TEST_RENDERER_IMAGE'):
-        monkeypatch.setenv('KESTREL_ARTIFACT_RENDERER_IMAGE', os.environ['ARTIFACT_TEST_RENDERER_IMAGE'])
-    monkeypatch.setenv('KESTREL_DATA_KEY', Fernet.generate_key().decode())
-    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1')
-    monkeypatch.setenv('KESTREL_SKIP_DOTENV', '1')
-    monkeypatch.setenv('KESTREL_TRACING_ENABLED', '0')
     llm = LLMService()
     host_policy = PayerPolicy.host_env_default()
     policy = PayerPolicy(**{field: PayerSpec(vendor=getattr(host_policy, field).vendor, kind=PayerKind.NONE)
@@ -52,9 +78,8 @@ async def test_production_console_artifact_upload_edit_recovery_discovery_and_co
     agent = KestrelAgent(did='did:test:artifact-browser', storage_path=str(tmp_path / 'agent.db'),
                          llm_service=llm, payer_policy=policy, allowed_features={'ArtifactsFeature'})
     app = server.app
-    lifespan = app.router.lifespan_context
-    monkeypatch.setattr(app.state, 'agent', agent, raising=False)
-    monkeypatch.setattr(app.state, 'agent_manager', None, raising=False)
+    app.state.agent = agent
+    app.state.agent_manager = None
     sock = socket.socket()
     sock.bind(('127.0.0.1', 0))
     port = sock.getsockname()[1]
@@ -86,7 +111,7 @@ async def test_production_console_artifact_upload_edit_recovery_discovery_and_co
             ]
         child = await asyncio.create_subprocess_exec(
             'node', 'tests/frontend/artifact_product.browser.cjs',
-            cwd=project_root,
+            cwd=PROJECT_ROOT,
             env={**os.environ, 'ARTIFACT_TEST_URL': f'http://127.0.0.1:{port}', 'ARTIFACT_TEST_KEY': key,
                  'ARTIFACT_TEST_PREVIEW_FIXTURES': json.dumps(preview_fixtures)},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -107,8 +132,11 @@ async def test_production_console_artifact_upload_edit_recovery_discovery_and_co
             await asyncio.wait_for(serving, 15)
         sock.close()
         server._unmount_feature_routers(app)
-        app.router.lifespan_context = lifespan
         await shutdown_fixture_agent(agent)
         await llm.close()
         assert serving is None or serving.done()
         assert sock.fileno() == -1
+
+
+if __name__ == '__main__':
+    asyncio.run(_run_artifact_browser(Path(sys.argv[1])))

@@ -66,7 +66,9 @@ _POLL_SECONDS = 0.02
 #: which reach it as a member of a process group the child is no longer in:
 #: coreutils ``timeout`` sends SIGTERM to its whole group, and a closed
 #: terminal sends SIGHUP.
-PARENT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+PARENT_SIGNALS = tuple(
+    number for number in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if number is not None
+)
 
 
 class ChildGroupSurvived(AssertionError):

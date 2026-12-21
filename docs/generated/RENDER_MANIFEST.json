@@ -3984,6 +3984,20 @@
     },
     {
       "existing_code_refs": [
+        ".env.example"
+      ],
+      "findings": [],
+      "missing_code_refs": [],
+      "missing_links": [],
+      "path": "docs/deployment/oidc-sign-in.md",
+      "privacy": "public",
+      "render": "public",
+      "status": "active",
+      "title": "Configure Kestrel sign-in providers",
+      "type": "Runbook"
+    },
+    {
+      "existing_code_refs": [
         "kestrel_sovereign/feature_registry.py",
         "pyproject.toml"
       ],

@@ -196,6 +196,14 @@ KESTREL_CONSTITUTION_SOURCE_DESCRIPTOR_PATH = "/var/run/kestrel-constitution/pin
 KESTREL_SOVEREIGN_TRUST_ROOT_PATH = "/var/run/kestrel-constitution/authority/root.did.json"
 KESTREL_REQUIRE_OAUTH = "true"
 KESTREL_ALLOWED_EMAILS = "${KESTREL_ALLOWED_EMAILS}"
+OIDC_PROVIDERS = "microsoft"
+OIDC_MICROSOFT_CLIENT_ID = "${KESTREL_MICROSOFT_CLIENT_ID}"
+OIDC_MICROSOFT_METADATA_URL = "${KESTREL_MICROSOFT_METADATA_URL}"
+OIDC_MICROSOFT_REDIRECT_URI = "${KESTREL_MICROSOFT_REDIRECT_URI}"
+OIDC_MICROSOFT_SUBJECT_CLAIM = "oid"
+OIDC_MICROSOFT_SUBJECT_EMAILS = "${KESTREL_MICROSOFT_OPERATOR_MAP}"
+OIDC_MICROSOFT_SCOPES = "openid profile"
+OIDC_MICROSOFT_TOKEN_AUTH_METHOD = "client_secret_post"
 
 [profiles.prod.secrets]
 OPENAI_API_KEY = "kestrel-prod-openai-key:1"
@@ -207,6 +215,7 @@ KESTREL_DATA_KEY = "kestrel-data-key:1"
 KESTREL_IDENTITY_BUNDLE = "kestrel-prod-identity-bundle:1"
 GOOGLE_CLIENT_ID = "kestrel-google-client-id"
 GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret"
+OIDC_MICROSOFT_CLIENT_SECRET = "kestrel-prod-microsoft-oidc-client-secret:1"
 KESTREL_SESSION_SECRET = "kestrel-session-secret"
 
 [profiles.prod.secret_files]

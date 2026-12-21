@@ -151,10 +151,10 @@ _PROVIDER_KEY_ENV = (
 # use a production key is safer refusing all keys than enumerating them.
 _CREDENTIAL_ENV_NAME = re.compile(r"(?:_KEY|_TOKEN|_SECRET|_PASSWORD)$")
 
-# Variable prefixes the smoke never inherits. ``KESTREL_*`` configures another
-# Kestrel install; ``OTEL_*`` is OpenTelemetry configuration, including the
-# operator's collector endpoint and the credential in its headers.
-_SMOKE_STRIPPED_ENV_PREFIXES = ("KESTREL_", "OTEL_")
+# Variable prefixes the smoke never inherits. ``KESTREL_*`` and ``OIDC_*``
+# configure the operator's installation, including its browser sign-in
+# providers. ``OTEL_*`` configures the operator's OpenTelemetry collector.
+_SMOKE_STRIPPED_ENV_PREFIXES = ("KESTREL_", "OIDC_", "OTEL_")
 
 # Resolves ``kestrel_sovereign`` without importing it, as the
 # LIVE_AGENT_DOGFOODING runbook's origin check does.
@@ -339,10 +339,10 @@ def _build_smoke_env(
 ) -> dict:
     """Build the env shared by every Console-smoke subprocess.
 
-    Nothing that configures another Kestrel install crosses over: every
-    ``KESTREL_*`` variable is dropped and only the instance's own settings
-    are set. Provider keys and every credential-shaped variable are dropped
-    too, so the instance cannot reach a paid LLM or a production service.
+    The smoke process gets its own Kestrel settings and drops inherited
+    ``KESTREL_*`` and browser sign-in ``OIDC_*`` settings. Provider keys and
+    every credential-shaped variable are dropped too, isolating the instance
+    from paid LLMs and production services.
     Every ``OTEL_*`` variable is dropped as well: the SDK's LLM-span tracer
     exports whenever an OTLP endpoint is set, and the lifecycle tracer does too
     unless tracing is switched off, so an inherited endpoint and its auth

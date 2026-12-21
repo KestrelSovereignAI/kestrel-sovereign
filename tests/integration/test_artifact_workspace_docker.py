@@ -13,7 +13,6 @@ from pathlib import Path
 import socket
 from uuid import uuid4
 
-from cryptography.fernet import Fernet
 import httpx
 import pytest
 import toml
@@ -82,7 +81,9 @@ async def _deny_native_materialization(client, agent, boundary, current, request
 
 
 @pytest.mark.asyncio
-async def test_real_host_docker_source_destruction_panel_edit_and_pinned_materialization(tmp_path, monkeypatch):
+async def test_real_host_docker_source_destruction_panel_edit_and_pinned_materialization(
+    tmp_path, monkeypatch, prepare_disposable_host
+):
     image=os.environ.get('ARTIFACT_TEST_BROWSER_IMAGE')
     if not image:
         pytest.skip('Real workspace journey requires ARTIFACT_TEST_BROWSER_IMAGE immutable local image ID')
@@ -91,21 +92,14 @@ async def test_real_host_docker_source_destruction_panel_edit_and_pinned_materia
         docker_socket=local_docker_socket()
     except LocalDockerUnavailable as error:
         pytest.skip(str(error))
-    for name in tuple(os.environ):
-        if name.startswith(('KESTREL_','OTEL_')) or name.endswith(('_API_KEY','_TOKEN','_SECRET')):
-            monkeypatch.delenv(name,raising=False)
-    from kestrel_sovereign.cli_demo import _build_smoke_env
+    prepare_disposable_host()
     from kestrel_sovereign import server
     from kestrel_sovereign.kestrel_agent import KestrelAgent
     from kestrel_sovereign.llm.service import LLMService
     from kestrel_sovereign.visual_computer.runtime import VisualAction
     from kestrel_sovereign.visual_computer.docker import DockerBoundary
     import uvicorn
-    home=tmp_path/'home';home.mkdir();data=tmp_path/'data';data.mkdir()
-    isolated=_build_smoke_env(os.environ,home=home,data_dir=data,data_key=Fernet.generate_key().decode())
-    for name,value in isolated.items():monkeypatch.setenv(name,value)
     key='workspace-disposable-host-proof-key';monkeypatch.setenv('KESTREL_API_KEY',key)
-    monkeypatch.setenv('PYTHON_DOTENV_DISABLED','1')
     config=Path(os.environ['KESTREL_DB_PATH'])/'kestrel.toml';config.parent.mkdir(parents=True,exist_ok=True)
     config.write_text(toml.dumps({'features':{'visual_computer':{'enabled':True,
         'granted_actions':[action.value for action in VisualAction],

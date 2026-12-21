@@ -1,28 +1,42 @@
 """
-Authentication endpoints: Google OAuth2, JWT email/password, API key info.
+Authentication endpoints: OpenID Connect, JWT email/password, API key info.
 
 Provides:
-- Browser-based Google sign-in with email allowlist (OAuth)
+- Browser-based provider sign-in with email allowlist (OAuth)
 - Email/password login returning JWT tokens for API/dashboard access
 - Works alongside existing API key auth
 
 Auth priority: OAuth session → JWT Bearer → API key header
 """
 
+import asyncio
 import hashlib
 import hmac
+import json
+import logging
 import os
 import re
-import logging
 import secrets
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, Request
-from fastapi.responses import RedirectResponse, HTMLResponse
-from authlib.integrations.starlette_client import OAuth
-from pydantic import BaseModel, EmailStr
+from html import escape
+from ipaddress import ip_address
+from urllib.parse import quote, unquote_to_bytes, urlencode, urlsplit
 
-from kestrel_sovereign.rate_limit import limiter
+import httpx
+import httpx2
+from authlib.common.errors import AuthlibBaseError
+from authlib.integrations.starlette_client import OAuth
+from authlib.integrations.starlette_client.apps import StarletteOAuth2App
+from authlib.oidc.core import UserInfo
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from joserfc.errors import JoseError
+from joserfc.jwk import KeySet
+from pydantic import BaseModel, EmailStr
+from starlette.datastructures import URL
+
 from kestrel_sovereign.api_errors import api_error_response
+from kestrel_sovereign.rate_limit import limiter
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +44,35 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 # --- OAuth setup ---
 
-oauth = OAuth()
-
+_PROVIDER_ID_PATTERN = r"[a-z][a-z0-9_]{0,31}"
+_BROWSER_AUTH_PATHS = {"/auth/login", "/auth/callback", "/auth/logout", "/auth/token"}
+_PROVIDER_CALLBACK_PATH = re.compile(rf"/auth/callback/{_PROVIDER_ID_PATTERN}")
+_RESERVED_AUTHORIZATION_PARAMS = frozenset({
+    "authorization_endpoint",
+    "client",
+    "client_id",
+    "client_secret",
+    "code_challenge",
+    "code_challenge_method",
+    "code_verifier",
+    "nonce",
+    "redirect_uri",
+    "request",
+    "request_uri",
+    "response_mode",
+    "response_type",
+    "scope",
+    "state",
+    "uri",
+    "url",
+})
+_OIDC_DISCOVERY_URLS = ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri")
+_OIDC_SIGNING_ALGORITHMS_FIELD = "id_token_signing_alg_values_supported"
+_OIDC_DISCOVERY_FIELDS = frozenset((*_OIDC_DISCOVERY_URLS, _OIDC_SIGNING_ALGORITHMS_FIELD, "_loaded_at"))
+# Reserve cookie space for the operator identity, sign-in state, and Starlette's
+# Base64 encoding and signature. These limits include JSON escape characters.
+_SESSION_NAME_JSON_LIMIT = 512
+_SESSION_PICTURE_JSON_LIMIT = 1536
 
 def _oauth_required() -> bool:
     """Whether OAuth is required (same env flag as server.py/host.py)."""
@@ -83,91 +124,401 @@ def _email_authorized(email: str) -> bool:
     return True
 
 
-def register_oauth(app):
-    """Register OAuth with the app (call after app creation).
+def _authorization_params(setting: str) -> dict[str, str]:
+    try:
+        params = json.loads(os.environ.get(setting, "{}"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{setting} must be a JSON object") from exc
+    if not isinstance(params, dict) or any(
+        not name.strip() or not isinstance(value, str) or not value.strip()
+        for name, value in params.items()
+    ):
+        raise ValueError(f"{setting} must be a JSON object with nonempty string keys and values")
+    if _RESERVED_AUTHORIZATION_PARAMS.intersection(name.strip().lower() for name in params):
+        raise ValueError(f"{setting} cannot override OAuth or OpenID Connect request parameters")
+    return params
 
-    Must be called at startup so authlib can read GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
-    from environment.  If the env vars are missing, OAuth endpoints will return 503.
-    """
-    client_id = os.environ.get("GOOGLE_CLIENT_ID")
-    client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
 
-    if client_id and client_secret:
-        oauth.register(
-            name="google",
-            client_id=client_id,
-            client_secret=client_secret,
-            server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
-            client_kwargs={"scope": "openid email profile"},
+def _loopback_host(hostname: str) -> bool:
+    if hostname == "localhost":
+        return True
+    try:
+        return ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _require_https_url(
+    value: object, field: str, *, allow_query: bool = True, allow_loopback_http: bool = False
+) -> None:
+    message = f"{field} must be a valid HTTPS URL"
+    if not isinstance(value, str) or any(char.isspace() or char in "{}#" for char in value):
+        raise ValueError(message)
+    try:
+        url = urlsplit(value)
+        port = url.port
+        # Validate with the same parser Authlib's HTTP transport uses.
+        httpx2.URL(value)
+    except (httpx2.InvalidURL, ValueError) as exc:
+        raise ValueError(message) from exc
+    loopback_http = (
+        allow_loopback_http and url.scheme == "http" and url.hostname and _loopback_host(url.hostname)
+    )
+    if (
+        (url.scheme != "https" and not loopback_http)
+        or not url.hostname
+        or url.username is not None
+        or port == 0
+        or (not allow_query and "?" in value)
+    ):
+        raise ValueError(message)
+
+
+class _OIDCBrowserClient(StarletteOAuth2App):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._discovery_task: asyncio.Task | None = None
+
+    async def load_server_metadata(self):
+        if "_loaded_at" in self.server_metadata:
+            return self.server_metadata
+        task = self._discovery_task
+        if task is None or task.done():
+            task = self._discovery_task = asyncio.create_task(self._discover_server_metadata())
+            task.add_done_callback(self._finish_discovery)
+        # Everyone already waiting sees the same success or failure, even if
+        # another caller disconnects or a later request starts a fresh attempt.
+        return await asyncio.shield(task)
+
+    def _finish_discovery(self, task: asyncio.Task) -> None:
+        if self._discovery_task is task:
+            self._discovery_task = None
+        if not task.cancelled():
+            # Consume the error even if every waiter disconnected.
+            task.exception()
+
+    async def _discover_server_metadata(self):
+        # Authlib fills its cache before returning. Validate it without yielding
+        # so no caller can observe the cached document before validation.
+        try:
+            metadata = await super().load_server_metadata()
+            for field in _OIDC_DISCOVERY_URLS:
+                _require_https_url(
+                    metadata.get(field), f"OIDC discovery {field}", allow_query=field != "issuer"
+                )
+            if _OIDC_SIGNING_ALGORITHMS_FIELD in metadata:
+                algorithms = metadata[_OIDC_SIGNING_ALGORITHMS_FIELD]
+                if not isinstance(algorithms, list) or not algorithms or any(
+                    not isinstance(algorithm, str) or not algorithm.strip() for algorithm in algorithms
+                ):
+                    raise ValueError(
+                        f"OIDC discovery {_OIDC_SIGNING_ALGORITHMS_FIELD} must list signing algorithms"
+                    )
+            reserved = {"client_id", "client_secret", "update_token", "jwks", *self.client_kwargs}
+            if reserved.intersection(metadata):
+                raise ValueError("OIDC discovery cannot override local client settings or cached signing keys")
+            # Authlib forwards discovery metadata into HTTP client construction.
+            for field in metadata.keys() - _OIDC_DISCOVERY_FIELDS:
+                del metadata[field]
+        except TypeError as exc:
+            # Authlib stamps the decoded discovery document as a mapping.
+            self.server_metadata.clear()
+            raise ValueError("OIDC discovery must return a JSON object") from exc
+        except ValueError:
+            self.server_metadata.clear()
+            raise
+        return metadata
+
+    async def parse_id_token(self, token, nonce, claims_options=None, claims_cls=None, leeway=120):
+        metadata = await self.load_server_metadata()
+        claims_options = {
+            **(claims_options or {}),
+            "iss": {"essential": True, "values": [metadata["issuer"]]},
+            "aud": {"essential": True, "values": [self.client_id]},
+        }
+        return await super().parse_id_token(
+            token, nonce, claims_options=claims_options, claims_cls=claims_cls, leeway=leeway
         )
-        logger.info("Google OAuth configured")
-    else:
-        logger.warning("GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET not set — OAuth disabled")
+
+    async def fetch_jwk_set(self, force=False):
+        jwks = await super().fetch_jwk_set(force)
+        try:
+            keys = jwks.get("keys") if isinstance(jwks, dict) else None
+            if not isinstance(keys, list) or not keys or any(not isinstance(key, dict) for key in keys):
+                raise ValueError("OIDC signing keys must be a nonempty JWK Set")
+            KeySet.import_key_set(jwks)
+        except (JoseError, KeyError, TypeError, ValueError) as exc:
+            self.server_metadata.pop("jwks", None)
+            raise ValueError("OIDC provider returned an invalid JWK Set") from exc
+        return jwks
+
+    async def fetch_access_token(self, redirect_uri=None, **kwargs):
+        try:
+            token = await super().fetch_access_token(redirect_uri=redirect_uri, **kwargs)
+        except (OverflowError, TypeError) as exc:
+            # Authlib converts provider token expiry fields into integer timestamps.
+            raise ValueError("OIDC provider returned invalid token data") from exc
+        id_token = token.get("id_token")
+        if not isinstance(id_token, str) or not id_token.strip():
+            raise ValueError("OIDC token response must include an ID token")
+        for field in ("access_token", "refresh_token", "token_type"):
+            if field in token:
+                value = token[field]
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"OIDC token response has an invalid {field}")
+        if isinstance(token.get("expires_in"), (dict, list)):
+            raise ValueError("OIDC token response has an invalid expiry")
+        return token
+
+    async def save_authorize_data(self, request, **kwargs):
+        # Authlib's callback needs the redirect URI, PKCE verifier, and nonce.
+        # The authorization URL can contain much larger broker routing parameters.
+        fields = ("state", "redirect_uri", "code_verifier", "nonce")
+        await super().save_authorize_data(request, **{name: kwargs[name] for name in fields if name in kwargs})
 
 
-# --- Endpoints ---
+def get_sign_in_providers(app: FastAPI) -> dict:
+    """Return the providers registered by the app that owns this request."""
+    return getattr(app.state, "sign_in_providers", {})
+
+
+def is_browser_auth_path(path: str) -> bool:
+    """Match public auth routes within the owning application."""
+    return path in _BROWSER_AUTH_PATHS or _PROVIDER_CALLBACK_PATH.fullmatch(path) is not None
+
+
+def _application_path(request: Request, path: str) -> str:
+    return quote(request.scope.get("root_path", "").rstrip("/") + path, safe="/:")
+
+
+def _application_route_path(request: Request, route: str, **params) -> str:
+    # request.url_for searches the outer router, which may have another mount
+    # with the same route names. Resolve locally, then add this app's prefix.
+    return _application_path(request, request.app.url_path_for(route, **params))
+
+
+def browser_sign_in_path(request: Request) -> str:
+    """Return the sign-in path for the application serving this request."""
+    return _application_route_path(request, "login")
+
+
+def register_oauth(app: FastAPI) -> None:
+    """Load the configured OIDC clients and authorization policy for this app."""
+    providers = {}
+    oauth = OAuth()
+    names = os.environ.get("OIDC_PROVIDERS", "").split()
+    if "google" not in names and os.getenv("GOOGLE_CLIENT_ID") and os.getenv("GOOGLE_CLIENT_SECRET"):
+        names.insert(0, "google")
+
+    for provider in dict.fromkeys(names):
+        if not re.fullmatch(_PROVIDER_ID_PATTERN, provider):
+            raise ValueError(f"Invalid OIDC provider name: {provider!r}")
+        prefix = f"OIDC_{provider.upper()}_"
+        legacy_google = provider == "google" and not os.getenv(f"{prefix}METADATA_URL")
+        if legacy_google:
+            metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+            client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+            secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+        else:
+            metadata_url = os.environ[f"{prefix}METADATA_URL"]
+            client_id = os.environ[f"{prefix}CLIENT_ID"].strip()
+            secret = os.environ[f"{prefix}CLIENT_SECRET"].strip()
+        _require_https_url(metadata_url, f"{prefix}METADATA_URL")
+        if not client_id or not secret:
+            raise ValueError(f"Incomplete OIDC configuration for {provider}")
+
+        raw_subjects = os.getenv(f"{prefix}SUBJECT_EMAILS")
+        subjects = {} if raw_subjects is None else json.loads(raw_subjects)
+        if not isinstance(subjects, dict) or any(
+            not subject or not isinstance(email, str) or "@" not in email
+            for subject, email in subjects.items()
+        ):
+            raise ValueError(f"{prefix}SUBJECT_EMAILS must map subject IDs to email addresses")
+        if not subjects and (raw_subjects is not None or not legacy_google):
+            raise ValueError(f"{prefix}SUBJECT_EMAILS must contain at least one subject")
+
+        token_auth_method = os.getenv(f"{prefix}TOKEN_AUTH_METHOD", "client_secret_basic")
+        if token_auth_method not in {"client_secret_basic", "client_secret_post"}:
+            raise ValueError(f"{prefix}TOKEN_AUTH_METHOD must be client_secret_basic or client_secret_post")
+        scopes = os.getenv(f"{prefix}SCOPES", "openid email profile").split()
+        if "openid" not in scopes:
+            raise ValueError(f"{prefix}SCOPES must include openid")
+        if legacy_google and not subjects and "email" not in scopes:
+            raise ValueError(f"{prefix}SCOPES must include email for legacy Google email-based sign-in")
+        redirect_setting = f"{prefix}REDIRECT_URI"
+        redirect_uri = os.getenv(
+            redirect_setting, os.getenv("KESTREL_OAUTH_REDIRECT_URI") if provider == "google" else None
+        )
+        if redirect_uri:
+            _require_https_url(redirect_uri, redirect_setting, allow_loopback_http=True)
+        client = oauth.register(
+            name=provider,
+            client_cls=_OIDCBrowserClient,
+            client_id=client_id,
+            client_secret=secret,
+            server_metadata_url=metadata_url,
+            authorize_params=_authorization_params(f"{prefix}AUTHORIZATION_PARAMS"),
+            client_kwargs={
+                "scope": " ".join(scopes),
+                "code_challenge_method": "S256",
+                "token_endpoint_auth_method": token_auth_method,
+            },
+        )
+        providers[provider] = {
+            "client": client,
+            "label": os.getenv(f"{prefix}LABEL", provider.title()),
+            "subjects": subjects,
+            "subject_claim": os.getenv(f"{prefix}SUBJECT_CLAIM", "sub"),
+            "legacy_google": legacy_google,
+            "redirect_uri": redirect_uri,
+        }
+    app.state.sign_in_providers = providers
+
+
+def _callback_route_path(request: Request, provider: str, *, legacy_google: bool = False) -> str:
+    if legacy_google:
+        return request.app.url_path_for("callback")
+    return request.app.url_path_for("provider_callback", provider=provider)
+
+
+def _callback_uri(request: Request, provider: str, config: dict) -> str:
+    if config["redirect_uri"]:
+        return config["redirect_uri"]
+    path = _application_path(request, _callback_route_path(request, provider, legacy_google=config["legacy_google"]))
+    return str(request.url.replace(scheme=_public_request_scheme(request), path=path, query="", fragment=""))
+
+
+def _canonical_login_path(request: Request, callback: URL, provider: str) -> str:
+    callback_path = callback.path.rstrip("/")
+    local_callbacks = [_callback_route_path(request, provider)]
+    if provider == "google":
+        local_callbacks.append(_callback_route_path(request, provider, legacy_google=True))
+    for local_callback in local_callbacks:
+        if callback_path.endswith(local_callback):
+            prefix = callback_path[:-len(local_callback)]
+            return prefix + request.app.url_path_for("login")
+    # A custom ingress may rewrite the callback to an unrelated public path.
+    return browser_sign_in_path(request)
+
+
+def _public_request_scheme(request: Request) -> str:
+    # Uvicorn has already applied proxy headers from its configured peers.
+    # Cloud Run redirects public HTTP to HTTPS before proxying to the container.
+    if os.getenv("K_SERVICE") and os.getenv("K_REVISION"):
+        return "https"
+    return request.url.scheme
+
+
+def _on_callback_host(request: Request, callback: URL) -> bool:
+    # The trusted ingress must overwrite this header with one authority.
+    # Use it only to match the fixed callback, never to build a redirect URL.
+    trust_forwarded = os.getenv("KESTREL_OAUTH_TRUST_FORWARDED_HOST", "").lower() in {"1", "true", "yes", "on"}
+    forwarded = request.headers.getlist("x-forwarded-host") if trust_forwarded else []
+    if not forwarded:
+        return request.url.hostname == callback.hostname
+    if len(forwarded) != 1:
+        return False
+    authority = forwarded[0].strip()
+    if not authority or any(char.isspace() or char in "/\\?#@," for char in authority):
+        return False
+    try:
+        external = urlsplit(f"//{authority}")
+        port = external.port
+        return external.hostname == callback.hostname and port != 0
+    except ValueError:
+        return False
 
 
 @router.get("/login")
-async def login(request: Request):
-    """Redirect to Google OAuth consent screen."""
-    if "google" not in oauth._clients:
-        return HTMLResponse(
-            "<h2>OAuth not configured</h2><p>Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.</p>",
-            status_code=503,
+async def login(request: Request, provider: str | None = None):
+    """Choose or start a configured sign-in flow."""
+    providers = get_sign_in_providers(request.app)
+    if not providers:
+        return HTMLResponse("<h2>Sign-in is not configured</h2>", status_code=503)
+    if provider is None and len(providers) > 1:
+        links = "".join(
+            f'<li><a href="?{urlencode({"provider": name})}">'
+            f"Sign in with {escape(config['label'])}</a></li>"
+            for name, config in providers.items()
         )
+        return HTMLResponse(f"<h1>Sign in to Kestrel</h1><ul>{links}</ul>")
+    provider = provider or next(iter(providers))
+    config = providers.get(provider)
+    if config is None:
+        return HTMLResponse("<h2>Sign-in provider unavailable</h2>", status_code=404)
+    if config["redirect_uri"]:
+        callback = URL(config["redirect_uri"])
+        canonical_path = _canonical_login_path(request, callback, provider)
+        if (
+            _public_request_scheme(request) != callback.scheme
+            or not _on_callback_host(request, callback)
+            or unquote_to_bytes(browser_sign_in_path(request)) != unquote_to_bytes(canonical_path)
+        ):
+            # Keep the authorization session on the callback's public origin and app.
+            canonical_login = callback.replace(
+                path=canonical_path, query=urlencode({"provider": provider}), fragment="",
+            )
+            return RedirectResponse(url=str(canonical_login), status_code=302)
+    state = secrets.token_urlsafe(32)
+    try:
+        redirect = await config["client"].authorize_redirect(
+            request, _callback_uri(request, provider, config), state=state
+        )
+    except (AuthlibBaseError, httpx.HTTPError, httpx2.HTTPError, ValueError):
+        logger.warning("Unable to start OIDC sign-in for %s", provider)
+        return HTMLResponse("<h2>Could not start sign-in</h2>", status_code=502)
 
-    # Build the callback URL from the current request
-    redirect_uri = os.environ.get("KESTREL_OAUTH_REDIRECT_URI")
-    if not redirect_uri:
-        callback_url = request.url_for("callback")
-        # Cloud Run terminates TLS, so the app sees HTTP internally.
-        # Use X-Forwarded-Proto to build the correct HTTPS URL.
-        proto = request.headers.get("x-forwarded-proto", callback_url.scheme)
-        if proto not in ("http", "https"):
-            proto = callback_url.scheme
-        redirect_uri = str(callback_url.replace(scheme=proto))
-
-    return await oauth.google.authorize_redirect(request, redirect_uri)
+    previous = request.session.get("oidc_attempt")
+    if previous and previous["provider"] != provider:
+        prior_config = providers.get(previous["provider"])
+        if prior_config:
+            await prior_config["client"].framework.clear_state_data(request.session, previous["state"])
+    request.session["oidc_attempt"] = {"provider": provider, "state": state}
+    return redirect
 
 
 @router.get("/callback")
 async def callback(request: Request):
-    """Handle Google OAuth callback."""
-    if "google" not in oauth._clients:
-        return HTMLResponse("<h2>OAuth not configured</h2>", status_code=503)
+    return await provider_callback(request, "google")
 
+
+def _cookie_profile_claim(value: object, json_limit: int) -> str:
+    if isinstance(value, str) and len(value) <= json_limit and len(json.dumps(value)) <= json_limit:
+        return value
+    return ""
+
+
+@router.get("/callback/{provider}")
+async def provider_callback(request: Request, provider: str):
+    """Validate the OIDC response and apply the existing operator allowlist."""
+    config = get_sign_in_providers(request.app).get(provider)
+    if config is None:
+        return HTMLResponse("<h2>Sign-in provider unavailable</h2>", status_code=404)
+    client = config["client"]
     try:
-        token = await oauth.google.authorize_access_token(request)
-    except Exception as exc:
-        logger.error(f"OAuth token exchange failed: {exc}")
+        token = await client.authorize_access_token(request)
+        userinfo = token.get("userinfo")
+        if not isinstance(userinfo, UserInfo):
+            raise ValueError("OIDC sign-in did not return validated ID token claims")
+    except (AuthlibBaseError, JoseError, httpx.HTTPError, httpx2.HTTPError, ValueError):
+        logger.warning("OIDC sign-in failed for %s", provider)
+        return HTMLResponse("<h2>Could not complete sign-in</h2>", status_code=400)
+
+    subject = userinfo.get(config["subject_claim"])
+    email = config["subjects"].get(subject) if isinstance(subject, str) else None
+    if config["legacy_google"] and not config["subjects"] and userinfo.get("email_verified") is True:
+        email = userinfo.get("email")
+    if not isinstance(email, str) or not email or not _email_authorized(email.lower()):
         return HTMLResponse(
-            "<h2>Authentication failed</h2><p>Could not complete Google sign-in.</p>",
-            status_code=400,
-        )
-
-    userinfo = token.get("userinfo")
-    if not userinfo:
-        return HTMLResponse("<h2>Authentication failed</h2><p>No user info returned.</p>", status_code=400)
-
-    email = userinfo.get("email", "").lower()
-
-    if not _email_authorized(email):
-        logger.warning(f"OAuth login denied for {email} (not authorized)")
-        return HTMLResponse(
-            f"<h2>Access Denied</h2>"
-            f"<p>{email} is not authorized to access this application.</p>"
-            f'<p><a href="/auth/logout">Try a different account</a></p>',
+            f'<h2>Access denied</h2><p><a href="{escape(browser_sign_in_path(request))}">Try a different account</a></p>',
             status_code=403,
         )
 
-    # Set session
-    request.session["user_email"] = email
-    request.session["user_name"] = userinfo.get("name", "")
-    request.session["user_picture"] = userinfo.get("picture", "")
-
-    logger.info(f"OAuth login: {email}")
-    return RedirectResponse(url="/", status_code=302)
+    request.session.pop("oidc_attempt", None)
+    request.session["user_email"] = email.lower()
+    request.session["user_name"] = _cookie_profile_claim(userinfo.get("name"), _SESSION_NAME_JSON_LIMIT)
+    request.session["user_picture"] = _cookie_profile_claim(userinfo.get("picture"), _SESSION_PICTURE_JSON_LIMIT)
+    return RedirectResponse(url=_application_path(request, "/"), status_code=302)
 
 
 @router.get("/logout")
@@ -176,7 +527,7 @@ async def logout(request: Request):
     email = request.session.get("user_email", "unknown")
     request.session.clear()
     logger.info(f"OAuth logout: {email}")
-    return RedirectResponse(url="/auth/login", status_code=302)
+    return RedirectResponse(url=browser_sign_in_path(request), status_code=302)
 
 
 @router.get("/me")

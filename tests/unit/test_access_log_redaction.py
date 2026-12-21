@@ -86,6 +86,33 @@ def test_oauth_request_and_state_query_fields_are_not_diagnostic_values():
     }, "Generic diagnostic query redaction retained OAuth request or state"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "marker"), [
+    ("/auth/callback", "/auth/callback"),
+    ("/auth/callback/microsoft", "/auth/callback"),
+    ("/mounted/auth/callback/microsoft", "/auth/callback"),
+    ("/oauth/mcp/callback", "/oauth/mcp/callback"),
+])
+async def test_oauth_callback_credentials_are_hidden_at_response_start(path, marker):
+    query = b"code=provider-code&state=provider-state"
+    scope = {"type": "http", "path": path, "raw_path": path.encode(), "query_string": query}
+    access_targets = []
+
+    async def app(request_scope, receive, send):
+        assert request_scope["query_string"] == query
+        await send({"type": "http.response.start", "status": 302, "headers": []})
+        assert request_scope["query_string"] == query
+
+    async def uvicorn_send(message):
+        if message["type"] == "http.response.start":
+            access_targets.append(get_path_with_query_string(scope))
+
+    await SensitiveQueryStringRedactionMiddleware(app)(scope, None, uvicorn_send)
+    assert access_targets == [marker]
+    assert scope["path"] == path and scope["query_string"] == query
+    assert re.search(PRIVATE_CAPABILITY_URL_PATTERN, "https://kestrel.example" + path)
+
+
 @pytest.mark.parametrize("path", LEGACY_PRIVATE_PATHS)
 @pytest.mark.parametrize("prefix", ["", "/api/agents/private-agent", "/api/agent-routes/cHJpdmF0ZQ"])
 def test_legacy_artifact_family_is_private_in_raw_and_decoded_paths(path, prefix):

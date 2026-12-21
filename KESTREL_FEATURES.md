@@ -866,6 +866,7 @@ Runtime security policy can still deny a discovered tool at call time; static ge
   - `POST /api/agent/stream`
 - [`kestrel_sovereign/endpoints/auth_oauth.py`](kestrel_sovereign/endpoints/auth_oauth.py)
   - `GET /auth/callback`
+  - `GET /auth/callback/{provider}`
   - `GET /auth/login`
   - `GET /auth/logout`
   - `GET /auth/me`
