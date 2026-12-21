@@ -508,8 +508,10 @@ async def test_the_snapshot_file_is_removed_on_exit_and_on_error(tmp_path, monke
 
 def _python_opens_of(path: Path, monkeypatch) -> list[str]:
     """Every Python-level open of ``path`` from now on. SQLite's own opens
-    happen in C and are not seen; a raw copy (``shutil.copyfile``, ``open``,
-    ``os.open``) is."""
+    happen in C and are not seen; a raw read (``shutil.copyfile``, ``open``,
+    ``pathlib.Path.read_bytes``, ``os.open``) is. ``builtins.open`` and
+    ``io.open`` are one function under two names, and pathlib calls it by
+    the second, so both names are replaced."""
     seen: list[str] = []
     real_open, real_os_open = builtins.open, os.open
     target = os.path.realpath(path)
@@ -530,6 +532,7 @@ def _python_opens_of(path: Path, monkeypatch) -> list[str]:
         return real_os_open(file, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "open", _open)
+    monkeypatch.setattr(io, "open", _open)
     monkeypatch.setattr(os, "open", _os_open)
     return seen
 
