@@ -3000,8 +3000,20 @@ def _ensure_utf8_stdio() -> None:
 def main() -> int:
     """Main entry point for the kestrel CLI."""
     _ensure_utf8_stdio()
+    # Only ``ask`` reads a delegated operator key. Withhold it before anything
+    # else runs, extension registration included: every other command may
+    # start servers, agents or tools, and none of them may inherit it.
+    from kestrel_sovereign.auth import ASK_API_KEY_ENV, withhold_ask_api_key
+
+    ask_api_key = os.environ.get(ASK_API_KEY_ENV)
+    withhold_ask_api_key(os.environ)
     parser = build_parser()
     args = parser.parse_args()
+    if args.command == "ask":
+        if ask_api_key is None:
+            os.environ.pop(ASK_API_KEY_ENV, None)
+        else:
+            os.environ[ASK_API_KEY_ENV] = ask_api_key
 
     if not args.command:
         parser.print_help()
@@ -3017,13 +3029,6 @@ def main() -> int:
             return 1
         (topic_parser or parser).print_help()
         return 0
-
-    if args.command != "ask":
-        # Only ``ask`` reads a delegated operator key. Every other command may
-        # start servers, agents or tools, and none of them may inherit it.
-        from kestrel_sovereign.auth import withhold_ask_api_key
-
-        withhold_ask_api_key(os.environ)
 
     from kestrel_sovereign.cli_release import cmd_release
     from kestrel_sovereign.cli_deploy import cmd_deploy

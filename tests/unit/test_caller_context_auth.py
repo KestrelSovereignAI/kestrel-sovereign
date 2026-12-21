@@ -136,6 +136,8 @@ async def test_sovereign_can_create_trusted_agent():
         CallerContext.anonymous(),
         CallerContext.authenticated("user@example.com"),
         CallerContext.authenticated("jwt@example.com", auth_method=AuthMethod.JWT),
+        # Acts with the Sovereign's standing on its one agent, never past it (#4613).
+        CallerContext.delegated_operator("codex", "ab" * 32),
     ],
 )
 async def test_non_sovereign_caller_cannot_create_trusted_agent(caller):
@@ -147,6 +149,20 @@ async def test_non_sovereign_caller_cannot_create_trusted_agent(caller):
     assert "unauthorized" in result.lower()
     assert "sovereign" in result.lower()
     agent.create_trusted_agent.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_delegated_key_keeps_sovereign_standing_on_its_own_agent():
+    """A per-agent Sovereign command is open to it; only host commands are not (#4613)."""
+    handler, agent = _make_handler()
+    agent.exit_safe_mode = MagicMock(return_value="Safe mode deactivated.")
+    agent._safe_mode = True
+
+    result = await handler.handle(
+        "!safe-mode exit", caller=CallerContext.delegated_operator("codex", "ab" * 32)
+    )
+
+    assert "deactivated" in result.lower()
 
 
 # Non-governance commands should work for any caller

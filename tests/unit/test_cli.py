@@ -358,16 +358,25 @@ class TestCommandDispatch:
         """Every command but ``ask`` may start a server or tool; none inherits the key (#4613)."""
         import os
 
+        from kestrel_sovereign import cli
+
         monkeypatch.setenv("KESTREL_ASK_API_KEY", "delegated-ask-secret")
         seen = []
+        build = cli.build_parser
 
         def record(_args):
             seen.append(os.environ.get("KESTREL_ASK_API_KEY"))
             return 0
 
-        with patch("sys.argv", argv), patch(handler, side_effect=record):
+        def record_build():
+            # Extension entry points register while the parser is built.
+            seen.append(os.environ.get("KESTREL_ASK_API_KEY"))
+            return build()
+
+        with patch("sys.argv", argv), patch(handler, side_effect=record), \
+                patch("kestrel_sovereign.cli.build_parser", side_effect=record_build):
             main()
-        assert seen == ["delegated-ask-secret" if keeps else ""]
+        assert seen == ["", "delegated-ask-secret" if keeps else ""]
 
     def test_dispatch_terminate(self):
         """'terminate' should dispatch to cmd_terminate."""

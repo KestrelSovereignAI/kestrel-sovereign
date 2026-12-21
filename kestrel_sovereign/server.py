@@ -3627,6 +3627,11 @@ async def _lifespan_startup(app: FastAPI):
             or getattr(app.state, "startup_cleanup_agent", None)):
         raise RuntimeError("unpublished provider/agent cleanup must retire before server restart")
     logger.info("Server starting up...")
+    # No server reads a delegated ask key, and nothing it starts may inherit
+    # one, however it was launched or whatever its .env holds (#4613).
+    from kestrel_sovereign.auth import withhold_ask_api_key
+
+    withhold_ask_api_key(os.environ)
     _set_startup_error(app, None)
     app.state.mandatory_feature_failures = []
     app.state.identity_readiness_failures = []
@@ -4991,25 +4996,37 @@ from kestrel_sovereign.security.request_auth import InteractiveAuthenticationLif
 app.add_middleware(InteractiveAuthenticationLifetimeMiddleware)
 
 
-#: The routes a delegated operator key reaches, after the host strips an
-#: agent prefix: that agent's own API (``kestrel ask`` uses ``/api/agent/info``
-#: and ``/api/agent/invoke``) and its conversation history (#4613). A key is
-#: put in force per agent, by that agent's record-change notice, so it may
-#: reach only what one agent serves. Every other route, including a host-wide
-#: one reached through an agent prefix, refuses it. A route is open to it only
-#: by being listed here.
-DELEGATED_KEY_ROUTES = ("/api/agent", "/api/conversations", "/api/sessions")
+#: The operations a delegated operator key may perform over HTTP, after the
+#: host strips an agent prefix (#4613): talk to that one agent and read its
+#: conversation history. ``kestrel ask`` uses ``GET /api/agent/info`` and
+#: ``POST /api/agent/invoke``. Inside a turn it opens, the key acts with the
+#: Sovereign's standing on that agent; everything else over HTTP refuses it,
+#: other methods on these paths included. An operation is open to it only by
+#: being listed here.
+DELEGATED_KEY_OPERATIONS = frozenset({
+    ("GET", "/api/agent/info"),
+    ("POST", "/api/agent/invoke"),
+    ("POST", "/api/agent/stream"),
+    ("POST", "/api/agent/stop"),
+})
+#: Read-only history: ``GET`` on these paths and on any path beneath them.
+DELEGATED_KEY_HISTORY_ROUTES = ("/api/conversations", "/api/sessions")
 
 
-def _delegated_key_route(path: str) -> bool:
-    return any(path == route or path.startswith(route + "/") for route in DELEGATED_KEY_ROUTES)
+def _delegated_key_operation(method: str, path: str) -> bool:
+    if (method, path) in DELEGATED_KEY_OPERATIONS:
+        return True
+    return method == "GET" and any(
+        path == route or path.startswith(route + "/") for route in DELEGATED_KEY_HISTORY_ROUTES
+    )
 
 
 def _delegated_key_agent(request: Request):
     """The one agent a delegated key's request reaches, or ``None``.
 
-    It is the agent the host will route the request to, and only for a route
-    in :data:`DELEGATED_KEY_ROUTES`.
+    It is the agent the host will route the request to, and only for an
+    operation in :data:`DELEGATED_KEY_OPERATIONS` or
+    :data:`DELEGATED_KEY_HISTORY_ROUTES`.
     """
     app_state = request.app.state
     manager = getattr(app_state, "agent_manager", None)
@@ -5018,7 +5035,7 @@ def _delegated_key_agent(request: Request):
     if routed is not None:
         name, remainder = routed
         path = "/" + remainder
-    if not _delegated_key_route(path):
+    if not _delegated_key_operation(request.method, path):
         return None
     if routed is not None:
         return manager.get_agent(routed[0])

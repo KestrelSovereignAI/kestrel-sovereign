@@ -143,6 +143,17 @@ class CallerContext:
         return self.role == CallerRole.SOVEREIGN
 
     @property
+    def has_host_authority(self) -> bool:
+        """Whether this caller holds the Sovereign's own authority.
+
+        A delegated operator key acts with the Sovereign's standing in the
+        turns it opens on the one agent it is in force on (#4613). Authority
+        that reaches past that agent, over the host or other agents, stays
+        with the Sovereign's own credentials.
+        """
+        return self.is_sovereign and not self.delegated_api_key
+
+    @property
     def delegated_principal(self) -> Optional[str]:
         """The record principal a delegated operator key resolved to, else ``None``."""
         if not self.delegated_api_key or self.identity is None:
