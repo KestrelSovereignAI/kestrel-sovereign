@@ -161,8 +161,16 @@ def spawned_agent_env(project_dir: Path) -> dict:
 
     Returns a copy. Nothing is exported: the point is to describe a child
     process, not to become one.
+
+    A delegated operator key is withheld from the child even when ``.env``
+    names one (:func:`~kestrel_sovereign.auth.withhold_ask_api_key`, #4613).
+    The ``kestrel`` CLI also withholds it from its own environment for every
+    command but ``ask``; this covers an agent started from inside a running
+    host, which is not a CLI command.
     """
     from dotenv import dotenv_values
+
+    from kestrel_sovereign.auth import withhold_ask_api_key
 
     env = os.environ.copy()
     env_file = project_dir / ".env"
@@ -172,6 +180,7 @@ def spawned_agent_env(project_dir: Path) -> dict:
             for key, value in dotenv_values(env_file).items()
             if value is not None
         })
+    withhold_ask_api_key(env)
     return env
 
 

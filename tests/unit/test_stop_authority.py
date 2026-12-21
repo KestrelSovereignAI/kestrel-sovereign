@@ -1431,13 +1431,16 @@ def test_live_agent_stop_cascades_only_through_signed_descendant_query() -> None
         CallerContext.authenticated("user@example.test"),
         CallerContext.authenticated("jwt-subject", AuthMethod.JWT),
         CallerContext.a2a_transport(),
+        CallerContext.delegated_operator("codex", "ab" * 32),
         None,
     ],
-    ids=["oauth-session", "jwt", "a2a-transport", "no-caller"],
+    ids=["oauth-session", "jwt", "a2a-transport", "delegated-operator-key", "no-caller"],
 )
 def test_live_agent_stop_cascades_only_for_the_sovereign(caller) -> None:
     """Any caller may stop the routed agent; only the sovereign's Stop
-    follows its signed descendants (#3143)."""
+    follows its signed descendants (#3143). A delegated operator key acts
+    with the Sovereign's standing but is in force on one agent only, so its
+    Stop never reaches another agent (#4613)."""
 
     from kestrel_sovereign.endpoints.agent import router
 

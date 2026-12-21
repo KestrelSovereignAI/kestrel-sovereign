@@ -519,6 +519,54 @@ kestrel config ./agent_data/myagent --set-port 8899  # Change port
 kestrel config ./agent_data/myagent --set-name MyAgent  # Change name
 ```
 
+### Give Claude Code or Codex its own ask key
+
+Generate a separate high-entropy API key for each scaffolding principal using
+your secret manager. Keep the secret there and compute its SHA-256 fingerprint
+from the exact key bytes, excluding any trailing newline. In the host's
+`sender-identities.json`, add each principal to the `principals` list of the
+section bound to your pinned Sovereign DID document. For example:
+
+```json
+[
+  {"name": "claude-code", "identities": [{"scheme": "api_key", "identity": "<64 lowercase hex digits>"}]},
+  {"name": "codex", "identities": [{"scheme": "api_key", "identity": "<different 64 lowercase hex digits>"}]}
+]
+```
+
+The record lives at `KESTREL_SENDER_IDENTITIES_PATH` or
+`<host data>/sender-identities.json`, outside agent-writable directories.
+After saving the record, send an ordinary chat message with your own
+`KESTREL_API_KEY` to each agent that will accept the delegated keys. The
+record-change notice activates that revision for the agent. Open another
+ordinary chat turn after any further edit. A key fingerprint assigned to
+multiple principals is refused. Keep the Sovereign's own key out of delegated
+entries: while the record lists it under a principal, the Sovereign's key is
+refused on every route. The fleet's A2A transport key is never accepted as a
+delegated key, since every managed agent holds it.
+
+Inject only the intended secret into the Claude Code or Codex session's
+environment as `KESTREL_ASK_API_KEY`, using your secret manager's process
+environment integration. From that session, run `kestrel ask <agent> "<message>"`.
+HTTP clients send the key in the `X-API-Key` or `Authorization: Bearer` header.
+On a fleet, use the agent's routed URL, such as
+`/api/agents/<agent>/api/agent/invoke`. Over HTTP a delegated key can talk to
+that one agent (`GET /api/agent/info`, `POST /api/agent/invoke`,
+`POST /api/agent/stream`, `POST /api/agent/stop`) and read its conversation
+history (`GET` on `/api/conversations...` and `/api/sessions`). The deprecated
+`/agent/...` spellings are rewritten to these same operations before the key is
+checked. Every other operation refuses it, host-wide ones included. In the turns it opens,
+the key acts with the Sovereign's standing on that agent. Authority past that
+agent stays with your own key: host administration commands such as
+`!create-agent` refuse it, and its Stop does not reach the agent's
+descendants. Every `kestrel` command other than `ask`, and every server at
+startup, blanks `KESTREL_ASK_API_KEY` in its own environment, so no server,
+agent or tool inherits the key. The agent attributes the turn to the
+named principal, acting for the Sovereign. An omitted session ID joins a recent
+conversation only when its latest turn has the same principal. Use
+`--session <id>` to continue a shared conversation or resume older history
+without sender attribution.
+
 ### Revising an agent's SOUL
 
 An agent's SOUL is stored as an encrypted, versioned resource in its database;

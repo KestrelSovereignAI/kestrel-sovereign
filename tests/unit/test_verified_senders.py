@@ -736,6 +736,377 @@ async def _opening_rows(agent, session_id: str) -> list[dict]:
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_process_rate_limiter")
+@pytest.mark.parametrize("fleet", [False, True])
+async def test_api_key_turns_have_their_own_sender_session_and_credential(
+    host, monkeypatch, caplog, fleet
+):
+    import httpx
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.auth import current_caller_context
+    from kestrel_sovereign.security.sovereign_key import api_key_fingerprint
+    from kestrel_sovereign import server
+
+    app = server.app
+    root_logger = logging.getLogger()
+    # Importing the server can replace root handlers during logging setup.
+    if caplog.handler not in root_logger.handlers:
+        monkeypatch.setattr(root_logger, "handlers", [*root_logger.handlers, caplog.handler])
+    caplog.set_level(logging.INFO, logger=server.__name__)
+
+    sovereign_key = "sovereign-fixture-secret-4613"
+    claude_key = "claude-fixture-secret-4613"
+    codex_key = "codex-fixture-secret-4613"
+    monkeypatch.setenv("KESTREL_API_KEY", sovereign_key)
+
+    def principal(name, key):
+        return {
+            "name": name,
+            "identities": [_identity(api_key_fingerprint(key), "api_key")],
+        }
+
+    claude = principal("claude-code", claude_key)
+    codex = principal("codex", codex_key)
+    host.write(_record(host.document, principals=[claude, codex]))
+    seen = []
+    async with _booted_agent(host, monkeypatch, seen=seen) as agent:
+        legacy_session = await agent.storage.resolve_session_id(None)
+        await agent.process_input("Unattributed previous turn", session_id=legacy_session)
+        agents = {"Kite": agent, "Other": SimpleNamespace(sender_identity_resolver=None)}
+        manager = SimpleNamespace(get_agent=agents.get, list_agents=lambda: agents) if fleet else None
+        monkeypatch.setattr(app.state, "agent", None if fleet else agent, raising=False)
+        monkeypatch.setattr(app.state, "agent_manager", manager, raising=False)
+        prefix = "/api/agents/Kite" if fleet else ""
+        authenticated = []
+        generate = agent.llm_service.generate_with_messages
+
+        async def record_caller(*args, **kwargs):
+            authenticated.append(current_caller_context())
+            return await generate(*args, **kwargs)
+
+        async def stream(**_kwargs):
+            authenticated.append(current_caller_context())
+            yield "Noted."
+            yield LLMResponse(content="", tool_calls=[])
+
+        monkeypatch.setattr(agent.llm_service, "generate_with_messages", record_caller)
+        monkeypatch.setattr(agent.llm_service, "stream_with_tool_detection", stream)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            async def send(key, prompt, *, session_id=None, bearer=False, door="invoke"):
+                headers = {"Authorization": f"Bearer {key}"} if bearer else {"X-API-Key": key}
+                # No application metadata or caller-selected header can supply identity.
+                headers["X-Kestrel-Principal"] = "forged-principal"
+                return await client.post(
+                    f"{prefix}/api/agent/{door}", headers=headers,
+                    json={"input": prompt, "session_id": session_id, "principal": "forged-principal"},
+                )
+
+            assert (await send(claude_key, "Before notice")).status_code == 401
+            response = await send(sovereign_key, "Please show the record")
+            assert response.status_code == 200, response.text
+            sovereign_session = response.json()["session_id"]
+            assert sovereign_session != legacy_session
+            marker = await _shown_marker(agent)
+            assert marker is not None
+            if fleet:
+                delegated = {"X-API-Key": claude_key}
+                assert (await client.get("/api/agents/Other/api/agent/info",
+                                         headers=delegated)).status_code == 401
+                assert (await client.get(f"{prefix}/api/agents/Other/api/agent/info",
+                                         headers=delegated)).status_code == 401
+                announcements = agent.sender_identity_resolver.announcements
+                last_shown = announcements.last_shown
+
+                async def rebind_during_admission():
+                    shown = await last_shown()
+                    agents["Kite"] = agents["Other"]
+                    return shown
+
+                try:
+                    with monkeypatch.context() as racing_route:
+                        racing_route.setattr(announcements, "last_shown", rebind_during_admission)
+                        refused = await client.get(f"{prefix}/api/agent/info", headers=delegated)
+                    assert refused.status_code == 401
+                finally:
+                    agents["Kite"] = agent
+
+            response = await send(claude_key, "First Claude turn")
+            assert response.status_code == 200, response.text
+            claude_session = response.json()["session_id"]
+            assert claude_session != sovereign_session
+            assert authenticated[-1].is_sovereign
+            assert authenticated[-1].credential_fingerprint == api_key_fingerprint(claude_key)
+            assert seen[-1][1].principal == "claude-code"
+            claude_caller = authenticated[-1]
+
+            response = await send(claude_key, "Second Claude turn")
+            assert response.status_code == 200, response.text
+            assert response.json()["session_id"] == claude_session
+
+            response = await send(codex_key, "Codex turn", bearer=True, door="stream")
+            assert response.status_code == 200 and "Noted." in response.text, response.text
+            codex_session = response.headers["X-Session-ID"]
+            assert codex_session not in {sovereign_session, claude_session}
+            assert authenticated[-1].credential_fingerprint == api_key_fingerprint(codex_key)
+
+            response = await send(claude_key, "Join Codex explicitly", session_id=codex_session)
+            assert response.status_code == 200, response.text
+            assert response.json()["session_id"] == codex_session
+            # The newest session's *latest* turn decides, even in a mixed session.
+            resumed = await send(claude_key, "Follow my previous turn")
+            assert resumed.status_code == 200, resumed.text
+            assert resumed.json()["session_id"] == codex_session
+
+            headers = {"X-API-Key": sovereign_key}
+            listing = await client.get(f"{prefix}/api/conversations", headers=headers)
+            assert listing.status_code == 200, listing.text
+            sessions = {item["session_id"]: item for item in listing.json()["conversations"]}
+            expected = {
+                sovereign_session: ["sovereign"],
+                claude_session: ["claude-code", "claude-code"],
+                codex_session: ["codex", "claude-code", "claude-code"],
+            }
+            for sid, principals in expected.items():
+                assert sessions[sid]["sender"]["principal"] == principals[0]
+                detail = await client.get(f"{prefix}/api/conversations/{sid}", headers=headers)
+                assert detail.status_code == 200, detail.text
+                turns = [item["sender"]["principal"] for item in detail.json()["messages"]
+                         if item["role"] == "user"]
+                assert turns == principals
+                stored = await _opening_rows(agent, sid)
+                assert [row["metadata"]["sender"]["principal"] for row in stored] == principals
+
+            # The request may have authenticated before an operator edits the
+            # file. Its turn still cannot show or acknowledge the new revision.
+            rotated_key = "rotated-claude-fixture-secret-4613"
+            host.write(_record(host.document, principals=[principal("claude-code", rotated_key), codex]))
+            await agent.process_input("Admitted before edit", session_id=claude_session,
+                                      caller=claude_caller)
+            assert not await _record_notices(agent, claude_session)
+            assert await _shown_marker(agent) == marker
+            assert (await send(rotated_key, "Too early")).status_code == 401
+            assert (await send(claude_key, "Removed key")).status_code == 401
+            assert (await send(codex_key, "Unchanged key on changed record")).status_code == 401
+            assert (await send(sovereign_key, "Show changed record")).status_code == 200
+            assert await _shown_marker(agent) != marker
+            assert (await send(rotated_key, "After notice")).status_code == 200
+
+        rows = await agent._raw_storage.db.fetchall(
+            "SELECT content, metadata, rendered_content FROM conversation_history"
+        )
+        for key in (sovereign_key, claude_key, codex_key, rotated_key):
+            assert key[:12] not in caplog.text
+            assert key[:12] not in repr(rows)
+            assert api_key_fingerprint(key) not in repr(rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["delegated", "sovereign", "quoted_sovereign", "cross_sovereign"])
+async def test_ambiguous_api_key_is_refused_and_logged_on_record_load(
+    conflict, host, monkeypatch, caplog
+):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from starlette.middleware.sessions import SessionMiddleware
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.security.sovereign_key import api_key_fingerprint
+    from kestrel_sovereign.server import auth_middleware
+
+    sovereign_key = "primary-conflict-fixture-key"
+    duplicate_key = "shared-conflict-fixture-key"
+    quoted = conflict == "quoted_sovereign"
+    presented_sovereign_key = json.dumps(sovereign_key) if quoted else sovereign_key
+    monkeypatch.setenv("KESTREL_API_KEY", f"'{presented_sovereign_key}'" if quoted else sovereign_key)
+    key = sovereign_key if conflict in {"sovereign", "quoted_sovereign"} else duplicate_key
+    owners = ["claude-code", "codex"] if conflict == "delegated" else ["claude-code"]
+    data = _record(host.document, principals=[
+        {"name": name, "identities": [_identity(api_key_fingerprint(key), "api_key")]}
+        for name in owners
+    ])
+    if conflict == "cross_sovereign":
+        other = _record(_sovereign_document("did:key:zOtherSovereign"), principals=[
+            {"name": "codex", "identities": [_identity(api_key_fingerprint(key), "api_key")]}
+        ])
+        data["sovereigns"].extend(other["sovereigns"])
+    host.write(data)
+    resolver = await host.shown_resolver()
+    assert "refused" in caplog.text
+    assert key[:12] not in caplog.text and api_key_fingerprint(key) not in caplog.text
+
+    app = FastAPI()
+    app.middleware("http")(auth_middleware)
+    app.add_middleware(SessionMiddleware, secret_key="test-secret")
+    app.state.agent = SimpleNamespace(sender_identity_resolver=resolver)
+
+    @app.get("/api/agent/info")
+    async def check():
+        return {"ok": True}
+
+    with TestClient(app) as client:
+        assert client.get("/api/agent/info", headers={"X-API-Key": key}).status_code == 401
+        expected = 401 if conflict in {"sovereign", "quoted_sovereign"} else 200
+        assert client.get("/api/agent/info", headers={
+            "X-API-Key": presented_sovereign_key,
+        }).status_code == expected
+
+
+def _auth_app(**state):
+    from fastapi import FastAPI
+    from starlette.middleware.sessions import SessionMiddleware
+
+    from kestrel_sovereign.server import auth_middleware
+
+    app = FastAPI()
+    app.middleware("http")(auth_middleware)
+    app.add_middleware(SessionMiddleware, secret_key="test-secret")
+    app.state.agent = None
+    for name, value in state.items():
+        setattr(app.state, name, value)
+    return app
+
+
+def _api_key_principal(name: str, key: str) -> dict:
+    from kestrel_sovereign.security.sovereign_key import api_key_fingerprint
+
+    return {"name": name, "identities": [_identity(api_key_fingerprint(key), "api_key")]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_view", ["no_resolver", "agent_can_write_record", "agent_not_loaded"])
+async def test_a_sovereign_key_the_record_delegates_is_refused_whatever_the_agent_sees(
+    agent_view, host, monkeypatch
+):
+    """The conflict is the host record's, never one agent's view of it (#4613)."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    sovereign_key = "sovereign-view-fixture-key"
+    monkeypatch.setenv("KESTREL_API_KEY", sovereign_key)
+    host.write(_record(host.document, principals=[_api_key_principal("codex", sovereign_key)]))
+    path = "/api/agent/info"
+    if agent_view == "no_resolver":
+        app = _auth_app(agent=SimpleNamespace(sender_identity_resolver=None))
+    elif agent_view == "agent_can_write_record":
+        resolver = host.resolver(identity_export_dir=host.root)
+        assert (await resolver.refresh()).marker == "unusable"
+        app = _auth_app(agent=SimpleNamespace(sender_identity_resolver=resolver))
+    else:
+        # A fleet agent that is not loaded yet: the manager may publish it
+        # before routing runs, so authentication cannot leave it to routing.
+        agents = {}
+        app = _auth_app(agent_manager=SimpleNamespace(get_agent=agents.get, list_agents=lambda: agents))
+        path = "/api/agents/Cold/api/agent/info"
+
+    @app.get(path)
+    async def check():
+        return {"ok": True}
+
+    with TestClient(app) as client:
+        assert client.get(path, headers={"X-API-Key": sovereign_key}).status_code == 401
+        host.write(_record(host.document, principals=[]))
+        assert client.get(path, headers={"X-API-Key": sovereign_key}).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fleet", [False, True])
+async def test_a_delegated_key_reaches_only_its_agents_chat_and_history(fleet, host, monkeypatch):
+    """Exact chat operations and read-only history; any other route or method,
+    a host-wide one reached through an agent prefix included, refuses it (#4613)."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    sovereign_key = "sovereign-route-fixture-key"
+    codex_key = "codex-route-fixture-key"
+    monkeypatch.setenv("KESTREL_API_KEY", sovereign_key)
+    host.write(_record(host.document, principals=[_api_key_principal("codex", codex_key)]))
+    agent = SimpleNamespace(sender_identity_resolver=await host.shown_resolver())
+    if fleet:
+        agents = {"Kite": agent}
+        app = _auth_app(agent_manager=SimpleNamespace(get_agent=agents.get, list_agents=lambda: agents))
+    else:
+        app = _auth_app(agent=agent)
+    prefix = "/api/agents/Kite" if fleet else ""
+    reached = [
+        ("GET", "/api/agent/info"), ("POST", "/api/agent/invoke"), ("POST", "/api/agent/stream"),
+        ("POST", "/api/agent/stop"), ("GET", "/api/conversations"),
+        ("GET", "/api/conversations/s1"), ("GET", "/api/conversations/s1/transcript"),
+        ("GET", "/api/sessions"),
+    ]
+    refused = [
+        ("GET", "/api/ipfs/node"), ("GET", "/api/features/installed"),
+        ("POST", "/api/agent/attachments/import"), ("GET", "/api/agent/channels/telegram/link-qr.png"),
+        ("POST", "/api/agent/privacy-mode"), ("GET", "/api/agent/invoke"),
+        ("DELETE", "/api/conversations/s1"), ("POST", "/api/conversations/s1/purge"),
+        ("GET", "/api/agentx"), ("GET", "/api/conversationsx"),
+    ]
+
+    async def ok():
+        return {"ok": True}
+
+    for method, route in reached + refused:
+        app.add_api_route(route, ok, methods=[method])
+    with TestClient(app) as client:
+        for method, route in reached:
+            response = client.request(method, prefix + route, headers={"X-API-Key": codex_key})
+            assert response.status_code == 200, (method, route)
+        for method, route in refused:
+            response = client.request(method, prefix + route, headers={"X-API-Key": codex_key})
+            assert response.status_code == 401, (method, route)
+        if not fleet:
+            for method, route in refused:
+                response = client.request(method, route, headers={"X-API-Key": sovereign_key})
+                assert response.status_code == 200, (method, route)
+
+
+@pytest.mark.asyncio
+async def test_the_fleet_transport_key_is_never_a_delegated_key(host, monkeypatch, caplog):
+    """Every managed peer holds it, so no principal may be named by it (#4613)."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    transport_key = "fleet-transport-fixture-key"
+    monkeypatch.setenv("KESTREL_API_KEY", "sovereign-transport-fixture-key")
+    monkeypatch.setenv("KESTREL_A2A_TRANSPORT_KEY", transport_key)
+    host.write(_record(host.document, principals=[_api_key_principal("codex", transport_key)]))
+    app = _auth_app(agent=SimpleNamespace(sender_identity_resolver=await host.shown_resolver()))
+
+    @app.get("/api/agent/info")
+    async def check():
+        return {"ok": True}
+
+    with TestClient(app) as client:
+        assert client.get("/api/agent/info", headers={"X-API-Key": transport_key}).status_code == 401
+        assert "A2A transport key under principal codex" in caplog.text
+        assert transport_key not in caplog.text
+        monkeypatch.setenv("KESTREL_A2A_TRANSPORT_KEY", "another-fleet-transport-key")
+        assert client.get("/api/agent/info", headers={"X-API-Key": transport_key}).status_code == 200
+
+
+@pytest.mark.parametrize("fingerprints_only", [True, False])
+def test_principal_record_requires_at_most_one_fingerprint(fingerprints_only, host):
+    from kestrel_sovereign.security.sovereign_key import api_key_fingerprint
+
+    secret = "plaintext-fixture-secret"
+    identity = api_key_fingerprint(secret) if fingerprints_only else secret
+    identities = [_identity(identity, "api_key")]
+    if fingerprints_only:
+        identities.append(_identity(api_key_fingerprint("other-key"), "api_key"))
+    record = _record(host.document, principals=[{"name": "codex", "identities": identities}])
+    with pytest.raises(record_module.SenderIdentityRecordError) as caught:
+        record_module.parse_sender_identities(json.dumps(record).encode(), path=host.record_path)
+    assert "fingerprint" in str(caught.value)
+    assert secret[:12] not in str(caught.value)
+
+
 async def test_verified_sovereign_turn_then_unverified_turn_in_the_same_session(
     host, monkeypatch
 ):
@@ -1057,3 +1428,52 @@ def test_the_verified_prompt_does_not_promise_tool_standing_the_turn_lacks():
     assert "use your tools as you would in a chat turn" not in text
     assert "It is still a channel turn" in text
     assert "no API key and no console" in text
+
+
+@pytest.mark.parametrize("name", ["api_key", "a2a_transport", "mcp_transport", "sovereign-ops"])
+def test_a_delegated_caller_never_shares_an_identity_with_a_built_in_caller(name):
+    """Whatever a principal is named, its delegated caller's identity, and the
+    digest durable state keys on, differ from the Sovereign's and from every
+    transport caller's; its attribution still names the principal (#4613)."""
+
+    from kestrel_sovereign.auth import CallerContext, caller_identity_digest
+    from kestrel_sovereign.verified_senders.resolution import api_key_sender
+
+    delegated = CallerContext.delegated_operator(name, "f" * 64)
+    built_in = [
+        CallerContext.sovereign(),
+        CallerContext.a2a_transport(),
+        CallerContext.mcp_transport(),
+    ]
+    assert delegated.identity not in {caller.identity for caller in built_in}
+    assert caller_identity_digest(delegated) not in {
+        caller_identity_digest(caller) for caller in built_in
+    }
+    assert delegated.delegated_principal == name
+    sender = api_key_sender(delegated)
+    assert sender.principal == name and sender.standing is SenderStanding.PRINCIPAL
+    assert CallerContext.sovereign().delegated_principal is None
+
+
+@pytest.mark.asyncio
+async def test_a_server_withholds_a_delegated_ask_key_from_everything_it_starts(monkeypatch):
+    """However the server was launched, and whatever its .env holds (#4613)."""
+    from fastapi import FastAPI
+
+    from kestrel_sovereign import server
+
+    class Started(Exception):
+        pass
+
+    seen = []
+
+    def stop_here(_app, _error):
+        seen.append(os.environ.get("KESTREL_ASK_API_KEY"))
+        raise Started
+
+    monkeypatch.setenv("KESTREL_ASK_API_KEY", "delegated-ask-secret")
+    monkeypatch.setattr(server, "_set_startup_error", stop_here)
+    with pytest.raises(Started):
+        async with server._lifespan_startup(FastAPI()):
+            pass
+    assert seen == [""]

@@ -132,3 +132,14 @@ def requires_sovereign_authority(command: str) -> bool:
     """Return whether a canonical command requires sovereign authority."""
 
     return command in SOVEREIGN_COMMANDS
+
+
+def requires_host_authority(command: str) -> bool:
+    """Return whether a canonical command reaches past the routed agent.
+
+    Such a command needs the Sovereign's own authority
+    (:attr:`~kestrel_sovereign.auth.CallerContext.has_host_authority`), which a
+    delegated operator key does not hold (#4613).
+    """
+
+    return command in HOST_ADMIN_COMMANDS

@@ -241,6 +241,7 @@ def _detect_running_agent_server(
     *,
     operator_api_key: str = "",
     operator_api_keys: tuple[str, ...] = (),
+    ask_api_key: str | None = None,
 ) -> Optional[tuple[str, str]]:
     """Probe for a running server that hosts this agent.
 
@@ -287,6 +288,20 @@ def _detect_running_agent_server(
         except httpx.RequestError:
             continue
         if health.status_code != 200:
+            continue
+        if ask_api_key is not None:
+            # The explicit ask credential owns both discovery and invocation.
+            # A public health response cannot attest that this key works.
+            try:
+                info = httpx.get(
+                    f"{origin}{prefix}/api/agent/info",
+                    timeout=2.0,
+                    headers={"X-API-Key": ask_api_key},
+                )
+            except httpx.RequestError:
+                continue
+            if info.status_code == 200:
+                return (f"{origin}{prefix}", ask_api_key)
             continue
         api_key = ""
         if not prefix:
@@ -571,6 +586,13 @@ def cmd_ask(args) -> int:
     in-process instance — that fallback is the latency trap ``ask`` is
     built to sidestep (#1287).
     """
+    from kestrel_sovereign.auth import normalize_api_key
+
+    ask_api_key = normalize_api_key(os.environ.get("KESTREL_ASK_API_KEY"))
+    if "KESTREL_ASK_API_KEY" in os.environ and ask_api_key is None:
+        print("KESTREL_ASK_API_KEY is set but empty.", file=sys.stderr)
+        return 1
+
     project_dir = _get_project_dir()
     multi_agent = MultiAgentConfig.load(project_dir / MULTI_AGENT_CONFIG_FILENAME)
     local_agents = multi_agent.get_local_agents()
@@ -586,9 +608,16 @@ def cmd_ask(args) -> int:
         args.name,
         agent_cfg,
         multi_agent,
-        operator_api_keys=_operator_api_keys(project_dir),
+        operator_api_keys=_operator_api_keys(project_dir) if ask_api_key is None else (),
+        ask_api_key=ask_api_key,
     )
     if server is None:
+        if ask_api_key is not None:
+            print(
+                f"No running server accepted KESTREL_ASK_API_KEY for agent '{args.name}'.",
+                file=sys.stderr,
+            )
+            return 1
         print(
             f"No running server hosts agent '{args.name}'. "
             f"`kestrel ask` only talks to a live agent — start it first "
@@ -2559,6 +2588,7 @@ def build_parser() -> argparse.ArgumentParser:
         "ask",
         help="Send one message to a running agent and print its reply "
              "(non-interactive)",
+        epilog="Set KESTREL_ASK_API_KEY in this process to use a delegated operator key.",
     )
     ask_p.add_argument("name", help="Agent name")
     ask_p.add_argument("message", help="Message to send")
@@ -2970,8 +3000,20 @@ def _ensure_utf8_stdio() -> None:
 def main() -> int:
     """Main entry point for the kestrel CLI."""
     _ensure_utf8_stdio()
+    # Only ``ask`` reads a delegated operator key. Withhold it before anything
+    # else runs, extension registration included: every other command may
+    # start servers, agents or tools, and none of them may inherit it.
+    from kestrel_sovereign.auth import ASK_API_KEY_ENV, withhold_ask_api_key
+
+    ask_api_key = os.environ.get(ASK_API_KEY_ENV)
+    withhold_ask_api_key(os.environ)
     parser = build_parser()
     args = parser.parse_args()
+    if args.command == "ask":
+        if ask_api_key is None:
+            os.environ.pop(ASK_API_KEY_ENV, None)
+        else:
+            os.environ[ASK_API_KEY_ENV] = ask_api_key
 
     if not args.command:
         parser.print_help()

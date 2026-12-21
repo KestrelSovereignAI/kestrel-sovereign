@@ -17,9 +17,10 @@ import contextvars
 from contextlib import AbstractContextManager, contextmanager
 from typing import Iterator, Optional
 
+from kestrel_sovereign.auth import current_caller_context
 from kestrel_sovereign.turn_scope import turn_scoped
 
-from .resolution import SenderResolution
+from .resolution import SenderResolution, api_key_sender
 
 _TURN_SENDER: contextvars.ContextVar[Optional[SenderResolution]] = contextvars.ContextVar(
     "kestrel_turn_sender", default=None
@@ -48,11 +49,11 @@ def open_turn_sender(
 ) -> AbstractContextManager[None]:
     """Publish the sender of the turn being entered, or explicitly none.
 
-    The turn entry points call this unconditionally, so an inherited value
-    never survives into a new turn.
+    The turn entry points call this unconditionally. On an API turn the
+    invocation owns a fresh caller binding, which supplies its sender.
     """
 
-    return _turn_sender_scope(sender)
+    return _turn_sender_scope(sender if sender is not None else api_key_sender(current_caller_context()))
 
 
 def bind_turn_sender(

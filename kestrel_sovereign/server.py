@@ -824,19 +824,11 @@ async def verify_api_key(
     if SERVE_UI and request.url.path.startswith("/static"):
         return True
 
-    expected_key = get_api_key()
+    from kestrel_sovereign.auth import AuthMethod
 
-    if api_key_header and secrets.compare_digest(api_key_header, expected_key):
+    caller = getattr(request.state, "caller", None)
+    if caller is not None and caller.auth_method is AuthMethod.API_KEY:
         return True
-    if token and secrets.compare_digest(token.credentials, expected_key):
-        return True
-
-    # Support query parameter auth for SSE endpoints only (EventSource can't send headers)
-    # Restricted to SSE_PATHS to avoid leaking keys in URL logs on other endpoints
-    api_key_query = request.query_params.get("api_key")
-    if api_key_query and request.url.path in SSE_PATHS:
-        if secrets.compare_digest(api_key_query, expected_key):
-            return True
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -3635,6 +3627,11 @@ async def _lifespan_startup(app: FastAPI):
             or getattr(app.state, "startup_cleanup_agent", None)):
         raise RuntimeError("unpublished provider/agent cleanup must retire before server restart")
     logger.info("Server starting up...")
+    # No server reads a delegated ask key, and nothing it starts may inherit
+    # one, however it was launched or whatever its .env holds (#4613).
+    from kestrel_sovereign.auth import withhold_ask_api_key
+
+    withhold_ask_api_key(os.environ)
     _set_startup_error(app, None)
     app.state.mandatory_feature_failures = []
     app.state.identity_readiness_failures = []
@@ -4999,6 +4996,97 @@ from kestrel_sovereign.security.request_auth import InteractiveAuthenticationLif
 app.add_middleware(InteractiveAuthenticationLifetimeMiddleware)
 
 
+#: The operations a delegated operator key may perform over HTTP, after the
+#: host strips an agent prefix (#4613): talk to that one agent and read its
+#: conversation history. ``kestrel ask`` uses ``GET /api/agent/info`` and
+#: ``POST /api/agent/invoke``. Inside a turn it opens, the key acts with the
+#: Sovereign's standing on that agent; everything else over HTTP refuses it,
+#: other methods on these paths included. An operation is open to it only by
+#: being listed here.
+DELEGATED_KEY_OPERATIONS = frozenset({
+    ("GET", "/api/agent/info"),
+    ("POST", "/api/agent/invoke"),
+    ("POST", "/api/agent/stream"),
+    ("POST", "/api/agent/stop"),
+})
+#: Read-only history: ``GET`` on these paths and on any path beneath them.
+DELEGATED_KEY_HISTORY_ROUTES = ("/api/conversations", "/api/sessions")
+
+
+def _delegated_key_operation(method: str, path: str) -> bool:
+    if (method, path) in DELEGATED_KEY_OPERATIONS:
+        return True
+    return method == "GET" and any(
+        path == route or path.startswith(route + "/") for route in DELEGATED_KEY_HISTORY_ROUTES
+    )
+
+
+def _delegated_key_agent(request: Request):
+    """The one agent a delegated key's request reaches, or ``None``.
+
+    It is the agent the host will route the request to, and only for an
+    operation in :data:`DELEGATED_KEY_OPERATIONS` or
+    :data:`DELEGATED_KEY_HISTORY_ROUTES`.
+    """
+    app_state = request.app.state
+    manager = getattr(app_state, "agent_manager", None)
+    path = request.scope["path"]
+    routed = _routed_agent_path(path) if manager is not None else None
+    if routed is not None:
+        name, remainder = routed
+        path = "/" + remainder
+    if not _delegated_key_operation(request.method, path):
+        return None
+    if routed is not None:
+        return manager.get_agent(routed[0])
+    agent = getattr(request.state, "agent", None)
+    return agent if agent is not None else getattr(app_state, "agent", None)
+
+
+async def _authenticate_operator_key(
+    request: Request, presented: str, expected: str, *, allow_delegated: bool = True
+):
+    from kestrel_sovereign.auth import CallerContext
+    from kestrel_sovereign.security.sovereign_key import api_key_fingerprint, sovereign_key_fingerprints
+    from kestrel_sovereign.verified_senders import (
+        SenderIdentityResolver,
+        host_record_delegates_sovereign_key,
+    )
+
+    if secrets.compare_digest(presented.encode("utf-8"), expected.encode("utf-8")):
+        if await asyncio.to_thread(host_record_delegates_sovereign_key, expected):
+            return None
+        return CallerContext.sovereign(credential=presented)
+    fingerprint = api_key_fingerprint(presented)
+    if not allow_delegated or fingerprint in sovereign_key_fingerprints(expected):
+        return None
+    agent = _delegated_key_agent(request)
+    resolver = getattr(agent, "sender_identity_resolver", None)
+    if not isinstance(resolver, SenderIdentityResolver):
+        return None
+    principal = await resolver.api_key_principal(fingerprint, await resolver.refresh())
+    if principal is None:
+        return None
+    # Every managed peer holds the fleet's transport key, so it can never be
+    # one principal's key. Read only once a record has named a principal for
+    # this key: reading it may create the host's key file.
+    if fingerprint == api_key_fingerprint(ensure_a2a_transport_key()):
+        logger.warning(
+            "The sender identity record lists the host's A2A transport key under "
+            "principal %s. Every managed peer holds that key; it is refused.",
+            principal,
+        )
+        return None
+    # Reading the marker awaited storage. Pin the recipient before dispatch
+    # and refuse if the route was rebound while admission was in flight.
+    if _route_agent_scope(request.scope) is not None:
+        return None
+    if _delegated_key_agent(request) is not agent:
+        return None
+    request.state.agent = agent
+    return CallerContext.delegated_operator(principal, fingerprint)
+
+
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     """Global authentication middleware.
@@ -5165,11 +5253,8 @@ async def auth_middleware(request: Request, call_next):
 
         # Check X-API-Key header
         api_key_header = request.headers.get(API_KEY_NAME)
-        if api_key_header and secrets.compare_digest(api_key_header, expected_key):
-            caller = CallerContext.sovereign(
-                AuthMethod.API_KEY,
-                credential=api_key_header,
-            )
+        if api_key_header:
+            caller = await _authenticate_operator_key(request, api_key_header, expected_key)
 
         # Check Bearer token (API key OR JWT)
         if caller is None:
@@ -5177,12 +5262,9 @@ async def auth_middleware(request: Request, call_next):
             if auth_header and auth_header.startswith("Bearer "):
                 token = auth_header[7:]
                 # First try: API key match
-                if secrets.compare_digest(token, expected_key):
-                    caller = CallerContext.sovereign(
-                        AuthMethod.API_KEY,
-                        credential=token,
-                    )
-                else:
+                if token:
+                    caller = await _authenticate_operator_key(request, token, expected_key)
+                if caller is None:
                     # Second try: JWT token
                     try:
                         from kestrel_sovereign.endpoints.auth_oauth import _verify_jwt
@@ -5211,11 +5293,9 @@ async def auth_middleware(request: Request, call_next):
                 _scope_path == p or _scope_path.endswith(p) for p in SSE_PATHS
             ) or _scope_path.endswith("/link-qr.png")
             if api_key_query and _query_key_ok:
-                if secrets.compare_digest(api_key_query, expected_key):
-                    caller = CallerContext.sovereign(
-                        AuthMethod.API_KEY,
-                        credential=api_key_query,
-                    )
+                caller = await _authenticate_operator_key(
+                    request, api_key_query, expected_key, allow_delegated=False,
+                )
 
         # Check OAuth session cookie
         if caller is None:
@@ -5243,7 +5323,7 @@ async def auth_middleware(request: Request, call_next):
                 unauthenticated_root_dispatch = True
 
     except Exception as exc:
-        logger.error(f"Auth error: {exc}")
+        logger.error("Auth error (%s)", type(exc).__name__)
         return api_error_response(
             status_code=401,
             code="authentication_failed",
@@ -5252,6 +5332,13 @@ async def auth_middleware(request: Request, call_next):
 
     if caller is not None:
         request.state.caller = caller
+        if caller.auth_method is AuthMethod.API_KEY:
+            from kestrel_sovereign.storage.turn_provenance import request_session_principal_scope
+            from kestrel_sovereign.verified_senders.resolution import api_key_sender
+
+            sender = api_key_sender(caller)
+            with request_session_principal_scope(sender.principal if sender else None):
+                return await call_next(request)
         return await call_next(request)
     if unauthenticated_root_dispatch:
         return await call_next(request)

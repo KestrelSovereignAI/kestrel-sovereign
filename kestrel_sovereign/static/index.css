@@ -742,6 +742,19 @@ nav {
     text-overflow: ellipsis;
 }
 
+.conversation-sender {
+    font-size: 0.75rem;
+    margin-bottom: 0.25rem;
+    overflow-wrap: anywhere;
+}
+
+.conversations-sender-filter:not([hidden]) {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.85rem;
+}
+
 /* Full-text search hit context: decrypted excerpt around the first matching
    message, rendered under the preview with the term <mark>-highlighted. */
 .conversation-match-snippet {

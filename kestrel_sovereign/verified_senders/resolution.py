@@ -35,7 +35,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -45,12 +45,20 @@ from typing import Any, Optional, Protocol
 from kestrel_sdk.channels import VerifiedSender
 from packaging.utils import canonicalize_name
 
-from kestrel_sovereign.auth import current_caller_context
+from kestrel_sovereign.auth import (
+    AuthMethod,
+    CallerContext,
+    current_caller_context,
+    normalize_api_key,
+)
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.security.sovereign_key import sovereign_key_fingerprints
 
 from .record import (
+    API_KEY_SCHEME,
     SOVEREIGN_PRINCIPAL,
     SenderIdentity,
+    SenderIdentityRecord,
     SenderIdentityRecordError,
     SenderIdentityRecordMissing,
     SovereignSection,
@@ -184,6 +192,66 @@ class SenderRecordState:
     marker: str
     section: Optional[SovereignSection] = None
     reason: Optional[str] = None
+    record: Optional[SenderIdentityRecord] = field(default=None, repr=False)
+
+    def conflicts_with_sovereign_key(self, configured_key: str) -> bool:
+        return self.record is not None and record_delegates_sovereign_key(
+            self.record, configured_key
+        )
+
+
+def record_delegates_sovereign_key(
+    record: SenderIdentityRecord, configured_key: str
+) -> bool:
+    """Whether ``record`` lists the Sovereign's own key under another principal."""
+
+    return any(
+        record.delegates_api_key(SenderIdentity(API_KEY_SCHEME, fingerprint))
+        for fingerprint in sovereign_key_fingerprints(configured_key)
+    )
+
+
+def host_record_delegates_sovereign_key(
+    configured_key: str, *, environ: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Whether the host's record lists the Sovereign's key under another principal.
+
+    The Sovereign's key is then refused on every route: whoever presents it
+    may be the principal the record names, so no turn can be attributed to the
+    Sovereign by it (#4613). This is a fact about the host's one record file,
+    so it is read here, once for the host, and never through one agent's view
+    of it. An agent's resolver drops a record that agent could write, or one
+    with no section for its pinned Sovereign; either would make the answer
+    depend on which agent a request names, or on whether that agent is loaded
+    yet.
+
+    A record that is missing or cannot be read lists no principal, so no other
+    principal can hold any key: there is nothing to attribute the Sovereign's
+    key to, and it is the Sovereign's, as it was before records existed.
+
+    Synchronous file I/O: an event-loop caller runs it in a worker thread.
+    """
+
+    try:
+        record = read_sender_identity_record(
+            configured_sender_identities_path(environ=environ)
+        )
+    except SenderIdentityRecordError:
+        return False
+    return record_delegates_sovereign_key(record, configured_key)
+
+
+def api_key_sender(caller: CallerContext | None) -> SenderResolution | None:
+    """Attribute an API turn using the original authenticated caller."""
+    if caller is None or not caller.is_sovereign or caller.auth_method is not AuthMethod.API_KEY:
+        return None
+    return SenderResolution(
+        SenderStanding.PRINCIPAL if caller.delegated_api_key else SenderStanding.SOVEREIGN,
+        channel="api",
+        scheme=API_KEY_SCHEME,
+        method=API_KEY_SCHEME,
+        principal=caller.delegated_principal if caller.delegated_api_key else SOVEREIGN_PRINCIPAL,
+    )
 
 
 class SenderRecordAnnouncements(Protocol):
@@ -256,7 +324,7 @@ class SenderIdentityResolver:
         self._identity_export_dir = identity_export_dir
         self._trust_root_path = trust_root_path
         self._environ = environ
-        self._logged: Optional[tuple[str, Optional[str]]] = None
+        self._logged: Optional[tuple[str, Optional[str], bool]] = None
         self._logged_unshown: Optional[str] = None
 
     def _agent_owned(self, env: Mapping[str, str]) -> list[tuple[str, Path]]:
@@ -318,6 +386,7 @@ class SenderIdentityResolver:
             return SenderRecordState(
                 path=str(path),
                 marker=marker,
+                record=record,
                 reason=f"this agent has no usable pinned Sovereign identity document ({error})",
             )
         section = record.section_for(
@@ -327,15 +396,21 @@ class SenderIdentityResolver:
             return SenderRecordState(
                 path=str(path),
                 marker=marker,
+                record=record,
                 reason=(
                     "the record has no section bound to this agent's pinned "
                     "Sovereign identity document (its DID and fingerprint)"
                 ),
             )
-        return SenderRecordState(path=str(path), marker=marker, section=section)
+        return SenderRecordState(path=str(path), marker=marker, section=section, record=record)
 
     def _log(self, state: SenderRecordState) -> None:
-        key = (state.marker, state.reason)
+        env = os.environ if self._environ is None else self._environ
+        sovereign_key = normalize_api_key(env.get("KESTREL_API_KEY"))
+        sovereign_conflict = bool(
+            sovereign_key and state.conflicts_with_sovereign_key(sovereign_key)
+        )
+        key = (state.marker, state.reason, sovereign_conflict)
         if key == self._logged:
             return
         previous = self._logged
@@ -347,6 +422,18 @@ class SenderIdentityResolver:
             if changed
             else f"Sender identity record for agent {self._agent_name}: {state.marker}"
         )
+        if sovereign_conflict:
+            logger.warning(
+                "Sender identity record %s lists KESTREL_API_KEY under a delegated or "
+                "ambiguous principal. The configured Sovereign key is refused.",
+                state.path,
+            )
+        if state.record is not None and state.record.conflicted_api_keys:
+            logger.warning(
+                "Sender identity record %s assigns API keys to more than one principal. "
+                "The conflicting keys are refused.",
+                state.path,
+            )
         if state.section is None:
             logger.warning(
                 "%s at %s; every channel sender is unverified: %s",
@@ -371,6 +458,31 @@ class SenderIdentityResolver:
         self._log(state)
         return state
 
+    async def _record_was_shown(self, state: SenderRecordState) -> bool:
+        if await self.announcements.last_shown() == state.marker:
+            return True
+        if self._logged_unshown != state.marker:
+            self._logged_unshown = state.marker
+            logger.warning(
+                "Sender identity record for agent %s (%s) has not been shown "
+                "to the Sovereign yet. Channel senders and delegated API keys "
+                "are unverified until the Sovereign's own API-key turn shows it.",
+                self._agent_name, state.marker,
+            )
+        return False
+
+    async def api_key_principal(self, fingerprint: str, state: SenderRecordState) -> str | None:
+        """Resolve a fingerprint against this agent's current, announced record."""
+        if state.section is None or state.record is None:
+            return None
+        identity = SenderIdentity(API_KEY_SCHEME, fingerprint)
+        if identity in state.record.conflicted_api_keys:
+            return None
+        principal = state.section.principal_for(identity)
+        if principal in (None, SOVEREIGN_PRINCIPAL) or not await self._record_was_shown(state):
+            return None
+        return principal
+
     async def resolve(
         self, verified_sender: Optional[VerifiedSender], *, channel_type: str
     ) -> SenderResolution:
@@ -386,20 +498,10 @@ class SenderIdentityResolver:
             scheme=verified_sender.scheme,
             method=verified_sender.method,
         )
-        state = await self.refresh()
-        if state.section is None:
+        if verified_sender.scheme == API_KEY_SCHEME:
             return unverified
-        if await self.announcements.last_shown() != state.marker:
-            # The person who changed the record must not be the first to use
-            # the change: it verifies nobody until the Sovereign has seen it.
-            if self._logged_unshown != state.marker:
-                self._logged_unshown = state.marker
-                logger.warning(
-                    "Sender identity record for agent %s (%s) has not been shown "
-                    "to the Sovereign yet; every channel sender is unverified "
-                    "until a Sovereign API-key turn shows it",
-                    self._agent_name, state.marker,
-                )
+        state = await self.refresh()
+        if state.section is None or not await self._record_was_shown(state):
             return unverified
         principal = state.section.principal_for(
             SenderIdentity(verified_sender.scheme, verified_sender.identity)
@@ -430,8 +532,7 @@ def _change_notice(state: SenderRecordState, previous: Optional[str]) -> str:
     lines = [
         "<operator_notice>",
         "The sender identity record changed. It decides which channel senders "
-        "are verified as the Sovereign or as another known principal. Until "
-        "this notice it verified nobody; from now on it is in force.",
+        "and delegated API keys are verified. This notice puts the record in force.",
         f"Record: {state.path}",
         f"Before: {previous or 'not seen before'}",
         f"Now: {state.marker}",
@@ -464,8 +565,8 @@ async def announce_record_change(
     next API-key turn. Returns whether a notice was written.
     """
 
-    caller = current_caller_context()
-    if caller is None or not caller.is_sovereign:
+    sender = api_key_sender(current_caller_context())
+    if sender is None or not sender.is_sovereign:
         return False
     state = await resolver.refresh()
     previous = await resolver.announcements.last_shown()

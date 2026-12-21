@@ -347,6 +347,37 @@ class TestCommandDispatch:
             main()
             mock.assert_called_once()
 
+    @pytest.mark.parametrize("argv, handler, keeps", [
+        (["kestrel", "ask", "claw", "hi"], "kestrel_sovereign.cli.cmd_ask", True),
+        (["kestrel", "start"], "kestrel_sovereign.cli.cmd_start", False),
+        (["kestrel", "demo", "run", "technical"], "kestrel_sovereign.cli_demo.cmd_demo", False),
+        (["kestrel", "verify-install"],
+         "kestrel_sovereign.cli_verify_install.cmd_verify_install", False),
+    ])
+    def test_only_ask_keeps_a_delegated_ask_key(self, argv, handler, keeps, monkeypatch):
+        """Every command but ``ask`` may start a server or tool; none inherits the key (#4613)."""
+        import os
+
+        from kestrel_sovereign import cli
+
+        monkeypatch.setenv("KESTREL_ASK_API_KEY", "delegated-ask-secret")
+        seen = []
+        build = cli.build_parser
+
+        def record(_args):
+            seen.append(os.environ.get("KESTREL_ASK_API_KEY"))
+            return 0
+
+        def record_build():
+            # Extension entry points register while the parser is built.
+            seen.append(os.environ.get("KESTREL_ASK_API_KEY"))
+            return build()
+
+        with patch("sys.argv", argv), patch(handler, side_effect=record), \
+                patch("kestrel_sovereign.cli.build_parser", side_effect=record_build):
+            main()
+        assert seen == ["", "delegated-ask-secret" if keeps else ""]
+
     def test_dispatch_terminate(self):
         """'terminate' should dispatch to cmd_terminate."""
         with patch("sys.argv", ["kestrel", "terminate"]), \
@@ -2565,6 +2596,37 @@ class TestAskParsing:
 
 
 class TestCmdAsk:
+    @pytest.mark.parametrize("accepted", [True, False])
+    def test_ask_uses_only_its_explicit_key(self, accepted, multi_agent_env, monkeypatch, capsys):
+        args = build_parser().parse_args(["ask", "claw", "hello", "--session", "shared"])
+        monkeypatch.setenv("KESTREL_ASK_API_KEY", "delegated-ask-secret")
+        monkeypatch.setenv("KESTREL_API_KEY", "sovereign-test-secret")
+        probes = []
+
+        def probe(url, *, timeout, headers=None):
+            probes.append((url, headers))
+            return MagicMock(status_code=200 if headers is None or accepted else 401)
+
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"response": "Noted."}
+        with patch("kestrel_sovereign.cli._get_project_dir", return_value=multi_agent_env), \
+             patch("httpx.get", side_effect=probe), patch("httpx.Client") as make_client:
+            make_client.return_value.__enter__.return_value.post.return_value = response
+            assert cmd_ask(args) == (0 if accepted else 1)
+        assert probes
+        assert any(url.endswith("/api/agent/info") for url, _ in probes)
+        assert all(url.endswith(("/health", "/api/agent/info")) for url, _ in probes)
+        assert all(headers == {"X-API-Key": "delegated-ask-secret"}
+                   for url, headers in probes if url.endswith("/api/agent/info"))
+        if accepted:
+            assert make_client.call_args.kwargs["headers"] == {"X-API-Key": "delegated-ask-secret"}
+            make_client.return_value.__enter__.return_value.post.assert_called_once_with(
+                "/api/agent/invoke", json={"input": "hello", "session_id": "shared"}
+            )
+        else:
+            make_client.assert_not_called()
+            assert "KESTREL_ASK_API_KEY" in capsys.readouterr().err
+
     def test_unknown_agent_errors(self, multi_agent_env, capsys):
         args = build_parser().parse_args(["ask", "ghost", "hi"])
         with patch("kestrel_sovereign.cli._get_project_dir", return_value=multi_agent_env):

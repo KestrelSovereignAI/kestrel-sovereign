@@ -66,9 +66,14 @@ def caller_is_sovereign(request: Request) -> bool:
     operation every authenticated caller is admitted to — agent Stop
     cascades through signed descendants only for the sovereign (#3143) —
     where nothing is refused, so there is no probe to avoid.
+
+    None of what this predicate admits stays inside one agent (a cascade
+    reaches other agents, and the rest is host-wide), so it asks
+    :attr:`~kestrel_sovereign.auth.CallerContext.has_host_authority`, which a
+    delegated operator key does not hold (#4613).
     """
     caller = get_caller(request)
-    return getattr(caller, "is_sovereign", False) is True
+    return getattr(caller, "has_host_authority", False) is True
 
 
 def sovereign_actor_id(request: Request) -> str:

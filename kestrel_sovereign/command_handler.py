@@ -24,6 +24,7 @@ from kestrel_sovereign.command_policy import (
 )
 from kestrel_sovereign.command_policy import (
     TURN_QUEUE_BYPASS_COMMANDS,
+    requires_host_authority,
     requires_sovereign_authority,
 )
 from kestrel_sovereign.bootstrap.soul_durability import inspect_soul_file
@@ -196,9 +197,14 @@ class CommandHandler:
         if current_dispatch() is not None and command not in TURN_QUEUE_BYPASS_COMMANDS:
             raise DispatchDenied("Command has no sponsored spending bound")
 
-        # Authority gate: sovereign-only commands require API key auth
+        # Authority gate: sovereign-only commands require API key auth, and a
+        # command that reaches past this agent requires the Sovereign's own.
         if requires_sovereign_authority(command):
-            if caller is None or not caller.is_sovereign:
+            if (
+                caller is None
+                or not caller.is_sovereign
+                or (requires_host_authority(command) and not caller.has_host_authority)
+            ):
                 identity = caller.identity if caller else "unknown"
                 logging.warning(
                     f"GOVERNANCE COMMAND REJECTED: {command} by {identity} "

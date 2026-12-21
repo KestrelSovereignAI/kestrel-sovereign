@@ -810,6 +810,21 @@ def _unset_a2a_transport_key(monkeypatch):
     unset_environment(monkeypatch, A2A_TRANSPORT_KEY_ENV)
 
 
+@pytest.fixture(autouse=True)
+def _unset_ask_api_key(monkeypatch):
+    """Start every test without a delegated ask key, and drop the blank it makes (#4613).
+
+    ``kestrel``'s ``main`` blanks ``KESTREL_ASK_API_KEY`` for every command but
+    ``ask``, so every test that dispatches a command writes it. A scaffolding
+    session that runs the suite with its own key exported would otherwise
+    change what ``kestrel ask`` tests send. A test that needs a key sets it
+    with ``monkeypatch.setenv``.
+    """
+    from kestrel_sovereign.auth import ASK_API_KEY_ENV
+
+    unset_environment(monkeypatch, ASK_API_KEY_ENV)
+
+
 # =============================================================================
 # Async fixtures
 # =============================================================================

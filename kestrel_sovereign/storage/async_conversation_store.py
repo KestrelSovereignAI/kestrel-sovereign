@@ -62,6 +62,8 @@ from .turn_provenance import (
     SIGNAL_WAKE_REPLY_KEY,
     latest_turn_opened_by_person,
     opens_turn,
+    request_session_principal,
+    turn_sender_attribution,
 )
 from .destructive_audit import DestructiveAuditEvent, DestructiveAuditLog, hash_rows
 from .embedding_vec_backfill import declared_embedding_vec_dimension
@@ -1507,7 +1509,9 @@ class AsyncConversationStore:
         from kestrel_sdk.config.constants import SESSION_GAP_MINUTES
         return SESSION_GAP_MINUTES
 
-    async def _derive_implicit_session_id(self, *, for_turn: bool) -> str:
+    async def _derive_implicit_session_id(
+        self, *, for_turn: bool, principal: str | None = None
+    ) -> str:
         """
         Derive an implicit session_id from the time-gap heuristic.
 
@@ -1522,8 +1526,8 @@ class AsyncConversationStore:
 
         ``for_turn`` says the session is wanted for a new turn: the turn's
         opening prompt, or ``resolve_session_id`` answering for one. A turn
-        joins the previous message's session only when the row that opened
-        that session's latest turn is stamped as opened by a person
+        joins the previous message's session only when the latest turn was
+        opened by a person with matching principal attribution
         (:func:`latest_turn_opened_by_person`). An autonomous chain, or a
         session whose latest turn carries no such stamp (a legacy row, an
         unreadable one), gets a fresh session instead, so an operator's
@@ -1577,6 +1581,7 @@ class AsyncConversationStore:
             if for_turn and not latest_turn_opened_by_person(
                 ((role, metadata) for role, metadata, _created_at in rows),
                 prev_sid,
+                principal=principal,
             ):
                 return self._new_session_id()
             return prev_sid
@@ -1882,7 +1887,9 @@ class AsyncConversationStore:
         """
         if provided:
             return await self._canonicalize_session_id(provided)
-        return await self._derive_implicit_session_id(for_turn=True)
+        return await self._derive_implicit_session_id(
+            for_turn=True, principal=request_session_principal()
+        )
 
     async def add_conversation(self, role: str, content: str,
                                metadata: Optional[Dict] = None,
@@ -1947,8 +1954,10 @@ class AsyncConversationStore:
                 # turns canonicalize to the marker's id (#2012).
                 session_id = self._new_session_id()
             else:
+                sender = turn_sender_attribution(meta)
                 session_id = await self._derive_implicit_session_id(
                     for_turn=opens_turn(role, meta),
+                    principal=sender["principal"] if sender else None,
                 )
 
         if session_id:
