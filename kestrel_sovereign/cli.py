@@ -3018,6 +3018,13 @@ def main() -> int:
         (topic_parser or parser).print_help()
         return 0
 
+    if args.command != "ask":
+        # Only ``ask`` reads a delegated operator key. Every other command may
+        # start servers, agents or tools, and none of them may inherit it.
+        from kestrel_sovereign.auth import withhold_ask_api_key
+
+        withhold_ask_api_key(os.environ)
+
     from kestrel_sovereign.cli_release import cmd_release
     from kestrel_sovereign.cli_deploy import cmd_deploy
     from kestrel_sovereign.cli_verify_install import cmd_verify_install

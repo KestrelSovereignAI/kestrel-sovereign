@@ -944,16 +944,136 @@ async def test_ambiguous_api_key_is_refused_and_logged_on_record_load(
     app.add_middleware(SessionMiddleware, secret_key="test-secret")
     app.state.agent = SimpleNamespace(sender_identity_resolver=resolver)
 
-    @app.get("/api/check")
+    @app.get("/api/agent/check")
     async def check():
         return {"ok": True}
 
     with TestClient(app) as client:
-        assert client.get("/api/check", headers={"X-API-Key": key}).status_code == 401
+        assert client.get("/api/agent/check", headers={"X-API-Key": key}).status_code == 401
         expected = 401 if conflict in {"sovereign", "quoted_sovereign"} else 200
-        assert client.get("/api/check", headers={
+        assert client.get("/api/agent/check", headers={
             "X-API-Key": presented_sovereign_key,
         }).status_code == expected
+
+
+def _auth_app(**state):
+    from fastapi import FastAPI
+    from starlette.middleware.sessions import SessionMiddleware
+
+    from kestrel_sovereign.server import auth_middleware
+
+    app = FastAPI()
+    app.middleware("http")(auth_middleware)
+    app.add_middleware(SessionMiddleware, secret_key="test-secret")
+    app.state.agent = None
+    for name, value in state.items():
+        setattr(app.state, name, value)
+    return app
+
+
+def _api_key_principal(name: str, key: str) -> dict:
+    from kestrel_sovereign.security.sovereign_key import api_key_fingerprint
+
+    return {"name": name, "identities": [_identity(api_key_fingerprint(key), "api_key")]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_view", ["no_resolver", "agent_can_write_record", "agent_not_loaded"])
+async def test_a_sovereign_key_the_record_delegates_is_refused_whatever_the_agent_sees(
+    agent_view, host, monkeypatch
+):
+    """The conflict is the host record's, never one agent's view of it (#4613)."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    sovereign_key = "sovereign-view-fixture-key"
+    monkeypatch.setenv("KESTREL_API_KEY", sovereign_key)
+    host.write(_record(host.document, principals=[_api_key_principal("codex", sovereign_key)]))
+    path = "/api/agent/check"
+    if agent_view == "no_resolver":
+        app = _auth_app(agent=SimpleNamespace(sender_identity_resolver=None))
+    elif agent_view == "agent_can_write_record":
+        resolver = host.resolver(identity_export_dir=host.root)
+        assert (await resolver.refresh()).marker == "unusable"
+        app = _auth_app(agent=SimpleNamespace(sender_identity_resolver=resolver))
+    else:
+        # A fleet agent that is not loaded yet: the manager may publish it
+        # before routing runs, so authentication cannot leave it to routing.
+        agents = {}
+        app = _auth_app(agent_manager=SimpleNamespace(get_agent=agents.get, list_agents=lambda: agents))
+        path = "/api/agents/Cold/api/agent/check"
+
+    @app.get(path)
+    async def check():
+        return {"ok": True}
+
+    with TestClient(app) as client:
+        assert client.get(path, headers={"X-API-Key": sovereign_key}).status_code == 401
+        host.write(_record(host.document, principals=[]))
+        assert client.get(path, headers={"X-API-Key": sovereign_key}).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fleet", [False, True])
+async def test_a_delegated_key_reaches_only_its_agents_chat_and_history(fleet, host, monkeypatch):
+    """A host-wide route reached through an agent prefix refuses it (#4613)."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    sovereign_key = "sovereign-route-fixture-key"
+    codex_key = "codex-route-fixture-key"
+    monkeypatch.setenv("KESTREL_API_KEY", sovereign_key)
+    host.write(_record(host.document, principals=[_api_key_principal("codex", codex_key)]))
+    agent = SimpleNamespace(sender_identity_resolver=await host.shown_resolver())
+    if fleet:
+        agents = {"Kite": agent}
+        app = _auth_app(agent_manager=SimpleNamespace(get_agent=agents.get, list_agents=lambda: agents))
+    else:
+        app = _auth_app(agent=agent)
+    prefix = "/api/agents/Kite" if fleet else ""
+    reached = ["/api/agent/info", "/api/conversations", "/api/conversations/s1", "/api/sessions"]
+    refused = ["/api/ipfs/node", "/api/features/installed", "/api/agentx", "/api/conversationsx"]
+
+    async def ok():
+        return {"ok": True}
+
+    for route in reached + refused:
+        app.get(route)(ok)
+    with TestClient(app) as client:
+        for route in reached:
+            assert client.get(prefix + route, headers={"X-API-Key": codex_key}).status_code == 200, route
+        for route in refused:
+            assert client.get(prefix + route, headers={"X-API-Key": codex_key}).status_code == 401, route
+        if not fleet:
+            for route in refused:
+                assert client.get(route, headers={"X-API-Key": sovereign_key}).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_the_fleet_transport_key_is_never_a_delegated_key(host, monkeypatch, caplog):
+    """Every managed peer holds it, so no principal may be named by it (#4613)."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    transport_key = "fleet-transport-fixture-key"
+    monkeypatch.setenv("KESTREL_API_KEY", "sovereign-transport-fixture-key")
+    monkeypatch.setenv("KESTREL_A2A_TRANSPORT_KEY", transport_key)
+    host.write(_record(host.document, principals=[_api_key_principal("codex", transport_key)]))
+    app = _auth_app(agent=SimpleNamespace(sender_identity_resolver=await host.shown_resolver()))
+
+    @app.get("/api/agent/check")
+    async def check():
+        return {"ok": True}
+
+    with TestClient(app) as client:
+        assert client.get("/api/agent/check", headers={"X-API-Key": transport_key}).status_code == 401
+        assert "A2A transport key under principal codex" in caplog.text
+        assert transport_key not in caplog.text
+        monkeypatch.setenv("KESTREL_A2A_TRANSPORT_KEY", "another-fleet-transport-key")
+        assert client.get("/api/agent/check", headers={"X-API-Key": transport_key}).status_code == 200
 
 
 @pytest.mark.parametrize("fingerprints_only", [True, False])

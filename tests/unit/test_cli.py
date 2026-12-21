@@ -347,6 +347,28 @@ class TestCommandDispatch:
             main()
             mock.assert_called_once()
 
+    @pytest.mark.parametrize("argv, handler, keeps", [
+        (["kestrel", "ask", "claw", "hi"], "kestrel_sovereign.cli.cmd_ask", True),
+        (["kestrel", "start"], "kestrel_sovereign.cli.cmd_start", False),
+        (["kestrel", "demo", "run", "technical"], "kestrel_sovereign.cli_demo.cmd_demo", False),
+        (["kestrel", "verify-install"],
+         "kestrel_sovereign.cli_verify_install.cmd_verify_install", False),
+    ])
+    def test_only_ask_keeps_a_delegated_ask_key(self, argv, handler, keeps, monkeypatch):
+        """Every command but ``ask`` may start a server or tool; none inherits the key (#4613)."""
+        import os
+
+        monkeypatch.setenv("KESTREL_ASK_API_KEY", "delegated-ask-secret")
+        seen = []
+
+        def record(_args):
+            seen.append(os.environ.get("KESTREL_ASK_API_KEY"))
+            return 0
+
+        with patch("sys.argv", argv), patch(handler, side_effect=record):
+            main()
+        assert seen == ["delegated-ask-secret" if keeps else ""]
+
     def test_dispatch_terminate(self):
         """'terminate' should dispatch to cmd_terminate."""
         with patch("sys.argv", ["kestrel", "terminate"]), \

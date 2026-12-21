@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import json
-from typing import Optional
+from typing import MutableMapping, Optional
 
 from kestrel_sovereign.security.sovereign_key import (
     normalize_sovereign_api_key,
@@ -50,6 +50,18 @@ DELEGATED_IDENTITY_PREFIX = "delegated:"
 #: The environment variable ``kestrel ask`` reads a delegated operator key from.
 #: Only that client reads it; no agent server needs it.
 ASK_API_KEY_ENV = "KESTREL_ASK_API_KEY"
+
+
+def withhold_ask_api_key(environ: MutableMapping[str, str]) -> None:
+    """Keep a delegated operator key out of every process ``environ`` starts.
+
+    The key is a ``kestrel ask`` client credential with operator standing
+    (#4613). The variable is blanked rather than removed: a server imports
+    ``.env`` with ``override=False``, and an absent variable would let that
+    import restore it.
+    """
+
+    environ[ASK_API_KEY_ENV] = ""
 
 
 @dataclass(frozen=True)

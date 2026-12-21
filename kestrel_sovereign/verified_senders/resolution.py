@@ -195,10 +195,50 @@ class SenderRecordState:
     record: Optional[SenderIdentityRecord] = field(default=None, repr=False)
 
     def conflicts_with_sovereign_key(self, configured_key: str) -> bool:
-        return self.record is not None and any(
-            self.record.delegates_api_key(SenderIdentity(API_KEY_SCHEME, fingerprint))
-            for fingerprint in sovereign_key_fingerprints(configured_key)
+        return self.record is not None and record_delegates_sovereign_key(
+            self.record, configured_key
         )
+
+
+def record_delegates_sovereign_key(
+    record: SenderIdentityRecord, configured_key: str
+) -> bool:
+    """Whether ``record`` lists the Sovereign's own key under another principal."""
+
+    return any(
+        record.delegates_api_key(SenderIdentity(API_KEY_SCHEME, fingerprint))
+        for fingerprint in sovereign_key_fingerprints(configured_key)
+    )
+
+
+def host_record_delegates_sovereign_key(
+    configured_key: str, *, environ: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Whether the host's record lists the Sovereign's key under another principal.
+
+    The Sovereign's key is then refused on every route: whoever presents it
+    may be the principal the record names, so no turn can be attributed to the
+    Sovereign by it (#4613). This is a fact about the host's one record file,
+    so it is read here, once for the host, and never through one agent's view
+    of it. An agent's resolver drops a record that agent could write, or one
+    with no section for its pinned Sovereign; either would make the answer
+    depend on which agent a request names, or on whether that agent is loaded
+    yet.
+
+    A record that is missing or cannot be read lists no principal, so no other
+    principal can hold any key: there is nothing to attribute the Sovereign's
+    key to, and it is the Sovereign's, as it was before records existed.
+
+    Synchronous file I/O: an event-loop caller runs it in a worker thread.
+    """
+
+    try:
+        record = read_sender_identity_record(
+            configured_sender_identities_path(environ=environ)
+        )
+    except SenderIdentityRecordError:
+        return False
+    return record_delegates_sovereign_key(record, configured_key)
 
 
 def api_key_sender(caller: CallerContext | None) -> SenderResolution | None:

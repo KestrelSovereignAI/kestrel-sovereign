@@ -4991,27 +4991,39 @@ from kestrel_sovereign.security.request_auth import InteractiveAuthenticationLif
 app.add_middleware(InteractiveAuthenticationLifetimeMiddleware)
 
 
-def _api_key_agent(request: Request, *, sovereign: bool):
-    """Select the same recipient that the host will route this request to."""
+#: The routes a delegated operator key reaches, after the host strips an
+#: agent prefix: that agent's own API (``kestrel ask`` uses ``/api/agent/info``
+#: and ``/api/agent/invoke``) and its conversation history (#4613). A key is
+#: put in force per agent, by that agent's record-change notice, so it may
+#: reach only what one agent serves. Every other route, including a host-wide
+#: one reached through an agent prefix, refuses it. A route is open to it only
+#: by being listed here.
+DELEGATED_KEY_ROUTES = ("/api/agent", "/api/conversations", "/api/sessions")
+
+
+def _delegated_key_route(path: str) -> bool:
+    return any(path == route or path.startswith(route + "/") for route in DELEGATED_KEY_ROUTES)
+
+
+def _delegated_key_agent(request: Request):
+    """The one agent a delegated key's request reaches, or ``None``.
+
+    It is the agent the host will route the request to, and only for a route
+    in :data:`DELEGATED_KEY_ROUTES`.
+    """
     app_state = request.app.state
     manager = getattr(app_state, "agent_manager", None)
     path = request.scope["path"]
     routed = _routed_agent_path(path) if manager is not None else None
-    agent = getattr(request.state, "agent", None)
     if routed is not None:
-        # A second routing pass must not take a delegated key to another
-        # agent or a host control surface through this agent's route.
         name, remainder = routed
         path = "/" + remainder
-        if not sovereign and (
-            path in {"/api/agents", "/api/agent-routes", "/api/host"}
-            or path.startswith(("/api/agents/", "/api/agent-routes/", "/api/host/"))
-        ):
-            return None
-        agent = manager.get_agent(name)
-    elif agent is None:
-        agent = getattr(app_state, "agent", None)
-    return agent
+    if not _delegated_key_route(path):
+        return None
+    if routed is not None:
+        return manager.get_agent(routed[0])
+    agent = getattr(request.state, "agent", None)
+    return agent if agent is not None else getattr(app_state, "agent", None)
 
 
 async def _authenticate_operator_key(
@@ -5019,40 +5031,40 @@ async def _authenticate_operator_key(
 ):
     from kestrel_sovereign.auth import CallerContext
     from kestrel_sovereign.security.sovereign_key import api_key_fingerprint, sovereign_key_fingerprints
-    from kestrel_sovereign.verified_senders import SenderIdentityResolver
+    from kestrel_sovereign.verified_senders import (
+        SenderIdentityResolver,
+        host_record_delegates_sovereign_key,
+    )
 
-    is_own_key = secrets.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
-    if not is_own_key and not allow_delegated:
-        return None
-    agent = _api_key_agent(request, sovereign=is_own_key)
-    resolver = getattr(agent, "sender_identity_resolver", None)
-    manager = getattr(request.app.state, "agent_manager", None)
-    host_level = manager is not None and _routed_agent_path(request.scope["path"]) is None
-    if is_own_key and resolver is None and host_level:
-        # A host-level call is addressed to no agent, so it reads the host
-        # record through the hosted agents. A call routed to one agent uses
-        # only that agent's record; for an agent that does not exist there is
-        # none, and routing answers it.
-        for hosted in _iter_current_agents(request.app):
-            resolver = getattr(hosted, "sender_identity_resolver", None)
-            if resolver is not None:
-                break
-    fingerprint = api_key_fingerprint(presented)
-    record_state = await resolver.refresh() if isinstance(resolver, SenderIdentityResolver) else None
-    if is_own_key:
-        if record_state is not None and record_state.conflicts_with_sovereign_key(expected):
+    if secrets.compare_digest(presented.encode("utf-8"), expected.encode("utf-8")):
+        if await asyncio.to_thread(host_record_delegates_sovereign_key, expected):
             return None
         return CallerContext.sovereign(credential=presented)
-    if record_state is None or fingerprint in sovereign_key_fingerprints(expected):
+    fingerprint = api_key_fingerprint(presented)
+    if not allow_delegated or fingerprint in sovereign_key_fingerprints(expected):
         return None
-    principal = await resolver.api_key_principal(fingerprint, record_state)
+    agent = _delegated_key_agent(request)
+    resolver = getattr(agent, "sender_identity_resolver", None)
+    if not isinstance(resolver, SenderIdentityResolver):
+        return None
+    principal = await resolver.api_key_principal(fingerprint, await resolver.refresh())
     if principal is None:
+        return None
+    # Every managed peer holds the fleet's transport key, so it can never be
+    # one principal's key. Read only once a record has named a principal for
+    # this key: reading it may create the host's key file.
+    if fingerprint == api_key_fingerprint(ensure_a2a_transport_key()):
+        logger.warning(
+            "The sender identity record lists the host's A2A transport key under "
+            "principal %s. Every managed peer holds that key; it is refused.",
+            principal,
+        )
         return None
     # Reading the marker awaited storage. Pin the recipient before dispatch
     # and refuse if the route was rebound while admission was in flight.
     if _route_agent_scope(request.scope) is not None:
         return None
-    if _api_key_agent(request, sovereign=False) is not agent:
+    if _delegated_key_agent(request) is not agent:
         return None
     request.state.agent = agent
     return CallerContext.delegated_operator(principal, fingerprint)
