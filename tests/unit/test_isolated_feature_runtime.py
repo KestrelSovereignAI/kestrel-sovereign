@@ -38,6 +38,7 @@ from kestrel_sdk.isolated_feature import (
 from kestrel_sdk.tools.result import ToolResultStatus
 
 from kestrel_sovereign.feature_registry import InstalledFeatureRuntime
+from tests.shared.channel_runtime import telegram_channel_runtime
 from kestrel_sovereign.features import isolated_runtime
 from kestrel_sovereign.features.channels.route_ownership import (
     ChannelRouteOwnershipStore,
@@ -23014,21 +23015,11 @@ def _verified_sender_payload(*, scheme: str, channel_type: str) -> dict:
     return message.to_dict()
 
 
-def _telegram_channel_runtime():
-    return InstalledFeatureRuntime(
-        class_name="TelegramFeature",
-        entry_point="tg.feature:TelegramFeature",
-        distribution="kestrel-channel-telegram",
-        runtime="isolated-venv",
-        service="tg-service",
-    )
-
-
 async def _bridged_proxy(monkeypatch, tmp_path, *, capability: dict, runtime=None):
     """A bridged channel proxy. ``runtime`` is the installed runtime as the host
     knows it; it defaults to the Telegram channel's distribution."""
 
-    runtime = runtime if runtime is not None else _telegram_channel_runtime()
+    runtime = runtime if runtime is not None else telegram_channel_runtime()
     channel_feature = FakeChannelFeature()
     agent = Mock(did=_TEST_AGENT_DID)
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")

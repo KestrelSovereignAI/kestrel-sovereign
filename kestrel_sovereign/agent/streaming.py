@@ -67,7 +67,11 @@ from kestrel_sovereign.security.input_guardrails import (
 )
 from kestrel_sovereign.agent.turn_outcome import settle_turn_outcome
 from kestrel_sovereign.storage.turn_provenance import turn_opener_metadata
-from kestrel_sovereign.verified_senders import current_turn_sender, open_turn_sender
+from kestrel_sovereign.verified_senders import (
+    current_turn_sender,
+    open_turn_sender,
+    show_record_change_on_turn,
+)
 from kestrel_sovereign.telemetry import (
     KESTREL_AGENT_NAME,
     KESTREL_SESSION_ID,
@@ -1702,11 +1706,8 @@ class StreamingMixin:
         # A sender identity record change is shown here, where the turn reads
         # the history its model call is built from: a turn that ends earlier
         # (a rejected prompt, a command delegated to process_input) must not
-        # mark the change as shown (#4586). StreamingMixin is reusable, so a
-        # host without the hook is a no-op.
-        show_record_change = getattr(self, "_show_sender_record_change", None)
-        if show_record_change is not None:
-            await show_record_change(session_id)
+        # mark the change as shown (#4586).
+        await show_record_change_on_turn(self, session_id=session_id)
 
         # Get session-filtered conversation history
         history = await self.privacy_agent.get_conversation_history(

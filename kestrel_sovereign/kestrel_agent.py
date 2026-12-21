@@ -340,9 +340,9 @@ from kestrel_sovereign.storage.turn_provenance import (
 from kestrel_sovereign.verified_senders import (
     AgentMetadataRecordAnnouncements,
     SenderIdentityResolver,
-    announce_record_change,
     current_turn_sender,
     open_turn_sender,
+    show_record_change_on_turn,
 )
 from kestrel_sovereign.telemetry import (
     KESTREL_AGENT_NAME,
@@ -8688,32 +8688,6 @@ Expected Duration: {expected_duration}
             finally:
                 settle_turn_outcome(self, _otel_span, _turn_ids, _turn_error)
 
-    async def _show_sender_record_change(self, session_id: Optional[str]) -> None:
-        """Show the Sovereign a change to the sender identity record (#4586).
-
-        Runs inside the turn lifecycle, immediately before a turn reads the
-        history its model call is built from, so only a turn that reaches the
-        model marks a change as shown. Only a turn whose caller is the
-        Sovereign by API key shows anything
-        (:func:`~kestrel_sovereign.verified_senders.announce_record_change`).
-        A failure is logged and leaves the change to be shown on the
-        Sovereign's next such turn, with the changed record verifying nobody
-        meanwhile; it never fails the turn.
-        """
-        resolver = getattr(self, "sender_identity_resolver", None)
-        if resolver is None:
-            return
-        try:
-            await announce_record_change(self, resolver, session_id=session_id)
-        except Exception as error:  # noqa: BLE001 - tamper evidence never fails a turn
-            if is_execution_control_error(error):
-                raise
-            logging.error(
-                "Could not show the Sovereign a sender identity record change "
-                "(%s); it will be shown on their next turn",
-                type(error).__name__,
-            )
-
     def _assemble_post_build_system_prompt(
         self, base_system_prompt: str, context_result, *,
         user_prompt: str = "",
@@ -9162,7 +9136,7 @@ Expected Duration: {expected_duration}
         # turn that ends at bootstrap, at a ``!command`` or at a refusal above
         # never shows the notice to the model, so it must not mark the change
         # as shown (#4586).
-        await self._show_sender_record_change(session_id)
+        await show_record_change_on_turn(self, session_id=session_id)
 
         try:
             history = await self.privacy_agent.get_conversation_history(

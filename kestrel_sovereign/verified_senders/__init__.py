@@ -21,6 +21,7 @@ from .resolution import (
     SenderResolution,
     SenderStanding,
     announce_record_change,
+    show_record_change_on_turn,
     channel_accepts_sender_scheme,
     registered_sender_scheme,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "SenderResolution",
     "SenderStanding",
     "announce_record_change",
+    "show_record_change_on_turn",
     "bind_turn_sender",
     "configured_sender_identities_path",
     "current_turn_sender",

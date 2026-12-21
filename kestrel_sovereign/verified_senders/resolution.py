@@ -46,6 +46,7 @@ from kestrel_sdk.channels import VerifiedSender
 from packaging.utils import canonicalize_name
 
 from kestrel_sovereign.auth import current_caller_context
+from kestrel_sovereign.execution_custody import is_execution_control_error
 
 from .record import (
     SOVEREIGN_PRINCIPAL,
@@ -489,6 +490,33 @@ async def announce_record_change(
     return shown
 
 
+async def show_record_change_on_turn(agent: Any, *, session_id: Optional[str]) -> None:
+    """Show the Sovereign a sender identity record change from inside a turn.
+
+    Both turn paths (``process_input`` and streaming) call this immediately
+    before reading the history their model call is built from, so only a turn
+    that reaches the model marks a change as shown; a turn that ends earlier
+    (a rejected prompt, a ``!command``, bootstrap) never does. An agent with no
+    sender identity resolver has no record to show. A failure is logged and
+    leaves the change to be shown on the Sovereign's next such turn, with the
+    changed record verifying nobody meanwhile; it never fails the turn.
+    """
+
+    resolver = getattr(agent, "sender_identity_resolver", None)
+    if resolver is None:
+        return
+    try:
+        await announce_record_change(agent, resolver, session_id=session_id)
+    except Exception as error:  # noqa: BLE001 - tamper evidence never fails a turn
+        if is_execution_control_error(error):
+            raise
+        logger.error(
+            "Could not show the Sovereign a sender identity record change "
+            "(%s); it will be shown on their next turn",
+            type(error).__name__,
+        )
+
+
 __all__ = [
     "ANNOUNCED_MARKER_KEY",
     "CHANNEL_SENDER_SCHEMES",
@@ -502,4 +530,5 @@ __all__ = [
     "announce_record_change",
     "channel_accepts_sender_scheme",
     "registered_sender_scheme",
+    "show_record_change_on_turn",
 ]

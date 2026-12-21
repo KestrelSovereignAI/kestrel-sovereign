@@ -26,6 +26,7 @@ from tests.integration.test_execution_authority_postgres import (
 )
 from tests.unit.test_channel_timestamp_contract import assert_channel_timestamp_roundtrip
 from tests.unit.test_durable_signal_delivery import _channel_signal
+from tests.shared.channel_runtime import telegram_channel_runtime
 from tests.utils.runtime_task_factory import refusing_runtime_completion_factory
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
@@ -134,6 +135,7 @@ async def test_real_pg_host_ack_targets_one_run_and_receipt_binds_session(native
     )
     proxy = object.__new__(ProxyFeature)
     proxy.agent = agent
+    proxy.runtime = telegram_channel_runtime()
     proxy._require_event_ingress_work = lambda: None
     proxy._channel_feature = lambda: channel
     proxy._authoritative_inbound_channel_type = lambda: "telegram"
