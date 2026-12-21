@@ -181,7 +181,12 @@ _VOLFS_ROOT = "/.vol"
 
 def _names_a_file_by_inode(path: str) -> bool:
     parts = Path(path).parts
-    return sys.platform == "darwin" and len(parts) > 1 and parts[0] == "/" and _caseless(parts[1]) == ".vol"
+    return (
+        sys.platform == "darwin"
+        and len(parts) > 1
+        and parts[0] == "/"
+        and _caseless(parts[1]) == ".vol"
+    )
 
 
 def _fnmatch_entry(candidate: str, pattern: str) -> bool:
@@ -215,7 +220,9 @@ def _caseless(text: str) -> str:
 
 def _glob_fold(normal_form: str, case: Callable[[str], str]) -> Callable[[str], str]:
     def fold(text: str) -> str:
-        return unicodedata.normalize(normal_form, case(unicodedata.normalize(normal_form, text)))
+        return unicodedata.normalize(
+            normal_form, case(unicodedata.normalize(normal_form, text))
+        )
 
     return fold
 

@@ -70,7 +70,10 @@ def test_a_glob_deny_holds_under_a_firmlink_spelling_of_an_allowed_root(tree):
     if not _names_same_file(aliased, tree / "proj" / "secret" / "k"):
         pytest.skip("this host has no /System/Volumes/Data firmlink for the tree")
     policy = PathPolicy(allow=[str(tree)], deny=["*/secret/*"])
-    assert policy.evaluate(tree / "proj" / "secret" / "k", write=False).decision is Decision.DENY
+    assert (
+        policy.evaluate(tree / "proj" / "secret" / "k", write=False).decision
+        is Decision.DENY
+    )
     assert _decisions(policy, aliased) == {Decision.DENY}
 
 
@@ -81,7 +84,10 @@ def test_a_glob_written_through_a_firmlink_matches_the_files_it_names(tree):
     deny_policy = PathPolicy(allow=[str(tree)], deny=[firmlinked + "/*/secret/*"])
     assert _decisions(deny_policy, tree / "proj" / "secret" / "k") == {Decision.DENY}
     allow_policy = PathPolicy(allow=[firmlinked + "/proj/*"], deny=[])
-    assert allow_policy.evaluate(tree / "proj" / "notes.md", write=False).decision is Decision.ALLOW
+    assert (
+        allow_policy.evaluate(tree / "proj" / "notes.md", write=False).decision
+        is Decision.ALLOW
+    )
 
 
 def test_a_glob_through_a_symlink_treats_the_targets_name_as_literal(tree):
@@ -91,7 +97,10 @@ def test_a_glob_through_a_symlink_treats_the_targets_name_as_literal(tree):
     (tree / "datao").mkdir()
     (tree / "link").symlink_to(target)
     allow = PathPolicy(allow=[str(tree / "link") + "/*"], deny=[])
-    assert allow.evaluate(tree / "datao" / "x", write=False).decision is Decision.REQUIRE_APPROVAL
+    assert (
+        allow.evaluate(tree / "datao" / "x", write=False).decision
+        is Decision.REQUIRE_APPROVAL
+    )
     assert allow.evaluate(target / "x", write=False).decision is Decision.ALLOW
     deny = PathPolicy(allow=[str(tree)], deny=[str(tree / "link") + "/sec/*"])
     assert _decisions(deny, target / "sec" / "f") == {Decision.DENY}
@@ -129,34 +138,51 @@ def test_a_normalization_alias_of_a_denied_name_is_refused(tree, entry):
     deny = str(tree / nfc) if entry == "prefix" else unicodedata.normalize("NFC", entry)
     policy = PathPolicy(allow=[str(tree)], deny=[deny])
     for spelling in (nfc, nfd):
-        assert policy.evaluate(tree / spelling, write=False).decision is Decision.DENY, spelling
+        assert (
+            policy.evaluate(tree / spelling, write=False).decision is Decision.DENY
+        ), spelling
 
 
 def test_an_allow_entry_never_covers_an_unproven_alias(tree):
     policy = PathPolicy(allow=[str(tree / "newproj")], deny=[])
     # Neither spelling exists yet, so nothing proves they name one directory.
-    assert policy.evaluate(tree / "NEWPROJ" / "x", write=False).decision is Decision.REQUIRE_APPROVAL
+    assert (
+        policy.evaluate(tree / "NEWPROJ" / "x", write=False).decision
+        is Decision.REQUIRE_APPROVAL
+    )
     # An allowed path stays allowed under its own spelling.
-    assert policy.evaluate(tree / "newproj" / "x", write=False).decision is Decision.ALLOW
+    assert (
+        policy.evaluate(tree / "newproj" / "x", write=False).decision is Decision.ALLOW
+    )
 
 
 def test_an_allow_entry_covers_a_proven_alias_of_its_directory(tree):
     alias = tree / "PROJ" / "notes.md"
     policy = PathPolicy(allow=[str(tree / "proj")], deny=[])
-    expected = Decision.ALLOW if _names_same_file(tree / "PROJ", tree / "proj") else Decision.REQUIRE_APPROVAL
+    expected = (
+        Decision.ALLOW
+        if _names_same_file(tree / "PROJ", tree / "proj")
+        else Decision.REQUIRE_APPROVAL
+    )
     assert policy.evaluate(alias, write=False).decision is expected
 
 
 def test_a_parent_of_a_prefix_entry_is_not_within_it(tree):
     policy = PathPolicy(allow=[str(tree / "proj")], deny=[str(tree / ".ssh" / "inner")])
     assert policy.evaluate(tree, write=False).decision is Decision.REQUIRE_APPROVAL
-    assert policy.evaluate(tree / ".ssh", write=False).decision is Decision.REQUIRE_APPROVAL
+    assert (
+        policy.evaluate(tree / ".ssh", write=False).decision
+        is Decision.REQUIRE_APPROVAL
+    )
 
 
 def test_a_relative_entry_that_does_not_exist_stays_inert(tree, monkeypatch):
     monkeypatch.chdir(tree)
     policy = PathPolicy(allow=["relproj"], deny=[])
-    assert policy.evaluate(tree / "relproj" / "x", write=False).decision is Decision.REQUIRE_APPROVAL
+    assert (
+        policy.evaluate(tree / "relproj" / "x", write=False).decision
+        is Decision.REQUIRE_APPROVAL
+    )
 
 
 def test_an_unreadable_directory_yields_a_decision_not_an_error(tree):
@@ -166,7 +192,10 @@ def test_an_unreadable_directory_yields_a_decision_not_an_error(tree):
     try:
         policy = PathPolicy(allow=[str(tree)], deny=[str(tree / "LOCKED")])
         assert policy.evaluate(locked / "x", write=False).decision is Decision.DENY
-        assert policy.evaluate(tree / ("n" * 300) / "x", write=False).decision is Decision.ALLOW
+        assert (
+            policy.evaluate(tree / ("n" * 300) / "x", write=False).decision
+            is Decision.ALLOW
+        )
     finally:
         locked.chmod(stat.S_IRWXU)
 
@@ -190,7 +219,9 @@ def test_resolving_the_stored_spelling_never_opens_a_file(tree, monkeypatch):
     policy.evaluate(fifo, write=False)
 
 
-@pytest.mark.skipif(not hasattr(__import__("fcntl"), "F_GETPATH"), reason="needs F_GETPATH")
+@pytest.mark.skipif(
+    not hasattr(__import__("fcntl"), "F_GETPATH"), reason="needs F_GETPATH"
+)
 def test_stored_spelling_reports_the_volumes_spelling(tree):
     alias = tree / "PROJ" / "SECRET" / "k"
     if not _names_same_file(alias, tree / "proj" / "secret" / "k"):
@@ -205,7 +236,9 @@ def test_a_dangling_link_never_proves_a_volume_case_sensitive(tmp_path):
     assert path_identity._filesystem_is_case_insensitive(probe_dir) is not False
 
 
-def test_record_check_refuses_a_record_an_allow_entry_spelled_in_another_case_covers(tmp_path):
+def test_record_check_refuses_a_record_an_allow_entry_spelled_in_another_case_covers(
+    tmp_path,
+):
     record = _real(tmp_path) / "shared" / "sender-identities.json"
     with pytest.raises(record_module.SenderIdentityRecordPathError, match="allow-list"):
         record_module.refuse_agent_owned_record_path(

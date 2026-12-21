@@ -20,7 +20,9 @@ except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
 
 # macOS reports a descriptor's stored path; MAXPATHLEN bounds the reply.
-_F_GETPATH: int | None = getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
+_F_GETPATH: int | None = (
+    getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
+)
 _MAXPATHLEN = 1024
 
 
@@ -273,7 +275,9 @@ def stored_spelling(path: str | os.PathLike) -> Path:
         try:
             if not stat.S_ISDIR(os.lstat(anchor).st_mode):
                 continue
-            descriptor = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            descriptor = os.open(
+                anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            )
         except OSError:
             continue
         try:
