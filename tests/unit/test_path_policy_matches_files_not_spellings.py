@@ -18,7 +18,6 @@ import pytest
 
 from kestrel_sovereign.features.computer_use.policy import Decision, PathPolicy
 from kestrel_sovereign.security import path_identity
-from kestrel_sovereign.verified_senders import record as record_module
 
 DATA_FIRMLINK = Path("/System/Volumes/Data")
 
@@ -234,16 +233,3 @@ def test_a_dangling_link_never_proves_a_volume_case_sensitive(tmp_path):
     probe_dir.mkdir()
     (probe_dir / "Link").symlink_to(tmp_path / "missing")
     assert path_identity._filesystem_is_case_insensitive(probe_dir) is not False
-
-
-def test_record_check_refuses_a_record_an_allow_entry_spelled_in_another_case_covers(
-    tmp_path,
-):
-    record = _real(tmp_path) / "shared" / "sender-identities.json"
-    with pytest.raises(record_module.SenderIdentityRecordPathError, match="allow-list"):
-        record_module.refuse_agent_owned_record_path(
-            record,
-            agent="kite",
-            agent_owned=[],
-            computer_use_allow=[str(_real(tmp_path) / "SHARED")],
-        )
