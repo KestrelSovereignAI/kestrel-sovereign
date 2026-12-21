@@ -20,6 +20,7 @@ from kestrel_sovereign.storage.conversation_sessions import (
 from kestrel_sovereign.storage.async_conversation_store import ProjectionNotReady
 from kestrel_sovereign.storage.encryption import DecryptionError
 from kestrel_sovereign.storage.session_id_column import new_session_id as mint_session_id
+from kestrel_sovereign.storage.turn_provenance import TURN_SENDER_KEY, turn_sender_attribution
 from kestrel_sovereign.security.encryption import get_fernet, get_agent_fernet, decrypt_string_fernet as decrypt_string
 from kestrel_sovereign.security.demo_isolation import enforce_destructive_op
 from kestrel_sovereign.agent.context_builder import extract_raw_user_content
@@ -131,6 +132,7 @@ async def list_conversations(
             # plus its metadata dict; the UI layer decrypts + unwraps it here.
             preview_content = session.pop("preview_content", None)
             meta = session.pop("preview_metadata", None) or {}
+            session[TURN_SENDER_KEY] = turn_sender_attribution(meta)
             wake_source = session.pop("preview_wake_source", None)
             session.setdefault("messages", [])
             # Whether a person took part in this session (#3653): the preview
@@ -218,7 +220,9 @@ async def list_conversations(
                     session["has_human_turn"] = (
                         session.pop("preview_content", None) is not None
                     )
-                    session.pop("preview_metadata", None)
+                    session[TURN_SENDER_KEY] = turn_sender_attribution(
+                        session.pop("preview_metadata", None) or {}
+                    )
                     session.pop("preview_wake_source", None)
                     session.setdefault("messages", [])
                     session["preview"] = ""
@@ -407,6 +411,7 @@ async def get_conversation(request: Request, session_id: str, limit: int = Query
                 "content": display_content,
                 "encrypted": is_encrypted or decryption_failed,
                 "metadata": _public_metadata(meta),
+                TURN_SENDER_KEY: turn_sender_attribution(meta or {}),
                 "created_at": timestamp.isoformat()
             }
             if role == "assistant":
