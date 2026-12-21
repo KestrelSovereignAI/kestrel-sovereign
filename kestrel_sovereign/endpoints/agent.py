@@ -1040,6 +1040,7 @@ async def import_attachment_document(
         raise HTTPException(status_code=400, detail="marked_imported must be true.")
     for field, value in (
         ("source", source), ("imported_by", imported_by), ("source_session_id", source_session_id),
+        ("filename", file.filename),
     ):
         if value is not None and _PROVENANCE_FORBIDDEN.search(value):
             raise HTTPException(
