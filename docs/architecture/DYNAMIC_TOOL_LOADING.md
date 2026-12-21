@@ -414,6 +414,18 @@ A subagent's row, or a named envelope's, that the ledger refuses or fails to wri
 
 Regression coverage: `tests.unit.test_subagent_tool_dispatch_ledger`.
 
+### A subagent re-typing what its tools read (#4582)
+
+**Risk**: A subagent that read a large file answered "read X" by typing the file back to the orchestrator. On 2026-12-19 a 98,932-character read took 0.4 s, and the subagent's reply took 256 s and 34,655 output tokens. The orchestrator then read the same text a second time.
+
+**Mitigation** (architect ruling rv-4582-1):
+
+- **Output cap.** Every model call a subagent makes carries `max_tokens`: `KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS`, 2,000 tokens by default. That covers the first `generate`, each continuation and each repair. A reply cut at the cap returns `success: false`, `incomplete: true`, `reason: "output_cap"`, with none of its text and with its refs. It is not retried at a higher cap. On thinking models the cap includes reasoning tokens. The Codex app-server route takes no output cap, so these calls are not capped there.
+- **Refs.** A tool result over `orchestrator_result_cap()` whose tool declares a paged, revision-pinned read (`kestrel_sovereign.features.result_refs.paged_read`) comes back as a ref beside the result: `{tool, args, revision, total_chars, sha256}`. There is no blob store. The orchestrator reads the text itself by calling `tool` with `args` plus `offset` and `limit`, one page within the cap at a time, and the pages hash to `sha256`. A tool without the declaration gets no ref, and only the output cap bounds it.
+- **Prompt.** The dispatcher's `task` asks for the orchestrator's question. The subagent prompt tells it to answer the task, never reproduce tool output, and cite refs. This is hygiene: the cap is the guarantee.
+
+Regression coverage: `tests.unit.test_subagent_output_cap_4582`.
+
 ### Session persistence
 
 **Risk**: If explored tools persist across sessions, the tool list could be stale after feature code changes or restarts.

@@ -465,3 +465,46 @@ def test_a_ref_needs_the_whole_text_and_its_revision():
     small = {"success": True, "data": {"revision": "r1", "content": "z"}}
     for result in (no_revision, page, small):
         assert result_ref("read", {}, result, declaration, cap=orchestrator_result_cap()) is None
+
+
+ANSWER_LINE = "answer the task; never\n   reproduce tool output; cite refs"
+
+
+@pytest.mark.asyncio
+async def test_the_subagent_is_told_to_answer_not_to_reproduce(pinned_reader):
+    """The prompt line that read "provide a brief summary" (rv-4582-1 step 1)."""
+    seen: List[List[Dict[str, Any]]] = []
+
+    class Recording(_EchoAdapter):
+        async def get_response(self, *, messages, **kwargs):
+            seen.append(messages)
+            return await super().get_response(messages=messages, **kwargs)
+
+    question = "Which marker sits in the middle of big.txt?"
+    await _run(pinned_reader, Recording(), task=question)
+
+    system, user = seen[0][0]["content"], seen[0][1]["content"]
+    assert ANSWER_LINE in system
+    assert "brief summary" not in system
+    assert question in user, "the orchestrator's question did not reach the subagent"
+
+
+def test_the_orchestrator_is_asked_for_its_question(pinned_reader):
+    task = pinned_reader.to_orchestrator_tool()["function"]["parameters"]["properties"]["task"]
+    assert task["description"].startswith("The question you need answered")
+    assert "raw output" in task["description"]
+
+
+def test_an_external_feature_borrows_the_same_prompt():
+    """External features subclass the SDK base and borrow Core's prompt."""
+    from kestrel_sdk.features.base import Feature as SdkFeature
+    from kestrel_sovereign.features.subagent_dispatch import ensure_subagent_dispatch
+
+    class External(SdkFeature):
+        tool_description = "External reads."
+
+        async def initialize(self) -> bool:
+            return True
+
+    feature = ensure_subagent_dispatch(External)(agent=None)
+    assert ANSWER_LINE in feature._get_subagent_prompt([])
