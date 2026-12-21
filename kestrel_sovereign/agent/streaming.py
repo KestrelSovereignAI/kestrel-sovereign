@@ -1490,6 +1490,8 @@ class StreamingMixin:
                             caller=caller,
                             invocation_context=invocation_context,
                             invocation_id=current_invocation_id(),
+                            # A relayed command stays relayed (#4631).
+                            turn_sender=turn_sender,
                         )
                 except InvocationCancelledError:
                     # The command delegate owns an isolated child so Stop does
