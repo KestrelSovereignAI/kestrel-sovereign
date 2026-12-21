@@ -32,8 +32,10 @@ class TestStreamingBasics:
         mock_agent.process_input = AsyncMock(return_value="Command executed successfully")
         mock_agent.process_input_streaming = StreamingMixin.process_input_streaming.__get__(mock_agent)
 
+        from kestrel_sovereign.verified_senders import relayed_sender
+
         chunks = []
-        async for chunk in mock_agent.process_input_streaming(command):
+        async for chunk in mock_agent.process_input_streaming(command, turn_sender=relayed_sender()):
             chunks.append(chunk)
 
         assert mock_agent._maybe_audit.await_count == (1 if audited else 0)
@@ -44,6 +46,8 @@ class TestStreamingBasics:
         assert kwargs["caller"] is None
         assert kwargs["invocation_context"] is None
         assert isinstance(kwargs["invocation_id"], str)
+        # A relayed command keeps its relayed sender (#4631).
+        assert kwargs["turn_sender"] == relayed_sender()
         assert "Command executed" in "".join(chunks)
 
     @pytest.mark.asyncio

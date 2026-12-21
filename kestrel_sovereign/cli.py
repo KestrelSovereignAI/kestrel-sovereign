@@ -586,11 +586,21 @@ def cmd_ask(args) -> int:
     in-process instance — that fallback is the latency trap ``ask`` is
     built to sidestep (#1287).
     """
-    from kestrel_sovereign.auth import normalize_api_key
+    from kestrel_sovereign.auth import ASK_API_KEY_ENV, normalize_api_key
 
-    ask_api_key = normalize_api_key(os.environ.get("KESTREL_ASK_API_KEY"))
-    if "KESTREL_ASK_API_KEY" in os.environ and ask_api_key is None:
-        print("KESTREL_ASK_API_KEY is set but empty.", file=sys.stderr)
+    ask_api_key = normalize_api_key(os.environ.get(ASK_API_KEY_ENV))
+    if ASK_API_KEY_ENV in os.environ and ask_api_key is None:
+        # Blank means withheld (withhold_ask_api_key) or a secret that failed
+        # to load. Either way this process was meant to ask as a delegated
+        # principal; falling back to the operator key would file its turn as
+        # the Sovereign's (#4631).
+        print(
+            f"{ASK_API_KEY_ENV} is set but blank. A kestrel command or server "
+            "withholds it from what it starts, or the secret did not load. "
+            "Run `kestrel ask` from the session that holds the key, or unset "
+            "the variable to ask with the operator key.",
+            file=sys.stderr,
+        )
         return 1
 
     project_dir = _get_project_dir()

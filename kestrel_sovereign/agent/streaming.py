@@ -1328,9 +1328,15 @@ class StreamingMixin:
         attachments: Optional[list] = None,
         invocation_context: Optional[LLMInvocationContext] = None,
         invocation_provenance=None,
+        turn_sender=None,
     ):
         """
         Streaming version of process_input. Yields text chunks as generated.
+
+        ``turn_sender`` is the host's resolution of who sent the input, as for
+        ``process_input``. A caller that relays someone else's message (the
+        bridge) passes an unverified sender, so the turn is never attributed
+        to the key that carried it (#4631).
 
         ``invocation_context`` is the modern identity-passing path (immutable,
         per-request). Prefer it in new consumers; the legacy
@@ -1484,6 +1490,8 @@ class StreamingMixin:
                             caller=caller,
                             invocation_context=invocation_context,
                             invocation_id=current_invocation_id(),
+                            # A relayed command stays relayed (#4631).
+                            turn_sender=turn_sender,
                         )
                 except InvocationCancelledError:
                     # The command delegate owns an isolated child so Stop does
@@ -1580,11 +1588,11 @@ class StreamingMixin:
                             # #2652: the caller's model is the caller's choice
                             # for this turn, as in process_input.
                             model_override, caller, via="model_override",
-                        ), open_turn_sender(None):
+                        ), open_turn_sender(turn_sender):
                             # A streaming turn is sent by its authenticated
-                            # caller, never by a channel sender proof, so it
-                            # binds no sender: nothing an earlier turn bound
-                            # carries into this one (#4586).
+                            # caller unless a relay names its own sender. It
+                            # never carries a channel sender proof, and nothing
+                            # an earlier turn bound carries into it (#4586).
                             # Establish the live session before capturing the
                             # task-relative turn binding for the source task.
                             self._active_session_id = session_id

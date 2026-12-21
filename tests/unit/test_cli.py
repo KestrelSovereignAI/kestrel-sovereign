@@ -2627,6 +2627,21 @@ class TestCmdAsk:
             make_client.assert_not_called()
             assert "KESTREL_ASK_API_KEY" in capsys.readouterr().err
 
+    def test_a_blank_ask_key_refuses_rather_than_ask_as_the_sovereign(
+        self, multi_agent_env, monkeypatch, capsys
+    ):
+        """Blank means withheld, or a secret that failed to load: never the
+        operator key's attribution (#4631)."""
+        args = build_parser().parse_args(["ask", "claw", "hello"])
+        monkeypatch.setenv("KESTREL_API_KEY", "sovereign-test-secret")
+        monkeypatch.setenv("KESTREL_ASK_API_KEY", "")
+        with patch("kestrel_sovereign.cli._get_project_dir", return_value=multi_agent_env), \
+             patch("httpx.get") as probe, patch("httpx.Client") as make_client:
+            assert cmd_ask(args) == 1
+        probe.assert_not_called()
+        make_client.assert_not_called()
+        assert "set but blank" in capsys.readouterr().err
+
     def test_unknown_agent_errors(self, multi_agent_env, capsys):
         args = build_parser().parse_args(["ask", "ghost", "hi"])
         with patch("kestrel_sovereign.cli._get_project_dir", return_value=multi_agent_env):

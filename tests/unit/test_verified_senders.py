@@ -1176,6 +1176,49 @@ async def test_a_turn_entered_inside_a_verified_context_inherits_no_sender(
         assert "sender" not in row["metadata"]
 
 
+@pytest.mark.parametrize("door", ["invoke", "stream"])
+async def test_a_relayed_turn_is_never_the_sovereigns_whatever_key_carried_it(
+    door, host, monkeypatch
+):
+    """A gateway relays a third party's message with the Sovereign's key. The
+    turn records no attribution, joins no Sovereign session, and puts no record
+    change in force (#4631)."""
+
+    from kestrel_sovereign.auth import CallerContext
+    from kestrel_sovereign.storage.turn_provenance import request_session_principal_scope
+    from kestrel_sovereign.verified_senders import relayed_sender
+
+    host.write(_record(host.document))
+    seen: list = []
+    async with _booted_agent(host, monkeypatch, seen=seen) as agent:
+        session = "sess_bridge_relay"
+        caller = CallerContext.sovereign()
+        if door == "invoke":
+            await agent.process_input(
+                "from a third party", session_id=session, caller=caller,
+                turn_sender=relayed_sender(),
+            )
+        else:
+            async def stream(**_kwargs):
+                seen.append((None, current_turn_sender()))
+                yield "Noted."
+                yield LLMResponse(content="", tool_calls=[])
+
+            monkeypatch.setattr(agent.llm_service, "stream_with_tool_detection", stream)
+            async for _chunk in agent.process_input_streaming(
+                "from a third party", session_id=session, caller=caller,
+                turn_sender=relayed_sender(),
+            ):
+                pass
+        assert seen[-1][1] == relayed_sender()
+        [row] = await _opening_rows(agent, session)
+        assert "sender" not in row["metadata"]
+        assert await _record_notices(agent, session) == []
+        assert await _shown_marker(agent) is None
+        with request_session_principal_scope("sovereign"):
+            assert await agent.storage.resolve_session_id(None) != session
+
+
 async def test_record_change_is_shown_to_the_sovereign_on_their_next_turn(
     host, monkeypatch
 ):
