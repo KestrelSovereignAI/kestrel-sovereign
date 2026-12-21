@@ -134,13 +134,13 @@ SUBAGENT_MAX_OUTPUT_TOKENS = _subagent_output_cap_from_environment()
 SUBAGENT_OUTPUT_CAP_REASON = "output_cap"
 
 
-def subagent_output_cap_cut(error: BaseException) -> bool:
-    """Whether ``error`` is a subagent model call cut at its output budget.
+def subagent_output_cap_cut(error: BaseException) -> Optional[Any]:
+    """The ``OutputCapReachedError`` that cut a subagent model call at its
+    output budget, when ``error`` is or wraps one, else ``None``.
 
-    True for an ``OutputCapReachedError`` the call raised or wraps, whether
-    the generation gate rejected the response or the route's adapter refused
-    it itself, except one cut at the model's context window: that is not the
-    output cap, and is reported as the failure it is.
+    The generation gate's rejection of a response and a route adapter's own
+    refusal both count. One cut at the model's context window does not: that
+    is not the output cap, and is reported as the failure it is.
     """
     from kestrel_sovereign.llm.generation_gate import OUTPUT_BUDGET_STOP_REASONS
     from kestrel_sovereign.llm.output_ceiling import (
@@ -150,8 +150,41 @@ def subagent_output_cap_cut(error: BaseException) -> bool:
 
     found = incomplete_generation(error)
     if not isinstance(found, OutputCapReachedError):
-        return False
-    return found.stop_reason is None or found.stop_reason in OUTPUT_BUDGET_STOP_REASONS
+        return None
+    if found.stop_reason is None or found.stop_reason in OUTPUT_BUDGET_STOP_REASONS:
+        return found
+    return None
+
+
+def subagent_output_cap_message(feature_name: str, cut: Any, *, output_cap: int) -> str:
+    """The envelope error for a subagent reply ``cut`` at an output cap.
+
+    It names the cap that cut the reply, which is not always the subagent's
+    own: a route whose ``max_output_tokens`` is lower sends that instead and
+    reports it as ``cut.cap`` (the Ollama adapter does, #3552). Naming
+    ``KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS`` then would point at a setting
+    whose change would lift nothing. A cut whose size the provider did not
+    report (``cut.cap`` is ``None``) is named by the cap the call carried.
+    """
+    cap = output_cap if cut.cap is None else cut.cap
+    if cap == output_cap:
+        which = (
+            f"its output cap of {cap:,} tokens (KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS)"
+        )
+    elif cut.route_cap == cap:
+        which = (
+            f"its route's output cap of {cap:,} tokens (the route's "
+            f"max_output_tokens, below the subagent's {output_cap:,})"
+        )
+    else:
+        which = (
+            f"an output cap of {cap:,} tokens, not the {output_cap:,} it asked for"
+        )
+    return (
+        f"The {feature_name} subagent's reply reached {which} before it "
+        "finished. It was not retried. Ask a narrower question, or read what "
+        "it read yourself."
+    )
 
 
 def require_uncut_subagent_response(response: Any, *, cap: int) -> None:
@@ -2225,19 +2258,16 @@ class Feature(_SdkFeature):
             )
             report_flattened_outcome_unknown(e)
             err_envelope: Dict[str, Any] = {"success": False, "error": str(e)}
-            if subagent_output_cap_cut(e):
+            cut = subagent_output_cap_cut(e)
+            if cut is not None:
                 # A reply cut at the cap is not an answer: none of its text is
                 # returned, and it is not retried at a higher cap (#4582).
                 err_envelope = {
                     "success": False,
                     "incomplete": True,
                     "reason": SUBAGENT_OUTPUT_CAP_REASON,
-                    "error": (
-                        f"The {self.name} subagent's reply reached its output cap "
-                        f"of {output_cap:,} tokens "
-                        "(KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS) before it finished. "
-                        "It was not retried. Ask a narrower question, or read "
-                        "what it read yourself."
+                    "error": subagent_output_cap_message(
+                        self.name, cut, output_cap=output_cap
                     ),
                 }
             # What its tools read stays readable: a reply cut at the cap

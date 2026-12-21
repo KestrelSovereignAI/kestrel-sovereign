@@ -33,6 +33,7 @@ from kestrel_sovereign.features.base import (
     Feature,
     orchestrator_result_cap,
     subagent_output_cap_cut,
+    subagent_output_cap_message,
     tool,
 )
 from kestrel_sovereign.features.paged_text import page_request, paged_text_result
@@ -225,6 +226,7 @@ async def test_a_reply_that_re_types_a_large_result_is_cut_at_the_cap(pinned_rea
     assert envelope["success"] is False
     assert envelope["incomplete"] is True
     assert envelope["reason"] == "output_cap"
+    assert "2,000 tokens (KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS)" in envelope["error"]
     assert "result" not in envelope, "a cut reply must not be returned as a result"
     assert envelope["refs"] == [{
         "tool": "read_big",
@@ -316,9 +318,56 @@ def test_a_cut_at_the_context_window_is_not_the_output_cap():
     wrapped = RuntimeError("Selected route anthropic:plan failed")
     wrapped.__cause__ = budget
 
-    assert subagent_output_cap_cut(window) is False
-    assert subagent_output_cap_cut(wrapped) is True
-    assert subagent_output_cap_cut(RuntimeError("HTTP 500")) is False
+    assert subagent_output_cap_cut(window) is None
+    assert subagent_output_cap_cut(wrapped) is budget
+    assert subagent_output_cap_cut(RuntimeError("HTTP 500")) is None
+
+
+@pytest.mark.asyncio
+async def test_a_route_cap_below_the_subagent_cap_is_the_one_named(reader):
+    """A route whose ``max_output_tokens`` is below the subagent's cap sends
+    its own and reports it, as the Ollama adapter does. The envelope names
+    that cap, not ``KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS``, whose change would
+    lift nothing."""
+
+    class RouteCapped(_EchoAdapter):
+        async def get_response(self, *, messages, **kwargs):
+            if any(m.get("role") == "tool" for m in messages):
+                self.max_tokens.append(kwargs.get("max_tokens"))
+                raise OutputCapReachedError(
+                    provider="ollama", model=MODEL, cap=500, route_cap=500,
+                    stop_reason="length", input_tokens=1, output_tokens=500,
+                )
+            return await super().get_response(messages=messages, **kwargs)
+
+    adapter = RouteCapped()
+
+    envelope = await _run(reader, adapter)
+
+    assert adapter.max_tokens == [2_000, 2_000]
+    assert envelope["incomplete"] is True
+    assert envelope["reason"] == "output_cap"
+    assert "route's output cap of 500 tokens" in envelope["error"]
+    assert "max_output_tokens" in envelope["error"]
+    assert "KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS" not in envelope["error"]
+
+
+@pytest.mark.parametrize("cut, named, not_named", [
+    # The provider reported no size: the cap the call carried.
+    (OutputCapReachedError(provider="p", model=MODEL, cap=None, stop_reason="max_tokens"),
+     "output cap of 2,000 tokens (KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS)", "route"),
+    # The subagent's own cap, on a route whose cap is larger.
+    (OutputCapReachedError(provider="p", model=MODEL, cap=2_000, route_cap=8_192),
+     "output cap of 2,000 tokens (KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS)", "route"),
+    # A budget that is neither the subagent's nor the route's.
+    (OutputCapReachedError(provider="p", model=MODEL, cap=300, route_cap=8_192),
+     "an output cap of 300 tokens, not the 2,000 it asked for",
+     "KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS"),
+])
+def test_the_cap_named_is_the_one_that_cut(cut, named, not_named):
+    message = subagent_output_cap_message("reader", cut, output_cap=2_000)
+    assert named in message
+    assert not_named not in message
 
 
 @pytest.mark.parametrize("value, expected", [(None, 2_000), ("500", 500)])
@@ -489,18 +538,30 @@ async def test_the_subagent_is_told_to_answer_not_to_reproduce(pinned_reader):
     assert question in user, "the orchestrator's question did not reach the subagent"
 
 
+def _task_description(feature) -> str:
+    return feature.to_orchestrator_tool()["function"]["parameters"]["properties"][
+        "task"]["description"]
+
+
 def test_the_orchestrator_is_asked_for_its_question(pinned_reader):
-    task = pinned_reader.to_orchestrator_tool()["function"]["parameters"]["properties"]["task"]
-    assert task["description"].startswith("The question you need answered")
-    assert "raw output" in task["description"]
+    description = _task_description(pinned_reader)
+    assert description.startswith("The question you need answered")
+    assert "raw output" in description
 
 
 def test_an_external_feature_borrows_the_same_prompt():
-    """External features subclass the SDK base and borrow Core's prompt."""
+    """External features subclass the SDK base and borrow Core's prompt, and
+    the orchestrator is asked for its question about them too.
+
+    The SDK base defines its own ``to_orchestrator_tool``, which asks only
+    "what you want this agent to do"; GitHub's feature, the one #4582 was
+    measured on, inherits it.
+    """
     from kestrel_sdk.features.base import Feature as SdkFeature
     from kestrel_sovereign.features.subagent_dispatch import ensure_subagent_dispatch
 
     class External(SdkFeature):
+        tool_name = "external_reads"
         tool_description = "External reads."
 
         async def initialize(self) -> bool:
@@ -508,6 +569,32 @@ def test_an_external_feature_borrows_the_same_prompt():
 
     feature = ensure_subagent_dispatch(External)(agent=None)
     assert ANSWER_LINE in feature._get_subagent_prompt([])
+    assert _task_description(feature).startswith("The question you need answered")
+    schema = feature.to_orchestrator_tool()["function"]
+    assert (schema["name"], schema["description"]) == ("external_reads", "External reads.")
+
+
+def test_an_external_feature_keeps_its_own_orchestrator_tool():
+    """Only the SDK base's own definition is superseded, never an override."""
+    from kestrel_sdk.features.base import Feature as SdkFeature
+    from kestrel_sovereign.features.subagent_dispatch import ensure_subagent_dispatch
+
+    own = {"type": "function", "function": {"name": "own"}}
+
+    class Overriding(SdkFeature):
+        tool_description = "Its own schema."
+
+        async def initialize(self) -> bool:
+            return True
+
+        def to_orchestrator_tool(self):
+            return own
+
+    class Inheriting(Overriding):
+        pass
+
+    for cls in (Overriding, Inheriting):
+        assert ensure_subagent_dispatch(cls)(agent=None).to_orchestrator_tool() is own
 
 
 @pytest.mark.asyncio
