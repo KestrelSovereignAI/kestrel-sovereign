@@ -6,6 +6,10 @@ summary". Architect ruling rv-4582-1 bounds that with an output cap on every
 model call the subagent makes: a reply cut at the cap returns
 ``incomplete``/``output_cap`` with none of its text, and is not retried.
 
+A tool result over the orchestrator's cap whose tool declares a paged,
+revision-pinned read comes back as a ref beside the result, which the
+orchestrator reads itself, in pages, by calling the same tool.
+
 These tests drive the real ``LLMService`` route walk and generation gate. The
 route's adapter echoes the last tool result it was sent, up to the
 ``max_tokens`` it was given (four characters a token), so a call that carries
@@ -14,6 +18,7 @@ call or starts a host.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock
@@ -29,6 +34,13 @@ from kestrel_sovereign.features.base import (
     orchestrator_result_cap,
     subagent_output_cap_cut,
     tool,
+)
+from kestrel_sovereign.features.paged_text import page_request, paged_text_result
+from kestrel_sovereign.features.result_refs import (
+    PagedRead,
+    paged_read,
+    result_ref,
+    text_sha256,
 )
 from kestrel_sovereign.llm.output_ceiling import OutputCapReachedError
 from tests.utils.native_tool_effects import drive_native
@@ -51,6 +63,9 @@ def _big_file() -> str:
 
 
 BIG_FILE = _big_file()
+#: Computed here, not by the module under test, so a wrong digest cannot
+#: agree with itself.
+BIG_FILE_SHA256 = hashlib.sha256(BIG_FILE.encode("utf-8")).hexdigest()
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +76,12 @@ def regex_continuation_check(monkeypatch):
 
 
 class _Reader(Feature):
-    """A feature whose one tool returns a whole 98,932-character file."""
+    """A feature whose one tool returns a whole 98,932-character file.
+
+    Its result names a revision like a declared read's, but the tool declares
+    no paged read (it takes no ``offset`` or ``limit``), so nothing can page
+    it back: only the declaration decides.
+    """
 
     tool_description = "Reads files."
 
@@ -72,7 +92,44 @@ class _Reader(Feature):
     async def read_big(self, path: str = "big.txt") -> ToolResult:
         return ToolResult.ok(
             confirmation=f"Read {path}.",
-            data={"path": path, "content": BIG_FILE},
+            data={"path": path, "revision": "rev-1", "content": BIG_FILE},
+        )
+
+
+class _PinnedReader(Feature):
+    """The same tool, declaring a paged read pinned by ``revision``.
+
+    Called without ``offset`` or ``limit`` it returns the whole text, as the
+    measured ``read_github_file`` did; with either it returns one page within
+    the tool-result cap. ``main`` names a revision that can move.
+    """
+
+    tool_description = "Reads files at a revision."
+
+    def __init__(self, agent, text: str = BIG_FILE):
+        super().__init__(agent)
+        self.revisions = {"rev-1": text}
+        self.heads = {"main": "rev-1"}
+
+    async def initialize(self) -> bool:
+        return True
+
+    @paged_read(revision_arg="revision")
+    @tool(name="read_big", description="Read the big file at a revision, in pages.")
+    async def read_big(
+        self, path: str = "big.txt", revision: str = "main",
+        offset: int = 0, limit: Optional[int] = None,
+    ) -> ToolResult:
+        pinned = self.heads.get(revision, revision)
+        text = self.revisions[pinned]
+        if offset == 0 and limit is None:
+            return ToolResult.ok(
+                confirmation=f"Read {path} at {pinned}.",
+                data={"path": path, "revision": pinned, "content": text},
+            )
+        return paged_text_result(
+            text, page_request(offset, limit), tool_name="read_big",
+            subject=f"{path} at {pinned}", data={"path": path, "revision": pinned},
         )
 
 
@@ -136,6 +193,14 @@ async def reader(native_tool_effect_agent):
     return feature
 
 
+@pytest_asyncio.fixture
+async def pinned_reader(native_tool_effect_agent):
+    agent = await native_tool_effect_agent(did="did:test:subagent-refs-4582")
+    feature = _PinnedReader(agent=agent)
+    agent.features[feature.name] = feature
+    return feature
+
+
 async def _run(feature, adapter, task="What does big.txt say? Answer in two sentences."):
     service = _service(adapter)
     feature.agent.llm_service = service
@@ -148,10 +213,10 @@ async def _run(feature, adapter, task="What does big.txt say? Answer in two sent
 
 
 @pytest.mark.asyncio
-async def test_a_reply_that_re_types_a_large_result_is_cut_at_the_cap(reader):
+async def test_a_reply_that_re_types_a_large_result_is_cut_at_the_cap(pinned_reader):
     adapter = _EchoAdapter()
 
-    envelope = await _run(reader, adapter)
+    envelope = await _run(pinned_reader, adapter)
 
     cap = feature_base.SUBAGENT_MAX_OUTPUT_TOKENS
     assert cap == 2_000
@@ -161,6 +226,13 @@ async def test_a_reply_that_re_types_a_large_result_is_cut_at_the_cap(reader):
     assert envelope["incomplete"] is True
     assert envelope["reason"] == "output_cap"
     assert "result" not in envelope, "a cut reply must not be returned as a result"
+    assert envelope["refs"] == [{
+        "tool": "read_big",
+        "args": {"revision": "rev-1"},
+        "revision": "rev-1",
+        "total_chars": FILE_CHARS,
+        "sha256": BIG_FILE_SHA256,
+    }]
     wire = json.dumps(envelope)
     assert SENTINEL not in wire, "the tool result was re-emitted to the orchestrator"
     assert len(wire) <= orchestrator_result_cap()
@@ -273,3 +345,123 @@ def test_the_service_refuses_a_cap_that_is_not_a_positive_integer(value):
         _caller_output_cap(value)
     assert _caller_output_cap(None) == {}
     assert _caller_output_cap(5) == {"max_tokens": 5}
+
+
+async def _tool(feature, name):
+    return next(t for t in feature.get_tools() if t.name == name)
+
+
+@pytest.mark.asyncio
+async def test_the_orchestrator_pages_a_ref_back_to_the_same_text(pinned_reader):
+    adapter = _EchoAdapter()
+    envelope = await _run(pinned_reader, adapter)
+    (ref,) = envelope["refs"]
+    # The branch moves after the subagent read it; the ref still names rev-1.
+    pinned_reader.revisions["rev-2"] = "c" * 50
+    pinned_reader.heads["main"] = "rev-2"
+    read_big = await _tool(pinned_reader, ref["tool"])
+
+    pages, offset = [], 0
+    while offset is not None:
+        page = await read_big.execute(**ref["args"], offset=offset, limit=orchestrator_result_cap())
+        assert len(json.dumps(page)) <= orchestrator_result_cap(), "a page is over the cap"
+        assert page["data"]["revision"] == ref["revision"]
+        assert page["data"]["content_sha256"] == ref["sha256"]
+        pages.append(page["data"]["content"])
+        offset = page["data"]["next_offset"]
+
+    text = "".join(pages)
+    assert len(pages) > 1
+    assert len(text) == ref["total_chars"]
+    assert hashlib.sha256(text.encode("utf-8")).hexdigest() == ref["sha256"] == BIG_FILE_SHA256
+    unpinned = await read_big.execute(offset=0, limit=10)
+    assert unpinned["data"]["revision"] == "rev-2", "main did not move, so pinning went untested"
+
+
+@pytest.mark.asyncio
+async def test_a_finished_answer_carries_its_refs(pinned_reader):
+    class Answers(_EchoAdapter):
+        async def get_response(self, *, messages, **kwargs):
+            if any(m.get("role") == "tool" for m in messages):
+                self.max_tokens.append(kwargs.get("max_tokens"))
+                return LLMResponse(content="It is a's and b's.", input_tokens=1,
+                                   output_tokens=6, stop_reason="end_turn")
+            return await super().get_response(messages=messages, **kwargs)
+
+    envelope = await _run(pinned_reader, Answers())
+
+    assert envelope["success"] is True
+    assert envelope["result"] == "It is a's and b's."
+    assert [ref["sha256"] for ref in envelope["refs"]] == [BIG_FILE_SHA256]
+
+
+@pytest.mark.asyncio
+async def test_an_inline_tool_call_gets_a_ref_too(pinned_reader):
+    """A route that runs tools inside its call (Codex) uses the other door."""
+
+    class Inline(_EchoAdapter):
+        async def get_response(self, *, messages, **kwargs):
+            cap = kwargs.get("max_tokens")
+            self.max_tokens.append(cap)
+            args, result = await kwargs["tool_executor"]("read_big", {})
+            response = _echo(json.dumps(result), cap)
+            response.executed_tool_calls = [{"name": "read_big", "arguments": args, "result": result}]
+            return response
+
+    adapter = Inline()
+    envelope = await _run(pinned_reader, adapter)
+
+    assert adapter.max_tokens == [2_000]
+    assert envelope["reason"] == "output_cap"
+    assert [ref["total_chars"] for ref in envelope["refs"]] == [FILE_CHARS]
+    assert SENTINEL not in json.dumps(envelope)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_without_a_paged_read_gets_no_ref(reader):
+    envelope = await _run(reader, _EchoAdapter())
+
+    assert envelope["reason"] == "output_cap"
+    assert "refs" not in envelope
+
+
+@pytest.mark.asyncio
+async def test_a_result_within_the_cap_gets_no_ref(native_tool_effect_agent):
+    agent = await native_tool_effect_agent(did="did:test:subagent-small-4582")
+    feature = _PinnedReader(agent=agent, text="short file")
+    agent.features[feature.name] = feature
+
+    envelope = await _run(feature, _EchoAdapter())
+
+    assert envelope["success"] is True
+    assert "short file" in envelope["result"]
+    assert "refs" not in envelope
+
+
+def test_a_declared_read_must_take_its_revision_offset_and_limit():
+    with pytest.raises(TypeError, match="limit"):
+        @paged_read(revision_arg="revision")
+        async def read(self, revision: str = "main", offset: int = 0):
+            return None
+    with pytest.raises(TypeError, match="ref"):
+        @paged_read(revision_arg="ref")
+        async def read_without_ref(self, offset: int = 0, limit: Optional[int] = None):
+            return None
+
+
+def test_a_ref_needs_the_whole_text_and_its_revision():
+    declaration = PagedRead(revision_arg="revision")
+    text = "z" * (orchestrator_result_cap() + 10)
+    whole = {"success": True, "data": {"revision": "r1", "content": text}}
+
+    ref = result_ref("read", {"revision": "main", "offset": 0, "limit": None}, whole,
+                     declaration, cap=orchestrator_result_cap())
+    assert ref == {"tool": "read", "args": {"revision": "r1"}, "revision": "r1",
+                   "total_chars": len(text), "sha256": text_sha256(text)}
+
+    no_revision = {"success": True, "data": {"content": text}}
+    page = {"success": True, "data": {"revision": "r1", "content": text, "offset": 5,
+                                      "total_chars": len(text) + 5}}
+    small = {"success": True, "data": {"revision": "r1", "content": "z"}}
+    for result in (no_revision, page, small):
+        assert result_ref("read", {}, result, declaration, cap=orchestrator_result_cap()) is None

@@ -84,6 +84,7 @@ from kestrel_sovereign.turn_completion import (
     turn_completion_repair_prompt,
 )
 from kestrel_sovereign.turn_scope import capture_turn_scope, turn_scoped
+from kestrel_sovereign.features.result_refs import declared_paged_read, result_ref
 
 logger = logging.getLogger(__name__)
 
@@ -1981,7 +1982,12 @@ class Feature(_SdkFeature):
             an envelope-carried ``parts`` field — they are returned under a
             ``parts`` key so the orchestrator's dispatch site can re-emit them
             into the parent turn's collector. Callers that don't handle parts
-            can ignore the key.
+            can ignore the key. A tool result over ``orchestrator_result_cap()``
+            whose tool declares a paged, revision-pinned read
+            (``result_refs.paged_read``) is returned as a ref under ``refs``
+            (#4582): the orchestrator reads it by calling that tool with the
+            ref's ``args`` plus ``offset``/``limit``. A reply cut at the output
+            cap returns ``incomplete``, ``reason: output_cap`` and its refs.
         """
         host = _dispatch_host if _dispatch_host is not None else self.agent
         # Subagent-local buffer for typed parts (#2641). Tools executed inside
@@ -1991,6 +1997,10 @@ class Feature(_SdkFeature):
         # dispatching orchestrator by contract instead of ContextVar
         # happenstance.
         subagent_parts: List[dict] = []
+        # One ref per tool result over the orchestrator's cap whose tool
+        # declares a paged, revision-pinned read (#4582). Both tool doors
+        # (the loop and the inline executor) deposit here.
+        subagent_refs: List[dict] = []
         # This invocation's own record of the child dispatches it makes, which
         # decides whether a failure of the run is an uncertain effect (#4036).
         dispatch_journal = _SubagentDispatchJournal()
@@ -2080,6 +2090,7 @@ class Feature(_SdkFeature):
             tool_executor = (
                 self._make_feature_inline_tool_executor(
                     parts_sink=subagent_parts,
+                    refs_sink=subagent_refs,
                     runtime_tools=available_tools,
                     session_id=turn_session_id,
                     parent_dispatch_id=parent_dispatch_id,
@@ -2161,6 +2172,7 @@ class Feature(_SdkFeature):
                 tool_executor=tool_executor,
                 model_override=model_override,
                 parts_sink=subagent_parts,
+                refs_sink=subagent_refs,
                 session_id=turn_session_id,
                 runtime_tools=available_tools,
                 parent_dispatch_id=parent_dispatch_id,
@@ -2178,6 +2190,8 @@ class Feature(_SdkFeature):
             )
 
             envelope: Dict[str, Any] = {"success": True, "result": result}
+            if subagent_refs:
+                envelope["refs"] = subagent_refs
             if subagent_parts:
                 envelope["parts"] = subagent_parts
             require_execution_work(host)
@@ -2221,6 +2235,10 @@ class Feature(_SdkFeature):
                         "what it read yourself."
                     ),
                 }
+            # What its tools read stays readable: a reply cut at the cap
+            # returns its refs (#4582).
+            if subagent_refs:
+                err_envelope["refs"] = subagent_refs
             # Parts emitted before the failure (e.g. a *_pending card) still
             # travel — matching the direct path, where emit_part delivers
             # immediately regardless of how the tool call ends.
@@ -2232,6 +2250,7 @@ class Feature(_SdkFeature):
         self,
         parts_sink: Optional[List[dict]] = None,
         runtime_tools: Optional[List[Any]] = None,
+        refs_sink: Optional[List[dict]] = None,
         session_id: Optional[str] = None,
         parent_dispatch_id: Optional[str] = None,
         _validate_registration: Optional[Callable[[], None]] = None,
@@ -2316,6 +2335,7 @@ class Feature(_SdkFeature):
                         },
                         return_with_effective_args=True,
                         parts_sink=parts_sink,
+                        refs_sink=refs_sink,
                         session_id=session_id,
                         parent_dispatch_id=parent_dispatch_id,
                         _validate_registration=_validate_registration,
@@ -2345,6 +2365,7 @@ class Feature(_SdkFeature):
         parts_sink: Optional[List[dict]] = None,
         session_id: Optional[str] = None,
         parent_dispatch_id: Optional[str] = None,
+        refs_sink: Optional[List[dict]] = None,
         _validate_registration: Optional[Callable[[], None]] = None,
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
@@ -2379,6 +2400,11 @@ class Feature(_SdkFeature):
         A terminal failure retains its original execution and audit evidence.
         Each native dispatch attempts its required row once; an unconfirmed
         write propagates its original uncertainty and cannot invite replay.
+
+        ``refs_sink`` (#4582) receives a ref for a result over the
+        orchestrator's cap when the tool declares a paged, revision-pinned
+        read (``result_refs.paged_read``), built from the arguments the tool
+        ran with. Both doors pass the invoking subagent's one sink.
 
         ``_dispatch_journal`` is the invoking subagent's own record of its
         child dispatches (``_SubagentDispatchJournal``, #4036). The call is
@@ -2659,6 +2685,15 @@ class Feature(_SdkFeature):
                     envelope_parts = serialized.get("parts")
                     if isinstance(envelope_parts, list) and envelope_parts:
                         parts_sink.extend(envelope_parts)
+                if refs_sink is not None and not deferred:
+                    declaration = declared_paged_read(selected_tool)
+                    if declaration is not None:
+                        ref = result_ref(
+                            tool_name, effective_args, serialized, declaration,
+                            cap=orchestrator_result_cap(),
+                        )
+                        if ref is not None:
+                            refs_sink.append(ref)
                 if deferred:
                     # Its POST_TOOL_USE, required dispatch row and publication
                     # all run at the main completion boundary. The subagent's
@@ -3130,6 +3165,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         runtime_tools: Optional[List[Any]] = None,
         parent_dispatch_id: Optional[str] = None,
         output_cap: Optional[int] = None,
+        refs_sink: Optional[List[dict]] = None,
         _validate_registration: Optional[Callable[[], None]] = None,
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
@@ -3172,6 +3208,9 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                         repair call carries (#4582); ``None`` is
                         ``SUBAGENT_MAX_OUTPUT_TOKENS``. A call cut at it
                         raises, through the generation gate.
+            refs_sink: Subagent-local buffer for refs to tool results over the
+                        orchestrator's cap (#4582), threaded into
+                        ``_execute_subagent_tool`` like ``parts_sink``.
 
         Returns:
             Final text response after all tool calls are processed
@@ -3271,6 +3310,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     args=args,
                     tools_by_name=tools_by_name,
                     parts_sink=parts_sink,
+                    refs_sink=refs_sink,
                     session_id=session_id,
                     parent_dispatch_id=parent_dispatch_id,
                     _validate_registration=_validate_registration,
