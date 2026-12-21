@@ -66,9 +66,17 @@ def caller_is_sovereign(request: Request) -> bool:
     operation every authenticated caller is admitted to — agent Stop
     cascades through signed descendants only for the sovereign (#3143) —
     where nothing is refused, so there is no probe to avoid.
+
+    A delegated operator key (#4613) is not the Sovereign's key. It acts with
+    the Sovereign's standing inside the one agent it is in force on, and none
+    of what this predicate admits stays inside one agent: a cascade reaches
+    other agents, and the rest is host-wide.
     """
     caller = get_caller(request)
-    return getattr(caller, "is_sovereign", False) is True
+    return (
+        getattr(caller, "is_sovereign", False) is True
+        and getattr(caller, "delegated_api_key", False) is not True
+    )
 
 
 def sovereign_actor_id(request: Request) -> str:
