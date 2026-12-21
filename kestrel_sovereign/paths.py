@@ -161,8 +161,18 @@ def spawned_agent_env(project_dir: Path) -> dict:
 
     Returns a copy. Nothing is exported: the point is to describe a child
     process, not to become one.
+
+    Every launch path builds its child's environment here (the fleet host
+    behind ``kestrel start``, each ``ProcessManager.start_agent`` child), so
+    this is where a delegated operator key is kept out of them: it is a
+    ``kestrel ask`` client credential with operator standing that no agent
+    server reads (#4613). It is blanked rather than removed because a child
+    server imports ``.env`` with ``override=False``, and an absent variable
+    would let that import restore it.
     """
     from dotenv import dotenv_values
+
+    from kestrel_sovereign.auth import ASK_API_KEY_ENV
 
     env = os.environ.copy()
     env_file = project_dir / ".env"
@@ -172,6 +182,7 @@ def spawned_agent_env(project_dir: Path) -> dict:
             for key, value in dotenv_values(env_file).items()
             if value is not None
         })
+    env[ASK_API_KEY_ENV] = ""
     return env
 
 

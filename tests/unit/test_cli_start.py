@@ -210,3 +210,26 @@ def test_named_start_output_uses_assigned_agent_port(tmp_path, capsys):
         f"on :{DEFAULT_AGENT_START_PORT}"
         in capsys.readouterr().out
     )
+
+
+def test_host_start_never_hands_the_fleet_a_delegated_ask_key(tmp_path, monkeypatch):
+    """``kestrel start`` launches the fleet host from a shell that may hold a
+    delegated ``kestrel ask`` key; the host process gets a blank instead, so
+    no agent it hosts holds operator standing it was not given (#4613)."""
+    monkeypatch.setenv("KESTREL_ASK_API_KEY", "delegated-ask-secret")
+    (tmp_path / ".env").write_text("KESTREL_API_KEY=host-test-key\n", encoding="utf-8")
+    config = _quickstart_config(tmp_path)
+    process_manager = ProcessManager(tmp_path)
+
+    with patch.object(
+        process_manager,
+        "read_pid_record",
+        return_value=PidRecord(PidStatus.ABSENT, None, None, None, "no PID file"),
+    ), patch.object(process_manager, "is_port_in_use", return_value=False), patch.object(
+        process_manager, "wait_for_health", return_value=True
+    ), patch.object(process_manager, "_spawn_detached") as spawn:
+        assert _start_inprocess_mode(tmp_path, config, process_manager) == 0
+
+    env = spawn.call_args.args[1]
+    assert env["KESTREL_ASK_API_KEY"] == ""
+    assert "delegated-ask-secret" not in env.values()

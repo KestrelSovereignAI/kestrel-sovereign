@@ -1363,7 +1363,7 @@ class ProcessManager:
 
         # Build env
         env = self._load_env()
-        from kestrel_sovereign.auth import ASK_API_KEY_ENV, normalize_api_key
+        from kestrel_sovereign.auth import normalize_api_key
 
         if (
             not standalone
@@ -1416,10 +1416,6 @@ class ProcessManager:
             # silently resurrect the host credential. An explicit standalone
             # launch is operator-facing and retains its configured API key.
             env["KESTREL_API_KEY"] = ""
-        # A delegated operator key is a client credential for ``kestrel ask``
-        # with operator standing; no agent server reads it, standalone or not.
-        # Same blank sentinel, for the same dotenv reason (#4613).
-        env[ASK_API_KEY_ENV] = ""
         if roster is None:
             try:
                 roster = MultiAgentConfig.load(
