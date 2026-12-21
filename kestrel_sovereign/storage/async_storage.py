@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, UTC
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Union
 
 from .async_database import AsyncDatabase
-from .async_file_store import AsyncFileStore
+from .async_file_store import AsyncFileStore, IMPORTED_DOCUMENT_TYPE
 from .async_conversation_store import AsyncConversationStore, _rows_affected
 from .destructive_audit import DestructiveAuditLog, audit_db_path_for
 from .async_graph_store import (
@@ -39,7 +39,7 @@ from .async_assertion_store import (
     _AssertionTenantCapability,
     _create_agent_bound_assertion_store,
 )
-from .async_rag_store import AsyncRAGStore
+from .async_rag_store import AsyncRAGStore, DocumentIndexingError, PreparedDocumentIndex
 from .agent_resource_store import (
     AgentResourceStore,
     AgentResourceVersion,
@@ -2725,10 +2725,28 @@ class AsyncStorage:
 
     # --- RAG Operations ---
     
-    async def chunk_document(self, content_hash: str) -> int:
+    async def prepare_document_import(
+        self, content: bytes, *, check_privacy: Callable[[], None],
+    ) -> PreparedDocumentIndex:
+        """Prepare an index for the document's content hash without writing it."""
+        if not self._initialized:
+            raise DocumentIndexingError("Document import requires initialized agent storage.")
+        return await self.rag.prepare_document_import(
+            hashlib.sha256(content).hexdigest(), content.decode("utf-8"),
+            check_privacy=check_privacy,
+        )
+
+    def validate_document_import_profile(self, prepared: PreparedDocumentIndex) -> None:
+        self.rag.validate_document_import_profile(prepared)
+
+    async def chunk_document(
+        self, content_hash: str, *, prepared_index: Optional[PreparedDocumentIndex] = None,
+    ) -> int:
         """Chunk a stored document for RAG."""
         if not self._initialized:
             await self.initialize()
+        if prepared_index is not None:
+            return await self.rag.chunk_document(content_hash, prepared_index=prepared_index)
         content_bytes = await self.retrieve_file(content_hash)
         if content_bytes:
             content_str = content_bytes.decode('utf-8')
@@ -2737,6 +2755,7 @@ class AsyncStorage:
     
     async def search_chunks(
         self, query: str, limit: int = 5, min_score: float = 0.0,
+        *, include_provenance: bool = False,
     ) -> List[Dict[str, Any]]:
         """Search document chunks.
 
@@ -2746,7 +2765,24 @@ class AsyncStorage:
         """
         if not self._initialized:
             await self.initialize()
-        return await self.rag.search_chunks(query, limit, min_score=min_score)
+        hits = await self.rag.search_chunks(query, limit, min_score=min_score)
+        if not include_provenance:
+            return hits
+
+        # RAG hits refer to this agent's durable files. A session attachment
+        # with the same hash can have different metadata from the indexed file.
+        provenance_by_file = {}
+        for file_hash in dict.fromkeys(hit.get("file_hash") for hit in hits):
+            if file_hash:
+                metadata = await self.get_file_metadata(file_hash)
+                if metadata and metadata.get("type") == IMPORTED_DOCUMENT_TYPE:
+                    provenance_by_file[file_hash] = metadata.get("provenance")
+
+        for hit in hits:
+            provenance = provenance_by_file.get(hit.get("file_hash"))
+            if provenance is not None:
+                hit["provenance"] = provenance
+        return hits
     
     # --- Case Law / Audit Search ---
     

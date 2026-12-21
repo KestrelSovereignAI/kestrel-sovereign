@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.llm.embedding_service import DEFAULT_EMBEDDING_BATCH_SIZE
 
 from .encryption import (
     DecryptionError,
@@ -314,7 +315,7 @@ class EmbeddingReindexer:
         target_profile_id: str,
         *,
         column_dim: Optional[int] = None,
-        batch_size: int = 500,
+        batch_size: int = DEFAULT_EMBEDDING_BATCH_SIZE,
         rate_limit_s: float = 0.0,
         retry_backoff_s: float = 0.5,
         max_split_retries: int = 24,

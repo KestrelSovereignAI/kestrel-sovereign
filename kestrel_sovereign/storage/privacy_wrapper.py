@@ -62,10 +62,12 @@ from kestrel_sovereign.storage.async_conversation_store import (
     _escape_like_session_value,
     search_session_summaries,
 )
+from kestrel_sovereign.storage.async_file_store import IMPORTED_DOCUMENT_TYPE
 from kestrel_sovereign.storage.async_graph_store import (
     NodeDeleteResult,
     NodeSwapResult,
 )
+from kestrel_sovereign.storage.async_rag_store import DocumentIndexingError, PreparedDocumentIndex
 from kestrel_sovereign.storage.conversation_ids import coerce_persistent_message_id
 from kestrel_sovereign.storage.semantic_binding import SemanticAssertionBinding
 from kestrel_sovereign.storage.session_grouping import (
@@ -5944,19 +5946,60 @@ class PrivacyEnforcingStorage:
 
     # === RAG Storage ===
     
-    async def chunk_document(self, content_hash: str) -> int:
+    def _require_document_import_privacy(self) -> None:
+        if not self.allows_persistent_writes():
+            raise PrivacyViolationError(
+                "Document import requires persistent storage, which the current privacy mode forbids."
+            )
+
+    async def import_document(
+        self, content: bytes, original_name: str, *, mime_type: str, provenance: dict,
+        persistence_gate: DurablePersistenceGate,
+    ) -> Tuple[str, int]:
+        """Prepare vectors, then store the file and index under the host's gate."""
+        self._require_document_import_privacy()
+        prepared = await self._storage.prepare_document_import(
+            content, check_privacy=self._require_document_import_privacy,
+        )
+        async with persistence_gate.shared():
+            self._require_document_import_privacy()
+            self._storage.validate_document_import_profile(prepared)
+            content_hash = await self.store_file(
+                content,
+                original_name,
+                metadata={
+                    "type": IMPORTED_DOCUMENT_TYPE,
+                    "mime_type": mime_type,
+                    "provenance": provenance,
+                },
+            )
+            chunks = await self.chunk_document(content_hash, prepared_index=prepared)
+            if not chunks:
+                raise DocumentIndexingError("No searchable chunks were stored. Retry the import.")
+        return content_hash, chunks
+
+    async def chunk_document(
+        self, content_hash: str, *, prepared_index: Optional[PreparedDocumentIndex] = None,
+    ) -> int:
         """Chunk a document for RAG. Respects privacy mode."""
         await self._check_write_permission("chunk_document")
-        return await self._storage.chunk_document(content_hash)
+        if prepared_index is None:
+            return await self._storage.chunk_document(content_hash)
+        return await self._storage.chunk_document(
+            content_hash, prepared_index=prepared_index,
+        )
     
     async def search_chunks(
         self, query: str, limit: int = 5, min_score: float = 0.0,
+        *, include_provenance: bool = False,
     ) -> List[Dict]:
         """Search document chunks. Read-only, always allowed.
 
         ``min_score`` (#1404) forwarded to the underlying RAG store.
         """
-        return await self._storage.search_chunks(query, limit, min_score=min_score)
+        return await self._storage.search_chunks(
+            query, limit, min_score=min_score, include_provenance=include_provenance,
+        )
     
     # === Backup Operations (Privacy-Sensitive) ===
     

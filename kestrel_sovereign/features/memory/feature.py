@@ -588,7 +588,7 @@ class MemoryFeature(Feature):
             return ToolResult.failed("limit must be >= 1")
 
         try:
-            results = await self.storage.search_chunks(query, limit_val)
+            results = await self.storage.search_chunks(query, limit_val, include_provenance=True)
         except (AttributeError, TypeError, KeyError) as e:
             logger.error(f"search_documents failed: {e}")
             return ToolResult.failed(str(e))
@@ -598,12 +598,15 @@ class MemoryFeature(Feature):
 
         formatted = []
         for res in results:
-            formatted.append({
+            hit = {
                 "source": res.get("document_name") or res.get("file_hash", "unknown"),
                 "content": res.get("content", "")[:500],
                 "score": res.get("score", 0),
                 "full_content": res.get("content", ""),
-            })
+            }
+            if "provenance" in res:
+                hit["provenance"] = res["provenance"]
+            formatted.append(hit)
         return ToolResult.ok(
             confirmation=(
                 f"Found {len(formatted)} document chunk(s) for {query!r} "
