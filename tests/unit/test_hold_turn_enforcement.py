@@ -457,6 +457,7 @@ async def test_streamed_command_transfers_admission_to_decorated_execution_task(
             caller=None,
             invocation_context=None,
             invocation_id=None,
+            turn_sender=None,
         ):
             assert asyncio.current_task() is not outer_task
             await require_turn_start_allowed(self)
