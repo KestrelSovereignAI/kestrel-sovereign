@@ -17272,14 +17272,17 @@ class ProxyFeature(Feature):
         if isinstance(payload, dict):
             # from_dict coerces the wire shape (string direction/timestamp) back
             # into typed fields and ignores unknown keys. The only sender-proof
-            # scheme it accepts is the one the host registered for the channel
-            # type the host itself bridged (#4586): never one the payload or
-            # the child's capability names. The SDK refuses any other scheme.
+            # scheme it accepts is the one the host registered for this
+            # installed runtime and the channel type it bridged (#4586). The
+            # channel type alone comes from the child's capability, so the
+            # host's own record of the runtime decides; never the payload or
+            # the child. The SDK refuses any other scheme.
             try:
                 message = ChannelMessage.from_dict(
                     payload,
                     accept_verified_sender_scheme=registered_sender_scheme(
-                        authoritative_channel_type
+                        distribution=self.runtime.distribution,
+                        channel_type=authoritative_channel_type,
                     ),
                 )
             except ValueError:

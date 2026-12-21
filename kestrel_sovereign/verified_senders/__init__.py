@@ -20,6 +20,7 @@ from .resolution import (
     SenderResolution,
     SenderStanding,
     announce_record_change,
+    channel_accepts_sender_scheme,
     registered_sender_scheme,
 )
 from .standing import bind_turn_sender, current_turn_sender, open_turn_sender
@@ -40,5 +41,6 @@ __all__ = [
     "current_turn_sender",
     "open_turn_sender",
     "refuse_agent_owned_record_path",
+    "channel_accepts_sender_scheme",
     "registered_sender_scheme",
 ]

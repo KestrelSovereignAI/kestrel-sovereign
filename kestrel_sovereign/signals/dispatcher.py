@@ -8500,16 +8500,17 @@ class SignalDispatcher:
 
         Only ``channel.message`` carries one, put there by the channel feature
         from a message whose proof the isolated runtime accepted for the
-        scheme the host registered. The host's registration also bounds any
-        in-process producer that never passed through ``from_dict``: a proof
-        whose scheme is not the one registered for the payload's channel type
-        resolves to nobody.
+        scheme the host registered for that runtime. The host's registration
+        also bounds any in-process producer that never passed through
+        ``from_dict``: a proof whose scheme no registered runtime may prove on
+        the payload's channel type resolves to nobody. That bound is a
+        consistency check, not the ingress guard.
         """
 
         from kestrel_sovereign.verified_senders import (
             SenderResolution,
             SenderStanding,
-            registered_sender_scheme,
+            channel_accepts_sender_scheme,
         )
 
         if signal.source != CHANNEL_SOURCE_NAME:
@@ -8532,7 +8533,7 @@ class SignalDispatcher:
             scheme=proof.scheme,
             method=proof.method,
         )
-        if registered_sender_scheme(channel) != proof.scheme:
+        if not channel_accepts_sender_scheme(channel, proof.scheme):
             logger.warning(
                 "Channel signal %s carries a sender proof whose scheme the host "
                 "did not register for channel '%s'; its sender is unverified",

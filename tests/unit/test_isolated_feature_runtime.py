@@ -23014,17 +23014,33 @@ def _verified_sender_payload(*, scheme: str, channel_type: str) -> dict:
     return message.to_dict()
 
 
-async def _bridged_proxy(monkeypatch, tmp_path, *, capability: dict):
+def _telegram_channel_runtime():
+    return InstalledFeatureRuntime(
+        class_name="TelegramFeature",
+        entry_point="tg.feature:TelegramFeature",
+        distribution="kestrel-channel-telegram",
+        runtime="isolated-venv",
+        service="tg-service",
+    )
+
+
+async def _bridged_proxy(monkeypatch, tmp_path, *, capability: dict, runtime=None):
+    """A bridged channel proxy. ``runtime`` is the installed runtime as the host
+    knows it; it defaults to the Telegram channel's distribution."""
+
+    runtime = runtime if runtime is not None else _telegram_channel_runtime()
     channel_feature = FakeChannelFeature()
     agent = Mock(did=_TEST_AGENT_DID)
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {"ChannelFeature": channel_feature}
-    monkeypatch.setenv("KESTREL_FEATURE_WHATSAPPFEATURE_BIN", "/bin/channel-service")
+    monkeypatch.setenv(
+        f"KESTREL_FEATURE_{runtime.class_name.upper()}_BIN", "/bin/channel-service"
+    )
 
     class ChannelClient(FakeIsolatedClient):
         capabilities = {"channel": capability}
 
-    feature = ProxyFeature(agent, _isolated_runtime(), client_factory=ChannelClient)
+    feature = ProxyFeature(agent, runtime, client_factory=ChannelClient)
     await feature.initialize()
     return feature, channel_feature
 
@@ -23108,6 +23124,30 @@ async def test_isolated_inbound_scheme_comes_from_host_registration_not_the_chil
 
 
 @pytest.mark.asyncio
+async def test_isolated_inbound_rejects_a_proof_from_a_runtime_not_registered_for_its_scheme(
+    monkeypatch, tmp_path
+):
+    """The host accepts a scheme's proofs only from the runtime registered for
+    it. A different installed runtime that advertises the same channel type in
+    its own capability gets its proof stripped."""
+
+    feature, channel_feature = await _bridged_proxy(
+        monkeypatch,
+        tmp_path,
+        capability={"channel_type": "telegram", "send_tool": "telegram_send"},
+        runtime=_isolated_runtime(),
+    )
+    try:
+        await feature._route_inbound(
+            _verified_sender_payload(scheme="telegram", channel_type="telegram")
+        )
+        [message] = channel_feature.inbound
+        assert message.verified_sender is None
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_isolated_inbound_strips_a_proof_on_a_channel_with_no_registered_scheme(
     monkeypatch, tmp_path
 ):
@@ -23115,6 +23155,7 @@ async def test_isolated_inbound_strips_a_proof_on_a_channel_with_no_registered_s
         monkeypatch,
         tmp_path,
         capability={"channel_type": "whatsapp", "send_tool": "whatsapp_send"},
+        runtime=_isolated_runtime(),
     )
     try:
         await feature._route_inbound(

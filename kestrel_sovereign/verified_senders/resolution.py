@@ -24,9 +24,9 @@ nobody, so whoever edits it cannot use the edit before the Sovereign sees it.
 
 Which adapter may prove which identity scheme is also the host's decision
 (:data:`CHANNEL_SENDER_SCHEMES`). The isolated runtime passes only that scheme
-to ``ChannelMessage.from_dict``, keyed by the channel type the host itself
-registered; every other ingress deserialized from outside the process calls
-``from_dict`` without it, so the SDK strips the record.
+to ``ChannelMessage.from_dict``, keyed by the installed runtime's distribution
+and the channel type it bridged; every other ingress deserialized from outside
+the process calls ``from_dict`` without it, so the SDK strips the record.
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from types import MappingProxyType
 from typing import Any, Optional, Protocol
 
 from kestrel_sdk.channels import VerifiedSender
+from packaging.utils import canonicalize_name
 
 from kestrel_sovereign.auth import current_caller_context
 
@@ -59,23 +60,47 @@ from .record import (
 
 logger = logging.getLogger(__name__)
 
-#: The identity scheme the host registers for each channel type it bridges.
-#: Only the adapter registered for a channel type may prove identities of that
-#: type's scheme. Email is registered by the slice that defines its proof
-#: (DMARC with aligned DKIM, #4536); until then an email record is stripped.
-CHANNEL_SENDER_SCHEMES: Mapping[str, str] = MappingProxyType({"telegram": "telegram"})
+#: The identity scheme the host registers for each pair of installed runtime
+#: distribution and bridged channel type. The distribution is the host's own
+#: knowledge (installed package metadata, ``InstalledFeatureRuntime``); the
+#: channel type alone is not, because the isolated child names it in its own
+#: ``channel`` capability. Keying on both means a runtime that merely claims a
+#: channel type proves nothing for it. Email is registered by the slice that
+#: defines its proof (DMARC with aligned DKIM, #4536); until then an email
+#: record is stripped.
+CHANNEL_SENDER_SCHEMES: Mapping[tuple[str, str], str] = MappingProxyType(
+    {("kestrel-channel-telegram", "telegram"): "telegram"}
+)
 
 
-def registered_sender_scheme(channel_type: Optional[str]) -> Optional[str]:
-    """The scheme the host registered for ``channel_type``, or ``None``.
+def registered_sender_scheme(
+    *, distribution: Optional[str], channel_type: Optional[str]
+) -> Optional[str]:
+    """The scheme the host registered for this runtime and channel, or ``None``.
 
-    ``channel_type`` must be the host's own registration (the isolated
-    runtime's authoritative channel type), never a value a payload carries.
+    ``distribution`` must be the installed runtime's distribution as the host
+    resolved it, never a value the child or a payload supplies.
     """
 
-    if not isinstance(channel_type, str):
+    if not isinstance(distribution, str) or not isinstance(channel_type, str):
         return None
-    return CHANNEL_SENDER_SCHEMES.get(channel_type)
+    return CHANNEL_SENDER_SCHEMES.get(
+        (str(canonicalize_name(distribution)), channel_type)
+    )
+
+
+def channel_accepts_sender_scheme(channel_type: Optional[str], scheme: str) -> bool:
+    """Whether any registered runtime may prove ``scheme`` on ``channel_type``.
+
+    A consistency bound for a signal already past ingress, where the runtime
+    that produced it is no longer known. It is not the ingress guard: that is
+    :func:`registered_sender_scheme`, which also requires the runtime.
+    """
+
+    return any(
+        registered_channel == channel_type and registered_scheme == scheme
+        for (_, registered_channel), registered_scheme in CHANNEL_SENDER_SCHEMES.items()
+    )
 
 
 class SenderStanding(str, Enum):
@@ -484,5 +509,6 @@ __all__ = [
     "SenderResolution",
     "SenderStanding",
     "announce_record_change",
+    "channel_accepts_sender_scheme",
     "registered_sender_scheme",
 ]
