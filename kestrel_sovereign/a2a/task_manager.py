@@ -48,7 +48,7 @@ from kestrel_sdk.native_a2a.utils.proto_utils import validate_proto_required_fie
 from kestrel_sdk.native_a2a.utils.source_ownership import SourceWithdrawal
 from kestrel_sdk.native_a2a.utils.stream_refusal import StreamRefusal
 from kestrel_sdk.resources import ResourceOutcomeUnknown
-from kestrel_sdk.tools import resolve_command_prefix
+from kestrel_sdk.tools import CommandParseError, resolve_command_prefix
 
 from kestrel_sovereign.hooks.decision_gate import host_approval_scope
 from kestrel_sovereign._async_ownership import (
@@ -1530,19 +1530,25 @@ class TaskManager:
         from kestrel_sdk.features.base import Feature
 
         original_host = handler.agent if isinstance(handler, Feature) else None
-        if handler:
-            # Try to get the tool from the handler to use its parse_command_args
-            tool = (
-                handler._get_tool_by_name(skill_id)
-                if hasattr(handler, "_get_tool_by_name")
-                else None
-            )
-            if tool and hasattr(tool, "parse_command_args"):
-                args = tool.parse_command_args(user_input)
+        try:
+            if handler:
+                # Try to get the tool from the handler to use its parse_command_args
+                tool = (
+                    handler._get_tool_by_name(skill_id)
+                    if hasattr(handler, "_get_tool_by_name")
+                    else None
+                )
+                if tool and hasattr(tool, "parse_command_args"):
+                    args = tool.parse_command_args(user_input)
+                else:
+                    args = self._parse_command_args(user_input)
             else:
                 args = self._parse_command_args(user_input)
-        else:
-            args = self._parse_command_args(user_input)
+        except CommandParseError as error:
+            # #4624: the line could not be bound to the tool's parameters.
+            # That is the caller's mistake, not the server's, and the
+            # message names the command and the problem for whoever typed it.
+            return {"success": False, "error": str(error)}
 
         # Mark the tool as typed for the duration of its call, so what it
         # writes is attributed to the caller rather than to the agent (#2652).
