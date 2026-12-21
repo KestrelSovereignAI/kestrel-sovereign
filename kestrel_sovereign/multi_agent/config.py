@@ -779,6 +779,7 @@ class MultiAgentConfig(BaseModel):
             path_policy_from_config,
         )
         from kestrel_sovereign.verified_senders import (
+            agent_owned_record_roots,
             configured_sender_identities_path,
             refuse_agent_owned_record_path,
         )
@@ -788,10 +789,16 @@ class MultiAgentConfig(BaseModel):
                 agent.resolve_data_dir(target_base) / "kestrel_prime.db"
             )
         )
+        # The same roots the runtime check refuses, resolved under the
+        # environment the agent will run with.
         refuse_agent_owned_record_path(
             configured_sender_identities_path(environ=target_env),
             agent=name,
-            agent_owned=agent_owned_paths,
+            agent_owned=agent_owned_record_roots(
+                data_dir=agent.resolve_data_dir(target_base),
+                identity_export_override=identity_export_dir,
+                env=target_env,
+            ),
             computer_use_allow=computer_use.allow,
             computer_use_deny=computer_use.deny,
         )

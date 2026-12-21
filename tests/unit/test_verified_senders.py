@@ -403,6 +403,37 @@ def test_record_path_outside_agent_data_directories_passes_config_validation(
     assert "alice" in MultiAgentConfig.from_file(config_path).agents
 
 
+def test_config_validation_refuses_what_the_runtime_check_refuses_for_the_export_directory(
+    tmp_path, monkeypatch
+):
+    """With no per-agent override, the identity export directory comes from
+    the process environment. Configuration validation resolves it exactly as
+    the runtime check does, so a record inside it is refused at load time,
+    not only found unusable at runtime."""
+
+    from kestrel_sovereign.verified_senders import agent_owned_record_roots
+
+    agent_dir = tmp_path / "alice"
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    record_path = exports / "sender-identities.json"
+    monkeypatch.setenv("KESTREL_IDENTITY_EXPORT_DIR", str(exports))
+    monkeypatch.setenv(SENDER_IDENTITIES_PATH_ENV, str(record_path))
+    runtime_roots = dict(
+        agent_owned_record_roots(
+            data_dir=agent_dir, identity_export_override=None, env=os.environ
+        )
+    )
+    assert runtime_roots["identity export directory"] == exports.resolve()
+
+    config_path = tmp_path / "multi_agent.toml"
+    config_path.write_text(
+        f'[agents.alice]\ndata_dir = "{agent_dir}"\nport = 8801\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="identity export directory"):
+        MultiAgentConfig.from_file(config_path)
+
+
 # ---------------------------------------------------------------------------
 # Signal payload and dispatcher resolution
 # ---------------------------------------------------------------------------

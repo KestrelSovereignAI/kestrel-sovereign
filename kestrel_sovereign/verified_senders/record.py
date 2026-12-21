@@ -66,7 +66,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Optional
 
 from kestrel_sovereign._regular_file import NotARegularFileError, read_regular_file
 from kestrel_sovereign.paths import host_data_dir
@@ -376,6 +376,37 @@ def configured_sender_identities_path(
     return path
 
 
+def agent_owned_record_roots(
+    *,
+    data_dir: Path,
+    identity_export_override: Optional[Path],
+    env: Mapping[str, str],
+) -> list[tuple[str, Path]]:
+    """The agent's own writable roots that the record must lie outside.
+
+    Configuration validation and the runtime check both call this, with the
+    environment the agent runs under, so they refuse exactly the same paths:
+    the identity export directory resolves through
+    ``identity_export_directory`` in both, process-wide overrides included.
+    """
+
+    # Imported here: the identity package imports the agent runtime, which
+    # imports this package.
+    from kestrel_sovereign.identity.protected_export import identity_export_directory
+
+    return [
+        ("data directory", data_dir),
+        (
+            "identity export directory",
+            identity_export_directory(
+                agent_data_dir=data_dir,
+                per_agent_override=identity_export_override,
+                env=env,
+            ),
+        ),
+    ]
+
+
 def refuse_agent_owned_record_path(
     record_path: Path,
     *,
@@ -453,5 +484,6 @@ __all__ = [
     "configured_sender_identities_path",
     "parse_sender_identities",
     "read_sender_identity_record",
+    "agent_owned_record_roots",
     "refuse_agent_owned_record_path",
 ]

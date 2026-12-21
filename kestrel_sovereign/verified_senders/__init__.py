@@ -11,6 +11,7 @@ from .record import (
     SenderIdentityRecordError,
     SenderIdentityRecordPathError,
     configured_sender_identities_path,
+    agent_owned_record_roots,
     refuse_agent_owned_record_path,
 )
 from .resolution import (
@@ -40,6 +41,7 @@ __all__ = [
     "configured_sender_identities_path",
     "current_turn_sender",
     "open_turn_sender",
+    "agent_owned_record_roots",
     "refuse_agent_owned_record_path",
     "channel_accepts_sender_scheme",
     "registered_sender_scheme",

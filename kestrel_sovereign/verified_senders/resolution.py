@@ -53,6 +53,7 @@ from .record import (
     SenderIdentityRecordError,
     SenderIdentityRecordMissing,
     SovereignSection,
+    agent_owned_record_roots,
     configured_sender_identities_path,
     read_sender_identity_record,
     refuse_agent_owned_record_path,
@@ -258,26 +259,16 @@ class SenderIdentityResolver:
         self._logged_unshown: Optional[str] = None
 
     def _agent_owned(self, env: Mapping[str, str]) -> list[tuple[str, Path]]:
-        """The agent's own writable roots, as configuration validation names them."""
-
-        # Imported here: the identity package imports the agent runtime, which
-        # imports this package.
-        from kestrel_sovereign.identity.protected_export import identity_export_directory
+        """The agent's own writable roots, resolved as configuration validation
+        resolves them (:func:`agent_owned_record_roots`)."""
 
         if not self._storage_path:
             return []
-        data_dir = Path(self._storage_path).parent
-        return [
-            ("data directory", data_dir),
-            (
-                "identity export directory",
-                identity_export_directory(
-                    agent_data_dir=data_dir,
-                    per_agent_override=self._identity_export_dir,
-                    env=env,
-                ),
-            ),
-        ]
+        return agent_owned_record_roots(
+            data_dir=Path(self._storage_path).parent,
+            identity_export_override=self._identity_export_dir,
+            env=env,
+        )
 
     def _computer_use_policy(self):
         from kestrel_sovereign.features.computer_use.policy import (
