@@ -433,10 +433,12 @@ async def test_verify_accepts_route_spellings_of_the_pinned_model():
     assert results["qwen3"].passed is True, results["qwen3"].error
 
 
-async def test_restart_after_a_member_changed_model_does_not_rehydrate(profiles_db):
+async def test_restart_after_a_member_changed_model_keeps_that_member_out(profiles_db):
     """The issue's scenario: parity recorded for the pinned model, then a
     member route reconfigured to another model at the same width, then a
-    restart. The recorded score says nothing about the new model."""
+    restart. The recorded score says nothing about the new model, so that
+    member keeps its own space id; the member still sending the pinned model
+    keeps the shared one."""
     providers = [
         _provider("ollama:local", "ollama", is_local=True),
         _provider("openrouter:api", "openrouter", is_local=False),
@@ -449,27 +451,74 @@ async def test_restart_after_a_member_changed_model_does_not_rehydrate(profiles_
         _provider("openrouter:api", "openrouter", is_local=False),
     ]
     restarted = _service(reconfigured, [QWEN_PIN])
-    restarted.resolve_embedding_provider = lambda: reconfigured[0]
     await restarted.hydrate_verified_space_pins(profiles_db)
 
-    assert "qwen3" not in restarted._verified_space_pins
-    assert restarted.get_embedding_service()._space_id != QWEN_PIN.space_id
+    assert restarted._build_embedding_service(reconfigured[0])._space_id != QWEN_PIN.space_id
+    assert restarted._build_embedding_service(reconfigured[1])._space_id == QWEN_PIN.space_id
+    drifted = restarted._shared_space_payload(reconfigured[0])
+    assert drifted["verified"] is False
+    assert "sends model nomic-embed-text" in drifted["member_conflict"]
+    assert restarted._shared_space_payload(reconfigured[1])["verified"] is True
 
 
-async def test_a_member_that_drifts_after_verification_does_not_get_the_shared_id():
-    """Whatever changed the member's model after the space was verified, a
-    service built for it never stamps the pin's id, and the space stops being
-    reported as verified."""
+async def test_rehydration_does_not_depend_on_route_pins_loaded_later(profiles_db):
+    """Boot order: rehydration runs before runtime route pins load, while a
+    pinned member still reports its adapter default. Once its pin loads, it
+    joins the shared space with no new probe."""
     providers = [
         _provider("ollama:local", "ollama", is_local=True),
         _provider("openrouter:api", "openrouter", is_local=False),
     ]
     svc = _service(providers, [QWEN_PIN])
-    svc.resolve_embedding_provider = lambda: providers[0]
+    assert (await svc.verify_embedding_space_parity(record_to=profiles_db))["qwen3"].passed
+
+    booting = [
+        _provider("ollama:local", "ollama", is_local=True, model="nomic-embed-text"),
+        _provider("openrouter:api", "openrouter", is_local=False),
+    ]
+    restarted = _service(booting, [QWEN_PIN])
+    await restarted.hydrate_verified_space_pins(profiles_db)
+    assert restarted._verified_space_pins["qwen3"].passed is True
+
+    booting[0]["capabilities"]["embedding_model"] = QWEN_PIN.model  # route pin loads
+    assert restarted._build_embedding_service(booting[0])._space_id == QWEN_PIN.space_id
+
+
+async def test_a_member_that_drifts_after_verification_does_not_get_the_shared_id():
+    """Whatever changed the member's model after the space was verified, a
+    service built for it never stamps the pin's id. Its sibling keeps the
+    shared id, and the member rejoins when it sends the pinned model again."""
+    providers = [
+        _provider("ollama:local", "ollama", is_local=True),
+        _provider("openrouter:api", "openrouter", is_local=False),
+    ]
+    svc = _service(providers, [QWEN_PIN])
     assert (await svc.verify_embedding_space_parity())["qwen3"].passed
-    assert svc.get_embedding_service()._space_id == QWEN_PIN.space_id
+    assert svc._build_embedding_service(providers[0])._space_id == QWEN_PIN.space_id
 
     providers[0]["capabilities"]["embedding_model"] = "nomic-embed-text"
+    assert svc._build_embedding_service(providers[0])._space_id != QWEN_PIN.space_id
+    assert svc._build_embedding_service(providers[1])._space_id == QWEN_PIN.space_id
+    assert svc._verified_space_pins["qwen3"].passed is True
 
-    assert svc.get_embedding_service()._space_id != QWEN_PIN.space_id
-    assert "qwen3" not in svc._verified_space_pins
+    providers[0]["capabilities"]["embedding_model"] = QWEN_PIN.model
+    assert svc._build_embedding_service(providers[0])._space_id == QWEN_PIN.space_id
+
+
+async def test_a_chat_only_route_of_a_member_vendor_leaves_the_space_alone():
+    """A bare-vendor member covers every route of that vendor. Building a
+    service for one that names no embedding model refuses only that route."""
+    pin = EmbeddingSpacePin(
+        name="qwen3", model="qwen3-embedding-0.6b", dim=768,
+        members=("ollama:local", "openrouter"),
+    )
+    providers = [
+        _provider("ollama:local", "ollama", is_local=True),
+        _provider("openrouter:api", "openrouter", is_local=False),
+    ]
+    svc = _service(providers, [pin])
+    assert (await svc.verify_embedding_space_parity())["qwen3"].passed
+    chat_only = _provider("openrouter:chat", "openrouter", is_local=False, model=None)
+
+    assert svc._build_embedding_service(chat_only)._space_id != pin.space_id
+    assert svc._build_embedding_service(providers[0])._space_id == pin.space_id

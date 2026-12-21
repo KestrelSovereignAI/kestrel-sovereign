@@ -4064,13 +4064,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if pin is None:
             return None
         parity = self._verified_space_pins.get(pin.name)
+        # ``verified`` answers for THIS route: a route that does not send the
+        # pin's model is not in the space whatever the probe recorded (#4635).
+        member_conflict = self._pin_member_conflict(provider.get("name"), provider, pin)
         return {
             "name": pin.name,
             "space_id": pin.space_id,
             "model": pin.model,
             "dim": pin.dim,
             "members": list(pin.members),
-            "verified": bool(parity and parity.passed),
+            "verified": bool(parity and parity.passed) and member_conflict is None,
+            "member_conflict": member_conflict,
             "parity": parity.to_dict() if parity else None,
         }
 
@@ -4120,14 +4124,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if pin is not None and verified:
             conflict = self._pin_member_conflict(provider.get("name"), provider, pin)
             if conflict is not None:
-                # The space was verified for a model this member no longer
-                # sends: it is no longer verified for any member (#4635).
-                self._verified_space_pins.pop(pin.name, None)
+                # The space was verified for a model this route does not send
+                # now: this route keeps its own space id. Members that do send
+                # it keep the shared one (#4635).
                 logger.warning(
-                    "Shared embedding space %r is no longer verified: %s. Member "
-                    "routes keep their own space ids until the parity probe "
-                    "passes again.",
-                    pin.name, conflict,
+                    "Route %s does not join shared embedding space %r: %s.",
+                    provider.get("name"), pin.name, conflict,
                 )
                 verified = False
         if pin is not None and verified:
@@ -4276,8 +4278,10 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         none, would stamp that model's vectors with the pin's profile and search
         them against the pinned model's (#4635). The parity score recorded for
         the pin says nothing about a model the member serves now, so this is
-        checked wherever the shared id could be applied: the probe, boot
-        rehydration, and every service built for a member.
+        checked by the parity probe, by every service built for a member,
+        and by the shared-space payload reported for a route. Boot
+        rehydration does not check it: it runs before runtime route pins
+        load, when a member's model is not yet known.
         """
         from .embedding_discovery import normalize_embedding_model_id
 
@@ -4342,11 +4346,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
 
         A pin is re-verified only when its persisted parity still clears the
         pin's *current* ``parity_threshold`` — so raising the threshold (or
-        changing the pin's model/dim, which changes ``space_id`` and therefore
-        the looked-up row) correctly invalidates a stale alias — and when every
-        member that resolves still sends the pin's model at its width: the
-        recorded parity was measured for that model, not whatever a member's
-        route was reconfigured to since (#4635). Best-effort: any DB error
+        changing the model/dim, which changes ``space_id`` and therefore the
+        looked-up row) correctly invalidates a stale alias. Whether a member
+        still sends the pin's model is not decided here: this runs before
+        runtime route pins load, so a member's model is not yet known. It is
+        decided for each service built (#4635). Best-effort: any DB error
         leaves the pin unverified rather than crashing startup.
         """
         pins = getattr(self, "_embedding_space_pins", None)
@@ -4355,19 +4359,6 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         from .embedding_space import ParityResult
 
         for pin in pins:
-            conflicts = [
-                conflict
-                for selector, target in self._pin_member_providers(pin)
-                if (conflict := self._pin_member_conflict(selector, target, pin))
-            ]
-            if conflicts:
-                self._verified_space_pins.pop(pin.name, None)
-                logger.warning(
-                    "Shared embedding space %r NOT rehydrated: %s. Member routes "
-                    "keep their own space ids until the parity probe passes again.",
-                    pin.name, "; ".join(conflicts),
-                )
-                continue
             try:
                 row = await db.fetchone(
                     "SELECT parity_cosine FROM embedding_profiles "
