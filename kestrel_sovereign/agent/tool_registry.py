@@ -8,6 +8,7 @@ individual tools with LRU eviction.
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import re
 import time
@@ -34,14 +35,54 @@ from kestrel_sovereign.tools.execution_outcome import TOOL_OUTCOME_UNCONFIRMED
 
 
 def _require_original_feature_registration(host, feature, *, registered, activation_token):
-    """Validate the original Feature and its runtime activation."""
-    if (getattr(feature, "agent", None) is not host
-            or getattr(feature, "enabled", True) is not True
-            or getattr(feature, "_kestrel_activation_pending", False) is True
-            or getattr(feature, "_kestrel_activation_token", None) is not activation_token
-            or (registered and not any(value is feature
-                for value in getattr(host, "features", {}).values()))):
-        raise ResourceConflict("Original feature ownership or registration changed")
+    """Validate the original Feature and its runtime activation.
+
+    The refusal names the Feature and the check that failed. A scheduled task
+    that meets it on every tick is otherwise undiagnosable from its log (#4629).
+    """
+    change = _feature_registration_change(
+        host, feature, registered=registered, activation_token=activation_token,
+    )
+    if change is not None:
+        raise ResourceConflict(
+            "Original feature ownership or registration changed: "
+            f"{type(feature).__name__} {change}"
+        )
+
+
+def _feature_registration_change(host, feature, *, registered, activation_token):
+    """Which registration check ``feature`` fails against ``host``, or ``None``.
+
+    The text carries no value from the feature or either agent: an agent is
+    told apart only as "same DID" or "another DID", and a non-bool ``enabled``
+    only by its type. Nothing here runs a feature's or agent's own code
+    (no ``__repr__``, no property, no ``__eq__``), so describing a failed
+    check cannot raise anything but the refusal.
+    """
+    bound = getattr(feature, "agent", None)
+    if bound is not host:
+        if bound is None:
+            return "is bound to no agent"
+        bound_did = inspect.getattr_static(bound, "did", None)
+        host_did = inspect.getattr_static(host, "did", None)
+        if type(bound_did) is not str or type(host_did) is not str:
+            return "is bound to a different agent object (no DID to compare)"
+        return ("is bound to a different agent object with the same DID"
+                if bound_did == host_did else "is bound to an agent with another DID")
+    enabled = getattr(feature, "enabled", True)
+    if enabled is not True:
+        if type(enabled) is bool:
+            return "is not enabled (enabled=False)"
+        return f"is not enabled (enabled is a {type(enabled).__name__}, not True)"
+    if getattr(feature, "_kestrel_activation_pending", False) is True:
+        return ("is marked activation-pending (an activation or disable in "
+                "progress, or one that failed)")
+    if getattr(feature, "_kestrel_activation_token", None) is not activation_token:
+        return "was activated again after the tool was selected"
+    if registered and not any(value is feature
+                              for value in getattr(host, "features", {}).values()):
+        return "is no longer in the agent's feature map"
+    return None
 
 
 def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None,
