@@ -5026,8 +5026,13 @@ async def _authenticate_operator_key(
         return None
     agent = _api_key_agent(request, sovereign=is_own_key)
     resolver = getattr(agent, "sender_identity_resolver", None)
-    if is_own_key and resolver is None and getattr(request.app.state, "agent_manager", None):
-        # Host-level calls use the same host record as the agents.
+    manager = getattr(request.app.state, "agent_manager", None)
+    host_level = manager is not None and _routed_agent_path(request.scope["path"]) is None
+    if is_own_key and resolver is None and host_level:
+        # A host-level call is addressed to no agent, so it reads the host
+        # record through the hosted agents. A call routed to one agent uses
+        # only that agent's record; for an agent that does not exist there is
+        # none, and routing answers it.
         for hosted in _iter_current_agents(request.app):
             resolver = getattr(hosted, "sender_identity_resolver", None)
             if resolver is not None:
