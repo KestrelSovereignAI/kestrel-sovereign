@@ -1584,11 +1584,6 @@ class StreamingMixin:
                             # Establish the live session before capturing the
                             # task-relative turn binding for the source task.
                             self._active_session_id = session_id
-                            show_record_change = getattr(
-                                self, "_show_sender_record_change", None
-                            )
-                            if show_record_change is not None:
-                                await show_record_change(session_id)
                             async with owned_execution_stream(self, self._process_input_streaming_traced_locked(
                                 user_input, model_override, session_id, _otel_span,
                                 request_id=request_id, attachments=attachments,
@@ -1703,6 +1698,15 @@ class StreamingMixin:
         # Build full context using context_manager (same as process_input)
         force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
         privacy_mode = self.privacy_agent.privacy_mode.name
+
+        # A sender identity record change is shown here, where the turn reads
+        # the history its model call is built from: a turn that ends earlier
+        # (a rejected prompt, a command delegated to process_input) must not
+        # mark the change as shown (#4586). StreamingMixin is reusable, so a
+        # host without the hook is a no-op.
+        show_record_change = getattr(self, "_show_sender_record_change", None)
+        if show_record_change is not None:
+            await show_record_change(session_id)
 
         # Get session-filtered conversation history
         history = await self.privacy_agent.get_conversation_history(

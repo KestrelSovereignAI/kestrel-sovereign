@@ -788,6 +788,36 @@ async def test_record_change_is_shown_to_the_sovereign_on_their_next_turn(
         assert rows[0][0] == state.marker
 
 
+async def test_a_sovereign_command_turn_does_not_mark_a_record_change_shown(
+    host, monkeypatch
+):
+    """A record change counts as shown only on a turn that reaches the model.
+    A ``!command`` turn answers without a model call, so it leaves the change
+    unshown and the changed record verifying nobody."""
+
+    from kestrel_sovereign.auth import CallerContext
+
+    host.write(_record(host.document))
+    seen: list = []
+    async with _booted_agent(host, monkeypatch, seen=seen) as agent:
+        session = "sess_record_change_command"
+
+        async def marker_rows() -> list:
+            return await agent._raw_storage.db.fetchall(
+                "SELECT value FROM agent_metadata WHERE agent_id = ? AND key = ?",
+                (agent.agent_id, ANNOUNCED_MARKER_KEY),
+            )
+
+        await agent.process_input("!privacy", session_id=session, caller=CallerContext.sovereign())
+        assert await _record_notices(agent, session) == []
+        assert await marker_rows() == []
+
+        await agent.process_input("hello", session_id=session, caller=CallerContext.sovereign())
+        assert len(await _record_notices(agent, session)) == 1
+        state = await agent.sender_identity_resolver.refresh()
+        assert (await marker_rows())[0][0] == state.marker
+
+
 async def test_dispatcher_keeps_a_known_principal_untrusted_but_attributed(
     host, dispatcher_components
 ):

@@ -8603,7 +8603,6 @@ Expected Duration: {expected_duration}
                         # window. The traced-locked bodies re-affirm it for the
                         # streaming-delegation path.
                         self._active_session_id = session_id
-                        await self._show_sender_record_change(session_id)
 
                         # BOOTSTRAP CHECK: Handle first-time agent wake-up and discovery
                         if self.bootstrap_service and await self.bootstrap_service.is_bootstrap_needed():
@@ -8692,8 +8691,10 @@ Expected Duration: {expected_duration}
     async def _show_sender_record_change(self, session_id: Optional[str]) -> None:
         """Show the Sovereign a change to the sender identity record (#4586).
 
-        Runs inside the turn lifecycle on every turn; only a turn whose caller
-        is the Sovereign by API key shows anything
+        Runs inside the turn lifecycle, immediately before a turn reads the
+        history its model call is built from, so only a turn that reaches the
+        model marks a change as shown. Only a turn whose caller is the
+        Sovereign by API key shows anything
         (:func:`~kestrel_sovereign.verified_senders.announce_record_change`).
         A failure is logged and leaves the change to be shown on the
         Sovereign's next such turn, with the changed record verifying nobody
@@ -9155,6 +9156,13 @@ Expected Duration: {expected_duration}
                 "I cannot continue this turn safely: my governing constitution "
                 "could not be loaded. Please verify system integrity."
             )
+
+        # A sender identity record change is shown here, where the turn reads
+        # the history its model call is built from, and nowhere earlier: a
+        # turn that ends at bootstrap, at a ``!command`` or at a refusal above
+        # never shows the notice to the model, so it must not mark the change
+        # as shown (#4586).
+        await self._show_sender_record_change(session_id)
 
         try:
             history = await self.privacy_agent.get_conversation_history(
