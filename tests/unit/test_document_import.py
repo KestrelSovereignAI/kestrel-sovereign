@@ -374,6 +374,84 @@ async def test_document_import_refuses_oversize_input(document_host):
     assert document_host.embeddings.batches == 0
 
 
+#: One value per refused range, and both ends of each. A newline is only
+#: possible in a form field: in a filename it would end the part's header.
+_CONTROL_VALUES = {
+    "nul": "a\x00b", "tab": "tab\there", "esc": "esc\x1b[31m", "c0-last": "us\x1f",
+    "del": "del\x7f", "c1": "c1\x80", "c1-last": "c1-end\x9f",
+    "line-separator": "sep\u2028line", "paragraph-separator": "para\u2029sep",
+    "bidi-embedding": "embed\u202aed", "bidi-override": "rtl\u202eoverride",
+    "bidi-isolate": "isolate\u2066start", "bidi-isolate-end": "isolate\u2069end",
+}
+_FIELD_CONTROL_VALUES = {**_CONTROL_VALUES, "newline": "two\nlines"}
+
+
+def _multipart_with_raw_filename(filename: str) -> tuple[bytes, str]:
+    """A multipart body whose file part carries ``filename`` byte for byte.
+    httpx percent-encodes control characters in a filename, so a test that
+    used it would never send one; another client may."""
+    boundary = "kestrel-import-test-boundary"
+    body = bytearray()
+    for name, value in _PROVENANCE.items():
+        body += (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{str(value).lower() if isinstance(value, bool) else value}\r\n"
+        ).encode()
+    body += f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="'.encode()
+    body += filename.encode() + b'"\r\nContent-Type: text/markdown\r\n\r\n'
+    body += _CONTENT.encode() + f"\r\n--{boundary}--\r\n".encode()
+    return bytes(body), f"multipart/form-data; boundary={boundary}"
+
+
+@pytest.mark.parametrize(
+    "value", list(_CONTROL_VALUES.values()), ids=list(_CONTROL_VALUES)
+)
+async def test_document_import_refuses_a_control_character_in_the_filename(
+    document_host, value
+):
+    """The filename is stored as the document's name beside its provenance."""
+    body, content_type = _multipart_with_raw_filename(f"{value}.md")
+    response = await document_host.client.post(
+        _URL, headers={"X-API-Key": _KEY, "Content-Type": content_type}, content=body,
+    )
+    assert response.status_code == 400, response.text
+    assert "filename must be one line of text without control characters" in response.text
+    assert await document_host.agent.storage.retrieve_file(_DIGEST) is None
+    assert document_host.embeddings.batches == 0
+
+
+async def test_a_raw_filename_body_is_accepted_when_the_name_is_clean(document_host):
+    """The raw body above is a well-formed import: only the name refuses it."""
+    body, content_type = _multipart_with_raw_filename("handover.md")
+    response = await document_host.client.post(
+        _URL, headers={"X-API-Key": _KEY, "Content-Type": content_type}, content=body,
+    )
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("field", ["source", "imported_by", "source_session_id"])
+@pytest.mark.parametrize(
+    "value", list(_FIELD_CONTROL_VALUES.values()), ids=list(_FIELD_CONTROL_VALUES)
+)
+async def test_document_import_refuses_a_control_character_in_provenance(
+    document_host, field, value
+):
+    """#4630: a provenance field is one line of visible text. A NUL stored on
+    SQLite is refused by Postgres jsonb, which would then refuse every later
+    import of the same bytes; the rest would reach tool results raw."""
+    response = await _upload(document_host, **{field: value})
+    assert response.status_code == 400, response.text
+    assert f"{field} must be one line of text without control characters" in response.text
+    assert await document_host.agent.storage.retrieve_file(_DIGEST) is None
+    assert document_host.embeddings.batches == 0
+
+
+async def test_document_import_keeps_non_ascii_provenance(document_host):
+    """The refusal is of controls, not of text outside ASCII."""
+    response = await _upload(document_host, source="caf\u00e9 \u4e2d\u6587 notes", mime="text/plain")
+    assert response.status_code == 200, response.text
+
+
 async def test_document_import_rejects_false_import_marker(document_host):
     response = await _upload(document_host, marked_imported=False)
     assert response.status_code == 400

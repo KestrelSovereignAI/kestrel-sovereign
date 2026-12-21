@@ -884,6 +884,14 @@ _ATTACHMENT_MAX_SIZE = 10 * 1024 * 1024  # 10 MiB
 _ATTACHMENT_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _NON_TEXT_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]")
 
+#: What a document import's provenance field may not carry: every control
+#: character (C0, DEL, C1), the Unicode line and paragraph separators, and
+#: the bidirectional embedding, override and isolate controls. A provenance
+#: field is one line of visible text. A NUL in one is stored verbatim on
+#: SQLite and refused by Postgres jsonb, which then refuses every later
+#: import of the same bytes as well (#4630).
+_PROVENANCE_FORBIDDEN = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]")
+
 
 def _sanitize_attachments(raw) -> list:
     """Coerce client-supplied attachment refs to a safe, fixed shape before
@@ -1030,6 +1038,15 @@ async def import_attachment_document(
         raise HTTPException(status_code=400, detail="Document import accepts UTF-8 text or Markdown.")
     if not marked_imported:
         raise HTTPException(status_code=400, detail="marked_imported must be true.")
+    for field, value in (
+        ("source", source), ("imported_by", imported_by), ("source_session_id", source_session_id),
+        ("filename", file.filename),
+    ):
+        if value is not None and _PROVENANCE_FORBIDDEN.search(value):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{field} must be one line of text without control characters.",
+            )
     data, name = await _read_attachment(file)
     try:
         content = data.decode("utf-8")
