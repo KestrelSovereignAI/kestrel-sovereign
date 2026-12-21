@@ -588,10 +588,20 @@ def cmd_ask(args) -> int:
     """
     from kestrel_sovereign.auth import ASK_API_KEY_ENV, normalize_api_key
 
-    # Blank means withheld: servers and every other kestrel command blank the
-    # variable for what they start (withhold_ask_api_key), so a child that
-    # inherits it uses discovery as if it were unset (#4631).
     ask_api_key = normalize_api_key(os.environ.get(ASK_API_KEY_ENV))
+    if ASK_API_KEY_ENV in os.environ and ask_api_key is None:
+        # Blank means withheld (withhold_ask_api_key) or a secret that failed
+        # to load. Either way this process was meant to ask as a delegated
+        # principal; falling back to the operator key would file its turn as
+        # the Sovereign's (#4631).
+        print(
+            f"{ASK_API_KEY_ENV} is set but blank. A kestrel command or server "
+            "withholds it from what it starts, or the secret did not load. "
+            "Run `kestrel ask` from the session that holds the key, or unset "
+            "the variable to ask with the operator key.",
+            file=sys.stderr,
+        )
+        return 1
 
     project_dir = _get_project_dir()
     multi_agent = MultiAgentConfig.load(project_dir / MULTI_AGENT_CONFIG_FILENAME)
