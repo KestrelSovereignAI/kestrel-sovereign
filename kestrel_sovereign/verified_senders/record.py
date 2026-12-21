@@ -439,8 +439,10 @@ def refuse_agent_owned_record_path(
 
     ``agent_owned`` names the agent's own roots (its data directory, its
     identity export directory). ``computer_use_allow`` and
-    ``computer_use_deny`` are its computer-use path policy, matched exactly as
-    computer use matches them (globs included, deny wins). The record governs
+    ``computer_use_deny`` are its computer-use path policy, matched as computer
+    use matches them (globs included, deny wins), except that an allow entry
+    also covers every spelling that may name the record, since the agent picks
+    the spelling. The record governs
     who the Sovereign is, so a turn that could rewrite it could make any
     mailbox the Sovereign.
     """
@@ -461,7 +463,7 @@ def refuse_agent_owned_record_path(
     allow = list(computer_use_allow)
     deny = list(computer_use_deny)
     for candidate in {record_path, Path(os.path.realpath(record_path))}:
-        match = match_allow_list(candidate, allow, deny)
+        match = match_allow_list(candidate, allow, deny, allow_possible_aliases=True)
         if match.allowed:
             raise refuse(f"computer-use allow-list ({match.reason})")
 

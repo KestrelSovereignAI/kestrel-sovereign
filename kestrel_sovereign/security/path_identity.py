@@ -14,6 +14,15 @@ import stat
 import unicodedata
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
+# macOS reports a descriptor's stored path; MAXPATHLEN bounds the reply.
+_F_GETPATH: int | None = getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
+_MAXPATHLEN = 1024
+
 
 def _nearest_existing_path(path: Path) -> Path:
     candidate = path
@@ -59,11 +68,25 @@ def _filesystem_is_case_insensitive(path: Path) -> bool | None:
             alternate_name = _alternate_case(candidate.name)
             if alternate_name is None:
                 continue
+            try:
+                is_link = stat.S_ISLNK(os.lstat(candidate).st_mode)
+            except OSError:
+                is_link = False  # gone already; the lexists check below decides
+            if is_link:
+                # ``samefile`` follows links, so a dangling link's alternate
+                # spelling would fail to resolve on any volume and read as
+                # "case-sensitive". A link's name is stored by this
+                # directory, but its answer is not.
+                continue
             alternate = candidate.with_name(alternate_name)
             try:
                 return candidate.samefile(alternate)
             except FileNotFoundError:
-                return False
+                # Only an entry that still exists proves its alternate
+                # spelling absent; one removed mid-probe proves nothing.
+                if os.path.lexists(candidate):
+                    return False
+                continue
             except OSError:
                 continue
     except OSError:
@@ -226,8 +249,47 @@ def is_multiply_linked_regular_file(path: Path) -> bool:
     return stat.S_ISREG(metadata.st_mode) and metadata.st_nlink != 1
 
 
+def stored_spelling(path: str | os.PathLike) -> Path:
+    """Return an absolute ``path`` spelled the way its volume stores it.
+
+    Symlinks are resolved first (``os.path.realpath``). The deepest existing
+    *directory* is then re-spelled as the volume reports it. On macOS that is
+    ``F_GETPATH``, which yields the stored case and Unicode form and collapses
+    firmlinks such as ``/System/Volumes/Data/Users`` to ``/Users``. Everything
+    below that directory keeps the caller's spelling: a file leaf, a directory
+    this process cannot open, and names that do not exist yet. Callers decide
+    how to compare that remainder.
+
+    Only directories are opened, never files. Closing any descriptor on a file
+    drops this process's POSIX locks on it, and for a live SQLite database
+    that is #4459. Where ``F_GETPATH`` is unavailable the realpath is returned
+    unchanged.
+    """
+
+    resolved = Path(os.path.realpath(path))
+    if _F_GETPATH is None:
+        return resolved
+    for anchor in (resolved, *resolved.parents):
+        try:
+            if not stat.S_ISDIR(os.lstat(anchor).st_mode):
+                continue
+            descriptor = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            reported = fcntl.fcntl(descriptor, _F_GETPATH, bytes(_MAXPATHLEN))
+        except OSError:
+            continue
+        finally:
+            os.close(descriptor)
+        stored = os.fsdecode(reported.split(b"\0", 1)[0])
+        return Path(stored, *resolved.parts[len(anchor.parts) :])
+    return resolved
+
+
 __all__ = [
     "is_multiply_linked_regular_file",
     "paths_equal_by_filesystem_identity",
     "paths_overlap_by_filesystem_identity",
+    "stored_spelling",
 ]
