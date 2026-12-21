@@ -550,12 +550,17 @@ environment as `KESTREL_ASK_API_KEY`, using your secret manager's process
 environment integration. From that session, run `kestrel ask <agent> "<message>"`.
 HTTP clients send the key in the `X-API-Key` or `Authorization: Bearer` header.
 On a fleet, use the agent's routed URL, such as
-`/api/agents/<agent>/api/agent/invoke`. A delegated key reaches only that
-agent's own API (`/api/agent/...`) and its conversation history
-(`/api/conversations...`, `/api/sessions`); every other route, host-wide ones
-included, refuses it. Every `kestrel` command other than `ask` blanks
-`KESTREL_ASK_API_KEY` in its own environment, so no server, agent or tool it
-starts inherits the key. The agent attributes the turn to the
+`/api/agents/<agent>/api/agent/invoke`. Over HTTP a delegated key can talk to
+that one agent (`GET /api/agent/info`, `POST /api/agent/invoke`,
+`POST /api/agent/stream`, `POST /api/agent/stop`) and read its conversation
+history (`GET` on `/api/conversations...` and `/api/sessions`). Every other
+route and method refuses it, host-wide ones included. In the turns it opens,
+the key acts with the Sovereign's standing on that agent. Authority past that
+agent stays with your own key: host administration commands such as
+`!create-agent` refuse it, and its Stop does not reach the agent's
+descendants. Every `kestrel` command other than `ask`, and every server at
+startup, blanks `KESTREL_ASK_API_KEY` in its own environment, so no server,
+agent or tool inherits the key. The agent attributes the turn to the
 named principal, acting for the Sovereign. An omitted session ID joins a recent
 conversation only when its latest turn has the same principal. Use
 `--session <id>` to continue a shared conversation or resume older history
