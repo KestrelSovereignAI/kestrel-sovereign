@@ -541,14 +541,21 @@ After saving the record, send an ordinary chat message with your own
 record-change notice activates that revision for the agent. Open another
 ordinary chat turn after any further edit. A key fingerprint assigned to
 multiple principals is refused. Keep the Sovereign's own key out of delegated
-entries.
+entries: while the record lists it under a principal, the Sovereign's key is
+refused on every route. The fleet's A2A transport key is never accepted as a
+delegated key, since every managed agent holds it.
 
 Inject only the intended secret into the Claude Code or Codex session's
 environment as `KESTREL_ASK_API_KEY`, using your secret manager's process
 environment integration. From that session, run `kestrel ask <agent> "<message>"`.
 HTTP clients send the key in the `X-API-Key` or `Authorization: Bearer` header.
 On a fleet, use the agent's routed URL, such as
-`/api/agents/<agent>/api/agent/invoke`. The agent attributes the turn to the
+`/api/agents/<agent>/api/agent/invoke`. A delegated key reaches only that
+agent's own API (`/api/agent/...`) and its conversation history
+(`/api/conversations...`, `/api/sessions`); every other route, host-wide ones
+included, refuses it. Every `kestrel` command other than `ask` blanks
+`KESTREL_ASK_API_KEY` in its own environment, so no server, agent or tool it
+starts inherits the key. The agent attributes the turn to the
 named principal, acting for the Sovereign. An omitted session ID joins a recent
 conversation only when its latest turn has the same principal. Use
 `--session <id>` to continue a shared conversation or resume older history
