@@ -28,7 +28,25 @@ def _fingerprint(key: str) -> bytes:
 def sovereign_key_fingerprint(key: str) -> str:
     """Return the non-secret binding recorded on an authenticated request."""
 
-    return _fingerprint(normalize_sovereign_api_key(key)).hex()
+    return api_key_fingerprint(normalize_sovereign_api_key(key))
+
+
+def api_key_fingerprint(key: str) -> str:
+    """Fingerprint the exact credential presented over HTTP."""
+    return _fingerprint(key).hex()
+
+
+def sovereign_key_fingerprints(configured_key: str) -> frozenset[str]:
+    """Reserve the exact HTTP key and its existing host mutation binding.
+
+    The configured key has already passed environment normalization.
+    Host mutation checks also normalize when computing their binding, so a
+    key with literal surrounding quotes can have two distinct fingerprints.
+    """
+    return frozenset({
+        api_key_fingerprint(configured_key),
+        sovereign_key_fingerprint(configured_key),
+    })
 
 
 def normalize_sovereign_api_key(key: str) -> str:

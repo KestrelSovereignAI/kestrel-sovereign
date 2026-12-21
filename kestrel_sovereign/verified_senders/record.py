@@ -80,6 +80,7 @@ MAX_SENDER_IDENTITIES_BYTES = 256 * 1024
 
 #: The principal name the Sovereign's own identities resolve to.
 SOVEREIGN_PRINCIPAL = "sovereign"
+API_KEY_SCHEME = "api_key"
 
 #: Every field a future signature covers, so the canonical bytes and the
 #: unknown-field refusal cannot disagree.
@@ -152,6 +153,7 @@ class SenderIdentityRecord:
     path: str
     sha256: str
     sections: Mapping[str, SovereignSection]
+    conflicted_api_keys: frozenset[SenderIdentity]
 
     def section_for(self, *, did: str, document_sha256: str) -> SovereignSection | None:
         """The section bound to exactly this pinned document, or ``None``."""
@@ -160,6 +162,12 @@ class SenderIdentityRecord:
         if section is None or section.document_sha256 != document_sha256:
             return None
         return section
+
+    def delegates_api_key(self, identity: SenderIdentity) -> bool:
+        return identity in self.conflicted_api_keys or any(
+            section.principal_for(identity) not in (None, SOVEREIGN_PRINCIPAL)
+            for section in self.sections.values()
+        )
 
 
 def _refuse(path: object, message: str) -> SenderIdentityRecordError:
@@ -189,7 +197,7 @@ def _exact_fields(
         raise _refuse(path, f"{where} must be an object")
     keys = set(value)
     if not keys <= allowed:
-        raise _refuse(path, f"{where} has unknown field(s) {sorted(keys - allowed)}")
+        raise _refuse(path, f"{where} has unknown fields")
     if not required <= keys:
         raise _refuse(path, f"{where} is missing {sorted(required - keys)}")
     return value
@@ -224,6 +232,8 @@ def _identities(path: object, value: object, *, where: str) -> tuple[SenderIdent
                 f"{item_where} identity must be a non-empty printable string of at "
                 f"most {_MAX_IDENTITY_LENGTH} characters without surrounding whitespace",
             )
+        if scheme == API_KEY_SCHEME and not _SHA256_HEX.fullmatch(identity):
+            raise _refuse(path, f"{item_where} API key identity must be a SHA-256 fingerprint")
         parsed.append(SenderIdentity(scheme=scheme, identity=identity))
     if len(set(parsed)) != len(parsed):
         raise _refuse(path, f"{where} lists one identity twice")
@@ -269,13 +279,14 @@ def _section(path: object, value: object, *, index: int) -> SovereignSection:
         if name in names:
             raise _refuse(
                 path,
-                f"{principal_where} name {name!r} is already used in {where}"
+                f"{principal_where} name is already used in {where}"
                 + (" by the Sovereign" if name == SOVEREIGN_PRINCIPAL else ""),
             )
         names.add(name)
-        listed.append(
-            (name, _identities(path, principal["identities"], where=principal_where))
-        )
+        identities = _identities(path, principal["identities"], where=principal_where)
+        if sum(identity.scheme == API_KEY_SCHEME for identity in identities) > 1:
+            raise _refuse(path, f"{principal_where} may list only one API key fingerprint")
+        listed.append((name, identities))
     owners: dict[SenderIdentity, set[str]] = {}
     for name, identities in listed:
         for identity in identities:
@@ -322,7 +333,7 @@ def parse_sender_identities(raw: bytes, *, path: object) -> SenderIdentityRecord
         )
     unknown = sorted(set(record) - set(_SIGNED_FIELDS))
     if unknown:
-        raise _refuse(path, f"it carries unknown field(s) {unknown}")
+        raise _refuse(path, "it carries unknown fields")
     missing = sorted(set(_SIGNED_FIELDS) - set(record))
     if missing:
         raise _refuse(path, f"it is missing {missing}")
@@ -331,20 +342,29 @@ def parse_sender_identities(raw: bytes, *, path: object) -> SenderIdentityRecord
     version = record["version"]
     # ``True == 1`` in Python; a JSON ``true`` is not version 1.
     if type(version) is not int or version != SENDER_IDENTITIES_VERSION:
-        raise _refuse(path, f"unsupported version {version!r}")
+        raise _refuse(path, "unsupported version")
     sovereigns = record["sovereigns"]
     if not isinstance(sovereigns, list):
         raise _refuse(path, "sovereigns must be a list")
     sections: dict[str, SovereignSection] = {}
+    api_keys: set[SenderIdentity] = set()
+    conflicts: set[SenderIdentity] = set()
     for index, value in enumerate(sovereigns):
         section = _section(path, value, index=index)
         if section.did in sections:
             raise _refuse(path, f"sovereign {index} repeats the DID of an earlier section")
         sections[section.did] = section
+        keys = {identity for identity in section.principals if identity.scheme == API_KEY_SCHEME}
+        conflicts.update(api_keys & keys)
+        conflicts.update(
+            identity for identity in section.ambiguous if identity.scheme == API_KEY_SCHEME
+        )
+        api_keys.update(keys)
     return SenderIdentityRecord(
         path=str(path),
         sha256=hashlib.sha256(canonical_sender_identities_bytes(record)).hexdigest(),
         sections=MappingProxyType(sections),
+        conflicted_api_keys=frozenset(conflicts),
     )
 
 

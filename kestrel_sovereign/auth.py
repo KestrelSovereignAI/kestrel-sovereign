@@ -7,7 +7,10 @@ import hashlib
 import json
 from typing import Optional
 
-from kestrel_sovereign.security.sovereign_key import sovereign_key_fingerprint
+from kestrel_sovereign.security.sovereign_key import (
+    normalize_sovereign_api_key,
+    sovereign_key_fingerprint,
+)
 from kestrel_sovereign.turn_scope import turn_scoped
 
 
@@ -16,9 +19,7 @@ def normalize_api_key(value: Optional[str]) -> Optional[str]:
 
     if value is None:
         return None
-    # Docker ``--env-file`` retains matching surrounding quotes literally.
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-        value = value[1:-1]
+    value = normalize_sovereign_api_key(value)
     # Callers use ``None`` as the canonical "no credential" state. Returning
     # an empty string here would let a literal Docker env-file value of ``""``
     # compare equal to an empty bearer token after normalization.
@@ -56,6 +57,7 @@ class CallerContext:
     # credential. It binds later mutation authority to that entry credential
     # without retaining the secret itself.
     credential_fingerprint: Optional[str] = None
+    delegated_api_key: bool = False
 
     @staticmethod
     def sovereign(
@@ -78,6 +80,17 @@ class CallerContext:
     @staticmethod
     def authenticated(identity: str, auth_method: AuthMethod = AuthMethod.OAUTH_SESSION) -> "CallerContext":
         return CallerContext(role=CallerRole.AUTHENTICATED, auth_method=auth_method, identity=identity)
+
+    @staticmethod
+    def delegated_operator(principal: str, fingerprint: str) -> "CallerContext":
+        """Keep operator standing and bind authority to the credential presented."""
+        return CallerContext(
+            role=CallerRole.SOVEREIGN,
+            auth_method=AuthMethod.API_KEY,
+            identity=principal,
+            credential_fingerprint=fingerprint,
+            delegated_api_key=True,
+        )
 
     @staticmethod
     def a2a_transport() -> "CallerContext":

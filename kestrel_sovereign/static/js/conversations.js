@@ -41,6 +41,57 @@ import {
 } from './kebab_menu.js';
 import { storeGet, storeSet } from './ui_state.mjs';
 
+const isScaffoldingSender = (sender) =>
+    sender?.scheme === 'api_key' && sender.standing === 'principal';
+const principalLabels = new Map([['claude-code', 'Claude Code'], ['codex', 'Codex']]);
+
+function senderLabel(sender) {
+    if (!sender?.principal) return '';
+    if (sender.standing === 'sovereign') return 'The Sovereign';
+    const principal = principalLabels.get(sender.principal) || sender.principal;
+    return isScaffoldingSender(sender) ? `${principal}, acting for the Sovereign` : principal;
+}
+
+function senderBadge(doc, sender) {
+    const label = senderLabel(sender);
+    if (!label) return null;
+    const badge = doc.createElement('div');
+    badge.className = 'conversation-sender';
+    badge.textContent = label;
+    return badge;
+}
+
+function observeHistorySenders(api, viewport) {
+    if (!viewport || !api.onConversationHistory || !globalThis.MutationObserver) return () => {};
+    const histories = new Map();
+    const unsubscribe = api.onConversationHistory((agent, sessionId, messages) => {
+        const senders = new Map(messages.filter((message) => message.sender)
+            .map((message) => [String(message.id), message.sender]));
+        histories.set(agent, { sessionId, senders });
+    });
+    // History renders into the agent's own pane and stamps each bubble with
+    // its stored message ID. Join on both pane ownership and message ID.
+    const observer = new MutationObserver((records) => {
+        const agent = state.mountedChatAgent;
+        const pane = state.chatPanes.get(agent);
+        const history = histories.get(agent);
+        if (!pane || !history || pane.sessionId !== history.sessionId
+            || pane.element.parentNode !== viewport) return;
+        if (!records.some(({ target }) => target === pane.element || target === viewport)) return;
+        for (const bubble of pane.element.children) {
+            if (bubble.querySelector('.conversation-sender')) continue;
+            const sender = history.senders.get(bubble.dataset.messageId);
+            const badge = senderBadge(viewport.ownerDocument, sender);
+            if (badge) bubble.prepend(badge);
+        }
+    });
+    observer.observe(viewport, { childList: true, subtree: true });
+    return () => {
+        unsubscribe();
+        observer.disconnect();
+    };
+}
+
 // #1816: DB timestamps are UTC but conversation rows serialize naive (no tz
 // suffix). Date.parse() reads a naive string as LOCAL time, so pin tz-less
 // strings to UTC ('Z') before parsing — otherwise timeline ordering drifts by
@@ -264,6 +315,8 @@ export function buildConversationRow(conv, opts = {}) {
         renameTrigger(previewEl, conv, row);
     });
     row.appendChild(previewEl);
+    const sender = senderBadge(document, conv.sender);
+    if (sender) row.appendChild(sender);
 
     // Full-text search hit context: a decrypted excerpt around the first
     // matching message, with the matched term highlighted. Built with text
@@ -422,6 +475,7 @@ export function mountConversations(containerEl, config = {}) {
 
     let view = config.view || 'active';
     let searchTerm = '';
+    let scaffoldingOnly = false;
     // Server-side full-text search overlay. While `searchTerm` is set, the
     // instant client-side name/preview filter paints first; a debounced
     // `GET /api/conversations?q=` then replaces the rows with content-level
@@ -517,6 +571,19 @@ export function mountConversations(containerEl, config = {}) {
         });
         controls.appendChild(search);
     }
+    const senderFilter = document.createElement('label');
+    senderFilter.className = 'conversations-sender-filter';
+    const senderCheckbox = document.createElement('input');
+    senderCheckbox.type = 'checkbox';
+    senderCheckbox.addEventListener('change', () => {
+        scaffoldingOnly = senderCheckbox.checked;
+        renderCurrent();
+    });
+    senderFilter.appendChild(senderCheckbox);
+    const senderFilterLabel = document.createElement('span');
+    senderFilterLabel.textContent = 'From scaffolding agents';
+    senderFilter.appendChild(senderFilterLabel);
+    controls.appendChild(senderFilter);
 
     // Debounced content-level search against the server (full text, decrypted
     // and grouped there). Seq-guarded like refresh(): a stale response — an
@@ -751,13 +818,17 @@ export function mountConversations(containerEl, config = {}) {
         // name/preview filter and carry match snippets). Until then — and in
         // the trash view, which has no server search — the instant client
         // filter paints.
-        const convs = usingSearchOverlay() ? searchResults : filtered(lastConversations);
+        senderFilter.hidden = view === 'trash';
+        const matches = usingSearchOverlay() ? searchResults : filtered(lastConversations);
+        const convs = scaffoldingOnly && view !== 'trash'
+            ? matches.filter((conv) => isScaffoldingSender(conv.sender))
+            : matches;
         renderStats(convs);
         if (!convs.length) {
             listEl.innerHTML = '';
             const empty = document.createElement('p');
             empty.className = 'empty-state';
-            empty.textContent = searchTerm
+            empty.textContent = searchTerm || (scaffoldingOnly && view !== 'trash')
                 ? 'No matching conversations.'
                 : (view === 'trash'
                     ? 'Nothing in trash.'
@@ -1205,6 +1276,9 @@ export function mountConversationsPane(containerEl, config = {}) {
         escapeHtml: config.escapeHtml,
         view: config.view,
     });
+    const stopObservingHistory = observeHistorySenders(
+        config.api || API, doc.getElementById('chat-container'),
+    );
 
     // --- New-conversation button (adopt existing, else build) --------------
     // #2222: the New button is component-owned so embed hosts — which never run
@@ -1331,6 +1405,7 @@ export function mountConversationsPane(containerEl, config = {}) {
     resizeHandle.addEventListener('mousedown', onResizeDown);
 
     function destroy() {
+        stopObservingHistory();
         collapseBtn.removeEventListener('click', onCollapseClick);
         filtersToggle.removeEventListener('click', onFiltersClick);
         newBtn.removeEventListener('click', onNewClick);

@@ -759,6 +759,8 @@ export function createApiClient({
     const log = getRequiredDependency('console', logger);
     const AbortCtor = getRequiredDependency('AbortController', AbortControllerCtor);
     const DecoderCtor = getRequiredDependency('TextDecoder', TextDecoderCtor);
+    const conversationHistoryListeners = new Set();
+    let conversationHistorySequence = 0;
 
     const auth = authProvider || createKestrelStandaloneAuthProvider({
         fetchFn: fetchImpl,
@@ -1290,7 +1292,23 @@ export function createApiClient({
         searchConversations: (query, view = 'active', decrypt = true) => client.request(
             `/api/conversations?decrypt=${decrypt}&view=${encodeURIComponent(view)}&q=${encodeURIComponent(query)}`,
         ),
-        getConversation: (sessionId, decrypt = true) => client.request(`/api/conversations/${encodeURIComponent(sessionId)}?decrypt=${decrypt}`),
+        async getConversation(sessionId, decrypt = true) {
+            const sequence = ++conversationHistorySequence;
+            const agent = state.selectedHostAgent;
+            const data = await client.requestForAgent(
+                `/api/conversations/${encodeURIComponent(sessionId)}?decrypt=${decrypt}`, {}, agent,
+            );
+            if (sequence === conversationHistorySequence) {
+                for (const listener of conversationHistoryListeners) {
+                    listener(agent, sessionId, data?.messages || []);
+                }
+            }
+            return data;
+        },
+        onConversationHistory(listener) {
+            conversationHistoryListeners.add(listener);
+            return () => conversationHistoryListeners.delete(listener);
+        },
         // One stored message by id (#3655). Pinned to an explicit agent: the
         // chat console reads a live wake's full reply from the agent whose
         // notification stream announced it, which need not be the agent

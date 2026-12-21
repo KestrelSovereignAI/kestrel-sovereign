@@ -15,10 +15,9 @@ bootstrap discovery flow):
 
 The store reads this back when a turn arrives with no session
 (:func:`latest_turn_opened_by_person`): it joins the newest session only when a
-person opened that session's latest turn. Rows written before the tag existed
-carry neither mark, and neither does anything else that never recorded who
-opened its turn. They are not evidence of a person, so the turn starts a fresh
-session instead of guessing from timing.
+person with matching attribution opened its latest turn. The person stamp
+still supports older callers that supply no principal. An API-key caller with
+a named principal needs an attributed opener to join implicitly.
 
 What counts as a person's turn at all is not decided here.
 :func:`~kestrel_sovereign.storage.session_grouping.is_human_turn` is the one
@@ -36,6 +35,8 @@ capped summary as the reply.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Optional, Tuple
 
@@ -70,6 +71,35 @@ SIGNAL_WAKE_REPLY_KEY = "signal_wake_reply"
 #: Metadata key a turn's opening row records its verified sender under (#4586):
 #: the principal, standing, channel, scheme and method the host resolved.
 TURN_SENDER_KEY = "sender"
+
+_request_session_principal: ContextVar[str | None] = ContextVar(
+    "kestrel_request_session_principal", default=None
+)
+
+
+@contextmanager
+def request_session_principal_scope(principal: str | None):
+    """Carry the authenticated principal into HTTP session pre-resolution."""
+    token = _request_session_principal.set(principal)
+    try:
+        yield
+    finally:
+        _request_session_principal.reset(token)
+
+
+def request_session_principal() -> str | None:
+    return _request_session_principal.get()
+
+
+def turn_sender_attribution(metadata: dict[str, Any]) -> dict[str, str] | None:
+    """Read the public attribution facts from an opening row."""
+    sender = metadata.get(TURN_SENDER_KEY)
+    fields = ("principal", "standing", "channel", "scheme", "method")
+    if not isinstance(sender, dict) or not all(
+        isinstance(sender.get(key), str) and sender[key] for key in fields
+    ):
+        return None
+    return {key: sender[key] for key in fields}
 
 
 @dataclass
@@ -138,6 +168,8 @@ def opened_by_person(role: Optional[str], metadata: Dict[str, Any]) -> bool:
 def latest_turn_opened_by_person(
     rows: Iterable[Tuple[Optional[str], Any]],
     session_id: str,
+    *,
+    principal: str | None = None,
 ) -> bool:
     """Whether ``session_id``'s latest turn was opened by a person.
 
@@ -170,5 +202,12 @@ def latest_turn_opened_by_person(
             continue
         if not opens_turn(role, metadata):
             continue
-        return opened_by_person(role, metadata)
+        if not opened_by_person(role, metadata):
+            return False
+        sender = turn_sender_attribution(metadata)
+        if sender is not None:
+            return sender["principal"] == principal
+        if TURN_SENDER_KEY in metadata:
+            return False
+        return principal is None
     return False
