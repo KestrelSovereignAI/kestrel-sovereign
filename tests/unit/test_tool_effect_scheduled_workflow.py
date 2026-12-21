@@ -654,3 +654,25 @@ async def test_scheduled_concrete_tool_retains_original_feature_host(
         assert await foreign.tool_effect_store.database.fetchone('SELECT COUNT(*) FROM tool_effect_claims') == (0,)
     finally:
         await runner.stop()
+
+
+async def test_a_scheduled_tool_whose_feature_holds_another_agent_records_why(
+    scheduled_case, native_tool_effect_agent,
+):
+    """#4629: a feature bound to a different agent object of the same DID is
+    refused on every tick. The recorded failure names the feature and that
+    cause, not only that "registration changed"."""
+    case = scheduled_case
+    case.feature.agent = await native_tool_effect_agent(did=case.owner.did)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-native-stale-feature-host')
+    try:
+        await seed_occurrence(case, runner, 'scheduled_file_effect', {})
+        await tick_and_settle(runner)
+        assert not case.witness.exists()
+        rows = await case.database.fetchall('SELECT status, result_text FROM task_execution_log')
+        assert [status for status, _text in rows] == ['failed']
+        assert (f'{type(case.feature).__name__} is bound to a different agent object '
+                'with the same DID') in rows[0][1]
+    finally:
+        await runner.stop()
