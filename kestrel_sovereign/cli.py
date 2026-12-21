@@ -586,12 +586,12 @@ def cmd_ask(args) -> int:
     in-process instance — that fallback is the latency trap ``ask`` is
     built to sidestep (#1287).
     """
-    from kestrel_sovereign.auth import normalize_api_key
+    from kestrel_sovereign.auth import ASK_API_KEY_ENV, normalize_api_key
 
-    ask_api_key = normalize_api_key(os.environ.get("KESTREL_ASK_API_KEY"))
-    if "KESTREL_ASK_API_KEY" in os.environ and ask_api_key is None:
-        print("KESTREL_ASK_API_KEY is set but empty.", file=sys.stderr)
-        return 1
+    # Blank means withheld: servers and every other kestrel command blank the
+    # variable for what they start (withhold_ask_api_key), so a child that
+    # inherits it uses discovery as if it were unset (#4631).
+    ask_api_key = normalize_api_key(os.environ.get(ASK_API_KEY_ENV))
 
     project_dir = _get_project_dir()
     multi_agent = MultiAgentConfig.load(project_dir / MULTI_AGENT_CONFIG_FILENAME)

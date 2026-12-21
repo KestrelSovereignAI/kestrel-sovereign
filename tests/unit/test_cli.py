@@ -2627,6 +2627,34 @@ class TestCmdAsk:
             make_client.assert_not_called()
             assert "KESTREL_ASK_API_KEY" in capsys.readouterr().err
 
+    def test_a_blank_ask_key_is_the_same_as_none(self, multi_agent_env, monkeypatch):
+        """Servers and other kestrel commands blank it for what they start (#4631)."""
+        args = build_parser().parse_args(["ask", "claw", "hello"])
+        monkeypatch.setenv("KESTREL_API_KEY", "sovereign-test-secret")
+        runs = []
+        for value in (None, ""):
+            if value is None:
+                monkeypatch.delenv("KESTREL_ASK_API_KEY", raising=False)
+            else:
+                monkeypatch.setenv("KESTREL_ASK_API_KEY", value)
+            probes = []
+
+            def probe(url, *, timeout, headers=None):
+                probes.append((url, headers))
+                answer = MagicMock(status_code=200)
+                answer.json.return_value = {"key": "bootstrapped-test-key"}
+                return answer
+
+            response = MagicMock(status_code=200)
+            response.json.return_value = {"response": "Noted."}
+            with patch("kestrel_sovereign.cli._get_project_dir", return_value=multi_agent_env), \
+                 patch("httpx.get", side_effect=probe), patch("httpx.Client") as make_client:
+                make_client.return_value.__enter__.return_value.post.return_value = response
+                code = cmd_ask(args)
+            runs.append((code, probes, make_client.call_args))
+        assert runs[0][0] == 0
+        assert runs[0] == runs[1]
+
     def test_unknown_agent_errors(self, multi_agent_env, capsys):
         args = build_parser().parse_args(["ask", "ghost", "hi"])
         with patch("kestrel_sovereign.cli._get_project_dir", return_value=multi_agent_env):

@@ -63,13 +63,16 @@ def _capturing_agent():
     list populated by `process_input`/`process_input_streaming`.
     """
     captured = []
+    turn_senders = []
 
     async def _record(user_input, **kwargs):  # noqa: ARG001
         captured.append(kwargs.get("caller"))
+        turn_senders.append(kwargs.get("turn_sender"))
         return "ok"
 
     async def _record_streaming(user_input, **kwargs):  # noqa: ARG001
         captured.append(kwargs.get("caller"))
+        turn_senders.append(kwargs.get("turn_sender"))
         yield "ok"
 
     llm_service = MagicMock()
@@ -78,6 +81,7 @@ def _capturing_agent():
     agent = MagicMock(llm_service=llm_service)
     agent.process_input = AsyncMock(side_effect=_record)
     agent.process_input_streaming = _record_streaming
+    agent.turn_senders = turn_senders
     return agent, captured
 
 
@@ -161,6 +165,9 @@ def test_bridge_invoke_propagates_sovereign_caller_from_api_key():
             "Sovereign commands through the bridge would bypass the gate. See #736."
         )
         assert caller.is_sovereign
+        # The gateway's key carried the message; it did not write it (#4631).
+        from kestrel_sovereign.verified_senders import relayed_sender
+        assert agent.turn_senders == [relayed_sender()]
     finally:
         _restore_app(app, original)
 
@@ -197,6 +204,8 @@ def test_bridge_stream_propagates_sovereign_caller_from_api_key():
             "bridge stream handed off without a caller. See #736."
         )
         assert caller.is_sovereign
+        from kestrel_sovereign.verified_senders import relayed_sender
+        assert agent.turn_senders == [relayed_sender()]
     finally:
         _restore_app(app, original)
 

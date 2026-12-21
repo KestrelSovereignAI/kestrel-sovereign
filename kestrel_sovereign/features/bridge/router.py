@@ -60,6 +60,7 @@ from kestrel_sovereign.endpoints.closing_streaming_response import (
     ClosingStreamingResponse,
 )
 from kestrel_sovereign.hold import HoldTurnRefusal
+from kestrel_sovereign.verified_senders import relayed_sender
 
 from .protocol import (
     BridgeCapabilitiesResponse,
@@ -240,6 +241,7 @@ def get_router() -> APIRouter:
                     caller=get_caller(request),
                     invocation_id=request_id,
                     invocation_provenance=invocation_provenance,
+                    turn_sender=relayed_sender(),
                 )
             except InvocationSelfFencedError as error:
                 if is_tool_execution_terminal_error(error):
@@ -446,6 +448,7 @@ def get_router() -> APIRouter:
                         caller=get_caller(request),
                         request_id=request_id,
                         invocation_provenance=invocation_provenance,
+                        turn_sender=relayed_sender(),
                     ),
                     operation="bridge agent stream cleanup",
                     cleanup_requested=lambda: agent.is_request_cancelled(

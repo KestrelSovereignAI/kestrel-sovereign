@@ -48,7 +48,6 @@ from packaging.utils import canonicalize_name
 from kestrel_sovereign.auth import (
     AuthMethod,
     CallerContext,
-    current_caller_context,
     normalize_api_key,
 )
 from kestrel_sovereign.execution_custody import is_execution_control_error
@@ -252,6 +251,26 @@ def api_key_sender(caller: CallerContext | None) -> SenderResolution | None:
         method=API_KEY_SCHEME,
         principal=caller.delegated_principal if caller.delegated_api_key else SOVEREIGN_PRINCIPAL,
     )
+
+
+#: Channel of a turn relayed by a gateway through the bridge (#4631).
+RELAYED_CHANNEL = "bridge"
+
+
+def relayed_sender() -> SenderResolution:
+    """The sender of a message a gateway relays for someone else.
+
+    A gateway authenticates with its own key, which proves who carried the
+    message, not who wrote it. The turn is therefore unverified: it records
+    no attribution, joins no principal's session, and cannot put a changed
+    sender record in force (#4631).
+    """
+
+    return SenderResolution(SenderStanding.UNVERIFIED, RELAYED_CHANNEL)
+
+
+def _is_sovereign_api_key_turn(sender: SenderResolution | None) -> bool:
+    return sender is not None and sender.is_sovereign and sender.scheme == API_KEY_SCHEME
 
 
 class SenderRecordAnnouncements(Protocol):
@@ -552,12 +571,14 @@ async def announce_record_change(
 ) -> bool:
     """Show the Sovereign, in this turn's session, a record change since last shown.
 
-    Only a turn whose caller is the Sovereign by API key may see the notice
-    and so put a changed record in force. A channel sender's standing comes
-    from the record itself, so a sender the record verifies, even as the
-    Sovereign, never consumes it: otherwise whoever edited the record could
-    add their own identity and be the one shown the change. On any other turn
-    this does nothing.
+    Only a turn whose own sender is the Sovereign by API key may see the
+    notice and so put a changed record in force. It asks the turn's sender,
+    not the HTTP caller: a gateway relaying someone else's message carries the
+    Sovereign's key, but its turn's sender is the relayed one (#4631). A
+    channel sender's standing comes from the record itself, so a sender the
+    record verifies, even as the Sovereign, never consumes it: otherwise
+    whoever edited the record could add their own identity and be the one
+    shown the change. On any other turn this does nothing.
 
     The notice is a persisted operator-notice row, so the chat pane shows it
     and the model reads it. The marker is recorded only after the row is
@@ -565,8 +586,9 @@ async def announce_record_change(
     next API-key turn. Returns whether a notice was written.
     """
 
-    sender = api_key_sender(current_caller_context())
-    if sender is None or not sender.is_sovereign:
+    from .standing import current_turn_sender
+
+    if not _is_sovereign_api_key_turn(current_turn_sender()):
         return False
     state = await resolver.refresh()
     previous = await resolver.announcements.last_shown()
