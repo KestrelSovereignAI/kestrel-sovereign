@@ -870,6 +870,48 @@ async def test_a_sovereign_command_turn_does_not_mark_a_record_change_shown(
         assert (await marker_rows())[0][0] == state.marker
 
 
+async def test_a_streaming_sovereign_turn_shows_a_record_change_only_when_it_reaches_the_model(
+    host, monkeypatch
+):
+    """The streaming turn path shows a record change exactly as process_input
+    does: a ``!command`` leaves it unshown, a turn that reaches the model
+    shows it and marks it shown."""
+
+    from kestrel_sovereign.auth import CallerContext
+
+    host.write(_record(host.document))
+    seen: list = []
+    async with _booted_agent(host, monkeypatch, seen=seen) as agent:
+        session = "sess_record_change_streaming"
+
+        async def stream(**_kwargs):
+            yield "Noted."
+            yield LLMResponse(content="", tool_calls=[])
+
+        monkeypatch.setattr(agent.llm_service, "stream_with_tool_detection", stream)
+
+        async def marker_rows() -> list:
+            return await agent._raw_storage.db.fetchall(
+                "SELECT value FROM agent_metadata WHERE agent_id = ? AND key = ?",
+                (agent.agent_id, ANNOUNCED_MARKER_KEY),
+            )
+
+        async def streamed_turn(text: str) -> None:
+            async for _ in agent.process_input_streaming(
+                text, session_id=session, caller=CallerContext.sovereign()
+            ):
+                pass
+
+        await streamed_turn("!privacy")
+        assert await _record_notices(agent, session) == []
+        assert await marker_rows() == []
+
+        await streamed_turn("hello")
+        assert len(await _record_notices(agent, session)) == 1
+        state = await agent.sender_identity_resolver.refresh()
+        assert (await marker_rows())[0][0] == state.marker
+
+
 async def test_dispatcher_keeps_a_known_principal_untrusted_but_attributed(
     host, dispatcher_components
 ):
