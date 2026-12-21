@@ -19,6 +19,9 @@ from .encryption import get_fernet, encrypt_bytes, decrypt_bytes
 from kestrel_sovereign.kestrel_config.constants import MAX_FILE_SIZE
 
 
+IMPORTED_DOCUMENT_TYPE = "imported_document"
+
+
 class AsyncFileStore:
     """Async file storage with content-addressable hashing."""
 
@@ -58,22 +61,17 @@ class AsyncFileStore:
         return f"avatar:{agent_digest}:{type_digest}:{content_hash}"
 
     def _reference_upsert_sql(self) -> str:
-        if self.db.backend_type == "postgres":
-            return """
-                INSERT INTO file_owners
-                    (content_hash, agent_id, original_name, metadata)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (content_hash, agent_id) DO UPDATE SET
-                    original_name = EXCLUDED.original_name,
-                    metadata = EXCLUDED.metadata
-            """
-        return """
+        # An ordinary attachment can be imported later. Once imported, the
+        # first provenance for this agent and hash survives every upload.
+        existing_type = self._json_extract("file_owners.metadata", "type")
+        return f"""
             INSERT INTO file_owners
                 (content_hash, agent_id, original_name, metadata)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(content_hash, agent_id) DO UPDATE SET
                 original_name = excluded.original_name,
                 metadata = excluded.metadata
+            WHERE COALESCE({existing_type}, '') <> '{IMPORTED_DOCUMENT_TYPE}'
         """
 
     # =========================================================================

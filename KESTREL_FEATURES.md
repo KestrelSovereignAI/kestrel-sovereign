@@ -783,6 +783,7 @@ Runtime security policy can still deny a discovered tool at call time; static ge
 
 - [`kestrel_sovereign/endpoints/agent.py`](kestrel_sovereign/endpoints/agent.py)
   - `POST /api/agent/attachments`
+  - `POST /api/agent/attachments/import`
   - `GET /api/agent/context-status`
   - `GET /api/agent/health/status`
   - `POST /api/agent/health/trigger`

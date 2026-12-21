@@ -134,6 +134,11 @@ class GoogleAdapter(LLMAdapter):
     Uses 'contents' with 'role' and 'parts'.
     """
 
+    @staticmethod
+    def document_embedding_batch_limit(model: Optional[str]) -> int:
+        # The SDK combines strings into one multimodal content for this family.
+        return 1 if "gemini-embedding-2" in (model or "") else 100
+
     def __init__(self) -> None:
         super().__init__()
         # Output ceilings Gemini reported (``outputTokenLimit``), keyed by
