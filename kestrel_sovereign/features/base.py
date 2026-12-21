@@ -101,6 +101,82 @@ MAX_TOOL_ITERATIONS = int(os.environ.get("KESTREL_MAX_TOOL_ITERATIONS", "50"))
 # feature's subagent died on its first budget check.
 SUBAGENT_CONTEXT_FRACTION = 0.85
 
+
+def _subagent_output_cap_from_environment() -> int:
+    """``KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS``, or 2,000 when it is unset.
+
+    A value that is not a positive integer fails at import, naming the
+    variable, rather than reaching a provider as a cap it would reject or read
+    as none.
+    """
+    raw = os.environ.get("KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS", "2000")
+    try:
+        cap = int(raw)
+    except ValueError:
+        cap = 0
+    if cap < 1:
+        raise ValueError(
+            "KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS must be a positive integer, "
+            f"got {raw!r}"
+        )
+    return cap
+
+
+# The output cap, in tokens, every model call a feature subagent makes
+# carries (#4582): sized to an answer, not to a copy of what its tools read.
+# A response cut at it returns ``incomplete`` with ``reason: output_cap`` and
+# is not retried at a higher cap. A module constant for the same reason as
+# SUBAGENT_CONTEXT_FRACTION.
+SUBAGENT_MAX_OUTPUT_TOKENS = _subagent_output_cap_from_environment()
+
+#: The envelope ``reason`` of a subagent whose reply reached its output cap.
+SUBAGENT_OUTPUT_CAP_REASON = "output_cap"
+
+
+def subagent_output_cap_cut(error: BaseException) -> bool:
+    """Whether ``error`` is a subagent model call cut at its output budget.
+
+    True for an ``OutputCapReachedError`` the call raised or wraps, whether
+    the generation gate rejected the response or the route's adapter refused
+    it itself, except one cut at the model's context window: that is not the
+    output cap, and is reported as the failure it is.
+    """
+    from kestrel_sovereign.llm.generation_gate import OUTPUT_BUDGET_STOP_REASONS
+    from kestrel_sovereign.llm.output_ceiling import (
+        OutputCapReachedError,
+        incomplete_generation,
+    )
+
+    found = incomplete_generation(error)
+    if not isinstance(found, OutputCapReachedError):
+        return False
+    return found.stop_reason is None or found.stop_reason in OUTPUT_BUDGET_STOP_REASONS
+
+
+def require_uncut_subagent_response(response: Any, *, cap: int) -> None:
+    """Raise ``OutputCapReachedError`` when ``response`` stopped at its output budget.
+
+    The subagent's first model call does not pass the generation gate, so a
+    response cut at the cap comes back as a response whose stop reason says
+    so. It is not an answer, and its tool calls may be cut too.
+    """
+    from kestrel_sovereign.llm.generation_gate import OUTPUT_BUDGET_STOP_REASONS
+    from kestrel_sovereign.llm.output_ceiling import (
+        OutputCapReachedError,
+        response_stop_reason,
+    )
+
+    stop_reason = response_stop_reason(response)
+    if stop_reason in OUTPUT_BUDGET_STOP_REASONS:
+        provider = getattr(response, "provider", None)
+        model = getattr(response, "model", None)
+        raise OutputCapReachedError(
+            provider=provider if isinstance(provider, str) else "",
+            model=model if isinstance(model, str) else "",
+            cap=cap,
+            stop_reason=stop_reason,
+        )
+
 # Every ResourceOutcomeUnknown turned into an ordinary result while
 # ``handle_task`` runs a skill (#3946). The result stays what a model has always
 # seen; only the task boundary learns the skill may already have acted. Bound
@@ -659,12 +735,17 @@ class Feature(_SdkFeature):
         request: Optional[str] = None,
         budget_model: Optional[str] = None,
         budget_route: Optional[str] = None,
+        output_cap: Optional[int] = None,
         _dispatch_host: Optional[Any] = None,
     ) -> Any:
         """Give a feature subagent one more step when it narrates but emits no tool.
 
         ``request`` is the task prompt the message answers, for the decision
         check (#3527).
+
+        ``output_cap`` is the output cap the repair request carries, like
+        every model call the subagent makes (#4582); ``None`` is
+        ``SUBAGENT_MAX_OUTPUT_TOKENS``. A repair cut at it raises.
 
         ``budget_model`` and ``budget_route`` are the model and route the loop
         learned from the last response. The repair request, the narration and
@@ -712,6 +793,7 @@ class Feature(_SdkFeature):
         )
         repair_messages = self._append_missing_tool_call_repair(messages, content)
         repair_tools = tools if tools else None
+        repair_cap = SUBAGENT_MAX_OUTPUT_TOKENS if output_cap is None else output_cap
         check = self._subagent_gate_send(
             repair_messages, budget_model or model_override, repair_tools,
             system=None, route=budget_route, _dispatch_host=host,
@@ -725,6 +807,7 @@ class Feature(_SdkFeature):
                 tool_executor=tool_executor,
                 model_override=model_override,
                 invocation_context=_subagent_turn_identity(session_id),
+                max_tokens=repair_cap,
             ),
             _dispatch_host=host,
         )
@@ -2011,6 +2094,9 @@ class Feature(_SdkFeature):
             # system prompt travels beside the user prompt, and the only model
             # known before a response is ``model_override``.
             first_tools = feature_tools if feature_tools else None
+            # Every model call this subagent makes carries the same output
+            # cap (#4582), read once so one run never mixes two.
+            output_cap = SUBAGENT_MAX_OUTPUT_TOKENS
             first_check = self._subagent_gate_send(
                 [{"role": "user", "content": user_prompt}],
                 model_override,
@@ -2036,9 +2122,11 @@ class Feature(_SdkFeature):
                     # The response that carries the provider's input count, so
                     # a text-only request feeds the token bound too (#4068).
                     return_response=True,
+                    max_tokens=output_cap,
                 ),
                 _dispatch_host=host,
             )
+            require_uncut_subagent_response(response, cap=output_cap)
             if first_tools is None:
                 from kestrel_sdk.llm import LLMResponse
 
@@ -2076,6 +2164,7 @@ class Feature(_SdkFeature):
                 session_id=turn_session_id,
                 runtime_tools=available_tools,
                 parent_dispatch_id=parent_dispatch_id,
+                output_cap=output_cap,
                 _validate_registration=_validate_registration,
                 _dispatch_execution=_dispatch_execution,
                 _dispatch_journal=dispatch_journal,
@@ -2117,6 +2206,21 @@ class Feature(_SdkFeature):
             )
             report_flattened_outcome_unknown(e)
             err_envelope: Dict[str, Any] = {"success": False, "error": str(e)}
+            if subagent_output_cap_cut(e):
+                # A reply cut at the cap is not an answer: none of its text is
+                # returned, and it is not retried at a higher cap (#4582).
+                err_envelope = {
+                    "success": False,
+                    "incomplete": True,
+                    "reason": SUBAGENT_OUTPUT_CAP_REASON,
+                    "error": (
+                        f"The {self.name} subagent's reply reached its output cap "
+                        f"of {SUBAGENT_MAX_OUTPUT_TOKENS:,} tokens "
+                        "(KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS) before it finished. "
+                        "It was not retried. Ask a narrower question, or read "
+                        "what it read yourself."
+                    ),
+                }
             # Parts emitted before the failure (e.g. a *_pending card) still
             # travel — matching the direct path, where emit_part delivers
             # immediately regardless of how the tool call ends.
@@ -3025,6 +3129,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         session_id: Optional[str] = None,
         runtime_tools: Optional[List[Any]] = None,
         parent_dispatch_id: Optional[str] = None,
+        output_cap: Optional[int] = None,
         _validate_registration: Optional[Callable[[], None]] = None,
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
@@ -3063,11 +3168,17 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                         that delegated to this subagent, resolved once by
                         ``execute_as_subagent``. Every tool call this loop
                         runs is recorded with it as its parent (#3778).
+            output_cap: The output cap, in tokens, every continuation and
+                        repair call carries (#4582); ``None`` is
+                        ``SUBAGENT_MAX_OUTPUT_TOKENS``. A call cut at it
+                        raises, through the generation gate.
 
         Returns:
             Final text response after all tool calls are processed
         """
         host = _dispatch_host if _dispatch_host is not None else self.agent
+        if output_cap is None:
+            output_cap = SUBAGENT_MAX_OUTPUT_TOKENS
         # Use module constant if not explicitly specified
         if max_iterations is None:
             max_iterations = MAX_TOOL_ITERATIONS
@@ -3109,6 +3220,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                 request=user_prompt,
                 budget_model=effective_model,
                 budget_route=effective_route,
+                output_cap=output_cap,
                 _dispatch_host=host,
             )
             effective_model, effective_route = self._subagent_bound_target(
@@ -3210,6 +3322,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     # the subagent shares the turn's Timeline band but must NOT
                     # share its provider thread (:func:`_subagent_turn_identity`).
                     invocation_context=_subagent_turn_identity(session_id),
+                    max_tokens=output_cap,
                 ),
                 _dispatch_host=host,
             )
@@ -3238,6 +3351,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     request=user_prompt,
                     budget_model=effective_model,
                     budget_route=effective_route,
+                    output_cap=output_cap,
                     _dispatch_host=host,
                 )
                 effective_model, effective_route = self._subagent_bound_target(

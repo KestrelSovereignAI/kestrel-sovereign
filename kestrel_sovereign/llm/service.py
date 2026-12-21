@@ -420,6 +420,24 @@ def _route_vendor(provider: Any) -> Optional[str]:
     return getattr(provider, "vendor", None) or provider.name.split(":", 1)[0]
 
 
+def _caller_output_cap(max_tokens: Optional[int]) -> Dict[str, int]:
+    """The ``max_tokens`` keyword a route attempt sends for a caller's output cap.
+
+    ``None`` sends no cap of the caller's own, so the request is the one it
+    was before callers could choose one: each adapter then applies its route's
+    own budget, or the model's ceiling. A cap is a positive integer; anything
+    else raises, rather than reaching a provider as a cap it would reject or
+    read as none (#4582).
+    """
+    if max_tokens is None:
+        return {}
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
+        raise ValueError(
+            f"max_tokens must be a positive integer or None, got {max_tokens!r}"
+        )
+    return {"max_tokens": max_tokens}
+
+
 # What makes a per-call override decision the same decision again: everything
 # but when it was written and decided (#2652).
 _CONTINUATION_KEYS = (
@@ -5788,6 +5806,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         invocation_context: Optional[LLMInvocationContext] = None,
         return_response: bool = False,
         mandate_pin: bool = False,
+        max_tokens: Optional[int] = None,
     ) -> Union[str, LLMResponse]:
         """Try to get a response from a single provider.
 
@@ -5867,6 +5886,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 extra_body=provider_cache_body(provider),
                 tool_executor=tool_executor,
                 cancel_token=cancel_token,
+                **_caller_output_cap(max_tokens),
             ),
             provider["name"],
             model_to_use,
@@ -6360,6 +6380,7 @@ No other text or formatting.
         cancel_token: Optional[CancelToken] = None,
         invocation_context: LLMInvocationContext,
         return_response: bool = False,
+        max_tokens: Optional[int] = None,
     ) -> Union[str, LLMResponse]:
         """Get a response from providers in priority order.
 
@@ -6372,6 +6393,8 @@ No other text or formatting.
             response_format: Optional Pydantic model for structured output
             return_response: Return the route's LLMResponse even without
                 tools or structured output (see ``generate``)
+            max_tokens: The caller's output cap, sent to every route attempt
+                (see ``generate``)
 
         Returns:
             String content or LLMResponse (if tools provided, structured
@@ -6447,6 +6470,7 @@ No other text or formatting.
                     invocation_context=invocation_context,
                     return_response=return_response,
                     mandate_pin=resolution.mandate_pin,
+                    **_caller_output_cap(max_tokens),
                 )
                 logger.info(f"Success from {provider_name}")
                 return result
@@ -6920,6 +6944,7 @@ No other text or formatting.
         cancel_token: Optional[CancelToken] = None,
         invocation_context: Optional[LLMInvocationContext] = None,
         return_response: bool = False,
+        max_tokens: Optional[int] = None,
     ) -> Union[str, LLMResponse]:
         """Generate text using the active backend with automatic fallback.
 
@@ -6949,12 +6974,21 @@ No other text or formatting.
                 that rejects the text can then say what the route returned
                 (#3436). A route whose adapter returns a bare string still
                 returns that string.
+            max_tokens: The caller's output cap for this call, sent to every
+                route attempt as the adapter's ``max_tokens`` (#4582). This
+                path does not hold the response to the generation gate, so a
+                response cut at the cap is returned with its output-limit stop
+                reason (``output_ceiling.response_stop_reason``); a route that
+                refuses a cut response itself raises
+                ``OutputCapReachedError``. ``None`` sends no cap of the
+                caller's own.
 
         Returns:
             String content or LLMResponse (if tools/structured output, or
             ``return_response``)
         """
         self._check_policy()
+        output_cap = _caller_output_cap(max_tokens)
         force_local_only = self._effective_force_local_only(force_local_only)
         invocation_context = self._resolve_invocation_context(
             invocation_context,
@@ -6996,6 +7030,7 @@ No other text or formatting.
                                 tools=tools,
                                 response_format=response_format,
                                 cancel_token=cancel_token,
+                                **output_cap,
                             ),
                             REMOTE_ROUTE_NAME,
                             model,
@@ -7052,6 +7087,7 @@ No other text or formatting.
                 cancel_token=cancel_token,
                 invocation_context=invocation_context,
                 return_response=return_response,
+                **output_cap,
             )
             return self._annotate_and_return(span, result, redact=_redact)
 
@@ -7100,6 +7136,7 @@ No other text or formatting.
         cancel_token: Optional[CancelToken] = None,
         invocation_context: Optional[LLMInvocationContext] = None,
         prepare_attempt: Optional[PreparePromptAttempt] = None,
+        max_tokens: Optional[int] = None,
     ) -> Union[str, LLMResponse]:
         """Generate using existing message list (for multi-turn tool calling).
 
@@ -7118,6 +7155,11 @@ No other text or formatting.
                 response via ``previous_response_id`` and send only delta input,
                 preserving encrypted reasoning across turns. Stateless adapters
                 ignore it. See #808.
+            max_tokens: The caller's output cap for this call, sent to every
+                route attempt as the adapter's ``max_tokens`` (#4582). A
+                response cut at it is an unfinished generation the gate below
+                rejects (``OutputCapReachedError``). ``None`` sends no cap of
+                the caller's own.
 
         A turn's answer and tool calls come from here, so every attempt is
         held to the generation gate (#3552): a route's response is returned
@@ -7131,6 +7173,7 @@ No other text or formatting.
             String content or LLMResponse
         """
         self._check_policy()
+        output_cap = _caller_output_cap(max_tokens)
         if require_images and images is not None and (not images or len(images) > 4 or any(
             not isinstance(image, bytes) or not 0 < len(image) <= 8 * 1024 * 1024 for image in images
         )):
@@ -7163,6 +7206,7 @@ No other text or formatting.
                 cancel_token=cancel_token,
                 invocation_context=invocation_context,
                 **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
+                **output_cap,
             )
 
     def _resolve_message_routing(
@@ -7259,6 +7303,7 @@ No other text or formatting.
         cancel_token: Optional[CancelToken] = None,
         invocation_context: LLMInvocationContext,
         prepare_attempt: Optional[PreparePromptAttempt] = None,
+        max_tokens: Optional[int] = None,
     ) -> Union[str, LLMResponse]:
         """Body of :meth:`generate_with_messages`, run inside the request's LLM span.
 
@@ -7279,6 +7324,7 @@ No other text or formatting.
         format_images = self._required_image_messages if require_images else self._apply_eager_vision
 
         _redact = invocation_context.redact_content
+        output_cap = _caller_output_cap(max_tokens)
         async with self._remote_route_attempt(
             force_local_only=force_local_only,
             model_override=model_override,
@@ -7320,6 +7366,7 @@ No other text or formatting.
                                 cancel_token=cancel_token,
                                 **({"keep_trailing_system": True} if prepared and prepared.keep_trailing_system else {}),
                                 **({"request_options": request_options} if request_options is not None else {}),
+                                **output_cap,
                             ),
                             REMOTE_ROUTE_NAME,
                             model,
@@ -7439,6 +7486,7 @@ No other text or formatting.
                             **image_options,
                             **({"codex_prompt_turn": codex_prompt_turn} if codex_prompt_turn else {}),
                             **({"request_options": request_options} if request_options is not None else {}),
+                            **output_cap,
                         ),
                         provider["name"],
                         model,
