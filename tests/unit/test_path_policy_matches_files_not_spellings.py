@@ -73,6 +73,16 @@ def test_a_glob_deny_holds_under_a_firmlink_spelling_of_an_allowed_root(tree):
     assert _decisions(policy, aliased) == {Decision.DENY}
 
 
+def test_a_glob_written_through_a_firmlink_matches_the_files_it_names(tree):
+    firmlinked = str(DATA_FIRMLINK) + str(tree)
+    if not _names_same_file(Path(firmlinked), tree):
+        pytest.skip("this host has no /System/Volumes/Data firmlink for the tree")
+    deny_policy = PathPolicy(allow=[str(tree)], deny=[firmlinked + "/*/secret/*"])
+    assert _decisions(deny_policy, tree / "proj" / "secret" / "k") == {Decision.DENY}
+    allow_policy = PathPolicy(allow=[firmlinked + "/proj/*"], deny=[])
+    assert allow_policy.evaluate(tree / "proj" / "notes.md", write=False).decision is Decision.ALLOW
+
+
 def test_a_planted_dangling_link_does_not_weaken_a_case_alias_deny(tree):
     (tree / "proj" / "secret" / "Dangling").symlink_to(tree / "nowhere")
     policy = PathPolicy(allow=[str(tree)], deny=["*/secret"])

@@ -162,9 +162,9 @@ def _matches(given: str, stored: str, pattern: str | Path, *, caseless: bool) ->
     if not os.path.isabs(root_text):
         return False  # a relative entry names no location; it stays inert
     root = stored_spelling(root_text).parts
+    # A shorter candidate (a parent of the entry) yields a shorter head, which
+    # never equals ``root``: a parent is not within its child.
     head = Path(stored).parts[: len(root)]
-    if len(head) != len(root):
-        return False
     if not caseless:
         return head == root
     return [_caseless(part) for part in head] == [_caseless(part) for part in root]
