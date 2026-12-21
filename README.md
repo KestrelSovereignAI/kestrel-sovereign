@@ -553,8 +553,9 @@ On a fleet, use the agent's routed URL, such as
 `/api/agents/<agent>/api/agent/invoke`. Over HTTP a delegated key can talk to
 that one agent (`GET /api/agent/info`, `POST /api/agent/invoke`,
 `POST /api/agent/stream`, `POST /api/agent/stop`) and read its conversation
-history (`GET` on `/api/conversations...` and `/api/sessions`). Every other
-route and method refuses it, host-wide ones included. In the turns it opens,
+history (`GET` on `/api/conversations...` and `/api/sessions`). The deprecated
+`/agent/...` spellings are rewritten to these same operations before the key is
+checked. Every other operation refuses it, host-wide ones included. In the turns it opens,
 the key acts with the Sovereign's standing on that agent. Authority past that
 agent stays with your own key: host administration commands such as
 `!create-agent` refuse it, and its Stop does not reach the agent's
