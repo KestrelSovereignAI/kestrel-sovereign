@@ -21,7 +21,7 @@ from kestrel_sovereign._async_ownership import await_owned_task, raise_owned_out
 from kestrel_sovereign.security.access_log import redact_private_capability_tool_calls
 from kestrel_sovereign.llm.retry import state_aggregate_verdicts
 from kestrel_sovereign.kestrel_config.constants import STORAGE_CACHE_TTL_SECONDS
-from typing import AsyncIterator, Awaitable, Callable, List, Dict, Any, Mapping, Optional, Sequence, Union, Type, TYPE_CHECKING
+from typing import AsyncIterator, Awaitable, Callable, List, Dict, Any, Mapping, Optional, Sequence, Tuple, Union, Type, TYPE_CHECKING
 
 import openai
 import httpx
@@ -4064,13 +4064,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if pin is None:
             return None
         parity = self._verified_space_pins.get(pin.name)
+        # ``verified`` answers for THIS route: a route that does not send the
+        # pin's model is not in the space whatever the probe recorded (#4635).
+        member_conflict = self._pin_member_conflict(provider.get("name"), provider, pin)
         return {
             "name": pin.name,
             "space_id": pin.space_id,
             "model": pin.model,
             "dim": pin.dim,
             "members": list(pin.members),
-            "verified": bool(parity and parity.passed),
+            "verified": bool(parity and parity.passed) and member_conflict is None,
+            "member_conflict": member_conflict,
             "parity": parity.to_dict() if parity else None,
         }
 
@@ -4118,6 +4122,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             and self._verified_space_pins[pin.name].passed
         )
         if pin is not None and verified:
+            conflict = self._pin_member_conflict(provider.get("name"), provider, pin)
+            if conflict is not None:
+                # The space was verified for a model this route does not send
+                # now: this route keeps its own space id. Members that do send
+                # it keep the shared one (#4635).
+                logger.warning(
+                    "Route %s does not join shared embedding space %r: %s.",
+                    provider.get("name"), pin.name, conflict,
+                )
+                verified = False
+        if pin is not None and verified:
             return self._new_embedding_service(
                 provider,
                 space_id_override=pin.space_id,
@@ -4161,9 +4176,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         ``self._verified_space_pins`` and its model-identity ``space_id`` starts
         being applied by ``get_embedding_service``; on fail, the pin is left
         unverified so members keep their route-scoped ids (the alias is
-        refused). Also enforces the dims pin: a member whose configured
-        ``embedding_dim`` differs from the pin's ``dim`` fails the probe — both
-        sides must pin the SAME dims value.
+        refused). A member that does not send the pin's model at the pin's
+        width fails the probe (see :meth:`_pin_member_conflict`).
 
         ``record_to`` (an ``AsyncDatabase``) is best-effort: when provided, the
         measured drift is written onto the pinned space's ``embedding_profiles``
@@ -4179,30 +4193,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             pins = [p for p in pins if p.name == pin_name]
         for pin in pins:
             member_services = []
-            dim_mismatch = None
-            for selector in pin.members:
-                candidates = self._lookup_embedding_route_candidates(selector)
-                target = next(
-                    (c for c in candidates if self._provider_supports_embeddings(c)),
-                    None,
-                )
-                if target is None:
-                    continue
-                caps = target.get("capabilities") or {}
-                member_dim = caps.get("embedding_dim")
-                if member_dim is not None and int(member_dim) != int(pin.dim):
-                    dim_mismatch = (
-                        f"member {selector} serves dim {member_dim} but pin "
-                        f"{pin.name!r} declares dim {pin.dim} — both sides must "
-                        "pin the SAME dims value"
-                    )
+            member_conflict = None
+            for selector, target in self._pin_member_providers(pin):
+                member_conflict = self._pin_member_conflict(selector, target, pin)
+                if member_conflict is not None:
                     break
                 member_services.append(self._new_embedding_service(target))
 
-            if dim_mismatch is not None:
+            if member_conflict is not None:
                 result = ParityResult(
                     passed=False, threshold=pin.parity_threshold,
-                    min_cosine=0.0, mean_cosine=0.0, n=0, error=dim_mismatch,
+                    min_cosine=0.0, mean_cosine=0.0, n=0, error=member_conflict,
                 )
             elif len(member_services) < 2:
                 result = ParityResult(
@@ -4247,6 +4248,66 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 )
         return results
 
+    def _pin_member_providers(
+        self, pin: "EmbeddingSpacePin"
+    ) -> List[Tuple[str, Dict[str, Any]]]:
+        """``(selector, provider)`` for each of ``pin``'s members that resolves
+        to an embedding-capable route now. An unavailable member is absent."""
+        members = []
+        for selector in pin.members:
+            target = next(
+                (
+                    candidate
+                    for candidate in self._lookup_embedding_route_candidates(selector)
+                    if self._provider_supports_embeddings(candidate)
+                ),
+                None,
+            )
+            if target is not None:
+                members.append((selector, target))
+        return members
+
+    @staticmethod
+    def _pin_member_conflict(
+        label: Optional[str], provider: Dict[str, Any], pin: "EmbeddingSpacePin"
+    ) -> Optional[str]:
+        """Why ``provider`` may not stamp ``pin``'s shared space, or ``None``.
+
+        A pin's ``space_id`` names one model identity and one width
+        (``<model>@<dim>``). A member route that sends another model, or names
+        none, would stamp that model's vectors with the pin's profile and search
+        them against the pinned model's (#4635). The parity score recorded for
+        the pin says nothing about a model the member serves now, so this is
+        checked by the parity probe, by every service built for a member,
+        and by the shared-space payload reported for a route. Boot
+        rehydration does not check it: it runs before runtime route pins
+        load, when a member's model is not yet known.
+        """
+        from .embedding_discovery import normalize_embedding_model_id
+
+        capabilities = provider.get("capabilities") or {}
+        member_dim = capabilities.get("embedding_dim")
+        if member_dim is not None and int(member_dim) != int(pin.dim):
+            return (
+                f"member {label} serves dim {member_dim} but pin "
+                f"{pin.name!r} declares dim {pin.dim} — both sides must "
+                "pin the SAME dims value"
+            )
+        member_model = capabilities.get("embedding_model")
+        if not member_model:
+            return (
+                f"member {label} names no embedding_model, so it cannot be "
+                f"shown to send pin {pin.name!r}'s model {pin.model}"
+            )
+        if normalize_embedding_model_id(member_model) != normalize_embedding_model_id(
+            pin.model or ""
+        ):
+            return (
+                f"member {label} sends model {member_model} but pin "
+                f"{pin.name!r} is model {pin.model}"
+            )
+        return None
+
     async def _record_space_parity(
         self, db: Any, pin: "EmbeddingSpacePin", result: "ParityResult"
     ) -> None:
@@ -4286,8 +4347,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         A pin is re-verified only when its persisted parity still clears the
         pin's *current* ``parity_threshold`` — so raising the threshold (or
         changing the model/dim, which changes ``space_id`` and therefore the
-        looked-up row) correctly invalidates a stale alias. Best-effort: any DB
-        error leaves the pin unverified rather than crashing startup.
+        looked-up row) correctly invalidates a stale alias. Whether a member
+        still sends the pin's model is not decided here: this runs before
+        runtime route pins load, so a member's model is not yet known. It is
+        decided for each service built (#4635). Best-effort: any DB error
+        leaves the pin unverified rather than crashing startup.
         """
         pins = getattr(self, "_embedding_space_pins", None)
         if db is None or not pins:
