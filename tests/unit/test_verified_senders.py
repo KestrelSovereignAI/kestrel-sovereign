@@ -403,35 +403,56 @@ def test_record_path_outside_agent_data_directories_passes_config_validation(
     assert "alice" in MultiAgentConfig.from_file(config_path).agents
 
 
-def test_config_validation_refuses_what_the_runtime_check_refuses_for_the_export_directory(
+def test_config_validation_refuses_a_record_inside_a_configured_identity_export_directory(
     tmp_path, monkeypatch
 ):
-    """With no per-agent override, the identity export directory comes from
-    the process environment. Configuration validation resolves it exactly as
-    the runtime check does, so a record inside it is refused at load time,
-    not only found unusable at runtime."""
-
-    from kestrel_sovereign.verified_senders import agent_owned_record_roots
+    """Validation resolves the export directory exactly as the manager and the
+    launcher hand it to the runtime (``resolve_effective_identity_export_dir``),
+    so a record inside a configured export directory is refused at load time."""
 
     agent_dir = tmp_path / "alice"
     exports = tmp_path / "exports"
     exports.mkdir()
-    record_path = exports / "sender-identities.json"
-    monkeypatch.setenv("KESTREL_IDENTITY_EXPORT_DIR", str(exports))
-    monkeypatch.setenv(SENDER_IDENTITIES_PATH_ENV, str(record_path))
-    runtime_roots = dict(
-        agent_owned_record_roots(
-            data_dir=agent_dir, identity_export_override=None, env=os.environ
-        )
+    monkeypatch.setenv(SENDER_IDENTITIES_PATH_ENV, str(exports / "sender-identities.json"))
+    config_path = tmp_path / "multi_agent.toml"
+    config_path.write_text(
+        f'[agents.alice]\ndata_dir = "{agent_dir}"\nidentity_export_dir = "{exports}"\n'
+        "port = 8801\n",
+        encoding="utf-8",
     )
-    assert runtime_roots["identity export directory"] == exports.resolve()
+    with pytest.raises(ValueError, match="identity export directory"):
+        MultiAgentConfig.from_file(config_path)
 
+
+def test_a_host_wide_data_dir_does_not_make_validation_refuse_a_record_no_agent_exports_to(
+    tmp_path, monkeypatch
+):
+    """A host-wide ``KESTREL_DATA_DIR`` is not any agent's export directory: the
+    launcher gives each child its own. A record there is not agent-owned, at
+    load time or at runtime."""
+
+    from kestrel_sovereign.verified_senders import agent_owned_record_roots
+
+    agent_dir = tmp_path / "alice"
+    host_dir = tmp_path / "srv"
+    host_dir.mkdir()
+    monkeypatch.setenv("KESTREL_DATA_DIR", str(host_dir))
+    monkeypatch.setenv(SENDER_IDENTITIES_PATH_ENV, str(host_dir / "sender-identities.json"))
     config_path = tmp_path / "multi_agent.toml"
     config_path.write_text(
         f'[agents.alice]\ndata_dir = "{agent_dir}"\nport = 8801\n', encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="identity export directory"):
-        MultiAgentConfig.from_file(config_path)
+    config = MultiAgentConfig.from_file(config_path)
+    alice = config.agents["alice"]
+    effective = alice.resolve_effective_identity_export_dir(tmp_path)
+    roots = dict(
+        agent_owned_record_roots(
+            data_dir=alice.resolve_data_dir(tmp_path),
+            identity_export_override=effective,
+            env=os.environ,
+        )
+    )
+    assert roots["identity export directory"] != host_dir.resolve()
 
 
 # ---------------------------------------------------------------------------

@@ -3042,8 +3042,8 @@ class AgentManager:
         if name in self._unpublished_llm_owners:
             raise RuntimeError("unpublished provider cleanup must retire before another birth")
         resolved_dir = config.resolve_data_dir(self._base_data_dir)
-        identity_export_dir = (
-            config.resolve_identity_export_dir(self._base_data_dir) or resolved_dir
+        identity_export_dir = config.resolve_effective_identity_export_dir(
+            self._base_data_dir
         )
 
         # Validate the data directory
