@@ -141,8 +141,7 @@ The draft fix is therefore **not a separate task** — it's the cheapest first s
 - Selector-ownership lock becomes per-agent; releasing on switch-away.
 
 ### v2 — Multi-agent room
-- Room membership; agents coordinate over A2A (text turns, never audio).
-- Floor-control policy (raise-hand / floor token) for the input bus when multiple agents are live — policy over A2A, not an audio mechanism.
+See [Rooms across group chat providers](../proposals/rooms/DESIGN.md) for the proposed text and voice turn policy, group chat bindings and provider contract. The room grants one agent a turn at a time in conversation mode. Parallel rounds remain available for independent review.
 
 ## Open questions
 
