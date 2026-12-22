@@ -17,8 +17,10 @@ from uuid import UUID, uuid4
 from kestrel_sdk.hooks.base import HookEvent
 from kestrel_sdk.security.aead import AEADCipher
 from kestrel_sdk.security.encryption import get_agent_key
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
+from kestrel_sovereign.agent.orchestrator_engine import LLMCallWatchdog
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.hold import require_turn_start_allowed
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
 from kestrel_sovereign.private_storage import exclusive_private_file_lock
@@ -49,6 +51,12 @@ class _Session(BaseModel):
     subject: str = Field(min_length=1, max_length=255)
     read: bool = True
     send: bool = False
+
+    @model_validator(mode="after")
+    def _continue_requires_history(self):
+        if self.send and not self.read:
+            raise ValueError("Continuation includes access to conversation history")
+        return self
 
 
 class CoreMobileSettings(BaseModel):
@@ -196,6 +204,31 @@ class CoreMobileRuntime:
         await self.check(scope)
         return rows
 
+    async def build_owner_messages(self, scope: MobileContinuationScope, doctrine: str,
+                                   prompt: str) -> list[dict[str, str]]:
+        """Use the ordinary mandatory prompt floor, with no private retrieval."""
+        manager = self.agent.context_manager
+        if manager is None:
+            raise ExecutionAuthorityError("Scoped context unavailable")
+        # The read-only plan builds the identity, operator bootstrap policy,
+        # State of Mind, and budgeted history. No unscoped episode/recall or
+        # pre-provider salvage/derivation can run in this isolated lane.
+        plan = await manager.build_context_plan(query=prompt, constitution=doctrine,
+            include_briefing=False, include_memories=False, include_rag=False, include_episodes=False,
+            privacy_mode=self.agent.storage.privacy_mode.value, conversation_history=await self.load_context(scope),
+            tools=[], session_id=str(scope.permission.session_id))
+        if plan.degraded_mode or plan.salvage_requirement is not None:
+            raise ExecutionAuthorityError("Scoped context unavailable")
+        context = manager._render_context_plan(plan)
+        system = append_security_addendum(context.system_prompt)
+        if not context.system_prompt or context.dynamic_user_context:
+            raise ExecutionAuthorityError("Scoped context unavailable")
+        messages = [{"role": "system", "content": system}, *context.messages,
+                    {"role": "user", "content": prompt}]
+        if manager.counter.count_messages(messages) > context.budget_summary["total_budget"]:
+            raise ExecutionAuthorityError("Scoped context exceeds its model budget")
+        return messages
+
     async def reply(self, scope: MobileContinuationScope, prompt: str) -> tuple[int, str]:
         """Continue an existing owner session inside Core's governance spans."""
         if scope.permission.operation is not MobileConversationOperation.CONTINUE or prompt.lstrip().startswith("!"):
@@ -217,22 +250,25 @@ class CoreMobileRuntime:
                     raise MobileSessionUnavailable("Mobile session unavailable")
                 await agent._maybe_audit()
                 if await agent._genesis_audit_cognition_block(prompt) is not None:
-                    raise MobileSessionUnavailable("Mobile session unavailable")
+                    raise ExecutionAuthorityError("Scoped governance unavailable")
+                await agent.require_cognition_admission()
                 # The live turn's admission binds receipt and anchor to the
                 # full text, including extensions and mandate restrictions.
                 doctrine = await agent._get_governing_constitution(allow_lazy_anchor=False)
                 if not doctrine or doctrine.lstrip().startswith("Error:"):
                     raise MobileSessionUnavailable("Mobile session unavailable")
-                await self.canonical_write(scope, role="user", text=prompt)
-                messages = await self.load_context(scope)
-                if not messages:
-                    raise MobileSessionUnavailable("Mobile session unavailable")
+                messages = await self.build_owner_messages(
+                    scope, doctrine, agent.storage._anonymize_if_required(prompt))
                 _require_supported_turn_hooks(agent)
-                await self.check(scope)
-                result = await agent.llm_service.generate_with_messages(
-                    messages=[{"role": "system", "content": append_security_addendum(doctrine)}, *messages],
-                    tools=[], force_local_only=True, invocation_context=LLMInvocationContext(
-                        correlation_id=str(uuid4()), redact_content=True))
+                await agent.require_cognition_admission()
+                if await agent._get_governing_constitution(allow_lazy_anchor=False) != doctrine:
+                    raise ExecutionAuthorityError("Scoped governance changed during planning")
+                await self.canonical_write(scope, role="user", text=prompt)
+                watchdog = LLMCallWatchdog.for_call(agent.llm_service,
+                    model_override=None, force_local_only=True, streaming=False)
+                result = await watchdog.call(agent.llm_service.generate_with_messages(
+                    messages=messages, tools=[], force_local_only=True, invocation_context=LLMInvocationContext(
+                        correlation_id=str(uuid4()), redact_content=True)))
                 if (not result or getattr(result, "tool_calls", None)
                         or getattr(result, "executed_tool_calls", None)):
                     raise MobileSessionUnavailable("Mobile session unavailable")

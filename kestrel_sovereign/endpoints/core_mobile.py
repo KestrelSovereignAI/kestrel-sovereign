@@ -60,6 +60,10 @@ def resource_lane(path: str) -> bool:
     return path == "/api/mobile" or path.startswith("/api/mobile/")
 
 
+def _protected_device_delivery(path: str) -> bool:
+    return path.startswith("/api/mobile/agents/")
+
+
 def _reject(status: int, message: str) -> HTTPException:
     return HTTPException(status, message, headers=_HEADERS)
 
@@ -108,7 +112,10 @@ def _operations(raw: str) -> frozenset[Operation]:
     strings = raw.split(" ")
     if any(item not in _SCOPES for item in strings) or len(set(strings)) != len(strings):
         raise _reject(400, "Invalid scope")
-    return frozenset(_SCOPES[item] for item in strings)
+    operations = frozenset(_SCOPES[item] for item in strings)
+    if Operation.CONTINUE in operations and Operation.READ not in operations:
+        raise _reject(400, "Continuing a chat requires read access")
+    return operations
 
 
 def _web_redirect(url: str, cookie: str):
@@ -414,6 +421,7 @@ class CoreMobileDeliveryMiddleware:
         if scope["type"] != "http" or not resource_lane(scope["path"]):
             await self.app(scope, receive, send)
             return
+        state = scope.setdefault("state", {})
         suppressed = False
         started = False
         pending_start = None
@@ -422,7 +430,13 @@ class CoreMobileDeliveryMiddleware:
             nonlocal suppressed, started, pending_start
             if suppressed:
                 return
-            binding = scope.get("state", {}).get(_DELIVERY)
+            binding = state.get(_DELIVERY)
+            if (binding is None and message["type"] == "http.response.start"
+                    and 200 <= message["status"] < 300 and _protected_device_delivery(scope["path"])):
+                suppressed = True
+                await JSONResponse({"detail": "Scope unavailable"}, status_code=503,
+                                   headers=_HEADERS)(scope, receive, send)
+                return
             if binding is not None:
                 if message["type"] == "http.response.start":
                     # A revoked reader must not learn even the protected

@@ -18,7 +18,7 @@ class RevocableOwner:
 
 
 def scope_for(kind, owner):
-    return {"type": kind, "path": "/api/mobile/fixture", "state": {},
+    return {"type": kind, "path": "/api/mobile/agents/fixture", "state": {},
             "app": SimpleNamespace(state=SimpleNamespace(core_mobile=owner))}
 
 
@@ -72,3 +72,20 @@ async def test_websocket_refused_only_in_first_proof_lane():
     await app(scope_for("websocket", RevocableOwner()), None, transport)
     await app(scope_for("websocket", None), None, transport)
     assert calls == ["closed", "regular websocket"]
+
+
+@pytest.mark.asyncio
+async def test_device_success_without_delivery_binding_fails_closed():
+    admitted = []
+
+    async def downstream(_scope, _, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"unbound", "more_body": False})
+
+    async def transport(message):
+        admitted.append(message)
+
+    app = CoreMobileDeliveryMiddleware(downstream)
+    await app(scope_for("http", RevocableOwner()), None, transport)
+    assert admitted[0]["status"] == 503
+    assert admitted[-1]["body"] != b"unbound"
