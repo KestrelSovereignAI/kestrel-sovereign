@@ -215,6 +215,8 @@ test('single-tab console: the Advanced toggle is hidden (nothing to reveal)', ()
     });
     assert.equal(boot.toggle.style.display, 'none', 'toggle hidden with a single tab');
     assert.equal(handle.revealed, false, 'nothing revealed');
+    assert.equal(boot.navEl.classList.contains('panels-collapsed'), false,
+        'a console without a usable toggle keeps its agent controls');
     handle.destroy();
 });
 
@@ -309,6 +311,68 @@ test('persisted "revealed" is reapplied when tabs ARRIVE after a single-tab boot
     assert.notEqual(toggle.style.display, 'none', 'toggle appears with the second tab');
     assert.equal(handle.revealed, true, 'persisted revealed state reapplied on the single→multi transition');
     assert.notEqual(navEl.style.display, 'none', 'strip visible again');
+    handle.destroy();
+});
+
+// #4481: `revealed` is the state a reveal STARTS in. A host restoring its
+// pre-destroy() state through it gets that state from the first application,
+// so a revealed remount never passes through a collapse.
+test('a requested starting state is the first application and overrides the persisted one (#4481)', () => {
+    for (const [requested, persisted] of [[true, null], [true, '0'], [false, '1']]) {
+        const seed = persisted === null ? {} : { 'kestrel:console-advanced': persisted };
+        const store = makeStore(seed);
+        const { navEl, toggle } = bootConsole(store);
+        const applied = [];
+        const handle = Panels.initReveal({
+            navEl, anchor: toggle, activate: () => {},
+            storageKey: 'kestrel:console-advanced',
+            revealed: requested,
+            onReveal: (r) => applied.push(r),
+        });
+        const label = `requested ${requested}, persisted ${persisted}`;
+        assert.equal(handle.revealed, requested, `${label}: starts in the requested state`);
+        assert.equal(applied[0], requested, `${label}: the first application is the requested state`);
+        assert.ok(applied.every((r) => r === requested), `${label}: no other state was applied`);
+        assert.equal(navEl.style.display === 'none', !requested, `${label}: strip follows`);
+        assert.equal(store.getItem('kestrel:console-advanced'), persisted,
+            `${label}: the starting state is not persisted`);
+        handle.destroy();
+    }
+});
+
+test('a requested starting state waits for tabs, and an explicit change supersedes it (#4481)', async () => {
+    const tick = () => new Promise((r) => setTimeout(r, 0)); // MutationObserver tick
+    const addTab = (dom, navEl, panelId) => {
+        const tab = dom.window.document.createElement('button');
+        tab.className = 'nav-tab';
+        tab.dataset.panel = panelId;
+        navEl.appendChild(tab);
+    };
+    const { dom, navEl, toggle } = bootConsole(makeStore());
+    navEl.innerHTML = '<button class="nav-tab" data-panel="chat">Chat</button>';
+    const handle = Panels.initReveal({
+        navEl, anchor: toggle, activate: () => {}, storageKey: false, revealed: true,
+    });
+    assert.equal(handle.revealed, false, 'nothing to reveal with one tab');
+
+    addTab(dom, navEl, 'identity');
+    await tick();
+    assert.equal(handle.revealed, true, 'the requested state applies once a second tab arrives');
+
+    toggle.click();
+    assert.equal(handle.revealed, false, 'the user collapses');
+    navEl.querySelector('[data-panel="identity"]').remove();
+    await tick();
+    addTab(dom, navEl, 'identity');
+    await tick();
+    assert.equal(handle.revealed, false, 'returning tabs honor the user\'s collapse, not the old request');
+    assert.ok(navEl.classList.contains('panels-collapsed'));
+    navEl.querySelector('[data-panel="identity"]').remove();
+    await tick();
+    assert.ok(!navEl.classList.contains('panels-collapsed'), 'no toggle means no hidden controls');
+    addTab(dom, navEl, 'identity');
+    await tick();
+    assert.ok(navEl.classList.contains('panels-collapsed'), 'toggle returns in the chosen state');
     handle.destroy();
 });
 

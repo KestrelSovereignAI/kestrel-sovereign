@@ -96,16 +96,37 @@ test('console boots, authenticates, and answers !status from the fresh agent', a
     await expect(banner).not.toContainText('MISCONFIG');
   });
 
-  await test.step('the Advanced toggle reveals the panel tabs', async () => {
+  await test.step('the Advanced toggle reveals the panel tabs and the agent row details', async () => {
     // The console is chat-first (#2229/#2350): the tab strip starts hidden
     // and only this toggle reveals it. A fresh browser context has no
     // persisted reveal state, so it must start collapsed.
     const advanced = page.locator('#advanced-toggle-btn');
+    const row = page.locator('#agents-pane .agent-item');
+    // The fresh agent may have voice disabled. Use the chat mic as the
+    // independent voice indicator, so a missing mixer cannot pass as hidden.
+    const byline = row.locator('.agent-description');
+    const mixer = row.locator('.agent-voice-controls');
+    const chatMic = page.locator('#voice-toggle-btn');
+    const hasVoice = await chatMic.count() > 0;
+    await expect(mixer).toHaveCount(hasVoice ? 1 : 0);
     await expect(advanced).toHaveAttribute('aria-pressed', 'false');
     await expect(page.locator('nav .nav-tabs')).toBeHidden();
+    await expect(row.locator('.agent-name')).toBeVisible();
+    await expect(row.locator('.agent-status-dot')).toBeVisible();
+    await expect(byline).toHaveCount(1);
+    await expect(byline).toBeHidden();
+    await expect(mixer).toBeHidden();
+    if (hasVoice) await expect(chatMic).toBeVisible();
     await advanced.click();
     await expect(advanced).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('nav .nav-tabs')).toBeVisible();
+    await expect(byline).toBeVisible();
+    if (hasVoice) {
+      await expect(mixer.locator('.agent-voice-arm')).toBeVisible();
+      await expect(mixer.locator('.agent-voice-solo')).toBeVisible();
+    } else {
+      await expect(mixer).toHaveCount(0);
+    }
   });
 
   await test.step('the Identity panel shows the fresh agent DID', async () => {

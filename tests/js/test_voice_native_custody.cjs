@@ -1058,6 +1058,51 @@ test('obsolete native microphone startup cannot close the replacement UI session
   }, '{}', { autoStart: false });
 });
 
+test('Advanced hides the mixer while the focused chat mic stays live until focus changes', { timeout: 30000 }, async () => {
+  await nativeVoice(async ({ page, pipelineFrames }) => {
+    await page.evaluate(async () => {
+      localStorage.setItem('kestrel.voice.settings', JSON.stringify({ mode: 'pipeline' }));
+      const { default: api } = await import('/js/api.js');
+      const { UI } = await import('/js/ui-ext/registry.js');
+      const { initReveal } = await import('/js/ui-ext/panels.js');
+      const voice = await import('/js/voice/ui.js');
+      const navEl = document.createElement('nav');
+      navEl.innerHTML = '<button class="nav-tab">Chat</button><button class="nav-tab">Identity</button>';
+      const anchor = document.createElement('button');
+      anchor.id = 'advanced';
+      const row = document.createElement('div');
+      row.className = 'agent-card';
+      const chat = document.createElement('div');
+      document.body.append(anchor, navEl, row, chat);
+      initReveal({ navEl, anchor, scopeEl: document.body });
+      UI.renderSlot('agent-card-actions', { element: row, api, standalone: true });
+      UI.renderSlot('chat-input-actions', { element: chat, api });
+      window.uiSession = voice.sessionForAgent(null);
+    });
+    const mixer = page.locator('.agent-voice-controls');
+    const mic = page.locator('#voice-toggle-btn');
+    assert.equal(await mixer.count(), 1);
+    assert.equal(await mixer.isVisible(), false);
+    assert.ok(await mic.isVisible());
+    await page.click('#advanced');
+    assert.ok(await mixer.locator('.agent-voice-arm').isVisible());
+    assert.ok(await mixer.locator('.agent-voice-solo').isVisible());
+    await mic.click();
+    await page.waitForFunction(() => window.uiSession.path === 'pipeline');
+    await page.click('#advanced');
+    assert.equal(await mixer.isVisible(), false);
+    const before = pipelineFrames();
+    await page.waitForTimeout(400);
+    assert.ok(pipelineFrames() > before, 'focused voice still receives microphone audio');
+    await page.evaluate(async () => {
+      const { default: api } = await import('/js/api.js');
+      api.setHostAgent('Other');
+    });
+    assert.equal(await mic.getAttribute('data-state'), 'idle');
+    assert.equal(await page.evaluate(() => window.uiSession.client), null);
+  }, '{}', { autoStart: false });
+});
+
 test('explicit operator Pipeline selection preserves armed native microphone without a realtime mint', { timeout: 30000 }, async () => {
   await nativeVoice(async ({ page, pipelineFrames, mintRequests }) => {
     await page.evaluate(async () => {

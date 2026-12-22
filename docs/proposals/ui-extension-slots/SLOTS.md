@@ -301,6 +301,8 @@ cross-referenced to the voice trigger it replaces:
 | `tools_updated` | Backend emitted progressive tool disclosure (#1315) | `subscribeSSE('tools_updated', …)` ([voice/ui.js:258](../../../kestrel_sovereign/static/js/voice/ui.js)) |
 | `capabilities:changed` | Enabled-feature/capability set changed | (none — voice assumes static caps; new requirement) |
 | `panel:shown` | A lazily-loaded panel became visible | (none — core lazy-loads panels on tab click; `panel-section` needs it) |
+| `panels:collapsing` | Advanced is about to hide controls in `{ scopeEl }` | Voice stops background sessions before the mixer disappears. |
+| `panels:reveal` | Advanced applied `{ revealed, scopeEl }` after updating the scope classes | Voice applies the output mix for the current mode. |
 
 ---
 

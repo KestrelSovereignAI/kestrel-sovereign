@@ -381,6 +381,51 @@ UI.register({
   },
 });
 
+// The console scopes Advanced to the body. Embeds can give just their own
+// agent cards a reveal scope, independent of other lists in the document.
+function voiceCardSelector(agent) {
+  return `[data-voice-agent-key="${cssEscape(voiceKeyToAttr(agent))}"]`;
+}
+
+function mixerCollapsed(agent) {
+  return document.body.classList.contains('panels-collapsed')
+    || !!document.querySelector(`.panels-collapsed ${voiceCardSelector(agent)}`);
+}
+
+// Stop every background session, even one whose input was muted by arming
+// another card. Muting alone leaves the capture track open. Only the focused
+// agent's existing live session may continue through the visible chat mic.
+bus.on('panels:collapsing', ({ scopeEl }) => {
+  const inScope = (agent) => scopeEl === document.body
+    || !!scopeEl.querySelector(voiceCardSelector(agent));
+  const focused = currentAgentKey();
+  const wasArmed = armedAgent;
+  for (const [agent, session] of sessionByAgent) {
+    if (!isSessionLive(session) || !inScope(agent)) continue;
+    if (agent === focused && wasArmed !== NO_AGENT) continue;
+    void stopSession(session);
+  }
+  // A manually disarmed mic stays off. If input was directed elsewhere,
+  // return it to the focused live session or clear the idle arm (#4488).
+  if (wasArmed !== NO_AGENT && inScope(wasArmed)) {
+    const target = inScope(focused) && isSessionLive(activeSession()) ? focused : NO_AGENT;
+    if (target !== armedAgent) setArmedAgent(target);
+  }
+});
+
+// Re-evaluate mute/solo from the applied scope without losing the mix when
+// returning to Advanced. Hosts may load voice after the first reveal.
+bus.on('panels:reveal', () => {
+  if (sessionByAgent.size) applyActiveSessionPolicy();
+});
+
+// Host routing changes before capability discovery and agent:switch. Stop
+// capture synchronously, even if the next agent has no voice contribution.
+API.onHostAgentChange((_next, previous) => {
+  const session = sessionByAgent.get(previous);
+  if (session && isSessionLive(session) && mixerCollapsed(previous)) void stopSession(session);
+});
+
 // Voice picker modal (modal-root zone): replaces the old append-to-document.body
 // mount with the shared overlay root.
 UI.register({
@@ -401,7 +446,6 @@ function onAgentSwitch(prevAgent, nextAgent) {
   const prevSession = prevAgent === undefined ? null : sessionForAgent(prevAgent);
   const nextSession = sessionForAgent(nextAgent);
   if (prevSession?.ownsSelector) releaseSelectorOwnership(prevSession);
-
   applyActiveSessionPolicy();
   applyActiveSessionState();
 
@@ -446,6 +490,7 @@ function mountAgentVoiceControls(el, ctx) {
   // isn't knowable to JS).
   controls.querySelector('.agent-voice-solo')?.addEventListener('click', (ev) => {
     ev.stopPropagation();
+    if (controls.closest('.panels-collapsed')) return;
     if (ev.shiftKey || ev.altKey) {
       toggleAgentSolo(agentKey);
     } else {
@@ -454,6 +499,7 @@ function mountAgentVoiceControls(el, ctx) {
   });
   controls.querySelector('.agent-voice-arm')?.addEventListener('click', (ev) => {
     ev.stopPropagation();
+    if (controls.closest('.panels-collapsed')) return;
     toggleAgentArm(agentKey);
   });
   el.appendChild(controls);
@@ -477,14 +523,13 @@ function cssEscape(s) {
 function refreshAgentVoiceCard(agentName) {
   // Attribute-only: custom renderCard shells carry `.agent-card` but not
   // `.agent-item`, and the voice key attribute is voice-owned anyway.
-  const selector = `[data-voice-agent-key="${cssEscape(voiceKeyToAttr(agentName))}"]`;
-  const row = document.querySelector(selector);
+  const row = document.querySelector(voiceCardSelector(agentName));
   if (!row) return;
   const session = sessionForAgent(agentName);
   const pane = getOrCreateChatPane(agentName);
   const outputMuted = isOutputMuted(agentName, session);
   row.dataset.voiceState = session.state;
-  row.classList.toggle('agent-voice-live', session.state !== State.IDLE && session.state !== State.ERROR);
+  row.classList.toggle('agent-voice-live', isSessionLive(session));
   row.classList.toggle('agent-voice-speaking', session.state === State.SPEAKING);
   row.classList.toggle('agent-voice-muted', outputMuted);
   row.classList.toggle('agent-voice-soloed', soloAgent === agentName);
@@ -742,6 +787,7 @@ function applyActiveSessionPolicy() {
 }
 
 function isOutputMuted(agent, session = sessionForAgent(agent)) {
+  if (mixerCollapsed(agent)) return agent !== currentAgentKey();
   if (soloAgent !== NO_AGENT) return agent !== soloAgent;
   if (session.explicitMuted !== null) return !!session.explicitMuted;
   return agent !== currentAgentKey();
@@ -753,9 +799,15 @@ function isOutputMuted(agent, session = sessionForAgent(agent)) {
 // ---------------------------------------------------------------------------
 
 
+// A session is live from the moment it starts connecting until it is stopped or
+// fails: the states the mic toggles OFF from, and the ones a card shows live.
+function isSessionLive(session) {
+  return session.state !== State.IDLE && session.state !== State.ERROR;
+}
+
 async function toggleSession() {
   const session = controlSession();
-  if (session.state === State.IDLE || session.state === State.ERROR) {
+  if (!isSessionLive(session)) {
     await startSession(session);
   } else {
     await stopSession(session);
@@ -1026,6 +1078,9 @@ function invalidatePendingStartup(session) {
 async function stopSession(session = activeSession()) {
   invalidatePendingStartup(session);
   const c = session.client;
+  // Retiring capture can await the audio context. Silence buffered output
+  // immediately so a stopped background voice cannot overlap the focused one.
+  c?.setMuted(true);
   // close() emits SESSION_CLOSED synchronously, by which point session.client
   // is already null — stash the client so that handler can still await its
   // pending transcript persistence before refreshing the sidebar.
@@ -2433,6 +2488,10 @@ function injectStyles() {
     .agent-item.offline .agent-voice-controls {
       pointer-events: none;
       opacity: 0.5;
+    }
+    /* The chat mic remains available for the focused agent. */
+    .panels-collapsed .agent-voice-controls {
+      display: none;
     }
 
     .kestrel-voice-modal {

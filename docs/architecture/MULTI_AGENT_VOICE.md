@@ -79,12 +79,14 @@ graph LR
 Each agent with a live voice session owns a playback chain. Today that's `createVoicePlayback()` ([static/js/voice/playback.js](../../kestrel_sovereign/static/js/voice/playback.js)) feeding one global sink. The change: route every agent's playback through its own **gain node** into one shared destination.
 - **Mute** = gain 0 on that agent. **Solo** = gain 0 on everyone else.
 - Multiple agents talking at once is fine for the *audio engine* (it mixes down); it's only bad for *your ears* — which is precisely what mute/solo exist to control.
-- Default policy: switching tabs auto-mutes the agents you're not looking at, so you never get surprise background chatter, but their sessions keep living.
+- In Advanced, switching agents keeps live sessions and applies the mix. In normal mode only the focused agent is audible. Returning to Advanced restores mute and solo choices without restarting stopped sessions.
 
 ### Input bus — "who hears me?"
 You have one mic. **Arm/Record** on an agent card routes your mic to that agent's session.
 - v1: **exactly one agent is input-armed at a time** (arming B disarms A). This is push-to-talk-with-a-target and it neatly sidesteps turn-taking.
 - The mic-arm state becomes per-pane, so it survives tab switches like every other composer field.
+- The mixer and byline follow Advanced (#4481). Hosts without a usable toggle show them permanently. Closing Advanced stops background sessions and clears idle mic selections. When a mic is armed, the focused agent's existing live session continues through the chat mic, even if the mixer had redirected input elsewhere (#4488). A deliberately disarmed mic stays off and its capture closes.
+- In normal mode changing agents stops the previous voice session at the routing change. The new agent starts listening only when the operator starts voice.
 
 ### Inter-agent bus — "do agents hear each other?"
 This is the rabbit hole, and the move that fills it in: **don't make it audio.** Agents in the same room exchange **text turns over A2A** — the signed, ordered, persisted agent-to-agent transport already documented in [docs/diagrams/11-a2a-protocol.md](../diagrams/11-a2a-protocol.md). The voice layer is a skin: it converts *your* speech to a turn and renders *their* turns to your ears. Agent-to-agent never touches the audio graph.

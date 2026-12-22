@@ -651,19 +651,23 @@ test('reveal state + active tab survive a destroy()/remount (agent-switch patter
     const savedPanel = 'metrics';
     handle.destroy();
 
+    // Restore per the documented pattern: the remount STARTS in the captured
+    // state (`reveal.revealed`), so it never applies a transient collapse
+    // that would stop background voice sessions.
+    const applied = [];
     handle = await mountPanels(container, {
         api: stubApi(),
         loadFeatures: false,
         wireRuntime: false,
         hostTabs: [{ panelId: 'chat', label: 'Chat', element: mkChatEl() }],
-        reveal: { toggleLabel: 'Advanced' },
+        reveal: { toggleLabel: 'Advanced', revealed: wasRevealed, onReveal: (r) => applied.push(r) },
     });
-    // Restore per the documented pattern.
-    handle.toggleReveal(wasRevealed);
     handle.activate(savedPanel);
 
     const nav = container.querySelector('.nav-tabs');
     assert.equal(handle.revealed, true, 'revealed state restored across remount');
+    assert.ok(applied.length > 0 && applied.every((r) => r === true),
+        'the remount applied only the restored (revealed) state');
     assert.notEqual(nav.style.display, 'none', 'strip shown after restore');
     assert.ok(container.querySelector('#panel-metrics').classList.contains('active'),
         'active tab restored across remount');

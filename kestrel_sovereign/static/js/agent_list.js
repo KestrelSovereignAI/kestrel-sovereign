@@ -167,10 +167,18 @@ export function createDefaultAgentAdapter(api = API) {
 // div would break the row layout), letting the component prepend the
 // component-owned status dot and append its shared controls around it. The
 // status dot and Stop affordance are component-owned, so this renderer does
-// not draw either one.
-function makeConsoleRenderer() {
+// not draw either one. The `.agent-description` byline is Advanced-only: a
+// collapsed reveal scope (`panels-collapsed`, Panels.initReveal) hides it in
+// CSS, so a row rebuilt in either state follows the reveal (#4481).
+function makeConsoleRenderer(doc) {
+    // Embeds can mount the default renderer without the console stylesheet.
+    if (!doc.getElementById('kestrel-agent-row-styles')) {
+        const style = doc.createElement('style');
+        style.id = 'kestrel-agent-row-styles';
+        style.textContent = '.panels-collapsed .agent-info .agent-description { display: none; }';
+        doc.head.appendChild(style);
+    }
     return (item) => {
-        const doc = typeof document !== 'undefined' ? document : null;
         const frag = doc.createDocumentFragment();
         const name = item.displayName || item.name || 'Unnamed Agent';
 
@@ -716,7 +724,7 @@ export function mountAgentList(containerEl, config = {}) {
     const onSelect = typeof config.onSelect === 'function'
         ? config.onSelect
         : (adapter && typeof adapter.onSelect === 'function' ? adapter.onSelect : null);
-    const renderCard = hostRenderCard || makeConsoleRenderer();
+    const renderCard = hostRenderCard || makeConsoleRenderer(doc);
 
     let items = [];
     let activeName = config.selectedName || null;
