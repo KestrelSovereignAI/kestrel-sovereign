@@ -72,6 +72,9 @@ def test_grant_and_session_generations_are_independent_fences():
 def test_expiry_and_revocation_refuse_further_admission():
     assert not _check(now=100)
     assert not _check(grant=replace(GRANT, revoked=True))
+    access_ends_first = replace(SCOPE, credential_expires_at=95)
+    assert _check(access_ends_first, now=94)
+    assert not _check(access_ends_first, now=95)
 
 
 def test_absence_of_authoritative_records_is_denied():

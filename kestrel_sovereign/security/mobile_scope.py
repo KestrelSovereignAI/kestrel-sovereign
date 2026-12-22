@@ -61,6 +61,7 @@ class MobileContinuationScope:
     access_generation: int
     subject: MobileSubject
     permission: MobileConversationPermission
+    credential_expires_at: int | None = None
 
 
 def permits_mobile_conversation(
@@ -81,6 +82,9 @@ def permits_mobile_conversation(
         type(now) is int
         and type(grant.expires_at) is int
         and 0 <= now < grant.expires_at
+        and (scope.credential_expires_at is None or (
+            type(scope.credential_expires_at) is int and now < scope.credential_expires_at
+        ))
         and grant.revoked is False
         and bool(scope.grant_id)
         and scope.grant_id == grant.grant_id
