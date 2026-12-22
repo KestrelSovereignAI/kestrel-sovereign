@@ -152,12 +152,6 @@ async def test_both_hosts_resume_canonical_web_chat_and_cut_off_revoked_reply(tm
                     new = await client.post(origin + "/api/conversations/new", headers=fixture_admin)
                     original = new.raise_for_status().json()["session_id"]
                     assert str(UUID(original)) == original
-                    if not browser_only:
-                        # Trusted disposable fixture setup only; the owner
-                        # sends the original turn later using their web cookie.
-                        initialized = await client.post(origin + "/api/agent/invoke",
-                            json={"input": "!skip-discovery", "session_id": original}, headers=fixture_admin)
-                        assert initialized.status_code == 200
 
                 async def configure(env, _identity, _origin, *, installation=installation, original=original,
                                     invited_session=invited_session, provisioned_owner=True):
@@ -196,6 +190,14 @@ async def test_both_hosts_resume_canonical_web_chat_and_cut_off_revoked_reply(tm
                     before = (await client.get(web_history, headers=web_headers)).raise_for_status().json()["messages"]
                     if not browser_only:
                         assert any(row["role"] == "user" and row["content"] == web_prompt for row in before)
+                        assert any(row["role"] == "assistant" for row in before)
+                        # The original web turn remains in Core's real
+                        # discovery transcript. Only the trusted fixture
+                        # operator completes onboarding before mobile sends.
+                        setup = await client.post(origin + "/api/agent/invoke",
+                            json={"input": "!skip-discovery", "session_id": original}, headers=fixture_admin)
+                        assert setup.status_code == 200
+                        before = (await client.get(web_history, headers=web_headers)).raise_for_status().json()["messages"]
                     metadata, pair, private = await authorize(client, origin, account="Owner", module=module,
                                                                pins=pins, redirect=redirect)
                     assert metadata["installation_id"] == str(installation)
