@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-21
-**Scope:** 4150 tracked files (3198 `.py`, 419 `.md`, 533 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-22
+**Scope:** 4153 tracked files (3200 `.py`, 419 `.md`, 534 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -294,7 +294,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/audit_time.py** — Canonical audit timestamp handling.
   - `def utc_now_iso()`; `def normalize_audit_timestamp(value)`
 - **kestrel_sovereign/auth.py** — Caller context for threading authentication identity into agent operations.
-  - `def normalize_api_key(value)`; `class AuthMethod`; `class CallerRole`; `class CallerContext`; `def caller_identity_digest(caller)`; `def current_caller_context()`; `def capture_caller_context_binding()`; `def caller_context_lifetime(caller)`; `…`
+  - `def normalize_api_key(value)`; `class AuthMethod`; `class CallerRole`; `def withhold_ask_api_key(environ)`; `class CallerContext`; `def caller_identity_digest(caller)`; `def current_caller_context()`; `def capture_caller_context_binding()`; `…`
 - **kestrel_sovereign/authenticated_channel.py** — A single mutually authenticated, bound and bounded TLS connection.
   - `class AuthenticatedChannelError`; `class ChannelRole`; `class AuthenticatedChannel`
 - **kestrel_sovereign/await_chain.py** — Where a suspended asyncio task is parked, across task boundaries (#4001).
@@ -349,7 +349,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/command_handler.py** — Command Handler for Kestrel Agent.
   - `class CommandCategory`; `class CommandResult`; `class CommandHandler`
 - **kestrel_sovereign/command_policy.py** — Canonical command policy for readiness and authority gates.
-  - `class RecoveryCommandRule`; `def prefixed_command_token(user_input)`; `def bypasses_turn_queue(user_input)`; `def requires_sovereign_authority(command)`
+  - `class RecoveryCommandRule`; `def prefixed_command_token(user_input)`; `def bypasses_turn_queue(user_input)`; `def requires_sovereign_authority(command)`; `def requires_host_authority(command)`
 - **kestrel_sovereign/config.py** — Configuration constants for the Kestrel project.
   - `def build_cors_origins()`; `def load_config(file_name, section)`; `def parse_duration(value)`; `def load_section(section)`
 - **kestrel_sovereign/constitution/__init__.py** — Kestrel Constitutional Framework.
@@ -467,7 +467,7 @@ Repo entry points and standard project files.
   - `class DoctorReport`; `def diagnose(project_dir)`; `def format_report(report)`; `def runtime_env(project_dir)`; `class ConstitutionAnchorVerdict`
 - **kestrel_sovereign/endpoints/__init__.py** — —
 - **kestrel_sovereign/endpoints/agent.py** — Agent invoke and streaming endpoints.
-  - `async def kite_inference_offer_evidence_key(request)`; `async def invoke_agent(request, http_response)`; `async def upload_attachment(request, file)`; `async def stream_agent_response(request)`; `async def get_stop_capabilities()`; `async def stop_agent_request(request)`; `async def get_agent_info(request)`; `async def get_privacy_mode(request)`; `…`
+  - `async def kite_inference_offer_evidence_key(request)`; `async def invoke_agent(request, http_response)`; `async def upload_attachment(request, file)`; `async def import_attachment_document(request, file, source, imported_by, …)`; `async def stream_agent_response(request)`; `async def get_stop_capabilities()`; `async def stop_agent_request(request)`; `async def get_agent_info(request)`; `…`
 - **kestrel_sovereign/endpoints/agent_helpers.py** — Shared helpers for endpoint modules.
   - `def require_sovereign_host_lifecycle(request)`; `def caller_is_sovereign(request)`; `def sovereign_actor_id(request)`; `def get_caller(request)`; `def resolve_request_invocation_id(request, body)`; `def validate_request_invocation_id(value)`; `def reject_reserved_session_id(session_id)`; `def request_invocation_provenance(request)`; `…`
 - **kestrel_sovereign/endpoints/auth_oauth.py** — Authentication endpoints: Google OAuth2, JWT email/password, API key info.
@@ -1430,7 +1430,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/security/narration_check.py** — Deterministic narration check for streaming agents (#1042 layer 3).
   - `class NarrationVerdict`; `def summarize_tool_result_for_audit(result)`; `def merge_narration_verdicts(narration_verdict, escalation_verdict)`; `def analyze_narration(pre_tool_prose, tool_results)`; `def check_escalation_attribution(response_text, tool_results)`
 - **kestrel_sovereign/security/path_identity.py** — Filesystem-aware path identity and containment checks.
-  - `def paths_overlap_by_filesystem_identity(first, second)`; `def paths_equal_by_filesystem_identity(first, second)`; `def is_multiply_linked_regular_file(path)`
+  - `def paths_overlap_by_filesystem_identity(first, second)`; `def paths_equal_by_filesystem_identity(first, second)`; `def is_multiply_linked_regular_file(path)`; `def stored_spelling(path)`
 - **kestrel_sovereign/security/pinned_urllib.py** — DNS-pinned stdlib HTTPS I/O for the did:web fetcher.
   - `def pinned_urllib_https_opener(validated)`
 - **kestrel_sovereign/security/principal_master_key_store.py** — Shared persistence for principal-scoped master credentials.
@@ -1452,7 +1452,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/security/signed_channel.py** — Host-owned WebSub challenge and signed channel ingress, before tenant selection.
   - `def signed_channel_router(path)`; `def isolated_channel_router(path)`
 - **kestrel_sovereign/security/sovereign_key.py** — Process-local provenance for the sovereign API key.
-  - `def sovereign_key_fingerprint(key)`; `def normalize_sovereign_api_key(key)`; `def mark_ephemeral_sovereign_key(key)`; `def is_ephemeral_sovereign_key(key)`
+  - `def sovereign_key_fingerprint(key)`; `def api_key_fingerprint(key)`; `def sovereign_key_fingerprints(configured_key)`; `def normalize_sovereign_api_key(key)`; `def mark_ephemeral_sovereign_key(key)`; `def is_ephemeral_sovereign_key(key)`
 - **kestrel_sovereign/security/sponsor_key_storage.py** — Sponsor Master Key Storage + beneficiary roster for Kestrel.
   - `class SponsorKeyInfo`; `class SponsorKeyStorage`; `class SponsorBeneficiaryStore`
 - **kestrel_sovereign/security/subprocess_env.py** — Secret-free environment construction for agent-invoked subprocesses.
@@ -1738,7 +1738,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/storage/async_graph_store.py** — Async Graph Store for Kestrel Storage.
   - `async def record_graph_node_owner(db, node_id, agent_id)`; `async def reserve_provisional_agent_owner(db, agent_id)`; `async def record_graph_edge_owner(db, source_id, target_id, label, …)`; `async def release_graph_node_owners(db, node_ids, agent_id)`; `async def lock_graph_nodes_for_update(db, node_ids)`; `class NodeSwapResult`; `class NodeDeleteResult`; `class GraphNode`; `…`
 - **kestrel_sovereign/storage/async_rag_store.py** — Async RAG Store for Kestrel Storage.
-  - `class IndexedChunk`; `class AsyncRAGStore`
+  - `class DocumentIndexingError`; `class IndexedChunk`; `class PreparedDocumentIndex`; `class AsyncRAGStore`
 - **kestrel_sovereign/storage/async_storage.py** — Async Storage - Unified async storage interface for Kestrel.
   - `class BackupRestoreError`; `def get_default_agent_data_dir()`; `class AsyncStorage`
 - **kestrel_sovereign/storage/async_wait_signal_store.py** — Durable dedup/delivery ledger for the generic wait reconciler (Wave 2 of #1860).
@@ -1942,7 +1942,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/storage/transfer_budget.py** — How long a snapshot transfer may take, for every tier that moves one.
   - `def transfer_budget_seconds(payload_bytes, floor_seconds)`
 - **kestrel_sovereign/storage/turn_provenance.py** — Who opened a turn, as recorded on the row that opened it (#3654).
-  - `class WakeReplyReceipt`; `def wake_reply_metadata(signal_id)`; `def turn_opener_metadata(signal_wake)`; `def opened_by_person(role, metadata)`; `def latest_turn_opened_by_person(rows, session_id)`
+  - `def request_session_principal_scope(principal)`; `def request_session_principal()`; `def turn_sender_attribution(metadata)`; `class WakeReplyReceipt`; `def wake_reply_metadata(signal_id)`; `def turn_opener_metadata(signal_wake)`; `def opened_by_person(role, metadata)`; `def latest_turn_opened_by_person(rows, session_id)`
 - **kestrel_sovereign/storage/vector/__init__.py** — Generic vector-search backends for SQLAlchemy-mapped tables.
 - **kestrel_sovereign/storage/vector/exceptions.py** — Errors raised by the generic vector-search backends.
   - `class VectorSearchError`
@@ -2005,7 +2005,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/verified_senders/record.py** — The host's Sovereign identity record (#4585, #4586).
   - `class SenderIdentityRecordError`; `class SenderIdentityRecordMissing`; `class SenderIdentityRecordPathError`; `class SenderIdentity`; `class SovereignSection`; `class SenderIdentityRecord`; `def canonical_sender_identities_bytes(record)`; `def parse_sender_identities(raw)`; `…`
 - **kestrel_sovereign/verified_senders/resolution.py** — Who sent a channel message, as the host decides it (#4585, #4586).
-  - `def registered_sender_scheme()`; `def channel_accepts_sender_scheme(channel_type, scheme)`; `class SenderStanding`; `class SenderResolution`; `class SenderRecordState`; `class SenderRecordAnnouncements`; `class AgentMetadataRecordAnnouncements`; `class SenderIdentityResolver`; `…`
+  - `def registered_sender_scheme()`; `def channel_accepts_sender_scheme(channel_type, scheme)`; `class SenderStanding`; `class SenderResolution`; `class SenderRecordState`; `def record_delegates_sovereign_key(record, configured_key)`; `def host_record_delegates_sovereign_key(configured_key)`; `def api_key_sender(caller)`; `…`
 - **kestrel_sovereign/verified_senders/standing.py** — The sender of the live turn, from that turn's opener only (#4586).
   - `def current_turn_sender()`; `def open_turn_sender(sender)`; `def bind_turn_sender(sender)`
 - **kestrel_sovereign/visual_computer/__init__.py** — Host-owned visual session authorization and durable resource custody.
@@ -2767,6 +2767,7 @@ Repo entry points and standard project files.
   - `def run_gh_command(args)`; `def create_test_issue(title, body, labels)`; `def close_test_issue(issue_number)`; `def get_issue_comments(issue_number)`; `def get_issue_labels(issue_number)`; `def run_agent_on_issue(issue_number)`; `class TestClarificationWorkflow`; `class TestClarificationUI`; `…`
 - **tests/e2e/test_console_smoke.spec.cjs** — —
 - **tests/e2e/test_conversation_highlight.spec.cjs** — —
+- **tests/e2e/test_conversation_senders.spec.cjs** — —
 - **tests/e2e/test_core_only.spec.cjs** — —
 - **tests/e2e/test_flux_lora_training.spec.cjs** — —
 - **tests/e2e/test_heartbeat_and_bootstrap.spec.cjs** — —
@@ -4722,7 +4723,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_cli_serve.py** — ``kestrel serve`` CLI tests — local model server launcher/registry.
   - `def test_resolve_gguf_single_file(tmp_path)`; `def test_resolve_gguf_picks_first_shard(tmp_path)`; `def test_resolve_gguf_no_match_raises(tmp_path)`; `def test_resolve_gguf_ambiguous_raises(tmp_path)`; `def test_load_registry_applies_default_port(tmp_path)`; `def test_resolve_registry_path_prefers_env(tmp_path, monkeypatch)`; `def test_resolve_registry_path_none_when_absent(tmp_path, monkeypatch)`; `def test_build_command_path_binary_and_flags(tmp_path)`; `…`
 - **tests/unit/test_cli_start.py** — Focused output contracts for host and named-agent start forms.
-  - `def test_host_start_output_uses_configured_host_port(tmp_path, capsys)`; `def test_host_start_launches_the_server_command(tmp_path)`; `def test_host_start_rejects_missing_out_of_band_api_key(tmp_path, capsys)`; `def test_oauth_only_host_start_still_requires_sovereign_api_key(tmp_path, capsys)`; `def test_oauth_flag_without_credentials_does_not_start_keyless_host(tmp_path, capsys)`; `def test_already_running_host_ignores_credentials_for_a_future_launch(tmp_path, capsys)`; `def test_named_start_output_uses_assigned_agent_port(tmp_path, capsys)`
+  - `def test_host_start_output_uses_configured_host_port(tmp_path, capsys)`; `def test_host_start_launches_the_server_command(tmp_path)`; `def test_host_start_rejects_missing_out_of_band_api_key(tmp_path, capsys)`; `def test_oauth_only_host_start_still_requires_sovereign_api_key(tmp_path, capsys)`; `def test_oauth_flag_without_credentials_does_not_start_keyless_host(tmp_path, capsys)`; `def test_already_running_host_ignores_credentials_for_a_future_launch(tmp_path, capsys)`; `def test_named_start_output_uses_assigned_agent_port(tmp_path, capsys)`; `def test_host_start_never_hands_the_fleet_a_delegated_ask_key(tmp_path, monkeypatch)`
 - **tests/unit/test_cli_stop_windows_venv_launcher.py** — ``kestrel stop`` attributes a Windows host's listener through its venv launcher.
   - `def venv(tmp_path)`; `def test_a_listener_owned_by_the_launchers_interpreter_belongs_to_the_host(venv, monkeypatch)`; `def test_a_home_reached_through_a_link_still_matches_the_interpreter(tmp_path, monkeypatch)`; `def test_a_home_that_does_not_exist_matches_nothing(venv, monkeypatch)`; `def test_a_child_running_anything_but_the_base_interpreter_is_not_the_host(venv, monkeypatch)`; `def test_children_of_a_process_that_is_not_a_venv_launcher_are_ignored(venv, monkeypatch)`; `def test_a_python_beside_a_pyvenv_cfg_but_outside_scripts_is_not_a_launcher(venv, monkeypatch)`; `def test_a_launcher_without_pyvenv_cfg_attributes_nothing(venv, monkeypatch)`; `…`
 - **tests/unit/test_cli_update.py** — Tests for ``kestrel update`` — one-shot pull + install + sync + restart.
@@ -5103,6 +5104,8 @@ Repo entry points and standard project files.
   - `def test_doctor_closes_original_native_sqlite_reader(tmp_path, monkeypatch, reader, corrupt)`
 - **tests/unit/test_doctrine_bundle.py** — Unit tests for kestrel_sovereign.agent.doctrine_bundle.
   - `def test_hash_is_deterministic_for_same_inputs(tmp_path)`; `def test_hash_changes_when_anchored_file_content_changes(tmp_path)`; `def test_hash_changes_when_bootstrap_file_content_changes(tmp_path)`; `def test_hash_changes_when_bootstrap_order_changes(tmp_path)`; `def test_missing_anchored_files_are_skipped_not_errors(tmp_path)`; `def test_total_bytes_reflects_only_contributing_content(tmp_path)`; `def test_per_file_sha256_in_section_header(tmp_path)`; `def test_default_paths_are_three_canonical_files()`; `…`
+- **tests/unit/test_document_import.py** — Host attachment imports use the native file store and document search.
+  - `class DocumentEmbeddings`; `async def document_host(native_tool_effect_agent, isolated_process_rate_limiter, monkeypatch)`; `async def test_imported_document_is_found_by_document_search(document_host)`; `async def test_document_search_returns_import_provenance(document_host)`; `async def test_document_import_requires_host_api_key(document_host, key)`; `async def test_document_import_refuses_an_authenticated_oauth_session(document_host)`; `async def test_document_import_refuses_without_an_active_profile(document_host, service_available, monkeypatch)`; `async def test_document_import_accepts_provenance_without_a_source_session(document_host)`; `…`
 - **tests/unit/test_durable_callback_runtime_context.py** — Native resident re-arm callbacks must not retain a retired HTTP admission.
   - `def resident_dispatcher()`; `async def retire(agent, dispatcher)`; `async def test_ingress_completion_rearms_only_the_original_live_runtime(revoke_runtime)`; `async def test_drainer_completion_rerun_uses_original_runtime_not_publisher_scope()`; `async def test_durable_enqueue_reservation_uses_native_text_not_mutable_hash()`
 - **tests/unit/test_durable_drain_replayable.py** — The durable cognition drain claims only rows it can rebuild (#3392).
@@ -6015,6 +6018,8 @@ Repo entry points and standard project files.
   - `def default_cap(monkeypatch)`; `def test_a_50k_text_read_in_chunks_reassembles_byte_identically()`; `def test_each_chunk_is_as_large_as_fits()`; `def test_batched_calls_read_on_from_next_offset_without_a_gap(name)`; `def test_a_batch_is_bounded_and_starts_at_next_offset(name)`; `def test_astral_text_is_read_inside_the_tool_loop_budget_when_batched()`; `def test_a_cap_too_large_for_two_chunks_in_a_batch_offers_none(monkeypatch)`; `def test_offset_zero_is_the_default_and_names_the_next_offset()`; `…`
 - **tests/unit/test_path_identity.py** — Physical and spelling aliases cannot cross host custody boundaries.
   - `def test_future_descendants_below_aliased_existing_ancestors_overlap(tmp_path, monkeypatch, module, function_name)`; `def test_unicode_normalization_aliases_do_not_depend_on_case_behavior(tmp_path, monkeypatch, module, function_name)`; `def test_unknown_case_semantics_fail_closed_for_future_aliases(tmp_path, monkeypatch, module, function_name)`; `def test_equal_identity_fails_closed_when_case_semantics_are_unknown(tmp_path, monkeypatch)`; `def test_equal_identity_uses_aliased_ancestor_suffixes(tmp_path, monkeypatch)`; `def test_case_probe_uses_entry_inside_mount_root(tmp_path, monkeypatch, module)`
+- **tests/unit/test_path_policy_matches_files_not_spellings.py** — Computer-use path entries decide by file, not by spelling.
+  - `def tree(tmp_path)`; `def test_a_denied_file_is_refused_under_every_spelling_that_names_it(tree, deny)`; `def test_a_glob_deny_holds_under_a_firmlink_spelling_of_an_allowed_root(tree)`; `def test_a_glob_written_through_a_firmlink_matches_the_files_it_names(tree)`; `def test_a_glob_through_a_symlink_treats_the_targets_name_as_literal(tree)`; `def test_a_path_that_names_a_file_by_inode_is_refused(tree)`; `def test_a_planted_dangling_link_does_not_weaken_a_case_alias_deny(tree)`; `def test_a_new_file_under_a_case_alias_of_a_denied_name_is_refused(tree)`; `…`
 - **tests/unit/test_path_safety.py** — Tests for path-safety primitives (#834).
   - `def test_no_traversal_rejects_dotdot()`; `def test_no_traversal_rejects_nul()`; `def test_no_traversal_allows_clean_paths()`; `def test_resolve_realpath_canonicalizes(tmp_path)`; `def test_resolve_realpath_follows_symlink(tmp_path)`; `def test_resolve_realpath_rejects_traversal(tmp_path)`; `def test_resolve_realpath_handles_nonexistent_leaf(tmp_path)`; `def test_resolve_realpath_expands_user()`; `…`
 - **tests/unit/test_paths.py** — Unit tests for :mod:`kestrel_sovereign.paths`.
