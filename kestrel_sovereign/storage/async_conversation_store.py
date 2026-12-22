@@ -1925,6 +1925,7 @@ class AsyncConversationStore:
         provider: Optional[str],
         *,
         embed: bool = True,
+        index: bool = True,
     ) -> _PreparedConversationWrite:
         """Do provider/lexical prework before any semantic lifecycle fence.
 
@@ -1983,16 +1984,17 @@ class AsyncConversationStore:
                 profile_id = None
                 embedding_service = None
 
-        lexical_index_id: Optional[str] = uuid.uuid4().hex
-        lexical_index_version: Optional[str] = self._lexical_index.version
+        lexical_index_id: Optional[str] = uuid.uuid4().hex if index else None
+        lexical_index_version: Optional[str] = self._lexical_index.version if index else None
         try:
             # Completion protocol: token rows commit first, then the message
             # row and its coverage marker commit together.  A crash can leave
             # harmless orphan tokens, but never a falsely-covered message.
-            await self._lexical_index.index_message(
-                lexical_index_id,
-                _tokenize_for_search(_strip_search_wrappers(content)),
-            )
+            if lexical_index_id is not None:
+                await self._lexical_index.index_message(
+                    lexical_index_id,
+                    _tokenize_for_search(_strip_search_wrappers(content)),
+                )
         except Exception as exc:  # noqa: BLE001 - recall falls back safely
             if is_execution_control_error(exc):
                 raise

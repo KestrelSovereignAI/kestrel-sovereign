@@ -14,7 +14,13 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.request import (
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
 import pytest
 from cryptography import x509
@@ -23,7 +29,6 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from kestrel_sovereign.cli_demo import _build_smoke_env, _ephemeral_data_key
-
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 REPO = Path(__file__).resolve().parents[2]
@@ -73,26 +78,34 @@ def _test_tls_files(path):
 
 
 @asynccontextmanager
-async def fresh_host(home, cert, key):
-    home.mkdir(mode=0o700)
+async def fresh_host(home, cert, key, *, configure=None, occupied_socket=None, prior=None):
+    if prior is not None and occupied_socket is None:
+        raise ValueError("The restart must retain the original TLS origin")
+    if prior is None:
+        home.mkdir(mode=0o700)
     data = home / "agent_data" / "mobile-auth-preflight"
     manifest = home / "inception.json"
-    env = _build_smoke_env({"PATH": os.defpath, "HOME": str(home)}, home, data, _ephemeral_data_key())
-    env["KESTREL_API_KEY"] = secrets.token_urlsafe(32)  # fixture identity check, never mobile authentication
-    with (home / "setup.log").open("wb") as setup_log:
-        setup = await asyncio.create_subprocess_exec(sys.executable, str(REPO / "scripts/setup_demo_agent.py"),
-            "--data-dir", str(data), "--manifest", str(manifest), "--local-llm-only",
-            cwd=home, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=setup_log, stderr=setup_log)
-        try:
-            assert await asyncio.wait_for(setup.wait(), 45) == 0, "isolated Core inception failed"
-        finally:
-            if setup.returncode is None:
-                setup.kill()
-                await setup.wait()
+    env = (_build_smoke_env({"PATH": os.defpath, "HOME": str(home)}, home, data, _ephemeral_data_key())
+           if prior is None else dict(prior))
+    env.setdefault("KESTREL_API_KEY", secrets.token_urlsafe(32))  # fixture identity check only
+    if prior is None:
+        with (home / "setup.log").open("wb") as setup_log:
+            setup = await asyncio.create_subprocess_exec(sys.executable, str(REPO / "scripts/setup_demo_agent.py"),
+                "--data-dir", str(data), "--manifest", str(manifest), "--local-llm-only",
+                cwd=home, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=setup_log, stderr=setup_log)
+            try:
+                assert await asyncio.wait_for(setup.wait(), 45) == 0, "isolated Core inception failed"
+            finally:
+                if setup.returncode is None:
+                    setup.kill()
+                    await setup.wait()
     identity = json.loads(manifest.read_text())
 
-    with socket.create_server((LOOPBACK, 0)) as listener, (home / "core.log").open("wb") as core_log:
+    with (occupied_socket or socket.create_server((LOOPBACK, 0))) as listener, (home / "core.log").open("ab") as core_log:
         port = listener.getsockname()[1]
+        origin = f"https://{LOOPBACK}:{port}"
+        if configure is not None:
+            await configure(env, identity, origin)
         # Pass the bound socket, avoiding a port race or any chance of probing
         # an unrelated localhost listener after choosing a port.
         listener.set_inheritable(True)
@@ -103,7 +116,7 @@ async def fresh_host(home, cert, key):
             pass_fds=(listener.fileno(),))
         listener.close()
         try:
-            yield f"https://{LOOPBACK}:{port}", identity, core, env["KESTREL_API_KEY"]
+            yield origin, identity, core, env["KESTREL_API_KEY"], env
         finally:
             if core.returncode is None:
                 core.terminate()
@@ -154,7 +167,7 @@ async def test_two_real_core_hosts_keep_mobile_routes_closed_before_auth(tmp_pat
         assert host_a[0] != host_b[0] and host_a[2].pid != host_b[2].pid
         assert host_a[1]["agent_did"] != host_b[1]["agent_did"]
         assert host_a[1]["db_path"] != host_b[1]["db_path"]
-        for origin, identity, child, readiness_key in (host_a, host_b):
+        for origin, identity, child, readiness_key, _ in (host_a, host_b):
             await wait_for_core(client, origin, child)
             status, body = await get_response(client, origin, "/api/agents", headers={"X-API-Key": readiness_key})
             assert status == 200

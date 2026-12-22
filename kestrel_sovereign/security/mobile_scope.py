@@ -62,6 +62,7 @@ class MobileContinuationScope:
     subject: MobileSubject
     permission: MobileConversationPermission
     credential_expires_at: int | None = None
+    account_generation: int | None = None
 
 
 def permits_mobile_conversation(

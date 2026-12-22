@@ -13,7 +13,10 @@ from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import SplitResult, urlsplit
 
-from authlib.oauth2.rfc7636.challenge import CODE_VERIFIER_PATTERN, create_s256_code_challenge
+from authlib.oauth2.rfc7636.challenge import (
+    CODE_VERIFIER_PATTERN,
+    create_s256_code_challenge,
+)
 
 from kestrel_sovereign.storage.db.interface import Row
 
@@ -25,6 +28,7 @@ from .mobile_scope import (
 )
 from .mobile_session_store import MobileSessionStore, MobileSessionUnavailable
 from .opaque_credentials import new_opaque_credential, opaque_credential_digest
+from .shared_account_policy import SharedAccountPolicy
 
 
 class MobileCredentialLimit(RuntimeError):
@@ -32,7 +36,8 @@ class MobileCredentialLimit(RuntimeError):
 
 
 def _https_url(value: str) -> SplitResult:
-    if not value.isascii() or any(ord(char) <= 32 or ord(char) == 127 for char in value):
+    if (not value.isascii() or any(ord(char) <= 32 or ord(char) == 127 for char in value)
+            or any(char in value for char in ";,'\"<>")):
         raise ValueError("An exact HTTPS URL is required")
     parts = urlsplit(value)
     if (not value.startswith("https://") or not parts.hostname or parts.username is not None
@@ -84,6 +89,7 @@ class MobileApprovedConsent:
     subject: MobileSubject
     permissions: frozenset[MobileConversationPermission]
     s256_challenge: str = field(repr=False)
+    account_generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,10 +102,12 @@ class MobileTokenPair:
 class MobileCredentialStore:
     """Serialize exchange/rotation/withdrawal with the original effect store."""
 
-    def __init__(self, sessions: MobileSessionStore, policy: MobileCredentialPolicy):
+    def __init__(self, sessions: MobileSessionStore, policy: MobileCredentialPolicy, *,
+                 accounts: SharedAccountPolicy | None = None):
         if _https_url(sessions.origin).path or not isinstance(policy, MobileCredentialPolicy):
             raise ValueError("The mobile issuer requires the configured HTTPS origin and client")
         self._sessions, self._policy = sessions, policy
+        self._accounts = accounts
         self._db = sessions._db
         self.issuer = sessions.origin + "/mobile/oauth"
         self.resource = sessions.origin + "/api/mobile"
@@ -110,7 +118,8 @@ class MobileCredentialStore:
             await self._db.execute("""CREATE TABLE IF NOT EXISTS mobile_oauth_registration (
                 grant_id TEXT PRIMARY KEY REFERENCES mobile_grants (grant_id) ON DELETE CASCADE,
                 issuer TEXT NOT NULL, resource TEXT NOT NULL, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
-                pending_until BIGINT, rotations BIGINT NOT NULL DEFAULT 0 CHECK (rotations >= 0)
+                pending_until BIGINT, rotations BIGINT NOT NULL DEFAULT 0 CHECK (rotations >= 0),
+                account_generation BIGINT
             )""")
             await self._db.execute("""CREATE TABLE IF NOT EXISTS mobile_oauth_credentials (
                 digest TEXT PRIMARY KEY,
@@ -164,15 +173,17 @@ class MobileCredentialStore:
                 await self._sessions._record_approved_grant(MobileGrantAuthority(
                     grant_id, 1, approved.subject, approved.permissions, now + self._policy.grant_seconds,
                 ))
+                if not await self._account_current(approved.subject, approved.account_generation):
+                    raise MobileSessionUnavailable("Mobile session unavailable")
                 await self._db.execute("""INSERT INTO mobile_oauth_registration
-                    (grant_id, issuer, resource, client_id, redirect_uri, pending_until)
-                    VALUES (?, ?, ?, ?, ?, ?)""", (grant_id, *registration[:4], expires))
+                    (grant_id, issuer, resource, client_id, redirect_uri, pending_until, account_generation)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)""", (grant_id, *registration[:4], expires, approved.account_generation))
                 return await self._put(grant_id, "code", expires, approved.s256_challenge)
         raise MobileCredentialLimit("Mobile grant quota reached")
 
     async def _lookup(self, digest: str, kind: str) -> Row | None:
         return await self._db.fetch_one("""SELECT c.grant_id, c.expires_at, c.challenge, c.spent,
-            g.issuer, g.subject, g.generation, g.expires_at, g.revoked, r.pending_until, r.rotations
+            g.issuer, g.subject, g.generation, g.expires_at, g.revoked, r.pending_until, r.rotations, r.account_generation
             FROM mobile_oauth_credentials c JOIN mobile_grants g ON c.grant_id = g.grant_id
             JOIN mobile_oauth_registration r ON r.grant_id = g.grant_id
             WHERE c.digest = ? AND c.kind = ?
@@ -189,6 +200,15 @@ class MobileCredentialStore:
     @staticmethod
     def _usable(row: Row, now: int) -> bool:
         return not row[8] and now < min(row[1], row[7])
+
+    async def _account_current(self, subject: MobileSubject, generation: int | None) -> bool:
+        if self._accounts is None:
+            return generation is None
+        account = await self._accounts._resolve(subject)
+        return account is not None and type(generation) is int and account.generation == generation
+
+    def _subject(self, row: Row) -> MobileSubject:
+        return MobileSubject(self._sessions.installation_id, row[4], row[5])
 
     async def _permission_counts(self, row: Row) -> tuple[int, int]:
         subject = MobileSubject(self._sessions.installation_id, row[4], row[5])
@@ -214,7 +234,7 @@ class MobileCredentialStore:
                     or not hmac.compare_digest(create_s256_code_challenge(verifier), row[2])):
                 return None
             requested, permitted = await self._permission_counts(row)
-            if requested == 0 or permitted != requested:
+            if requested == 0 or permitted != requested or not await self._account_current(self._subject(row), row[11]):
                 return None
             await self._db.execute("DELETE FROM mobile_oauth_credentials WHERE digest = ?", (digest,))
             await self._db.execute("UPDATE mobile_oauth_registration SET pending_until = NULL WHERE grant_id = ?", (row[0],))
@@ -229,6 +249,8 @@ class MobileCredentialStore:
             row = await self._lookup(digest, "refresh")
             if row is None or row[9] is not None or row[8] or row[7] <= now:
                 return None
+            if not await self._account_current(self._subject(row), row[11]):
+                return None
             if row[3] or row[10] >= self._policy.max_rotations:
                 await self._sessions._revoke(row[0])
                 return None
@@ -238,16 +260,18 @@ class MobileCredentialStore:
             await self._db.execute("UPDATE mobile_oauth_registration SET rotations = rotations + 1 WHERE grant_id = ?", (row[0],))
             return await self._mint(row, now)
 
-    async def revoke(self, token: str, *, client_id: str, resource: str) -> None:
+    async def revoke(self, token: str, *, client_id: str, resource: str) -> str | None:
         digest = self._digest(token)
         if digest is None or not self._accepts(client_id, resource):
-            return
+            return None
         async with self._sessions._transaction():
             row = await self._lookup(digest, "access")
             if row is None:
                 row = await self._lookup(digest, "refresh")
             if row is not None and row[9] is None:
                 await self._sessions._revoke(row[0])
+                return row[0]
+        return None
 
     async def authorize_access(self, token: str, permission: MobileConversationPermission) -> MobileContinuationScope | None:
         """Resolve current scope from this host's access credential only."""
@@ -258,6 +282,8 @@ class MobileCredentialStore:
             row = await self._lookup(digest, "access")
             if row is None or row[9] is not None or not self._usable(row, self._sessions._clock()):
                 return None
-            return await self._sessions._check(row[0], row[6],
-                MobileSubject(self._sessions.installation_id, row[4], row[5]), permission,
-                credential_expires_at=row[1])
+            subject = self._subject(row)
+            if not await self._account_current(subject, row[11]):
+                return None
+            return await self._sessions._check(row[0], row[6], subject, permission,
+                credential_expires_at=row[1], account_generation=row[11])
