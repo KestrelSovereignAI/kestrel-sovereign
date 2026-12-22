@@ -4713,6 +4713,24 @@
     },
     {
       "existing_code_refs": [
+        "kestrel_sovereign/features/channels/feature.py",
+        "kestrel_sovereign/features/channels/registry.py",
+        "kestrel_sovereign/static/js/voice/pipeline.js",
+        "kestrel_sovereign/static/js/voice/playback.js",
+        "kestrel_sovereign/static/js/voice/realtime.js"
+      ],
+      "findings": [],
+      "missing_code_refs": [],
+      "missing_links": [],
+      "path": "docs/proposals/rooms/DESIGN.md",
+      "privacy": "",
+      "render": "public",
+      "status": "proposed",
+      "title": "Rooms across group chat providers",
+      "type": "Architecture Spec"
+    },
+    {
+      "existing_code_refs": [
         "kestrel_sovereign/static/js/api_client.mjs",
         "kestrel_sovereign/static/js/app.js",
         "kestrel_sovereign/static/js/chat.js",
