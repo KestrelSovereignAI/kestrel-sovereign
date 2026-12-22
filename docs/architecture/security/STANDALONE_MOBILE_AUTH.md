@@ -25,6 +25,47 @@ The inspected Core baseline is `13b795db815b8fcd0058920e739e7552349f6a11`.
 
 ## Decision
 
+### Owner parity amendment — `rv-mobile-4639-parity`
+
+Jason's revised product boundary: an owner's phone continues the same
+canonical web conversations and follows the same account permissions.
+Invited participants have enumerated session permissions on **both** clients.
+Device onboarding uses browser sign-in and one approval, never a typed or
+pasted operator/host key. A host without a verified browser identity provider
+does not offer the first mobile flow; pairing is separate.
+
+The tier, account and current grants are assigned by the host to the verified
+issuer and subject, never by email, the app or the account itself. Owner
+parity is parity with that signed-in account, not Sovereign-key authority.
+This amendment takes precedence where this document otherwise describes all
+mobile conversations as invitation-scoped and independently partitioned.
+For the first proof, bind the owner device to a provisioned, existing
+canonical web UUID and use the ordinary Core transcript. Do not copy it
+or introduce a mobile-only copy. A new conversation, advanced console
+operations and tools are not required in this proof or authorized by it.
+Invited sessions retain the two-way memory/derivation isolation below; the
+web must consume the same scoped policy and must not expose legacy or
+agent-wide operations to invitations.
+
+Owner grant/access checks at protected writes and revocation must share the
+canonical conversation database's commit domain. A separate mobile DB
+cannot fence the console store. An enforced one-process SQLite lane may
+prove this first; it must refuse a second owner and fail closed on loss of
+custody. Shared or multi-worker mode requires a separately proven native
+transaction-bound fence. No SQL transaction is held through inference or
+transport I/O. Check authorization at actual reply admission, cancel
+in-flight work on revocation, and distinguish already admitted bytes from
+any bytes newly admitted after the revocation commit.
+
+Prove the owner starts in web, continues the exact same session using a
+browser-approved device credential, and reads the same committed row again
+through web after restart. Prove after a separate mid-turn revocation that
+no late assistant row or reply can be newly admitted. Run these on both
+isolated Core hosts. Also prove invited web/mobile parity, no cross-lane
+JWT/key fallback, and the scoped denials below. Keep #4642 blocked for
+recorded end-to-end evidence and its review; leave Frinz #916 and the
+WhatsApp path out of this work.
+
 Start with a Core-hosted OAuth authorization-code flow for the public native client,
 using the system browser and PKCE through established OAuth libraries. A host that
 supports this flow can use its configured browser sign-in provider to authenticate
