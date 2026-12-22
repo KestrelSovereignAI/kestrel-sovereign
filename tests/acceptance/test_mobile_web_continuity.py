@@ -1,4 +1,9 @@
-"""Two real Core hosts plus browser sign-in, synthetic OIDC, and local model."""
+"""Opt-in mobile acceptance outside the integration shard's 180s ceiling.
+
+Run explicitly with an installed Chromium/Playwright and a local Ollama
+model. The normal integration tier still runs browser issuer, SQL custody
+and two-Core default-off HTTPS tests without those dependencies.
+"""
 
 from __future__ import annotations
 
@@ -55,7 +60,8 @@ def certificate_pin(path):
 async def browser(config, module):
     node = shutil.which("node")
     assert node
-    driver = await asyncio.create_subprocess_exec(node, str(Path(__file__).with_name("mobile_browser_client.cjs")),
+    driver_path = Path(__file__).resolve().parents[1] / "integration" / "mobile_browser_client.cjs"
+    driver = await asyncio.create_subprocess_exec(node, str(driver_path),
         env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "MOBILE_PROOF_PLAYWRIGHT": module},
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
