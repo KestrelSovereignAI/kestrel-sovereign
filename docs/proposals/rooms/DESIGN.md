@@ -15,7 +15,7 @@ In an existing Teams chat, a member with permission adds Ari, a Frinz companion.
 
 Someone asks “Ari, propose a rollout. Bo, challenge it.” The Console shows **Ari responding · Bo next**. Once Ari's answer is released and delivered, Bo receives the shared discussion including that answer. If someone adds “Only on mobile” while Ari is speaking, the room records that constraint immediately. Bo sees it before starting. If the moderator stops the exchange, the queue stays paused.
 
-The same interaction works in a Discord thread or a Google Chat space. The people can stay on the platform they already use. A user in the Console can open the same room if authorized. Selecting Ari's private chat never changes the room's speaker, and the room never inherits a private chat's history.
+The same interaction works in a Discord thread or a Google Chat space. The people can stay on the platform they already use. Console access to a bound room requires both an active room membership and verified current membership in the exact external audience. Selecting Ari's private chat never changes the room's speaker, and the room never inherits a private chat's history.
 
 ## What already exists
 
@@ -31,13 +31,15 @@ Record the stable host, tenant and subject of each member and the lifetime of ea
 
 Allocate a message position and persist its scoped request key and result in one transaction. Identical retries return the same committed result. Reject reuse with a different payload. Consumers deduplicate replay by stable message ID. Each turn freezes the exact permitted packet, context selection, cursor, roster version and scheduling policy. Refuse oversized context visibly unless an explicit selection is recorded. If an invocation may have started and the host cannot deduplicate it, pause for reconciliation. A lease alone cannot guarantee a single model call.
 
-Local publication completes on commit. For an external reply, commit approval and the delivery obligation together. Preserve admission order and record delivery outcomes separately. While delivery is uncertain, keep admitting human posts and pause dependent agent turns. Only confirmed replies enter the next agent's context. An increasing grant generation fences each turn. Validate it when accepting results, releasing, sending and authorizing playback. Revocation, expiry, interruption or reassignment invalidates outstanding work.
+Local publication completes on commit. For an external reply, commit approval and the delivery obligation together. Preserve admission order and record delivery outcomes separately. While delivery is uncertain, keep admitting human posts and pause dependent agent turns. Only confirmed replies enter the next agent's context. Each speaking turn has its own increasing generation, independent of the membership grant ID. Validate it when accepting results, releasing, sending and authorizing playback. Revocation, expiry, interruption or reassignment invalidates outstanding work.
 
 ## One conversation, one room
 
 Use a durable room ID. Bind it to an exact external destination by provider, installation or account, tenant where applicable, conversation and optional thread. Use stable platform IDs. Titles and display names can change. Keep an explicit binding version so queued work cannot be sent to a replacement destination.
 
 By default each external conversation is separate, even when the participants match. Sharing a room between two platforms would expose each group's messages to another audience. Start with an explicitly approved summary to a named destination if that need arises. Any later live bridge needs independent consent, audience and delivery rules in each direction. Never mirror history on connection.
+
+The host must verify the Console user's linked platform identity, current audience membership and authorized history range before listing, opening or reading a bound room. Host administration alone grants no access. If membership cannot be verified, deny access and stop any live subscription. A Console post also requires permission to publish to that destination. Identify the human author, show the audience, apply the room's review policy and deliver through the same ordered provider queue. Recheck permissions at dispatch. A post awaiting delivery stays out of shared context.
 
 ### Adding agents creates Kestrel records
 
@@ -53,6 +55,8 @@ Keep the platform that carries messages independent of the host that supplies ea
 Give each membership interval a unique grant ID. Bind its history scope, turn packets and pending work to that grant. Make enrollment atomic with uniqueness constraints on the active destination binding and on each active host-qualified identity in a room. If everyone declines, leave ingestion disabled. A new grant cannot revive work from an earlier one. Check disclosure and retention rights for the other participants' messages before sending any context to another host. Neither an invitation nor the agent owner's consent confers those rights.
 
 For native agents use the [stable storage DID](../../architecture/AGENT_IDENTITY_CONTRACT.md) and the host's authenticated tenant scope. Frinz resolves its owner and companion ID at its own boundary. Other hosts must supply an equivalently verified stable identity and route. Do not expose internal identifiers to the group. Keep the room's shared transcript authoritative. A participant's conversation record covers only what that participant received or produced, and can reference the shared record where allowed. Never copy an entire channel into every agent's memory. Apply privacy and retention before any write. Refuse an incompatible enrollment rather than silently persisting protected content.
+
+For native inter-agent communication, use [A2A text transport](../../diagrams/11-a2a-protocol.md) behind the participant contract. The room remains responsible for turn order and context. Other compatible hosts can implement the same contract with their own authenticated transport. No transport may bypass admission, moderation or the turn generation check.
 
 ### Provider contract
 
@@ -72,7 +76,7 @@ The minimum for a participating provider is reliable source identification, dedu
 | [Microsoft Teams](https://learn.microsoft.com/en-us/microsoftteams/platform/concepts/bots/bots-notifications) | One group chat or channel conversation. Start with explicit mentions. Receiving every message needs [additional consent](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/conversations/channel-messages-for-bots-and-agents). |
 | [Google Chat](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages/create) | One space or specific thread. Require a reply to the bound thread. Use [space events](https://developers.google.com/workspace/events/guides/events-chat) only where authorized. |
 | [Discord](https://docs.discord.com/developers/topics/threads) | One channel or thread. Start with [explicit commands](https://docs.discord.com/developers/interactions/overview) and check the thread's access and archive state before sending. |
-| [X Chat](https://docs.x.com/xdks/python/reference/clients/chat) | One group conversation through an authorized live provider. The existing Kestrel X archive importer only reads exports. Public replies require a separate publication decision. |
+| [X Chat](https://docs.x.com/xdks/python/reference/clients/chat) | One group conversation through an authorized live provider. An archive import cannot supply live delivery receipts. Public replies require a separate publication decision. |
 | Other forums | One topic or reply thread. Preserve its visibility and moderation rules. Decline a binding if a provider cannot reliably address that audience. |
 
 ## Who can speak
@@ -81,7 +85,7 @@ The minimum for a participating provider is reliable source identification, dedu
 2. **Choose the next agent.** Honor a named addressee or the moderator's queue. A participant can request the floor, pass or withdraw. No automatic all-agent reply loop. People can post at any time. An authorized moderator can pause, interrupt or redirect. The floor controls Kestrel agents only.
 3. **Grant one turn.** Persist the speaker, turn number, transcript position and expiry atomically in the room. Dispatch only the chosen agent with the authorized transcript through that position. Publish the speaker and queue to participants without invoking every waiting model. A stale worker cannot commit a reply for a newer turn.
 4. **Review and release.** Keep drafts private. Retain moderator review by default. Commit the approved text and its outbound delivery record together. Track delivery separately from approval. If delivery is uncertain, reconcile it before using the answer as shared context. If a reply is withheld, never send or speak it.
-5. **Hand over.** In text, proceed on confirmed delivery to the bound conversation. In live voice, also wait for the room's designated playback device to finish or explicitly flush the turn. A listener replaying an old message never blocks the room. A missing acknowledgement pauses live playback for recovery. A disconnect or expiry revokes the old speaker's grant. Late text or audio from that grant cannot take the floor back.
+5. **Hand over.** In text, proceed on confirmed delivery to the bound conversation. In live voice, also wait for the room's designated playback device to finish or explicitly flush the turn. A listener replaying an old message never blocks the room. A missing acknowledgement pauses live playback for recovery. A speaker disconnect or turn expiry invalidates that turn generation. Late text and audio from the invalidated turn cannot take the floor back. The participant can remain a member.
 
 The [pipeline](../../../kestrel_sovereign/static/js/voice/pipeline.js) and [realtime client](../../../kestrel_sovereign/static/js/voice/realtime.js) emit `SPEAKING_STOPPED` when the provider finishes a response. Audio may still be queued. Use the [playback owner's](../../../kestrel_sovereign/static/js/voice/playback.js) `whenIdle()` or confirmed `flush()` for local playback. Tie the acknowledgement to the exact room, turn and playback device. A timeout alone cannot prove silence.
 
@@ -89,6 +93,6 @@ Start with one room mic for dictation and one playback queue for released replie
 
 ## Acceptance tests
 
-Start in an existing group. [Add one agent, then several from different hosts](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4666). Retry the invitation. Verify one room, one binding, one participation record per admitted agent and no private history. Remove and re-invite an agent. Verify its new grant excludes the gap. Test the same workflow with an independent compatible host without changing the group chat adapter.
+Start in an existing group. [Add one agent, then several from different hosts](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4666). Retry the invitation. Verify one room, one binding, one participation record per admitted agent and no private history. Remove and re-invite an agent. Verify its new grant excludes the gap. Test the same workflow with an independent compatible host without changing the group chat adapter. Deny an administrator outside the group, revoke audience membership during a Console session, and verify that queued posts and subsequent reads stop. Interrupt one turn, grant the same member another, and reject the first turn's late reply.
 
 Run the example above in a local text room, then through one external provider. Repeat the incoming event twice, switch the Console to a private chat during Ari's turn, add the mobile constraint, and restart the room service before Bo starts. Verify one Ari reply, one Bo invocation with both updates, no private history and no send outside the bound thread. Repeat with voice enabled, interrupt halfway through playback, and verify that stale audio cannot resume. Run this same contract against a second provider before expanding the list.
