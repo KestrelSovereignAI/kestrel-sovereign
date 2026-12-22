@@ -120,7 +120,7 @@ class MobileBrowser:
         self._installation_id, self._issuer, self._client_id = installation_id, provider_issuer, provider_client
         self._redirect_uri = origin + "/mobile/oauth/provider"
         self._pending: dict[str, _Pending] = {}
-        self._approvals: dict[str, tuple[float, BrowserApproval | None]] = {}
+        self._approvals: dict[str, tuple[float, BrowserApproval | None, bool]] = {}
         self._rendered: dict[str, RenderedDeviceApproval] = {}
         self._limit, self._seconds, self._clock = pending_limit, seconds, clock
         self._metadata_lock = asyncio.Lock()
@@ -200,7 +200,10 @@ class MobileBrowser:
 
     async def start(self, request: NativeAuthorization | None) -> tuple[str, str]:
         self._prune()
-        if len(self._pending) + len(self._approvals) >= self._limit:
+        device = request is not None
+        pending = sum((item.request is not None) == device for item in self._pending.values())
+        approving = sum(in_flight_device == device for _, _, in_flight_device in self._approvals.values())
+        if pending + approving >= self._limit:
             raise MobileBrowserUnavailable("Device authorization is unavailable")
         browser = new_opaque_credential()
         path = opaque_credential_digest(browser)
@@ -210,7 +213,7 @@ class MobileBrowser:
             await self._prepare_provider()
             target = await self._provider.create_authorization_url(
                 self._redirect_uri, state=provider.state, nonce=provider.nonce,
-                code_verifier=provider.verifier, prompt="select_account")
+                code_verifier=provider.verifier)
         except (ValueError, RuntimeError, OAuthError, httpx.HTTPError):
             self._pending.pop(path, None)
             raise MobileBrowserUnavailable("Provider authorization is unavailable") from None
@@ -229,7 +232,8 @@ class MobileBrowser:
         # Consume before any network await. Neither duplicate callbacks nor
         # concurrent callbacks in the same browser can proceed twice.
         del self._pending[digest]
-        self._approvals[digest] = (pending.expires_at, None)  # retain the capacity slot across provider I/O
+        device = pending.request is not None
+        self._approvals[digest] = (pending.expires_at, None, device)  # retain the slot across provider I/O
         try:
             token = await self._provider.fetch_access_token(redirect_uri=self._redirect_uri,
                 code=code, code_verifier=pending.provider.verifier)
@@ -256,7 +260,7 @@ class MobileBrowser:
             email = None
         approval = BrowserApproval(pending.request, MobileSubject(self._installation_id, self._issuer, subject),
                                    new_opaque_credential(), email)
-        self._approvals[digest] = (pending.expires_at, approval)
+        self._approvals[digest] = (pending.expires_at, approval, device)
         return approval.csrf
 
     def approval(self, browser: str) -> BrowserApproval:

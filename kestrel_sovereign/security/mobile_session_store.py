@@ -1,8 +1,9 @@
 """Durable, private session and authorization fences for Core mobile (#4639).
 
 Not a credential issuer or an HTTP surface. Provisioning and grant installation
-are trusted host operations; a browser or bearer may not call them. The host
-must own this backend and cipher separately from ordinary agent storage.
+are trusted host operations; a browser or bearer may not call them. The
+owner lane can share the canonical database's commit domain. Invited rows
+remain separately partitioned and encrypted with a host-owned cipher.
 """
 
 from __future__ import annotations
@@ -63,12 +64,16 @@ class MobileSessionStore:
 
     def __init__(self, backend: DatabaseBackend, installation_id: str, origin: str, *,
                  cipher: AEADCipher, canonical_agent: str | None = None,
+                 require_custody: Callable[[], None] | None = None,
+                 on_revoked: Callable[[str], None] | None = None,
                  clock: Callable[[], int] = lambda: int(time.time())):
         if not installation_id or not origin or backend.backend_type not in {"sqlite", "postgres"}:
             raise ValueError("Original mobile installation, origin and native SQL backend required")
         self._db, self._cipher, self._clock = backend, cipher, clock
         self._installation = (installation_id, origin)
         self.canonical_agent = canonical_agent
+        self._require_custody = require_custody
+        self._on_revoked = on_revoked
 
     @property
     def installation_id(self) -> str:
@@ -135,7 +140,11 @@ class MobileSessionStore:
         self._require_top_level()
         try:
             async with self._db.transaction():
+                if self._require_custody is not None:
+                    self._require_custody()
                 yield
+                if self._require_custody is not None:
+                    self._require_custody()
         except TransactionError as error:
             # Native backends wrap the body error after rollback. Keep all
             # actual storage/commit/retirement failures on the failure path.
@@ -295,8 +304,12 @@ class MobileSessionStore:
             await self._revoke(grant_id)
 
     async def _revoke(self, grant_id: str) -> None:
-        await self._db.execute("""UPDATE mobile_grants SET generation = generation + 1, revoked = TRUE
-            WHERE grant_id = ? AND NOT revoked""", (grant_id,))
+        changed = await self._db.fetch_one("""UPDATE mobile_grants SET generation = generation + 1, revoked = TRUE
+            WHERE grant_id = ? AND NOT revoked RETURNING grant_id""", (grant_id,))
+        if changed is not None and self._on_revoked is not None:
+            # Cancel promptly only if withdrawal actually commits. This is
+            # common to explicit sign-out, rotation replay and host revocation.
+            self._db.call_after_commit(lambda: self._on_revoked(grant_id))
 
     async def _check(self, grant_id: str, grant_generation: int, subject: MobileSubject,
                      permission: MobileConversationPermission,

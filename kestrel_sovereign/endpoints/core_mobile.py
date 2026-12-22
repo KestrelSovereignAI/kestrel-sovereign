@@ -15,7 +15,9 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from kestrel_sovereign.a2a.transport_auth import A2A_TRANSPORT_KEY_HEADER
 from kestrel_sovereign.constitution.genesis_audit import GenesisAuditError
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError
+from kestrel_sovereign.hold import HoldEnforcementUnavailableError, HoldTurnRefusal
 from kestrel_sovereign.llm.error_handling import LLMError
+from kestrel_sovereign.rate_limit import limiter
 from kestrel_sovereign.security.mobile_browser import (
     MobileBrowserDenied,
     MobileBrowserUnavailable,
@@ -69,7 +71,10 @@ def owner_for(request: Request):
             or host != [urlsplit(owner.settings.origin).netloc]
             or request.scope.get("root_path", "") or getattr(request.state, "agent", None) is not None):
         raise _reject(404, "Not found")
-    owner.require_owner()
+    try:
+        owner.require_owner()
+    except MobileAuthorityUnavailable:
+        raise _reject(503, "Scope unavailable") from None
     return owner
 
 
@@ -124,6 +129,7 @@ async def metadata(request: Request):
 
 
 @router.get("/mobile/oauth/authorize")
+@limiter.limit("6/minute")
 async def authorize(request: Request):
     owner = owner_for(request)
     if len(request.scope["query_string"]) > _BODY_MAX:
@@ -141,6 +147,7 @@ async def authorize(request: Request):
 
 
 @router.get("/mobile/oauth/web")
+@limiter.limit("6/minute")
 async def start_web(request: Request):
     owner = owner_for(request)
     if request.scope["query_string"]:
@@ -317,8 +324,7 @@ async def revoke(request: Request):
     fields = await _form(request)
     if set(fields) != {"token", "client_id", "resource"}:
         raise _reject(400, "Invalid request")
-    revoked = await owner.credentials.revoke(fields["token"], client_id=fields["client_id"], resource=fields["resource"])
-    owner.wake_revoked(revoked)
+    await owner.credentials.revoke(fields["token"], client_id=fields["client_id"], resource=fields["resource"])
     return Response(status_code=200, headers=_HEADERS)
 
 
@@ -400,6 +406,11 @@ class CoreMobileDeliveryMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket" and getattr(scope["app"].state, "core_mobile", None) is not None:
+            # No registered WebSocket capability in this constrained lane.
+            # Out-of-tree feature sockets may otherwise trust a legacy cookie.
+            await send({"type": "websocket.close", "code": 1008})
+            return
         if scope["type"] != "http" or not resource_lane(scope["path"]):
             await self.app(scope, receive, send)
             return
@@ -481,7 +492,10 @@ async def turn(request: Request, agent_id: str, session_id: str):
         raise _reject(403, "Device authority withdrawn") from None
     except MobileSessionUnavailable:
         raise _reject(404, "Session unavailable") from None
-    except (MobileAuthorityUnavailable, DatabaseError, LLMError, GenesisAuditError, ExecutionAuthorityError):
+    except HoldTurnRefusal:
+        raise _reject(403, "Scoped turn unavailable") from None
+    except (MobileAuthorityUnavailable, DatabaseError, LLMError, GenesisAuditError, ExecutionAuthorityError,
+            HoldEnforcementUnavailableError):
         raise _reject(503, "Scoped turn unavailable") from None
     finally:
         owner.work.pop(scope.grant_id, None)

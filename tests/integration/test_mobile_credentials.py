@@ -150,6 +150,29 @@ async def test_device_revocation_is_durable_and_independent(credentials, authori
     assert await reopened.authorize_access(other.access_token, READ) is None
 
 
+async def test_withdrawal_wakes_work_only_after_commit_including_replay(authority):
+    _, db, cipher, clock = authority
+    completed = []
+    store = MobileSessionStore(db, HOST, ORIGIN, cipher=cipher, clock=lambda: clock[0],
+        on_revoked=lambda grant: completed.append((grant, db.owns_open_transaction)))
+    grants = MobileCredentialStore(store, POLICY)
+    await grants.initialize()
+    first = await exchange(grants, await grants.issue_code(consent(grants, READ)))
+    scope = await grants.authorize_access(first.access_token, READ)
+    with pytest.raises(MobileSessionUnavailable):
+        async with store._transaction():
+            await store._revoke(scope.grant_id)
+            assert completed == []
+            raise MobileSessionUnavailable
+    assert completed == []
+    assert await grants.authorize_access(first.access_token, READ) == scope
+    assert await grants.rotate(first.refresh_token, **endpoint(grants))
+    assert await grants.rotate(first.refresh_token, **endpoint(grants)) is None
+    assert completed == [(scope.grant_id, False)]
+    await grants.revoke(first.access_token, **endpoint(grants))
+    assert completed == [(scope.grant_id, False)]
+
+
 async def test_another_installation_cannot_redeem_even_with_same_app_and_subject(credentials, tmp_path, authority):
     _, _, cipher, clock = authority
     db = SQLiteBackend(str(tmp_path / "independent.db"))

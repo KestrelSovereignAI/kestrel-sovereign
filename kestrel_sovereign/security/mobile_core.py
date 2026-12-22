@@ -6,19 +6,24 @@ import asyncio
 import json
 import os
 import ssl
-from collections.abc import AsyncIterator
+import stat
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
+from kestrel_sdk.hooks.base import HookEvent
 from kestrel_sdk.security.aead import AEADCipher
 from kestrel_sdk.security.encryption import get_agent_key
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from kestrel_sovereign.hold import require_turn_start_allowed
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
 from kestrel_sovereign.private_storage import exclusive_private_file_lock
+from kestrel_sovereign.security.input_guardrails import append_security_addendum
+from kestrel_sovereign.storage.db.interface import DatabaseError
 from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
 from kestrel_sovereign.storage.turn_provenance import turn_opener_metadata
 
@@ -30,7 +35,7 @@ from .mobile_scope import (
     MobileConversationPermission,
     MobileSubject,
 )
-from .mobile_session_store import MobileSessionStore, MobileSessionUnavailable
+from .mobile_session_store import MobileAuthorityUnavailable, MobileSessionStore, MobileSessionUnavailable
 from .shared_account_policy import (
     BrowserAccountAdmission,
     BrowserAccountTier,
@@ -73,11 +78,10 @@ class CoreMobileRuntime:
     work: dict[str, asyncio.Task]
     lane: asyncio.Lock
     owner_index: dict[UUID, BrowserAccountTier]
+    assert_custody: Callable[[], None]
 
     def require_owner(self) -> None:
-        self.backend.assert_connected_file_still_valid()
-        if self.agent._raw_storage.db.backend is not self.backend:
-            raise MobileSessionUnavailable("Original Core store unavailable")
+        self.assert_custody()
 
     async def permissions(self, subject: MobileSubject, operations: frozenset[MobileConversationOperation]
                           ) -> frozenset[MobileConversationPermission]:
@@ -94,7 +98,10 @@ class CoreMobileRuntime:
                     if enabled and op in operations:
                         permission = MobileConversationPermission(self.agent.agent_id, op, entry.id)
                         if self.owner_index[entry.id] is BrowserAccountTier.OWNER:
-                            await self.sessions.require_existing_canonical(permission)
+                            try:
+                                await self.sessions.require_existing_canonical(permission)
+                            except MobileSessionUnavailable:
+                                continue
                         result.add(permission)
             return frozenset(result)
 
@@ -190,50 +197,53 @@ class CoreMobileRuntime:
         return rows
 
     async def reply(self, scope: MobileContinuationScope, prompt: str) -> tuple[int, str]:
-        """First proof supports text-only existing owner turns. No console tools/hooks."""
+        """Continue an existing owner session inside Core's governance spans."""
         if scope.permission.operation is not MobileConversationOperation.CONTINUE or prompt.lstrip().startswith("!"):
             raise MobileSessionUnavailable("Mobile session unavailable")
         async with self.lane:
             admission = await self.check(scope)
             if admission.tier is not BrowserAccountTier.OWNER:
                 raise MobileSessionUnavailable("Mobile session unavailable")
-            # The original gate validates the anchored ruling and denies
-            # unreadiness; merely seeing a constitution text is not approval.
-            await self.agent.require_cognition_admission()
-            mode = self.agent.features.get("ResponseAuditFeature")
-            if mode is None or mode.get_hooks():
-                raise MobileSessionUnavailable("Mobile response audit mode unsupported")
-            doctrine = await self.agent._get_original_governing_constitution()
-            if not doctrine or doctrine.lstrip().startswith("Error:"):
-                raise MobileSessionUnavailable("Mobile session unavailable")
-            await self.canonical_write(scope, role="user", text=prompt)
-            messages = await self.load_context(scope)
-            if not messages:
-                raise MobileSessionUnavailable("Mobile session unavailable")
-            await self.check(scope)
-            result = await self.agent.llm_service.generate_with_messages(
-                messages=[{"role": "system", "content": doctrine}, *messages],
-                tools=[], force_local_only=True, invocation_context=LLMInvocationContext(
-                    correlation_id=str(uuid4()), redact_content=True))
-            if (not result or getattr(result, "tool_calls", None)
-                    or getattr(result, "executed_tool_calls", None)):
-                raise MobileSessionUnavailable("Mobile session unavailable")
-            reply = result if isinstance(result, str) else result.content
-            if not isinstance(reply, str) or not reply.strip() or len(reply) > 32768:
-                raise MobileSessionUnavailable("Mobile session unavailable")
-            # Preserve the configured response audit: refuse unknown modes or
-            # unapproved replies before publishing any assistant prose.
-            if self.agent.features.get("ResponseAuditFeature") is not mode or mode.get_hooks():
-                raise MobileSessionUnavailable("Mobile response audit mode unsupported")
-            await self.agent.require_cognition_admission()
-            await self.check(scope)
-            return await self.canonical_write(scope, role="assistant", text=reply)
-
-    def wake_revoked(self, grant: str | None) -> None:
-        if grant is not None:
-            task = self.work.get(grant)
-            if task is not None:
-                task.cancel()
+            agent = self.agent
+            await require_turn_start_allowed(agent)
+            # Take Core's normal CONVERSATION -> privacy lock ordering. This
+            # proof must not run a second lane around a web turn or policy
+            # transition. SQL transactions below remain short.
+            async with agent._turn_lifecycle(), agent._get_privacy_transition_lock().policy_span():
+                await self.check(scope)
+                _require_supported_turn_hooks(agent)
+                # Do not bootstrap new agents from a scoped continuation.
+                if agent.bootstrap_service and await agent.bootstrap_service.is_bootstrap_needed():
+                    raise MobileSessionUnavailable("Mobile session unavailable")
+                await agent._maybe_audit()
+                if await agent._genesis_audit_cognition_block(prompt) is not None:
+                    raise MobileSessionUnavailable("Mobile session unavailable")
+                # The live turn's admission binds receipt and anchor to the
+                # full text, including extensions and mandate restrictions.
+                doctrine = await agent._get_governing_constitution(allow_lazy_anchor=False)
+                if not doctrine or doctrine.lstrip().startswith("Error:"):
+                    raise MobileSessionUnavailable("Mobile session unavailable")
+                await self.canonical_write(scope, role="user", text=prompt)
+                messages = await self.load_context(scope)
+                if not messages:
+                    raise MobileSessionUnavailable("Mobile session unavailable")
+                _require_supported_turn_hooks(agent)
+                await self.check(scope)
+                result = await agent.llm_service.generate_with_messages(
+                    messages=[{"role": "system", "content": append_security_addendum(doctrine)}, *messages],
+                    tools=[], force_local_only=True, invocation_context=LLMInvocationContext(
+                        correlation_id=str(uuid4()), redact_content=True))
+                if (not result or getattr(result, "tool_calls", None)
+                        or getattr(result, "executed_tool_calls", None)):
+                    raise MobileSessionUnavailable("Mobile session unavailable")
+                reply = result if isinstance(result, str) else result.content
+                if not isinstance(reply, str) or not reply.strip() or len(reply) > 32768:
+                    raise MobileSessionUnavailable("Mobile session unavailable")
+                await agent.require_cognition_admission()
+                if await agent._get_governing_constitution(allow_lazy_anchor=False) != doctrine:
+                    raise MobileSessionUnavailable("Mobile governance changed during turn")
+                _require_supported_turn_hooks(agent)
+                return await self.canonical_write(scope, role="assistant", text=reply)
 
     async def drain(self) -> None:
         tasks = tuple(self.work.values())
@@ -241,6 +251,14 @@ class CoreMobileRuntime:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _require_supported_turn_hooks(agent) -> None:
+    mode = agent.features.get("ResponseAuditFeature")
+    if (mode is None or mode.get_hooks() or agent.hooks_manager is None
+            or any(agent.hooks_manager.get_enabled_hooks(event) for event in (
+                HookEvent.USER_PROMPT_SUBMIT, HookEvent.POST_RESPONSE, HookEvent.STOP))):
+        raise MobileSessionUnavailable("Mobile turn hook configuration unsupported")
 
 
 @asynccontextmanager
@@ -257,18 +275,44 @@ async def own_core_mobile(app) -> AsyncIterator[None]:
             or getattr(app.state, "agent_manager", None) is not None
             or not agent.is_demo or not agent.is_test_instance or not agent.agent_id
             or not isinstance((backend := agent._raw_storage.db.backend), SQLiteBackend)
-            or backend.db_path == ":memory:" or agent.features.get("ResponseAuditFeature") is None
-            or agent.features["ResponseAuditFeature"].get_hooks()):
+            or backend.db_path == ":memory:"):
         raise RuntimeError("The scoped mobile proof requires an isolated single-agent Core owner and supported audit mode")
+    _require_supported_turn_hooks(agent)
     policy = MobileCredentialPolicy(settings.client_id, settings.redirect_uri, settings.provider_issuer)
     canonical_path = Path(backend.db_path).resolve(strict=True)
     if canonical_path.stat().st_nlink != 1:
         raise RuntimeError("The scoped mobile proof requires exclusive canonical database pathname custody")
-    with exclusive_private_file_lock(canonical_path.with_name(canonical_path.name + ".mobile-proof.lock"),
-                                     label="Core mobile owner", blocking=False):
-        backend.assert_connected_file_still_valid()
+    lock_path = canonical_path.with_name(canonical_path.name + ".mobile-proof.lock")
+    with exclusive_private_file_lock(lock_path, label="Core mobile owner", blocking=False) as descriptor:
+        expected = os.fstat(descriptor)
+        custody_lost = False
+
+        def assert_custody():
+            nonlocal custody_lost
+            if not custody_lost:
+                try:
+                    backend.assert_connected_file_still_valid()
+                    named = lock_path.lstat()
+                    if (stat.S_ISREG(named.st_mode) and named.st_nlink == 1
+                            and (named.st_dev, named.st_ino) == (expected.st_dev, expected.st_ino)
+                            and canonical_path.stat().st_nlink == 1
+                            and agent._raw_storage.db.backend is backend):
+                        return
+                except (OSError, DatabaseError):
+                    pass
+                custody_lost = True
+            raise MobileAuthorityUnavailable("Original Core writer custody unavailable")
+
+        work: dict[str, asyncio.Task] = {}
+
+        def wake_revoked(grant: str):
+            task = work.get(grant)
+            if task is not None:
+                task.cancel()
+
         install = str(settings.installation_id)
         sessions = MobileSessionStore(backend, install, settings.origin, canonical_agent=agent.agent_id,
+            require_custody=assert_custody, on_revoked=wake_revoked,
             cipher=AEADCipher(get_agent_key("core-mobile:" + install, "conversations")))
         accounts = SharedAccountPolicy(sessions, provider_issuer=settings.provider_issuer)
         credentials = MobileCredentialStore(sessions, policy, accounts=accounts)
@@ -291,7 +335,7 @@ async def own_core_mobile(app) -> AsyncIterator[None]:
             provider_client=settings.provider_client, provider_secret=settings.provider_secret.get_secret_value(),
             ca=ssl.create_default_context(cafile=str(settings.provider_ca)) if settings.provider_ca else None)
         owner = CoreMobileRuntime(settings, agent, backend, sessions, credentials, browser, accounts,
-            {}, asyncio.Lock(), by_id)
+            work, asyncio.Lock(), by_id, assert_custody)
         app.state.core_mobile = owner
         try:
             yield

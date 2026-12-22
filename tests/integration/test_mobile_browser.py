@@ -204,6 +204,10 @@ async def test_browser_max_pending_expiry_and_exact_native_client(tmp_path):
         state, code = issue(location, "synthetic-owner")
         with pytest.raises(MobileBrowserUnavailable):
             await flow.start(request)
+        # Native attempts cannot consume the ordinary console login budget.
+        assert await flow.start(None)
+        with pytest.raises(MobileBrowserUnavailable):
+            await flow.start(None)
         elapsed[0] += 301.0
         with pytest.raises(MobileBrowserDenied):
             await flow.finish_provider(cookie, state=state, code=code)

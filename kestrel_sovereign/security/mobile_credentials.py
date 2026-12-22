@@ -149,7 +149,7 @@ class MobileCredentialStore:
         # Keep spent refresh digests until their entire family expires so stale
         # replay can't heal a family. Access tokens need no such tombstone.
         expired = """SELECT r.grant_id FROM mobile_oauth_registration r JOIN mobile_grants g
-            ON g.grant_id = r.grant_id WHERE g.expires_at <= ? OR r.pending_until <= ?"""
+            ON g.grant_id = r.grant_id WHERE g.expires_at <= ? OR r.pending_until <= ? OR g.revoked"""
         await self._db.execute("""DELETE FROM mobile_oauth_credentials
             WHERE (kind = 'access' AND expires_at <= ?) OR grant_id IN (""" + expired + ")",
             (now, now, now))
@@ -167,7 +167,11 @@ class MobileCredentialStore:
             now = self._sessions._clock()
             await self._prune(now)
             count = await self._db.fetch_one("SELECT COUNT(*) FROM mobile_oauth_registration")
-            if count[0] < self._policy.max_grants:
+            account_count = await self._db.fetch_one("""SELECT COUNT(*) FROM mobile_grants g
+                JOIN mobile_oauth_registration r ON r.grant_id = g.grant_id
+                WHERE g.issuer = ? AND g.subject = ?""", (approved.subject.issuer, approved.subject.subject))
+            # One enrolled account must not exhaust the shared host quota.
+            if count[0] < self._policy.max_grants and account_count[0] < min(4, self._policy.max_grants):
                 grant_id = new_opaque_credential()  # stable internal ID; never accepted as a bearer
                 expires = now + self._policy.code_seconds
                 await self._sessions._record_approved_grant(MobileGrantAuthority(

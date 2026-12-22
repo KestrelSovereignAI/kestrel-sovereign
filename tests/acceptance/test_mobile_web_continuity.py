@@ -49,7 +49,7 @@ async def ready(client, origin, process):
             except httpx.ConnectTimeout:
                 pass
             await asyncio.sleep(0.15)
-    pytest.fail("Isolated Core did not become ready")
+    pytest.fail(f"Isolated Core did not become ready (exit={process.returncode})")
 
 
 def certificate_pin(path):
@@ -104,6 +104,16 @@ def bearer(pair):
     return {"Authorization": "Bearer " + pair["access_token"]}
 
 
+async def seed_web_chat(client, origin, session, web_headers):
+    # A real signed browser account, not the fixture's operator key, sends
+    # the original turn via the regular Console route.
+    chat = origin + "/api/agent/invoke"
+    web_prompt = "Remember the fictional bird color cobalt. Reply only: READY."
+    web_turn = await client.post(chat, json={"input": web_prompt, "session_id": session}, headers=web_headers)
+    assert web_turn.status_code == 200 and web_turn.json()["session_id"] == session
+    return web_prompt
+
+
 @pytest.mark.skipif(not os.environ.get("MOBILE_PROOF_PLAYWRIGHT"), reason="set MOBILE_PROOF_PLAYWRIGHT to a package.json beside Playwright")
 @pytest.mark.parametrize("browser_only", [True, False], ids=["browser-and-scopes", "full-turn"])
 async def test_both_hosts_resume_canonical_web_chat_and_cut_off_revoked_reply(tmp_path, browser_only):
@@ -142,23 +152,24 @@ async def test_both_hosts_resume_canonical_web_chat_and_cut_off_revoked_reply(tm
                     new = await client.post(origin + "/api/conversations/new", headers=fixture_admin)
                     original = new.raise_for_status().json()["session_id"]
                     assert str(UUID(original)) == original
-                    web_prompt = "Remember the fictional bird color cobalt. Reply only: READY."
                     if not browser_only:
-                        web_turn = await client.post(origin + "/api/agent/invoke",
-                            json={"input": web_prompt, "session_id": original}, headers=fixture_admin)
-                        assert web_turn.status_code == 200 and web_turn.json()["session_id"] == original
-                        seed = await client.get(origin + "/api/conversations/" + original, headers=fixture_admin)
-                        assert any(row["role"] == "user" and row["content"] == web_prompt
-                                   for row in seed.raise_for_status().json()["messages"]), "Core never admitted the web opener"
+                        # Trusted disposable fixture setup only; the owner
+                        # sends the original turn later using their web cookie.
+                        initialized = await client.post(origin + "/api/agent/invoke",
+                            json={"input": "!skip-discovery", "session_id": original}, headers=fixture_admin)
+                        assert initialized.status_code == 200
 
                 async def configure(env, _identity, _origin, *, installation=installation, original=original,
-                                    invited_session=invited_session):
+                                    invited_session=invited_session, provisioned_owner=True):
+                    if not provisioned_owner:
+                        await common(env, _identity, _origin)
                     env["KESTREL_CORE_MOBILE"] = json.dumps({
                         "installation_id": str(installation), "origin": _origin, "client_id": "kestrel-mobile",
                         "redirect_uri": redirect, "provider_issuer": idp, "metadata_url": idp + "/.well-known/openid-configuration",
                         "provider_client": CLIENT_ID, "provider_secret": secret, "provider_ca": str(idp_ca),
                         "accounts": {OWNER: "owner", INVITEE: "invited"}, "sessions": [
-                            {"id": original, "subject": OWNER, "read": True, "send": True},
+                            *([{"id": original, "subject": OWNER, "read": True, "send": True}]
+                              if provisioned_owner else []),
                             {"id": str(invited_session), "subject": INVITEE, "read": True, "send": False}]})
 
                 def on_original_port(origin=origin):
@@ -167,6 +178,8 @@ async def test_both_hosts_resume_canonical_web_chat_and_cut_off_revoked_reply(tm
                 async with fresh_host(home, cert, key, configure=configure, prior=initial[4],
                                       occupied_socket=on_original_port()) as host:
                     await ready(client, origin, host[2])
+                    assert (await client.get(origin + "/api/auth/key")).status_code == 404
+                    assert (await client.get(origin + "/", headers={"Accept": "text/html"})).headers["location"] == "/auth/login"
                     assert initial[2].pid != host[2].pid
                     canonical = Path(host[1]["db_path"]).resolve()
                     with (pytest.raises(PrivateStorageError, match="cannot lock"),
@@ -178,6 +191,8 @@ async def test_both_hosts_resume_canonical_web_chat_and_cut_off_revoked_reply(tm
                     scoped = url_for(origin, host[1], original)
                     web_history = origin + "/api/conversations/" + original
                     web_headers = {"Cookie": web["cookie"]}
+                    if not browser_only:
+                        web_prompt = await seed_web_chat(client, origin, original, web_headers)
                     before = (await client.get(web_history, headers=web_headers)).raise_for_status().json()["messages"]
                     if not browser_only:
                         assert any(row["role"] == "user" and row["content"] == web_prompt for row in before)
@@ -255,6 +270,34 @@ async def test_both_hosts_resume_canonical_web_chat_and_cut_off_revoked_reply(tm
                     cold = (await client.get(web_history, headers=web_headers)).raise_for_status().json()["messages"]
                     assert [(row["id"], row["role"]) for row in cold] == [(row["id"], row["role"]) for row in retained]
                     assert (await client.get(origin + "/mobile/oauth/metadata")).json()["installation_id"] == str(installation)
+                    # A lost pathname is a latched refusal; returning the
+                    # old name mid-process must not silently reopen the lane.
+                    lock_path = canonical.with_name(canonical.name + ".mobile-proof.lock")
+                    moved = lock_path.with_suffix(".moved")
+                    lock_path.rename(moved)
+                    try:
+                        assert (await client.get(origin + "/mobile/oauth/metadata")).status_code == 503
+                    finally:
+                        moved.rename(lock_path)
+                    assert (await client.get(origin + "/mobile/oauth/metadata")).status_code == 503
+
+                if browser_only:
+                    if index == 0:
+                        previous_id = installation
+                        installation = uuid4()
+                        async def reprovision(env, identity, reprovisioned_origin):
+                            await configure(env, identity, reprovisioned_origin,
+                                installation=installation, provisioned_owner=False)
+                        async with fresh_host(tmp_path / "replacement", cert, key, configure=reprovision,
+                                              occupied_socket=on_original_port()) as new_host:
+                            await ready(client, origin, new_host[2])
+                            moved_metadata = (await client.get(origin + "/mobile/oauth/metadata")).raise_for_status().json()
+                            assert moved_metadata["installation_id"] == str(installation) != str(previous_id)
+                            moved_url = url_for(origin, new_host[1], invited_session)
+                            assert (await client.get(moved_url, headers=bearer(invited))).status_code == 401
+                            _, new_grant, _ = await authorize(client, origin, account="Invitee", module=module,
+                                                              pins=pins, redirect=redirect)
+                            assert (await client.get(moved_url, headers=bearer(new_grant))).status_code == 200
                 log = (home / "core.log").read_text()
                 for sensitive in (*private, *other_private, pair["access_token"], pair["refresh_token"],
                                   web["cookie"], prompt, late_prompt, response["response"].strip()):
