@@ -1,5 +1,21 @@
 """Sovereign's host-internal local Rooms service."""
 
-from .local import LocalRooms, Membership, Post, Principal
+from .local import (
+    IncompatibleRoomSchema,
+    LocalRooms,
+    Membership,
+    Post,
+    Principal,
+    RequestConflict,
+    RoomAccessDenied,
+)
 
-__all__ = ["LocalRooms", "Membership", "Post", "Principal"]
+__all__ = [
+    "IncompatibleRoomSchema",
+    "LocalRooms",
+    "Membership",
+    "Post",
+    "Principal",
+    "RequestConflict",
+    "RoomAccessDenied",
+]

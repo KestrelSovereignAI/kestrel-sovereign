@@ -6,7 +6,13 @@ from dataclasses import replace
 
 import pytest
 
-from kestrel_sovereign.rooms import LocalRooms, Principal
+from kestrel_sovereign.rooms import (
+    IncompatibleRoomSchema,
+    LocalRooms,
+    Principal,
+    RequestConflict,
+    RoomAccessDenied,
+)
 from kestrel_sovereign.storage.db.interface import QueryError, TransactionError
 from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
 
@@ -45,9 +51,9 @@ async def test_local_text_reopens_and_resumes_without_repeating_requests(
         assert await rooms.list_rooms() == [room]
         assert await rooms.open(room.room_id) == room
         assert await rooms.post(room, "First", request_id="send") == post
-        with pytest.raises(ValueError, match="request"):
+        with pytest.raises(RequestConflict, match="request"):
             await rooms.create("Changed", request_id="invite")
-        with pytest.raises(ValueError, match="request"):
+        with pytest.raises(RequestConflict, match="request"):
             await rooms.post(room, "Changed", request_id="send")
         second = await rooms.post(room, "Second", request_id="other")
         assert second.sequence == 2
@@ -88,15 +94,15 @@ async def test_scope_is_required_even_for_a_known_request_and_grant(
         await owner.post(room, "private", request_id="key")
         outsider = LocalRooms(db, replace(principal, **{field: "other"}))
         assert await outsider.list_rooms() == []
-        with pytest.raises(PermissionError):
+        with pytest.raises(RoomAccessDenied):
             await outsider.open(room.room_id)
-        with pytest.raises(PermissionError):
+        with pytest.raises(RoomAccessDenied):
             await outsider.read(room, after=0, limit=10)
-        with pytest.raises(PermissionError):
+        with pytest.raises(RoomAccessDenied):
             await outsider.post(room, "private", request_id="key")
         other = await outsider.create("Private", request_id="create")
         assert room != other
-        with pytest.raises(PermissionError):
+        with pytest.raises(RoomAccessDenied):
             await owner.read(replace(room, grant_id=other.grant_id), after=0, limit=10)
 
 
@@ -113,7 +119,7 @@ async def test_closed_grant_cannot_be_replayed_or_reused_after_rejoin(
             (room.grant_id,),
         )
         assert await rooms.list_rooms() == []
-        with pytest.raises(PermissionError):
+        with pytest.raises(RoomAccessDenied):
             await rooms.open(room.room_id)
         await db.execute(
             """INSERT INTO room_grants(grant_id, room_id, host_id, tenant_id, subject_id, after_seq)
@@ -127,11 +133,11 @@ async def test_closed_grant_cannot_be_replayed_or_reused_after_rejoin(
                 1,
             ),
         )
-        with pytest.raises(PermissionError):
+        with pytest.raises(RoomAccessDenied):
             await rooms.create("Demo", request_id="create")
-        with pytest.raises(PermissionError):
+        with pytest.raises(RoomAccessDenied):
             await rooms.post(room, "before", request_id="key")
-        with pytest.raises(PermissionError):
+        with pytest.raises(RoomAccessDenied):
             await rooms.read(room, after=0, limit=10)
         current = await rooms.open(room.room_id)
         assert current.grant_id == "new"
@@ -208,7 +214,7 @@ async def test_rejects_transient_backend_and_invalid_room_identifiers(
         rooms = LocalRooms(db, principal)
         with pytest.raises(ValueError, match="nonempty"):
             await rooms.open(" ")
-        with pytest.raises(PermissionError, match="membership"):
+        with pytest.raises(RoomAccessDenied, match="membership"):
             await rooms.open("missing")
         room = await rooms.create("Example", request_id="first")
         with pytest.raises(ValueError):
@@ -266,3 +272,39 @@ async def test_second_member_sees_only_messages_after_its_admission(
         assert reply.author_grant_id == member.grant_id
         assert await second.read(member, after=0, limit=10) == [later, reply]
         assert await first.read(room, after=0, limit=10) == [earlier, later, reply]
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "metadata (info TEXT NOT NULL)",
+        "messages (seq INTEGER PRIMARY KEY, round INTEGER, author TEXT, provider TEXT)",
+        "rounds (number INTEGER PRIMARY KEY, packet TEXT, through_seq INTEGER)",
+        "replies (round INTEGER, author TEXT, state TEXT)",
+    ],
+)
+async def test_partial_legacy_schema_is_never_bootstrapped(tmp_path, principal, table):
+    async with connected(tmp_path / "interrupted.db") as db:
+        await db.execute(f"CREATE TABLE {table}")
+        before = await db.fetch_all("SELECT sql FROM sqlite_master ORDER BY name")
+        with pytest.raises(IncompatibleRoomSchema, match="Legacy room schema"):
+            await LocalRooms(db, principal).create("New", request_id="start")
+        assert (
+            await db.fetch_all("SELECT sql FROM sqlite_master ORDER BY name") == before
+        )
+
+
+async def test_unrelated_host_tables_do_not_signal_a_legacy_room(tmp_path, principal):
+    async with connected(tmp_path / "host.db") as db:
+        await db.execute("CREATE TABLE messages (id INTEGER, content TEXT)")
+        await db.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
+        rooms = LocalRooms(db, principal)
+        assert await rooms.list_rooms() == []
+        assert (
+            await db.fetch_one(
+                "SELECT name FROM sqlite_master WHERE name='room_schema'"
+            )
+            is None
+        )
+        room = await rooms.create("Local", request_id="new")
+        assert await rooms.open(room.room_id) == room

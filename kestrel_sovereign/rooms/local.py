@@ -64,6 +64,8 @@ class Membership:
 
 @dataclass(frozen=True)
 class Post:
+    """Sequence gives the committed order. posted_at is for display only."""
+
     room_id: str
     sequence: int
     message_id: str
@@ -71,6 +73,22 @@ class Post:
     text: str
     posted_at: str
 
+
+# An interrupted legacy setup may have committed only one CREATE TABLE.
+# Match its columns as well as its name in a shared host database.
+_LEGACY_COLUMNS = {
+    "metadata": {"info"},
+    "messages": {"seq", "round", "author", "provider"},
+    "rounds": {"number", "packet", "through_seq"},
+    "replies": {"round", "author", "state"},
+}
+_ROOM_OBJECTS = {
+    "room_schema",
+    "room_registry",
+    "room_grants",
+    "room_posts",
+    "room_current_grant",
+}
 
 _SCHEMA = (
     "CREATE TABLE room_schema (version INTEGER NOT NULL PRIMARY KEY)",
@@ -116,35 +134,33 @@ class LocalRooms:
     database: SQLiteBackend
     principal: Principal
 
-    async def _ensure_schema(self) -> None:
+    async def _schema_present(self) -> bool:
+        candidates = tuple(_ROOM_OBJECTS.union(_LEGACY_COLUMNS))
+        placeholders = ", ".join("?" for _ in candidates)
         objects = await self.database.fetch_all(
-            """SELECT lower(name) FROM sqlite_master WHERE lower(name) IN
-               ('room_schema', 'room_registry', 'room_grants', 'room_current_grant',
-                'room_posts', 'metadata', 'messages', 'rounds', 'replies')"""
+            f"SELECT lower(name) FROM sqlite_master WHERE lower(name) IN ({placeholders})",
+            candidates,
         )
         names = {name for (name,) in objects}
-        if {"metadata", "messages", "rounds", "replies"} <= names:
-            raise IncompatibleRoomSchema(
-                "Legacy room schema requires explicit migration"
+        for table in names.intersection(_LEGACY_COLUMNS):
+            columns = await self.database.fetch_all(
+                "SELECT lower(name) FROM pragma_table_info(?)", (table,)
             )
-        owned = {name for name in names if name.startswith("room_")}
+            if _LEGACY_COLUMNS[table] <= {name for (name,) in columns}:
+                raise IncompatibleRoomSchema(
+                    "Legacy room schema requires explicit migration"
+                )
+        owned = names.intersection(_ROOM_OBJECTS)
         if not owned:
-            for statement in _SCHEMA:
-                await self.database.execute(statement)
-            return
-        if owned != {
-            "room_schema",
-            "room_registry",
-            "room_grants",
-            "room_posts",
-            "room_current_grant",
-        }:
+            return False
+        if owned != _ROOM_OBJECTS:
             raise IncompatibleRoomSchema("Incomplete room schema")
         if await self.database.fetch_all("SELECT version FROM room_schema") != [(1,)]:
             raise IncompatibleRoomSchema("Unsupported room schema")
+        return True
 
     @asynccontextmanager
-    async def _transaction(self) -> AsyncIterator[None]:
+    async def _transaction(self, *, allow_empty: bool = False) -> AsyncIterator[bool]:
         db = self.database
         if db.owns_open_transaction:
             raise RuntimeError("Room operations must own their transaction")
@@ -155,8 +171,10 @@ class LocalRooms:
         # The backend commits the outer transaction before the caller gets a result.
         try:
             async with db.transaction(immediate=True):
-                await self._ensure_schema()
-                yield
+                installed = await self._schema_present()
+                if not installed and not allow_empty:
+                    raise RoomAccessDenied("No active room membership")
+                yield installed
         except TransactionError as error:
             # SQLiteBackend wraps domain exceptions after rolling back.
             cause = error.__cause__
@@ -189,7 +207,10 @@ class LocalRooms:
         """Atomically create one local room and its creator's membership."""
         _required(title)
         params = (*self.principal.scope, _required(request_id))
-        async with self._transaction():
+        async with self._transaction(allow_empty=True) as installed:
+            if not installed:
+                for statement in _SCHEMA:
+                    await self.database.execute(statement)
             prior = await self.database.fetch_one(
                 _MEMBERSHIPS + " AND g.create_key = ?", params
             )
@@ -212,7 +233,9 @@ class LocalRooms:
             return room
 
     async def list_rooms(self) -> list[Membership]:
-        async with self._transaction():
+        async with self._transaction(allow_empty=True) as installed:
+            if not installed:
+                return []
             rows = await self.database.fetch_all(
                 _MEMBERSHIPS + " AND g.through_seq IS NULL ORDER BY g.room_id",
                 self.principal.scope,
