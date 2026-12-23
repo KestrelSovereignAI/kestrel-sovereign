@@ -18,10 +18,12 @@ exercised, opt-in, by ``tests/load/test_lighthouse_tls_write_ceiling.py``.
 from __future__ import annotations
 
 import asyncio
+import builtins
 import hashlib
 import io
 import json
 import logging
+import os
 import re
 import sqlite3
 import tempfile
@@ -48,7 +50,7 @@ from kestrel_sovereign.storage.providers.lighthouse_rest import (
 )
 from kestrel_sovereign.storage.sync import targets
 from kestrel_sovereign.storage.sync.lighthouse_target import LighthouseTarget
-from kestrel_sovereign.storage.sync.snapshot_crypto import open_sealed, write_restored_snapshot
+from kestrel_sovereign.storage.sync.snapshot_crypto import write_restored_snapshot
 
 pytestmark = pytest.mark.usefixtures("env_with_master_key")
 
@@ -504,12 +506,117 @@ async def test_the_snapshot_file_is_removed_on_exit_and_on_error(tmp_path, monke
     assert list(scratch.iterdir()) == []
 
 
+def _python_opens_of(path: Path, monkeypatch) -> list[str]:
+    """Every Python-level open of ``path`` from now on. SQLite's own opens
+    happen in C and are not seen; a raw read (``shutil.copyfile``, ``open``,
+    ``pathlib.Path.read_bytes``, ``os.open``) is. ``builtins.open`` and
+    ``io.open`` are one function under two names, and pathlib calls it by
+    the second, so both names are replaced."""
+    seen: list[str] = []
+    real_open, real_os_open = builtins.open, os.open
+    target = os.path.realpath(path)
+
+    def _is_target(file) -> bool:
+        if not isinstance(file, (str, bytes, os.PathLike)):
+            return False
+        return os.path.realpath(os.fsdecode(os.fspath(file))) == target
+
+    def _open(file, *args, **kwargs):
+        if _is_target(file):
+            seen.append("open")
+        return real_open(file, *args, **kwargs)
+
+    def _os_open(file, *args, **kwargs):
+        if _is_target(file):
+            seen.append("os.open")
+        return real_os_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _open)
+    monkeypatch.setattr(io, "open", _open)
+    monkeypatch.setattr(os, "open", _os_open)
+    return seen
+
+
+class _BackupFails:
+    """A source connection whose backup fails the way a full temp volume
+    does. Everything else is the real connection."""
+
+    def __init__(self, connection):
+        self._connection = connection
+
+    def backup(self, *_args, **_kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    def close(self):
+        self._connection.close()
+
+
+def _backup_of(db: Path, monkeypatch) -> None:
+    """Make every backup out of ``db`` fail with ``OperationalError``."""
+    real_connect = sqlite3.connect
+
+    def _connect(database, *args, **kwargs):
+        connection = real_connect(database, *args, **kwargs)
+        if os.path.realpath(os.fspath(database)) == os.path.realpath(db):
+            return _BackupFails(connection)
+        return connection
+
+    monkeypatch.setattr(targets.sqlite3, "connect", _connect)
+
+
 @pytest.mark.asyncio
-async def test_a_file_that_is_not_sqlite_is_copied_raw(tmp_path):
+async def test_a_backup_that_fails_raises_and_never_copies_the_live_file(
+    tmp_path, monkeypatch
+):
+    """#4634: an ``OperationalError`` from the backup (a full temp volume, an
+    I/O error) is a failed snapshot. A raw copy of a live WAL database lacks
+    the WAL's commits, and closing its descriptor drops SQLite's locks."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    db = _sqlite_db(tmp_path / "agent.db", 1000)
+    _backup_of(db, monkeypatch)
+    raw_opens = _python_opens_of(db, monkeypatch)
+
+    with pytest.raises(sqlite3.OperationalError, match="disk is full"):
+        async with targets._offloaded_snapshot_file(db, "agent"):
+            pytest.fail("a snapshot was produced from a failed backup")
+
+    assert raw_opens == []
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_is_not_sqlite_is_refused_not_copied(tmp_path, monkeypatch):
+    """The restore path refuses a ``kestrel.db`` SQLite cannot read, so a raw
+    copy of one was never a backup."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     raw = tmp_path / "raw.db"
     raw.write_bytes(b"not a database at all")
-    async with targets._offloaded_snapshot_file(raw, "agent") as snapshot:
-        opened = io.BytesIO()
-        with open(snapshot.path, "rb") as sealed:
-            open_sealed("agent", sealed, opened)
-        assert opened.getvalue() == b"not a database at all"
+    raw_opens = _python_opens_of(raw, monkeypatch)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        async with targets._offloaded_snapshot_file(raw, "agent"):
+            pytest.fail("a snapshot was produced from a file that is not SQLite")
+
+    assert raw_opens == []
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_backup_fails_the_sync_and_uploads_nothing(tmp_path, monkeypatch):
+    """The same failure seen from the sync: no success, and nothing sent."""
+    backend = _MemoryBioTLSBackend(keep_body=True)
+    monkeypatch.setattr(lighthouse_rest, "LighthouseRestClient", _client_over(backend))
+    db = _sqlite_db(tmp_path / "agent.db", 1000)
+    _backup_of(db, monkeypatch)
+    target = LighthouseTarget(api_key="k", agent_id="agent", state_dir=tmp_path)
+
+    result = await target.sync_snapshot(db)
+
+    assert result.success is False
+    assert "disk is full" in (result.error or "")
+    assert backend.requests == []
+    assert target._load_local_manifest() is None

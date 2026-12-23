@@ -14,7 +14,6 @@ Write to all configured targets. Restore from most trusted.
 import hashlib
 import logging
 import os
-import shutil
 import sqlite3
 import tempfile
 from abc import ABC, abstractmethod
@@ -83,23 +82,23 @@ def _write_consistent_snapshot(db_path: Path, snapshot_path: Path) -> None:
     """Copy ``db_path`` into ``snapshot_path`` consistently. Blocking.
 
     Uses sqlite3.backup(), so it is safe while the database is in use with an
-    active WAL. Falls back to a raw copy of the file if backup fails (e.g.
-    not a SQLite DB). Both connections are opened, used and closed in the
-    calling thread.
+    active WAL. Both connections are opened, used and closed in the calling
+    thread.
+
+    A failed backup raises; there is no other way to take the copy. Reading
+    the live file directly would give a snapshot without the WAL's commits,
+    and closing that descriptor would drop every fcntl lock this process
+    holds on the database, SQLite's own included (#4459, #4634).
     """
+    src = sqlite3.connect(str(db_path))
     try:
-        src = sqlite3.connect(str(db_path))
+        dst = sqlite3.connect(str(snapshot_path))
         try:
-            dst = sqlite3.connect(str(snapshot_path))
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
+            src.backup(dst)
         finally:
-            src.close()
-    except sqlite3.DatabaseError:
-        logger.debug(f"sqlite3.backup() failed for {db_path}, using a raw copy")
-        shutil.copyfile(db_path, snapshot_path)
+            dst.close()
+    finally:
+        src.close()
 
 
 @dataclass(frozen=True)
