@@ -84,6 +84,7 @@ from kestrel_sovereign.turn_completion import (
     turn_completion_repair_prompt,
 )
 from kestrel_sovereign.turn_scope import capture_turn_scope, turn_scoped
+from kestrel_sovereign.features.result_refs import declared_paged_read, result_ref
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,115 @@ MAX_TOOL_ITERATIONS = int(os.environ.get("KESTREL_MAX_TOOL_ITERATIONS", "50"))
 # read through ``self`` is not carried across — #3298, where every external
 # feature's subagent died on its first budget check.
 SUBAGENT_CONTEXT_FRACTION = 0.85
+
+
+def _subagent_output_cap_from_environment() -> int:
+    """``KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS``, or 2,000 when it is unset.
+
+    A value that is not a positive integer fails at import, naming the
+    variable, rather than reaching a provider as a cap it would reject or read
+    as none.
+    """
+    raw = os.environ.get("KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS", "2000")
+    try:
+        cap = int(raw)
+    except ValueError:
+        cap = 0
+    if cap < 1:
+        raise ValueError(
+            "KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS must be a positive integer, "
+            f"got {raw!r}"
+        )
+    return cap
+
+
+# The output cap, in tokens, every model call a feature subagent makes
+# carries (#4582): sized to an answer, not to a copy of what its tools read.
+# A response cut at it returns ``incomplete`` with ``reason: output_cap`` and
+# is not retried at a higher cap. A module constant for the same reason as
+# SUBAGENT_CONTEXT_FRACTION.
+SUBAGENT_MAX_OUTPUT_TOKENS = _subagent_output_cap_from_environment()
+
+#: The envelope ``reason`` of a subagent whose reply reached its output cap.
+SUBAGENT_OUTPUT_CAP_REASON = "output_cap"
+
+
+def subagent_output_cap_cut(error: BaseException) -> Optional[Any]:
+    """The ``OutputCapReachedError`` that cut a subagent model call at its
+    output budget, when ``error`` is or wraps one, else ``None``.
+
+    The generation gate's rejection of a response and a route adapter's own
+    refusal both count. One cut at the model's context window does not: that
+    is not the output cap, and is reported as the failure it is.
+    """
+    from kestrel_sovereign.llm.generation_gate import OUTPUT_BUDGET_STOP_REASONS
+    from kestrel_sovereign.llm.output_ceiling import (
+        OutputCapReachedError,
+        incomplete_generation,
+    )
+
+    found = incomplete_generation(error)
+    if not isinstance(found, OutputCapReachedError):
+        return None
+    if found.stop_reason is None or found.stop_reason in OUTPUT_BUDGET_STOP_REASONS:
+        return found
+    return None
+
+
+def subagent_output_cap_message(feature_name: str, cut: Any, *, output_cap: int) -> str:
+    """The envelope error for a subagent reply ``cut`` at an output cap.
+
+    It names the cap that cut the reply, which is not always the subagent's
+    own: a route whose ``max_output_tokens`` is lower sends that instead and
+    reports it as ``cut.cap`` (the Ollama adapter does, #3552). Naming
+    ``KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS`` then would point at a setting
+    whose change would lift nothing. A cut whose size the provider did not
+    report (``cut.cap`` is ``None``) is named by the cap the call carried.
+    """
+    cap = output_cap if cut.cap is None else cut.cap
+    if cap == output_cap:
+        which = (
+            f"its output cap of {cap:,} tokens (KESTREL_SUBAGENT_MAX_OUTPUT_TOKENS)"
+        )
+    elif cut.route_cap == cap:
+        which = (
+            f"its route's output cap of {cap:,} tokens (the route's "
+            f"max_output_tokens, below the subagent's {output_cap:,})"
+        )
+    else:
+        which = (
+            f"an output cap of {cap:,} tokens, not the {output_cap:,} it asked for"
+        )
+    return (
+        f"The {feature_name} subagent's reply reached {which} before it "
+        "finished. It was not retried. Ask a narrower question, or read what "
+        "it read yourself."
+    )
+
+
+def require_uncut_subagent_response(response: Any, *, cap: int) -> None:
+    """Raise ``OutputCapReachedError`` when ``response`` stopped at its output budget.
+
+    The subagent's first model call does not pass the generation gate, so a
+    response cut at the cap comes back as a response whose stop reason says
+    so. It is not an answer, and its tool calls may be cut too.
+    """
+    from kestrel_sovereign.llm.generation_gate import OUTPUT_BUDGET_STOP_REASONS
+    from kestrel_sovereign.llm.output_ceiling import (
+        OutputCapReachedError,
+        response_stop_reason,
+    )
+
+    stop_reason = response_stop_reason(response)
+    if stop_reason in OUTPUT_BUDGET_STOP_REASONS:
+        provider = getattr(response, "provider", None)
+        model = getattr(response, "model", None)
+        raise OutputCapReachedError(
+            provider=provider if isinstance(provider, str) else "",
+            model=model if isinstance(model, str) else "",
+            cap=cap,
+            stop_reason=stop_reason,
+        )
 
 # Every ResourceOutcomeUnknown turned into an ordinary result while
 # ``handle_task`` runs a skill (#3946). The result stays what a model has always
@@ -659,12 +769,17 @@ class Feature(_SdkFeature):
         request: Optional[str] = None,
         budget_model: Optional[str] = None,
         budget_route: Optional[str] = None,
+        output_cap: Optional[int] = None,
         _dispatch_host: Optional[Any] = None,
     ) -> Any:
         """Give a feature subagent one more step when it narrates but emits no tool.
 
         ``request`` is the task prompt the message answers, for the decision
         check (#3527).
+
+        ``output_cap`` is the output cap the repair request carries, like
+        every model call the subagent makes (#4582); ``None`` is
+        ``SUBAGENT_MAX_OUTPUT_TOKENS``. A repair cut at it raises.
 
         ``budget_model`` and ``budget_route`` are the model and route the loop
         learned from the last response. The repair request, the narration and
@@ -712,6 +827,7 @@ class Feature(_SdkFeature):
         )
         repair_messages = self._append_missing_tool_call_repair(messages, content)
         repair_tools = tools if tools else None
+        repair_cap = SUBAGENT_MAX_OUTPUT_TOKENS if output_cap is None else output_cap
         check = self._subagent_gate_send(
             repair_messages, budget_model or model_override, repair_tools,
             system=None, route=budget_route, _dispatch_host=host,
@@ -725,6 +841,7 @@ class Feature(_SdkFeature):
                 tool_executor=tool_executor,
                 model_override=model_override,
                 invocation_context=_subagent_turn_identity(session_id),
+                max_tokens=repair_cap,
             ),
             _dispatch_host=host,
         )
@@ -1761,8 +1878,9 @@ class Feature(_SdkFeature):
         Convert this feature to an orchestrator-level tool definition.
 
         The orchestrator sees features as high-level tools, not individual
-        tool methods. Each feature gets a 'task' parameter describing what
-        the orchestrator wants it to do.
+        tool methods. Each feature gets a 'task' parameter carrying the
+        orchestrator's question (#4582): the subagent answers it rather than
+        returning what its tools read.
 
         Returns:
             OpenAI function calling format tool definition
@@ -1777,7 +1895,11 @@ class Feature(_SdkFeature):
                     "properties": {
                         "task": {
                             "type": "string",
-                            "description": "What you want this agent to do"
+                            "description": (
+                                "The question you need answered, or the action "
+                                "to take, stated in full. The agent answers it; "
+                                "it does not return its tools' raw output."
+                            )
                         },
                         "context": {
                             "type": "string",
@@ -1898,7 +2020,12 @@ class Feature(_SdkFeature):
             an envelope-carried ``parts`` field — they are returned under a
             ``parts`` key so the orchestrator's dispatch site can re-emit them
             into the parent turn's collector. Callers that don't handle parts
-            can ignore the key.
+            can ignore the key. A tool result over ``orchestrator_result_cap()``
+            whose tool declares a paged, revision-pinned read
+            (``result_refs.paged_read``) is returned as a ref under ``refs``
+            (#4582): the orchestrator reads it by calling that tool with the
+            ref's ``args`` plus ``offset``/``limit``. A reply cut at the output
+            cap returns ``incomplete``, ``reason: output_cap`` and its refs.
         """
         host = _dispatch_host if _dispatch_host is not None else self.agent
         # Subagent-local buffer for typed parts (#2641). Tools executed inside
@@ -1908,6 +2035,13 @@ class Feature(_SdkFeature):
         # dispatching orchestrator by contract instead of ContextVar
         # happenstance.
         subagent_parts: List[dict] = []
+        # Every model call this subagent makes carries the same output cap
+        # (#4582), read once so one run never mixes two.
+        output_cap = SUBAGENT_MAX_OUTPUT_TOKENS
+        # One ref per tool result over the orchestrator's cap whose tool
+        # declares a paged, revision-pinned read (#4582). Both tool doors
+        # (the loop and the inline executor) deposit here.
+        subagent_refs: List[dict] = []
         # This invocation's own record of the child dispatches it makes, which
         # decides whether a failure of the run is an uncertain effect (#4036).
         dispatch_journal = _SubagentDispatchJournal()
@@ -1997,6 +2131,7 @@ class Feature(_SdkFeature):
             tool_executor = (
                 self._make_feature_inline_tool_executor(
                     parts_sink=subagent_parts,
+                    refs_sink=subagent_refs,
                     runtime_tools=available_tools,
                     session_id=turn_session_id,
                     parent_dispatch_id=parent_dispatch_id,
@@ -2036,9 +2171,11 @@ class Feature(_SdkFeature):
                     # The response that carries the provider's input count, so
                     # a text-only request feeds the token bound too (#4068).
                     return_response=True,
+                    max_tokens=output_cap,
                 ),
                 _dispatch_host=host,
             )
+            require_uncut_subagent_response(response, cap=output_cap)
             if first_tools is None:
                 from kestrel_sdk.llm import LLMResponse
 
@@ -2073,9 +2210,11 @@ class Feature(_SdkFeature):
                 tool_executor=tool_executor,
                 model_override=model_override,
                 parts_sink=subagent_parts,
+                refs_sink=subagent_refs,
                 session_id=turn_session_id,
                 runtime_tools=available_tools,
                 parent_dispatch_id=parent_dispatch_id,
+                output_cap=output_cap,
                 _validate_registration=_validate_registration,
                 _dispatch_execution=_dispatch_execution,
                 _dispatch_journal=dispatch_journal,
@@ -2089,6 +2228,8 @@ class Feature(_SdkFeature):
             )
 
             envelope: Dict[str, Any] = {"success": True, "result": result}
+            if subagent_refs:
+                envelope["refs"] = subagent_refs
             if subagent_parts:
                 envelope["parts"] = subagent_parts
             require_execution_work(host)
@@ -2117,6 +2258,22 @@ class Feature(_SdkFeature):
             )
             report_flattened_outcome_unknown(e)
             err_envelope: Dict[str, Any] = {"success": False, "error": str(e)}
+            cut = subagent_output_cap_cut(e)
+            if cut is not None:
+                # A reply cut at the cap is not an answer: none of its text is
+                # returned, and it is not retried at a higher cap (#4582).
+                err_envelope = {
+                    "success": False,
+                    "incomplete": True,
+                    "reason": SUBAGENT_OUTPUT_CAP_REASON,
+                    "error": subagent_output_cap_message(
+                        self.name, cut, output_cap=output_cap
+                    ),
+                }
+            # What its tools read stays readable: a reply cut at the cap
+            # returns its refs (#4582).
+            if subagent_refs:
+                err_envelope["refs"] = subagent_refs
             # Parts emitted before the failure (e.g. a *_pending card) still
             # travel — matching the direct path, where emit_part delivers
             # immediately regardless of how the tool call ends.
@@ -2128,6 +2285,7 @@ class Feature(_SdkFeature):
         self,
         parts_sink: Optional[List[dict]] = None,
         runtime_tools: Optional[List[Any]] = None,
+        refs_sink: Optional[List[dict]] = None,
         session_id: Optional[str] = None,
         parent_dispatch_id: Optional[str] = None,
         _validate_registration: Optional[Callable[[], None]] = None,
@@ -2212,6 +2370,7 @@ class Feature(_SdkFeature):
                         },
                         return_with_effective_args=True,
                         parts_sink=parts_sink,
+                        refs_sink=refs_sink,
                         session_id=session_id,
                         parent_dispatch_id=parent_dispatch_id,
                         _validate_registration=_validate_registration,
@@ -2241,6 +2400,7 @@ class Feature(_SdkFeature):
         parts_sink: Optional[List[dict]] = None,
         session_id: Optional[str] = None,
         parent_dispatch_id: Optional[str] = None,
+        refs_sink: Optional[List[dict]] = None,
         _validate_registration: Optional[Callable[[], None]] = None,
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
@@ -2275,6 +2435,11 @@ class Feature(_SdkFeature):
         A terminal failure retains its original execution and audit evidence.
         Each native dispatch attempts its required row once; an unconfirmed
         write propagates its original uncertainty and cannot invite replay.
+
+        ``refs_sink`` (#4582) receives a ref for a result over the
+        orchestrator's cap when the tool declares a paged, revision-pinned
+        read (``result_refs.paged_read``), built from the arguments the tool
+        ran with. Both doors pass the invoking subagent's one sink.
 
         ``_dispatch_journal`` is the invoking subagent's own record of its
         child dispatches (``_SubagentDispatchJournal``, #4036). The call is
@@ -2352,6 +2517,9 @@ class Feature(_SdkFeature):
             return _shape(effective_args_value, result_value)
 
         effective_args = args
+        # The completed call a ref is made from (#4582), filled inside the
+        # effect operation and read only after it returns.
+        ref_source: List[tuple] = []
 
         async def operation():
             nonlocal args, feature_registration, effective_args
@@ -2590,6 +2758,10 @@ class Feature(_SdkFeature):
                     )
                 recorded = await _recorded(effective_args, serialized)
                 require_execution_work(host)
+                if refs_sink is not None:
+                    declaration = declared_paged_read(selected_tool)
+                    if declaration is not None:
+                        ref_source.append((declaration, effective_args, serialized))
                 return recorded
 
         async def failed(error, unknown):
@@ -2600,7 +2772,7 @@ class Feature(_SdkFeature):
             else _dispatch_journal.child(execution)
         )
         with journal_scope:
-            return await _run_tool_execution(host, operation,
+            completed = await _run_tool_execution(host, operation,
                 execution=execution, dispatch_meta=dispatch_meta, session_id=session_id,
                 on_failure=failed,
                 on_terminal=lambda error: _record_terminal_tool_dispatch(
@@ -2608,6 +2780,17 @@ class Feature(_SdkFeature):
                     adapter=dispatch_adapter, args=effective_args, session_id=session_id,
                     dispatch_start=dispatch_start, dispatch_id=dispatch_id,
                     parent_dispatch_id=parent_dispatch_id))
+        # Made once the call is complete, recorded and confirmed, so a result
+        # the ref cannot measure fails as the loop's own serialization of it
+        # would, never as an unconfirmed effect (#4582).
+        for declaration, ref_args, ref_result in ref_source:
+            ref = result_ref(
+                tool_name, ref_args, ref_result, declaration,
+                cap=orchestrator_result_cap(),
+            )
+            if ref is not None:
+                refs_sink.append(ref)
+        return completed
 
     def _compose_subagent_runtime_tools(
         self, denied_tools: Optional[Any] = None
@@ -2678,7 +2861,9 @@ EXECUTION PROTOCOL:
 4. Do NOT ask for more input - summarize results and complete your response
 5. Use function calling to invoke tools - do not describe actions, DO THEM
 6. If multiple tools are needed, call them in sequence
-7. After getting tool results (success or failure), provide a brief summary
+7. After getting tool results (success or failure), answer the task; never
+   reproduce tool output; cite refs (name the tool and arguments each fact
+   came from, so the caller can read the full output there itself)
 8. For an image requested by the task and actually generated by a permitted
    tool, include its returned user-visible URL as a Markdown image in the final
    response. Never invent an image URL or expose a non-user-visible URL.
@@ -3025,6 +3210,8 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         session_id: Optional[str] = None,
         runtime_tools: Optional[List[Any]] = None,
         parent_dispatch_id: Optional[str] = None,
+        output_cap: Optional[int] = None,
+        refs_sink: Optional[List[dict]] = None,
         _validate_registration: Optional[Callable[[], None]] = None,
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
@@ -3063,11 +3250,20 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                         that delegated to this subagent, resolved once by
                         ``execute_as_subagent``. Every tool call this loop
                         runs is recorded with it as its parent (#3778).
+            output_cap: The output cap, in tokens, every continuation and
+                        repair call carries (#4582); ``None`` is
+                        ``SUBAGENT_MAX_OUTPUT_TOKENS``. A call cut at it
+                        raises, through the generation gate.
+            refs_sink: Subagent-local buffer for refs to tool results over the
+                        orchestrator's cap (#4582), threaded into
+                        ``_execute_subagent_tool`` like ``parts_sink``.
 
         Returns:
             Final text response after all tool calls are processed
         """
         host = _dispatch_host if _dispatch_host is not None else self.agent
+        if output_cap is None:
+            output_cap = SUBAGENT_MAX_OUTPUT_TOKENS
         # Use module constant if not explicitly specified
         if max_iterations is None:
             max_iterations = MAX_TOOL_ITERATIONS
@@ -3109,6 +3305,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                 request=user_prompt,
                 budget_model=effective_model,
                 budget_route=effective_route,
+                output_cap=output_cap,
                 _dispatch_host=host,
             )
             effective_model, effective_route = self._subagent_bound_target(
@@ -3159,6 +3356,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     args=args,
                     tools_by_name=tools_by_name,
                     parts_sink=parts_sink,
+                    refs_sink=refs_sink,
                     session_id=session_id,
                     parent_dispatch_id=parent_dispatch_id,
                     _validate_registration=_validate_registration,
@@ -3210,6 +3408,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     # the subagent shares the turn's Timeline band but must NOT
                     # share its provider thread (:func:`_subagent_turn_identity`).
                     invocation_context=_subagent_turn_identity(session_id),
+                    max_tokens=output_cap,
                 ),
                 _dispatch_host=host,
             )
@@ -3238,6 +3437,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     request=user_prompt,
                     budget_model=effective_model,
                     budget_route=effective_route,
+                    output_cap=output_cap,
                     _dispatch_host=host,
                 )
                 effective_model, effective_route = self._subagent_bound_target(
