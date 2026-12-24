@@ -4635,7 +4635,10 @@ async def lifespan(app: FastAPI):
     with event_loop_stall_watchdog():
         async with _lifespan_teardown_owner(app):
             async with _lifespan_startup(app):
-                yield
+                from kestrel_sovereign.security.mobile_core import own_core_mobile
+
+                async with own_core_mobile(app):
+                    yield
 
 
 app = FastAPI(lifespan=lifespan, telemetry=fastapi_telemetry_config())
@@ -4865,9 +4868,17 @@ from kestrel_sovereign.endpoints import (
 )
 from kestrel_sovereign.endpoints.auth_oauth import oauth, register_oauth
 from kestrel_sovereign.endpoints.auth_oauth import router as auth_oauth_router
+from kestrel_sovereign.endpoints.core_mobile import (
+    CoreMobileDeliveryMiddleware,
+    browser_lane,
+    resource_lane,
+    router as core_mobile_router,
+    signed_web_account,
+)
 from kestrel_sovereign.endpoints.rasa_shim import router as rasa_shim_router
 
 app.include_router(auth_oauth_router)
+app.include_router(core_mobile_router)
 register_oauth(app)
 
 # Canonical mount under /api/* (see #871). The deprecated /agent/* prefix
@@ -5117,6 +5128,16 @@ async def auth_middleware(request: Request, call_next):
     static_prefixes = ["/static", "/js/", "/shared/", "/utils/", "/api/ui/"]
 
     transport_only_process = is_a2a_transport_only_process()
+    core_mobile = getattr(request.app.state, "core_mobile", None)
+    path = request.scope.get("path", "")
+    if core_mobile is not None and not transport_only_process:
+        if browser_lane(path) or resource_lane(path):
+            return await call_next(request)
+        if path == "/auth/login":
+            return RedirectResponse("/mobile/oauth/web", status_code=303)
+        if path in ("/auth/callback", "/auth/token"):
+            return api_error_response(status_code=403, code="browser_login_required",
+                                      message="This host uses verified browser sign-in.")
     # Native SDK routes authenticate the signed principal and recipient policy
     # inside their shared handler. This lane must precede operator credentials:
     # an added API key cannot promote a peer call to sovereign authority.
@@ -5176,6 +5197,14 @@ async def auth_middleware(request: Request, call_next):
     from kestrel_sovereign.host_features import HOST_FEATURE_STATIC_ASSET_RE
     if HOST_FEATURE_STATIC_ASSET_RE.match(request.url.path):
         return await call_next(request)
+
+    if core_mobile is not None and not transport_only_process and path != "/auth/logout":
+        if request.session.get("core_mobile_web_account") or request.session.get("user_email"):
+            from kestrel_sovereign.security.shared_account_policy import BrowserAccountTier
+            account = await signed_web_account(request, core_mobile)
+            if account is None or account.tier is not BrowserAccountTier.OWNER:
+                return api_error_response(status_code=403, code="scoped_browser_account",
+                                          message="This action is not available to this account.")
 
     # Phoenix dynamic-import chunks request root-absolute /assets/… (outside the
     # /phoenix cookie scope). The handler is a pure 307 redirect back under
@@ -5264,7 +5293,7 @@ async def auth_middleware(request: Request, call_next):
                 # First try: API key match
                 if token:
                     caller = await _authenticate_operator_key(request, token, expected_key)
-                if caller is None:
+                if caller is None and core_mobile is None:
                     # Second try: JWT token
                     try:
                         from kestrel_sovereign.endpoints.auth_oauth import _verify_jwt
@@ -5318,7 +5347,7 @@ async def auth_middleware(request: Request, call_next):
         if caller is None and request.url.path == "/" and SERVE_UI:
             accept = request.headers.get("accept", "")
             if "text/html" in accept:
-                if _oauth_required() and "google" in oauth._clients:
+                if core_mobile is not None or (_oauth_required() and "google" in oauth._clients):
                     return RedirectResponse(url="/auth/login", status_code=302)
                 unauthenticated_root_dispatch = True
 
@@ -5477,6 +5506,7 @@ from kestrel_sovereign.security.access_log import (
 from kestrel_sovereign.security.private_delivery import PrivateDeliveryMiddleware
 
 app.add_middleware(NativeMCPHostMiddleware)
+app.add_middleware(CoreMobileDeliveryMiddleware)
 # Redact escaped native admission failures before ServerErrorMiddleware emits
 # its fallback response, as well as successful responses at the send seam.
 app.add_middleware(SensitiveQueryStringRedactionMiddleware)
@@ -5531,7 +5561,8 @@ async def get_bootstrap_key(request: Request):
     # address: both reach this endpoint over loopback. Once this process owns a
     # fleet, localhost therefore is not an authority boundary and the host key
     # must be provisioned out of band instead of returned by a public route.
-    if not _bootstrap_key_enabled() or _is_fleet_host(request.app):
+    if (not _bootstrap_key_enabled() or _is_fleet_host(request.app)
+            or getattr(request.app.state, "core_mobile", None) is not None):
         raise HTTPException(status_code=404, detail="API key bootstrap endpoint is disabled")
 
     # Narrowed from the whole 172.16.0.0/12 bridge range to loopback + the

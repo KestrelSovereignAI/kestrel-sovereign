@@ -435,12 +435,14 @@ def exclusive_private_file_lock(
     *,
     label: str = "storage",
     blocking: bool = True,
-) -> Iterator[None]:
+) -> Iterator[int]:
     """Serialize one private-file protocol across processes.
 
     The lock file is durable protocol structure rather than authoritative
     payload. Keeping it after release lets every process contend on the same
     inode and makes process death release ownership without a stale sentinel.
+    It yields the borrowed descriptor for callers that also need to validate
+    pathname continuity. The context alone closes and unlocks the descriptor.
     """
 
     ensure_private_directory(path.parent, label=label)
@@ -458,7 +460,7 @@ def exclusive_private_file_lock(
         ) from exc
 
     try:
-        yield
+        yield descriptor
     finally:
         try:
             unlock_file_descriptor(descriptor, token)

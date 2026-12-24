@@ -542,6 +542,7 @@ class ContextManager:
         tools: Optional[List[Dict[str, Any]]] = None,
         *,
         mode: ContextBuildMode = ContextBuildMode.DRY_RUN,
+        include_episodes: bool = True,
         measure_expensive_sections: bool = True,
         message_count_override: Optional[int] = None,
         session_id: Optional[str] = None,
@@ -843,12 +844,14 @@ class ContextManager:
 
         # 2. Episodes for long conversations (into the system prompt). The
         # get/format split (#1308) yields an accurate ``len(episodes)`` count.
-        episode_result = await self._produce_episodes(
-            assembly,
-            budget,
-            message_count,
-            system_prompt_budget_bytes=system_prompt_budget_bytes,
-        )
+        episode_result = None
+        if include_episodes:
+            episode_result = await self._produce_episodes(
+                assembly,
+                budget,
+                message_count,
+                system_prompt_budget_bytes=system_prompt_budget_bytes,
+            )
         self._commit_episodes(assembly, budget, episode_result)
         if episode_result is None:
             sections["episodes"] = ContextSectionPlan(
@@ -859,9 +862,8 @@ class ContextManager:
                 budget=budget.episodes,
                 items=0,
                 provenance=("episode_store",),
-                reason=(
-                    "conversation below episode threshold or no consolidator"
-                ),
+                reason=("conversation below episode threshold or no consolidator"
+                        if include_episodes else "caller disabled episode retrieval"),
                 details={"threshold": self.EPISODE_THRESHOLD_MESSAGES},
             )
         else:
