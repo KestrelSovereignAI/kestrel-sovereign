@@ -388,6 +388,18 @@ ANSWER_PATHS: Tuple[AnswerPath, ...] = (
         "kestrel_sovereign.endpoints.agent:invoke_agent",
         ("process_input",),
     ),
+    # Scoped mobile replies use the same LLM service completion gate before
+    # the runtime can persist or return any assistant text.
+    AnswerPath(
+        "http_mobile_turn",
+        "kestrel_sovereign.endpoints.core_mobile:turn",
+        ("reply",),
+    ),
+    AnswerPath(
+        "turn.mobile_reply",
+        "kestrel_sovereign.security.mobile_core:CoreMobileRuntime.reply",
+        ("generate_with_messages",),
+    ),
     # A new agent's discovery conversation: its reply is the turn's answer
     # until discovery completes; a failed reply falls through to the turn.
     AnswerPath(
