@@ -7,6 +7,26 @@ import time
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+NO_CAPABILITIES = {name: 0 for name in ("CapEff", "CapBnd", "CapPrm", "CapInh", "CapAmb")}
+CHROMIUM_SANDBOX = ("PID namespaces\tYes", "Network namespaces\tYes", "Seccomp-BPF sandbox\tYes")
+
+
+def verify_sandbox_admission(evidence) -> None:
+    """Check the process and Chromium evidence from docker/visual-browser/sandbox_checks.py.
+
+    The substrate probe and the persistent worker both record it, and both
+    verifiers hold it to these same checks.
+    """
+    if (not isinstance(evidence, dict) or evidence.get("uid") in (None, 0)
+            or evidence.get("capabilities") != NO_CAPABILITIES
+            or evidence.get("rtprio_limit") != [0, 0]
+            or not isinstance(evidence.get("groups"), list) or 0 in evidence["groups"]
+            or evidence.get("no_new_privileges") is not True):
+        raise RuntimeError("browser process admission evidence is incomplete")
+    sandbox = evidence.get("sandbox")
+    if not isinstance(sandbox, str) or not all(check in sandbox for check in CHROMIUM_SANDBOX):
+        raise RuntimeError("Chromium sandbox evidence is incomplete")
+
 
 def exercise(checked, cid, output, *, monotonic=time.monotonic):
     secret = secrets.token_hex(32)
@@ -31,8 +51,9 @@ def exercise(checked, cid, output, *, monotonic=time.monotonic):
              "\nfor _ in range(200):\n if p.exists(): break\n time.sleep(.05)\nelse: raise SystemExit(1)")])
     admission = json.loads(checked(["exec", cid, "python", "-c",
                                    "from pathlib import Path; import sys; sys.stdout.buffer.write(Path('/tmp/kestrel-browser/admission.json').read_bytes())"]))
-    if not isinstance(admission, dict) or not admission.get("sandbox") or not admission.get("browser_version"):
+    if not isinstance(admission, dict) or not admission.get("browser_version"):
         raise RuntimeError("worker sandbox admission evidence is missing")
+    verify_sandbox_admission(admission)
 
     def rpc(operation, arguments, *, credential=secret):
         message = {"schema_version": 1, "secret": credential, "id": uuid4().hex,
