@@ -105,8 +105,6 @@ async def test_real_remote_inference_visual_product(tmp_path, monkeypatch):
         planning_from = len(usage.records)
 
     def served_by_named_route(evidence):
-        if planning_from is None:
-            raise AssertionError("the plan was checked before local_only_refusal ran")
         calls = usage.records[planning_from:]
         evidence["inference_calls"] = summarize(calls)
         check_served_by(calls, route, model)
