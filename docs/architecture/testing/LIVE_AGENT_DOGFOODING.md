@@ -51,8 +51,9 @@ enable/disable features on, restart, and feed garbage to. Two rules:
    supervises only the Phoenix child it spawned and refuses to start tracing while anything else
    holds its ports (see
    [Phoenix trace custody](../security/PHOENIX_TRACE_CUSTODY.md#port-ownership)), so on shared
-   default ports the test host just runs without tracing. That refusal is checked only at boot:
-   an inherited explicit endpoint is never checked, and it does not make the ports exclusive.
+   default ports the test host just runs without tracing. Kestrel never sets an OTLP endpoint
+   itself, so only an inherited explicit endpoint could send its spans anywhere, and that one
+   is never checked.
 2. **Never target a production agent.** Everything below (enable features, restart, kill) must
    be aimed at the test port only. Confirm the port before any destructive action (see
    *Restarting safely*).

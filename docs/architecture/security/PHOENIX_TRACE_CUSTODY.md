@@ -30,8 +30,8 @@ an explicit data volume.
 
 ## Creation and startup gate
 
-Before Kestrel advertises the local Phoenix OTLP endpoint to the host or spawned
-agents, the supervisor performs a custody preflight:
+Before Kestrel starts the local Phoenix collector, the supervisor performs a
+custody preflight:
 
 - the host-data and Phoenix directories must be real directories, never links,
   and are created or restricted to mode `0700`;
@@ -45,9 +45,9 @@ agents, the supervisor performs a custody preflight:
   temporary files, and future child-created files are private from their first
   inode.
 
-If the preflight cannot establish custody, Kestrel does not auto-wire
-`OTEL_EXPORTER_OTLP_ENDPOINT`, does not start Phoenix, and leaves `/phoenix`
-returning `503`. An operator-supplied external OTLP endpoint is not changed.
+If the preflight cannot establish custody, Kestrel does not start Phoenix and
+leaves `/phoenix` returning `503`. An operator-supplied OTLP endpoint is not
+changed.
 
 ## Port ownership
 
@@ -87,7 +87,8 @@ stored record. Two assumptions remain:
 
 Kestrel checks two things twice: in the host lifespan before the custody
 preflight, and again in the background start just before launching. It fails
-closed if either is not clear:
+closed if either is not clear. Nothing exports to the collector automatically
+either way (see *No automatic export* below):
 
 - **The PID record.** `phoenix.pid` holds the last child's `pid`,
   `started_at`, `root`, `port`, `grpc_port` and, where the kernel provides one,
@@ -108,56 +109,89 @@ closed if either is not clear:
   PIDs for the message; it is never ownership evidence. Kestrel never connects
   to a port to find out who holds it.
 
-On a refusal at the lifespan check, Kestrel logs the reason, does not auto-wire
-`OTEL_EXPORTER_OTLP_ENDPOINT` or `KESTREL_OTEL_PROJECT`, does not spawn, does
-not signal anything, and leaves `/phoenix` returning `503`. `/health/detailed`
-reports the reason under `tracing`. The second check runs after the lifespan
-has already auto-wired the endpoint (agents start meanwhile). A refusal there
-spawns and signals nothing, and withdraws the endpoint, but only agents started
-after that point are kept from it (see below).
+On a refusal, Kestrel logs the reason, does not spawn, does not signal
+anything, and leaves `/phoenix` returning `503`. `/health/detailed` reports the
+specific reason under `tracing.disabled_reason`: the record or port it found,
+and the PID holding it where the listener table names one.
 
 **Lost behaviour: automatic orphan cleanup.** Earlier releases adopted a
 still-serving child left by a hard-killed host, and stopped a hung one, so
 tracing came back on its own after a crash (#2589). That cleanup is gone: it
 signalled processes identified only by a PID record and a listener table,
 which can name the wrong process (PID reuse, or a shared listening socket
-attributed to one owner). After a hard kill, tracing stays disabled until the
-operator stops the orphan and removes `phoenix.pid`. A graceful stop removes
-the record, so ordinary restarts are unaffected. A Phoenix still serving the
+attributed to one owner). A birth identity and a dead former host do not make
+a later signal by PID safe either, so after a hard kill tracing stays disabled
+until the operator recovers it (rv-4668-1). A graceful stop removes the
+record, so ordinary restarts are unaffected. A Phoenix still serving the
 legacy store is likewise never stopped automatically.
+
+**Recovery after a refusal.** Verify independently what the named PID is,
+which host started it, and which store it serves. Leave a live peer, or a
+process whose owner you cannot establish, alone: give this host its own
+`KESTREL_PHOENIX_PORT` and `KESTREL_PHOENIX_GRPC_PORT`, or set
+`KESTREL_PHOENIX_ENABLED=0`. Only for a confirmed orphan of this host: stop it
+through your usual process controls, confirm that it has exited and that both
+ports are free, then remove `phoenix.pid` if it is still present and unchanged
+(a stale record is also discarded on its own), and restart Kestrel. Never stop
+whatever PID the record contains without that check, and never remove a record
+another host has since written. A launcher that stops Phoenix when the host
+dies is tracked separately.
+
+### No automatic export
+
+Kestrel never sets `OTEL_EXPORTER_OTLP_ENDPOINT` itself (#4668, ruling
+rv-4668-1). An exporter holds a bare URL such as `http://127.0.0.1:6006`, not
+an owner. Whoever holds that port when a span is sent receives it: another
+host that won the port during this host's startup, or a process that binds it
+after this host's child exits. Changing the environment later cannot recall an
+endpoint already copied into an agent, or a span already sent. So the host's
+own tracer and every agent it starts export nothing unless the operator sets
+an endpoint. Kestrel still defaults `KESTREL_OTEL_PROJECT` to `kestrel-fleet`,
+because a project names no destination.
+
+**Coverage cost.** With no operator endpoint, the local Phoenix records no
+traces at all: not the host's, not the agents' started at boot, and not those
+started later. `/health/detailed` shows this as
+`tracing.otlp_export: "off: set OTEL_EXPORTER_OTLP_ENDPOINT to export (#4668)"`,
+or `"operator-configured"` when an endpoint is set (the URL is not shown). With
+no endpoint, nothing exports: the Kestrel SDK builds no exporter without one,
+even when `KESTREL_TRACING_ENABLED=1`.
+
+**Opting in.** An operator who accepts the risk can set
+`OTEL_EXPORTER_OTLP_ENDPOINT` to this host's collector (the host logs it at
+startup, `http://127.0.0.1:<KESTREL_PHOENIX_PORT>`). Kestrel then neither
+changes nor withdraws it, and none of the checks below govern it: a collector
+that replaces this host's child on that port receives every later span. Do
+this only on a machine where no other host can bind those ports.
+
+**What would restore automatic export safely** (tracked separately): an
+authenticated relay on an endpoint the host itself holds. It would admit only
+this host's senders, forward only to this host's own child, and drop spans,
+including queued retries, once that proof is lost. A boolean check followed by
+a fresh connection to a reusable address is not enough.
 
 ### After startup
 
 The `/phoenix` proxy, the embed-session mint, the startup health wait and
 `/health/detailed` forward or probe only while the spawned child (or a
-descendant) holds a listening socket on exactly `127.0.0.1:<port>`. The child's
-exit is seen on the next check, and a verdict for a running child is cached for
-one second. If the check fails, the proxy returns `503` ("Phoenix not served by
-this host") without contacting the port. Shutdown removes `phoenix.pid` only
-when this host wrote it and it still names this host's child; a record another
-host on the same store wrote over it stays. A stale record is likewise deleted
-only while it is still the one judged stale; if it changed meanwhile, the spawn
-is refused.
+descendant) holds **both** of its listeners: one on exactly `127.0.0.1:<port>`
+(HTTP) and one on `<grpc_port>` (Phoenix binds gRPC on the IPv6 wildcard `[::]`
+itself, in the 17.7 and 20.23 releases checked, so any address the child holds
+there counts). A split bind, where another process won one of the two ports, is
+not ownership. The child's exit is seen on the next check, and a verdict for a
+running child is cached for one second. If the check fails, the proxy returns
+`503` ("Phoenix not served by this host") without contacting the port.
+Shutdown removes `phoenix.pid` only when this host wrote it and it still names
+this host's child; a record another host on the same store wrote over it
+stays. A stale record is likewise deleted only while it is still the one
+judged stale; if it changed meanwhile, the spawn is refused.
 
-Kestrel withdraws the `OTEL_EXPORTER_OTLP_ENDPOINT` and
-`KESTREL_OTEL_PROJECT` values it auto-wired, so agents started from then on do
-not export to whatever holds the port, in three cases:
-
-- supervision ends without a running child (a refused start or restart, after
-  which nothing retries);
-- setup, or the background supervision, fails with an unexpected error
-  (nothing retries either);
-- the startup budget (180 s) runs out without the child ever holding its port
-  while the listener table names another holder of it (a lost bind race; the
-  child can linger, for instance when only one of its ports failed). This
-  check is fresh, never the cached verdict, and the child and its descendants
-  never count as another holder.
-
-A slow first boot with no other holder keeps the endpoint, so a late start
-still traces agents started afterwards. A value the operator set, or changed
-since, is never touched. If the operator supplied the endpoint, nothing is
-withdrawn at all, not even the auto-wired project: the local collector's fate
-does not change how traces are grouped on the operator's collector.
+When the startup budget (180 s) runs out before the child holds both ports,
+the disabled reason names every port the listener table shows held by another
+process, so a collision or split bind reads differently from a slow first
+boot. That check is fresh, never the cached verdict, and the child and its
+descendants never count as another holder. A slow first boot keeps
+supervising: the reason clears itself once the child holds both ports.
 
 ### Running two hosts on one machine
 
@@ -170,41 +204,13 @@ these checks do not govern it.
 
 ### Limits
 
-These checks do not give exclusive ownership of the endpoint.
+These checks do not give exclusive ownership of the ports.
 
-- **Exporters hold a URL, not an owner.** Exporters are never re-checked;
-  they connect to whatever holds the HTTP port.
-  - *Before the child binds.* The endpoint is auto-wired in the host lifespan,
-    before agents start and before the background start has spawned the
-    child. That is deliberate: agents copy the environment when they are
-    spawned. The window lasts from that point until the child binds, which is
-    Phoenix's start-up time. It can run to tens of seconds on a first boot
-    that creates the schema; no measurement was taken. A collector that binds
-    the HTTP port inside it receives spans from every agent started in the
-    meantime. The child then fails to bind, and withdrawal follows, but only
-    for later spawns.
-  - *After the child exits.* Nothing watches the child once the startup wait
-    has returned. A collector that takes the port then receives spans from
-    every process holding the endpoint, including the host's own tracer, which
-    keeps the endpoint it was built with. Nothing withdraws it or restarts
-    Phoenix until the host restarts.
-  - *Withdrawal itself* edits this process's environment from the event loop.
-    An agent spawn copying the environment on another thread at that moment is
-    not synchronized with it.
-- **What would close the exporter gap** (not implemented, design decision):
-  route exports through an endpoint the host itself holds, such as an
-  authenticated OTLP relay on the host's own port that forwards only while the
-  child holds its port, so a lost collector means dropped spans, not leaked
-  ones; or advertise the endpoint only once ownership is established, at the
-  cost of untraced agents started earlier; or have the endpoint authenticate
-  the collector (per-store TLS pinned by exporters), which needs Phoenix-side
-  support confirmed. The conservative operator option today is
-  `KESTREL_PHOENIX_ENABLED=0` (no local collector and no auto-wiring), or
-  dedicated ports per host.
 - **Check-to-connect.** Every check is followed by a separate connection.
   Between them the child can exit and another process bind the port, before
   the health probe, a proxied request, or within the one-second cache. "Not
-  contacted" means "not contacted once a check has seen the change".
+  contacted" means "not contacted once a check has seen the change". This
+  concerns the proxy and health checks only; nothing exports automatically.
 - **Shared listening sockets.** The check shows that the child holds a
   listening socket on the address. It does not show that no other process
   holds the same socket, for instance through descriptor passing.
@@ -216,6 +222,11 @@ These checks do not give exclusive ownership of the endpoint.
   under `SO_REUSEADDR`, which is why the wildcard address is probed too. On
   Windows, `SO_EXCLUSIVEADDRUSE` is expected to refuse any existing binding.
   IPv6-only and dual-stack (`[::]`) holders are not probed.
+- **The collision check matches by port.** Any listener on a configured port,
+  on any address, refuses the boot, including an unrelated OpenTelemetry
+  collector on 4317. That fails closed; narrowing it is tracked separately.
+- **Only the child is signalled.** A descendant that outlives the child and
+  keeps a port makes later starts refuse until the operator stops it.
 - **Staleness without birth identity.** Where the kernel provides no birth
   identity (Windows, or a PID namespace whose `/proc` is not its own), a
   record whose PID was reused within the shared 0.05 s start-time tolerance
@@ -227,10 +238,10 @@ These checks do not give exclusive ownership of the endpoint.
   record.
 
 For the proxy and health checks, a guarantee across the check-to-connect
-window needs the same kind of change as the exporter gap above: the endpoint
-authenticating the collector, or a listening socket the host creates and the
-child inherits, so the port cannot change hands while the host lives. Neither
-is implemented; both need Phoenix-side support to be confirmed first.
+window needs the endpoint to authenticate the collector, or a listening socket
+the host creates and the child inherits, so the port cannot change hands while
+the host lives. Neither is implemented; both need Phoenix-side support to be
+confirmed first.
 
 ## Legacy source-checkout migration
 
@@ -251,9 +262,11 @@ authoritative or merge live databases. Stop Kestrel, back up both directories,
 inspect them through an operator-controlled process, move the non-authoritative
 directory aside, and restart. If the legacy PID is still live, stop that process
 before restarting. Kestrel never stops a Phoenix that serves the legacy store:
-while one holds a configured port, the collision check above refuses the
-boot and leaves the legacy store unmigrated. The startup error reports the
-resolved paths and the exact reason tracing stayed disabled.
+while one holds a configured port, the collision check above refuses the boot
+before any storage step, so the legacy store is neither migrated nor touched,
+and the refusal names it. Once the operator has confirmed and stopped that
+writer, the next start migrates it through the path above. The startup error
+reports the resolved paths and the exact reason tracing stayed disabled.
 
 The repository `/phoenix/` ignore rule is defense in depth for old or manually
 configured checkouts. Ignore rules do not establish privacy; the custody

@@ -106,8 +106,8 @@ def _write_record(sup, pid, started_at, *, birth_id=None):
 
 
 def _running_supervisor(tmp_path, *, root_path="/phoenix", transport=None):
-    """A supervisor whose own child runs and holds its port, wired to a mock
-    upstream if given."""
+    """A supervisor whose own child runs and holds both of its ports, wired to
+    a mock upstream if given."""
     sup = ps.PhoenixSupervisor(
         working_dir=tmp_path / "phoenix",
         port=6006,
@@ -116,7 +116,9 @@ def _running_supervisor(tmp_path, *, root_path="/phoenix", transport=None):
     )
     sup.process = _StubPopen(["stub"])
     sup._spawned_identity = sup._processes.add(
-        sup.process.pid, started_at=4321.0, listening={(LOOPBACK, 6006)}
+        sup.process.pid,
+        started_at=4321.0,
+        listening={(LOOPBACK, 6006), ("::", 4317)},
     )
     if transport is not None:
         sup._client = httpx.AsyncClient(transport=transport, follow_redirects=False)
@@ -244,22 +246,8 @@ def test_explicit_working_dir_override_does_not_restrict_parent_or_migrate(
 
 
 # ---------------------------------------------------------------------------
-# OTLP autowiring (INV-SOLO)
+# Project defaulting (the OTLP endpoint is never auto-set, #4668)
 # ---------------------------------------------------------------------------
-
-
-def test_autowire_sets_endpoint_when_unset(monkeypatch):
-    monkeypatch.delenv("KESTREL_PHOENIX_PORT", raising=False)
-    env = {}
-    result = ps.autowire_otlp_endpoint(env)
-    assert result == "http://127.0.0.1:6006"
-    assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://127.0.0.1:6006"
-
-
-def test_autowire_respects_operator_value():
-    env = {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4317"}
-    assert ps.autowire_otlp_endpoint(env) is None
-    assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://collector:4317"
 
 
 def test_autowire_project_sets_when_unset():
@@ -819,11 +807,20 @@ def test_start_refuses_live_legacy_phoenix_then_migrates_once_it_stops(
     phoenix_harness.serve(31337, [6006])
     phoenix_harness.healthy_ports.add(6006)
 
+    def snapshot():
+        return {
+            path.relative_to(legacy): (path.stat().st_mode, path.read_bytes() if path.is_file() else None)
+            for path in [legacy, *legacy.rglob("*")]
+        }
+
+    before = snapshot()
     sup = ps.PhoenixSupervisor()
     assert sup.start(wait_for_health=False) is False
     assert phoenix_harness.table.delivered == []
     assert phoenix_harness.probed_ports == []
-    assert legacy.exists() and (legacy / "phoenix.db").read_text() == "legacy-history"
+    assert str(legacy) in sup.last_refusal  # the operator is told which store
+    assert snapshot() == before  # not migrated, not hardened, not touched
+    assert not (home / "host-data" / "phoenix").exists()
     assert _StubPopen.instances == []
 
     # The operator stops the legacy Phoenix; the next start migrates + spawns.
@@ -1336,13 +1333,17 @@ async def test_background_startup_surfaces_start_false(monkeypatch):
     app = _fake_app_state()
 
     class _Sup:
+        last_refusal = "its ports or PID record are not clear: held by PID 7000"
+
         def start(self, *, wait_for_health=True):
             return False
 
     await srv._supervise_phoenix_startup(app, _Sup())
 
-    assert app.state.phoenix_disabled_reason is not None
-    assert "start failed" in app.state.phoenix_disabled_reason
+    assert app.state.phoenix_disabled_reason == (
+        "supervised start refused: its ports or PID record are not clear: "
+        "held by PID 7000"
+    )
     # Supervisor reference retained so a slow child can recover / shutdown reaps it.
     assert app.state.phoenix is not None
 
@@ -1385,8 +1386,8 @@ async def test_background_startup_surfaces_budget_expiry(monkeypatch):
         async def is_reachable(self, timeout=2.0):
             return False
 
-        def port_held_by_another(self):
-            return False  # a slow first boot, not a collision
+        def ports_held_by_another(self):
+            return {}  # a slow first boot, not a collision
 
     await srv._supervise_phoenix_startup(app, _Sup())
 

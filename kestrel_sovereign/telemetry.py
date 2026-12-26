@@ -668,6 +668,15 @@ def _resolved_otlp_endpoint() -> Optional[str]:
     )
 
 
+def otlp_endpoint_configured() -> bool:
+    """Whether the operator configured an OTLP endpoint for this process.
+
+    Kestrel never sets one itself (#4668), so this is the operator's choice;
+    ``/health/detailed`` reports it without revealing the URL.
+    """
+    return _resolved_otlp_endpoint() is not None
+
+
 class _NullSpan:
     """Inert span used when the SDK tracer is unavailable — accepts every call."""
 

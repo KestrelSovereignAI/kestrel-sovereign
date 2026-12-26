@@ -96,6 +96,16 @@ def _write_record(sup, identity, *, birth_id=None):
     sup.pid_file.write_text(json.dumps(fields))
 
 
+#: Where Phoenix binds gRPC itself: the IPv6 wildcard (17.7, 20.23).
+_GRPC_WILDCARD = "::"
+
+
+def _serve_both(harness, pid, *, port=6006, grpc_port=4317):
+    """``pid`` holds both of a Phoenix child's listeners, as Phoenix binds them."""
+    harness.serve(pid, [port])
+    harness.serve(pid, [grpc_port], host=_GRPC_WILDCARD)
+
+
 def _nothing_touched(harness):
     """No process was signalled by PID, and no held port was probed over HTTP."""
     assert harness.table.delivered == []
@@ -164,8 +174,8 @@ def restored_app_state():
 def test_real_lifespan_does_not_advertise_otlp_for_a_foreign_collector(
     monkeypatch, harness, restored_app_state,
 ):
-    """The boot gate runs before the OTLP endpoint is autowired, so neither the
-    host nor any agent it spawns is pointed at a port another process holds."""
+    """A foreign collector refuses supervision, and no OTLP endpoint is ever
+    set, so neither the host nor any agent it spawns exports to it."""
     monkeypatch.setenv("KESTREL_API_KEY", "test-key-123")
     unset_environment(
         monkeypatch,
@@ -186,7 +196,6 @@ def test_real_lifespan_does_not_advertise_otlp_for_a_foreign_collector(
     assert response.status_code == 503
     assert getattr(app.state, "phoenix", None) is None
     assert "did not spawn" in app.state.phoenix_disabled_reason
-    assert app.state.phoenix_autowired_env == {}
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
     assert "KESTREL_OTEL_PROJECT" not in os.environ
     assert _Child.instances == []
@@ -424,7 +433,7 @@ def test_without_birth_identity_the_spawned_child_is_supervised_by_handle(
 
     assert sup.start(wait_for_health=False) is True
     assert "birth_id" not in json.loads(sup.pid_file.read_text())
-    harness.table.processes[4321].listening.add((LOOPBACK, 6006))
+    _serve_both(harness, 4321)
     assert sup.owns_collector() is True  # the unreaped Popen handle proves it
 
     sup.stop()
@@ -505,6 +514,52 @@ def test_a_record_replaced_while_being_discarded_refuses_the_spawn(
     _nothing_touched(harness)
 
 
+def test_a_live_peers_record_is_refused_and_left_exactly_as_written(
+    tmp_path, harness,
+):
+    """Another host on this store has just recorded its child, which has not
+    bound yet: both ports are free, yet this host refuses, signals nothing
+    and never deletes or rewrites that record, even at its own shutdown."""
+    peer = harness.table.add(6060, started_at=606.0)
+    sup = _supervisor(tmp_path)
+    _write_record(sup, peer)
+    written = sup.pid_file.read_bytes()
+
+    assert sup.start(wait_for_health=False) is False
+    assert "PID 6060" in sup.last_refusal and "live peer" in sup.last_refusal
+    sup.stop()
+    assert sup.pid_file.read_bytes() == written
+    assert 6060 in harness.table.processes
+    assert _Child.instances == []
+    _nothing_touched(harness)
+
+
+@pytest.mark.parametrize("operator_removed_record", [True, False])
+def test_after_a_confirmed_orphan_is_stopped_the_next_start_is_clean(
+    tmp_path, harness, operator_removed_record,
+):
+    """Recovery after a hard kill, as the refusal message describes it: the
+    operator stops the confirmed orphan themselves and frees both ports; the
+    record is then either removed by them or found stale. Kestrel never
+    signalled the orphan."""
+    orphan = harness.table.add(5150, started_at=77.0)
+    _serve_both(harness, 5150)
+    sup = _supervisor(tmp_path)
+    _write_record(sup, orphan)
+    assert sup.start(wait_for_health=False) is False
+    assert harness.table.delivered == []
+
+    del harness.table.processes[5150]  # stopped by the operator, ports free
+    if operator_removed_record:
+        sup.pid_file.unlink()
+
+    assert sup.start(wait_for_health=False) is True
+    assert sup.last_refusal is None
+    assert json.loads(sup.pid_file.read_text())["pid"] == _Child.pid
+    sup.stop()
+    _nothing_touched(harness)
+
+
 def test_refused_start_keeps_orphan_evidence_through_shutdown(tmp_path, harness):
     recorded = harness.table.add(5150, started_at=500.0)
     sup = _supervisor(tmp_path)
@@ -546,7 +601,7 @@ def _spawned_with_upstream(tmp_path, *, listening):
         sup.process.pid, entry.started_at, entry.birth_id
     )
     if listening:
-        entry.listening.add((LOOPBACK, 6006))
+        entry.listening.update({(LOOPBACK, 6006), (_GRPC_WILDCARD, 4317)})
     sup._client = httpx.AsyncClient(
         transport=httpx.MockTransport(handler), follow_redirects=False
     )
@@ -607,36 +662,36 @@ def test_wait_for_health_ignores_an_answer_from_another_holder(tmp_path, harness
 def test_ownership_verdict_is_reused_briefly_then_rechecked(tmp_path, harness, monkeypatch):
     sup, _contacted = _spawned_with_upstream(tmp_path, listening=True)
     calls: list = []
-    original = harness.table.pid_listens_on
+    original = harness.table.listen_addresses_with_descendants
 
-    def counting(pid, host, port):
-        calls.append(port)
-        return original(pid, host, port)
+    def counting(pid):
+        calls.append(pid)
+        return original(pid)
 
-    monkeypatch.setattr(harness.table, "pid_listens_on", counting)
+    monkeypatch.setattr(harness.table, "listen_addresses_with_descendants", counting)
 
     assert sup.owns_collector() is True
     assert sup.owns_collector() is True
-    assert calls == [6006]
+    assert calls == [sup.process.pid]
     harness.table.processes[sup.process.pid].listening.clear()
     identity, checked_at, verdict = sup._ownership_verdict
     sup._ownership_verdict = (
         identity, checked_at - ps._OWNERSHIP_CACHE_SECONDS - 0.01, verdict
     )
     assert sup.owns_collector() is False
-    assert calls == [6006, 6006]
+    assert calls == [sup.process.pid, sup.process.pid]
 
 
 @pytest.mark.asyncio
 async def test_child_exit_then_takeover_is_not_queried_or_signalled(tmp_path, harness):
     """The child exits after startup and another collector takes the port. The
     exit is seen on the next check (no cache window), and the newcomer is
-    neither proxied to nor signalled at shutdown. Exporters that already hold
-    the endpoint are outside this check (documented limit)."""
+    neither proxied to nor signalled at shutdown. No exporter holds the
+    endpoint, because none is ever set automatically (rv-4668-1)."""
     sup = _supervisor(tmp_path)
     assert sup.start(wait_for_health=False) is True
     child = _Child.instances[-1]
-    harness.table.processes[child.pid].listening.add((LOOPBACK, 6006))
+    _serve_both(harness, child.pid)
     contacted: list = []
     sup._client = httpx.AsyncClient(
         transport=httpx.MockTransport(
@@ -648,7 +703,7 @@ async def test_child_exit_then_takeover_is_not_queried_or_signalled(tmp_path, ha
 
     child.exit()
     harness.table.add(7000)
-    harness.serve(7000, [6006])
+    _serve_both(harness, 7000)
     harness.healthy_ports.add(6006)
 
     assert sup.owns_collector() is False
@@ -664,86 +719,208 @@ async def test_child_exit_then_takeover_is_not_queried_or_signalled(tmp_path, ha
 
 
 # ---------------------------------------------------------------------------
-# OTLP export across the startup boundary
+# No automatic export: a lost startup race reaches nobody (rv-4668-1)
 # ---------------------------------------------------------------------------
 
 
-class _LosesBindRace(_Child):
-    """A child whose port another collector binds first: it then exits."""
+class _RaceChild(_Child):
+    """A child whose ports another host may take after this host's gate passed.
+
+    It is constructed only once the collision gate has found both ports free,
+    which is the barrier: host A is paused before its child binds, host B
+    (PID 7000) binds first, then A is released into one ``outcome``:
+
+    - ``exiting``: B holds both ports; A's child cannot bind and exits.
+    - ``lingering``: B holds both ports; A's child stays up, bound to neither.
+    - ``split``: B holds only gRPC; A's child binds HTTP and stays up.
+    - ``owned``: the control; nobody interferes and A's child binds both.
+    """
+
+    outcome = "owned"
+    harness = None
 
     def __init__(self, argv, **kwargs):
         super().__init__(argv, **kwargs)
-        _Child.table.add(7000)
         self._polls = 0
-        self._harness.serve(7000, [6006])
-        self._harness.healthy_ports.add(6006)
+        harness = type(self).harness
+        harness.healthy_ports.add(6006)  # whoever holds HTTP answers a probe
+        if self.outcome == "owned":
+            _serve_both(harness, self.pid)
+            return
+        harness.table.add(7000)
+        if self.outcome == "split":
+            harness.serve(7000, [4317], host=_GRPC_WILDCARD)
+            harness.serve(self.pid, [6006])
+        else:
+            _serve_both(harness, 7000)
 
     def poll(self):
         self._polls += 1
-        if self._polls >= 2 and self._alive:
-            self.exit()  # failed to bind 127.0.0.1:6006
+        if self.outcome == "exiting" and self._polls >= 2 and self._alive:
+            self.exit()
         return super().poll()
 
 
-@pytest.mark.asyncio
-async def test_boot_race_withdraws_the_autowired_endpoint(tmp_path, harness, monkeypatch):
-    """Another collector binds the port after the boot check passed and before
-    the child could bind it. The child exits, the restart is refused, and the
-    endpoint this host auto-wired is withdrawn so agents started from now on
-    do not export to the newcomer. Processes that already inherited the
-    endpoint are not covered (documented limit)."""
+@pytest.fixture
+def telemetry_state():
+    """The process tracer state, reset around the test."""
+    from kestrel_sovereign import telemetry
+
+    telemetry._reset_tracer_for_tests()
+    yield telemetry
+    telemetry._reset_tracer_for_tests()
+
+
+def _assert_nothing_exports(telemetry):
+    """No OTLP endpoint for the host or for any agent spawned now, and the
+    host's own tracer, built from this environment, has no exporter."""
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
+    assert "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" not in os.environ
+    telemetry._reset_tracer_for_tests()
+    assert telemetry.llm_tracing_enabled() is False
+
+
+def _recording_upstream(monkeypatch):
+    """Every request the supervisor's HTTP client sends, answered 200."""
+    contacted: list = []
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: contacted.append(str(request.url))
+            or httpx.Response(200, content=b"<html>phoenix</html>")
+        ),
+        follow_redirects=False,
+    )
+    monkeypatch.setattr(ps.PhoenixSupervisor, "_proxy_client", lambda self: client)
+    return contacted, client
+
+
+async def _race(setup_env, harness, monkeypatch, outcome):
     from kestrel_sovereign import server
 
-    monkeypatch.setattr(_LosesBindRace, "_harness", harness, raising=False)
-    monkeypatch.setattr(ps.subprocess, "Popen", _LosesBindRace)
-    endpoint = "http://127.0.0.1:6006"
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
-    monkeypatch.setenv("KESTREL_OTEL_PROJECT", "kestrel-fleet")
-    sup = _supervisor(tmp_path)
-    app = types.SimpleNamespace(
-        state=types.SimpleNamespace(
-            phoenix=sup,
-            phoenix_disabled_reason=None,
-            phoenix_start_task=None,
-            phoenix_autowired_env={
-                "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
-                "KESTREL_OTEL_PROJECT": "kestrel-fleet",
-            },
-        )
-    )
+    monkeypatch.setattr(ps, "should_supervise_phoenix", lambda: True)
+    monkeypatch.setattr(_RaceChild, "outcome", outcome)
+    monkeypatch.setattr(_RaceChild, "harness", harness)
+    monkeypatch.setattr(ps.subprocess, "Popen", _RaceChild)
+    monkeypatch.setattr(server, "_PHOENIX_STARTUP_BUDGET_SECONDS", 0.2)
+    monkeypatch.setattr(server, "_PHOENIX_STARTUP_POLL_SECONDS", 0.02)
+    return server
 
-    await server._supervise_phoenix_startup(app, sup)
 
-    assert "restart failed" in app.state.phoenix_disabled_reason
-    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
-    assert "KESTREL_OTEL_PROJECT" not in os.environ
-    assert app.state.phoenix_autowired_env == {}
-    assert len(_Child.instances) == 1  # no second child into the held port
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    [
+        (
+            "exiting",
+            "supervised restart refused: its ports or PID record are not "
+            "clear: Phoenix port 127.0.0.1:6006 is held by PID 7000",
+        ),
+        ("lingering", "(port 4317 by PID 7000; port 6006 by PID 7000)"),
+        ("split", "(port 4317 by PID 7000)"),
+    ],
+)
+async def test_a_lost_startup_race_sends_the_winner_nothing(
+    setup_env, harness, monkeypatch, telemetry_state, outcome, reason,
+):
+    """Host B wins A's ports (or only gRPC) while A's child is starting. The
+    host, the agents it starts at boot and those it starts later have no
+    endpoint at all, so none of A's spans can reach B; A refuses, names B,
+    serves 503 and signals nothing."""
+    server = await _race(setup_env, harness, monkeypatch, outcome)
+    contacted, client = _recording_upstream(monkeypatch)
+
+    await server._start_phoenix_supervision(setup_env)
+    _assert_nothing_exports(telemetry_state)  # the host and its boot agents
+    await setup_env.state.phoenix_task
+    _assert_nothing_exports(telemetry_state)  # agents started from now on
+
+    sup = setup_env.state.phoenix
+    assert reason in setup_env.state.phoenix_disabled_reason
+    assert sup.owns_collector() is False
+    assert (await ps.proxy_to_phoenix(_request(), sup, "")).status_code == 503
+    tracing = await server._phoenix_tracing_status(setup_env)
+    assert tracing["reachable"] is False
+    assert tracing["disabled_reason"] == setup_env.state.phoenix_disabled_reason
+    assert tracing["otlp_export"].startswith("off")
+    assert len(_Child.instances) == 1  # no second child into the held ports
+    sup.stop()
+    assert contacted == []
     assert 7000 in harness.table.processes
     _nothing_touched(harness)
+    await client.aclose()
 
 
-def test_withdrawal_leaves_an_endpoint_the_operator_changed(monkeypatch):
-    from kestrel_sovereign import server
+@pytest.mark.asyncio
+async def test_an_owned_start_is_served_and_still_exports_nothing(
+    setup_env, harness, monkeypatch, telemetry_state,
+):
+    """The control: A's child holds both ports, so /phoenix is served and
+    health is clear, yet no endpoint is set and no exporter starts."""
+    server = await _race(setup_env, harness, monkeypatch, "owned")
+    contacted, client = _recording_upstream(monkeypatch)
 
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.internal:4318")
-    app = types.SimpleNamespace(
-        state=types.SimpleNamespace(
-            phoenix_autowired_env={"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:6006"}
-        )
+    await server._start_phoenix_supervision(setup_env)
+    _assert_nothing_exports(telemetry_state)
+    await setup_env.state.phoenix_task
+    _assert_nothing_exports(telemetry_state)
+
+    sup = setup_env.state.phoenix
+    assert setup_env.state.phoenix_disabled_reason is None
+    assert sup.owns_collector() is True
+    assert (await ps.proxy_to_phoenix(_request(), sup, "")).status_code == 200
+    tracing = await server._phoenix_tracing_status(setup_env)
+    assert tracing["reachable"] is True
+    assert tracing["otlp_export"].startswith("off")
+    assert contacted and all(url.startswith("http://127.0.0.1:6006/") for url in contacted)
+    sup.stop()
+    assert _Child.instances[-1].signals  # stopped through its own handle
+    _nothing_touched(harness)
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_an_operator_endpoint_is_kept_and_reported_without_its_url(
+    setup_env, harness, monkeypatch,
+):
+    """An endpoint the operator set is theirs: kept as set, reported only as
+    configured on /health/detailed."""
+    endpoint = "http://collector.internal:4318"
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
+    server = await _race(setup_env, harness, monkeypatch, "owned")
+    _contacted, client = _recording_upstream(monkeypatch)
+
+    await server._start_phoenix_supervision(setup_env)
+    await setup_env.state.phoenix_task
+
+    assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == endpoint
+    tracing = await server._phoenix_tracing_status(setup_env)
+    assert tracing["otlp_export"] == "operator-configured"
+    assert endpoint not in json.dumps(tracing)
+    setup_env.state.phoenix.stop()
+    await client.aclose()
+
+
+def test_no_endpoint_means_no_exporter_even_with_tracing_forced_on(
+    monkeypatch, telemetry_state,
+):
+    """No SDK default selects a local collector: without an endpoint, forcing
+    tracing on still builds no exporter."""
+    sdk_tracing = pytest.importorskip("kestrel_sdk.tracing")
+    unset_environment(
+        monkeypatch, "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
     )
+    monkeypatch.setenv("KESTREL_TRACING_ENABLED", "1")
 
-    assert server._withdraw_phoenix_autowiring(app) == ()
-    assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://collector.internal:4318"
+    assert sdk_tracing.configure(service_name="kestrel-4668-test").enabled is False
+    assert telemetry_state.llm_tracing_enabled() is False
+    assert telemetry_state.otlp_endpoint_configured() is False
 
 
-def test_autowired_endpoint_names_only_the_http_port(monkeypatch):
+def test_the_guidance_endpoint_names_only_the_http_port(monkeypatch):
     monkeypatch.setenv("KESTREL_PHOENIX_PORT", "6206")
     monkeypatch.setenv("KESTREL_PHOENIX_GRPC_PORT", "4517")
-    env: dict = {}
 
-    assert ps.autowire_otlp_endpoint(env) == "http://127.0.0.1:6206"
-    assert all("4517" not in value for value in env.values())
+    assert ps.phoenix_otlp_endpoint() == "http://127.0.0.1:6206"
 
 
 # ---------------------------------------------------------------------------
@@ -771,8 +948,7 @@ def test_port_settings_drive_endpoint_proxy_target_and_child(tmp_path, monkeypat
     monkeypatch.setenv("KESTREL_PHOENIX_GRPC_PORT", "4517")
     sup = ps.PhoenixSupervisor(working_dir=tmp_path / "host-b")
 
-    env: dict = {}
-    assert ps.autowire_otlp_endpoint(env) == "http://127.0.0.1:6206"
+    assert ps.phoenix_otlp_endpoint() == "http://127.0.0.1:6206"
     assert sup.upstream_url("v1/traces") == "http://127.0.0.1:6206/v1/traces"
     child_env = sup.build_env(base_env={})
     assert (child_env["PHOENIX_PORT"], child_env["PHOENIX_GRPC_PORT"]) == ("6206", "4517")
@@ -828,8 +1004,11 @@ def test_psutil_primitives_read_listen_sockets_and_descendants(psutil_registry):
     assert table._listen_addresses(30) == frozenset({("0.0.0.0", 6006)})
     assert table._listen_addresses(99) == frozenset()
     assert table._descendants(33) == [34]
-    assert table.pid_listens_on(30, LOOPBACK, 6006) is False  # wildcard ≠ exact
-    assert table.pid_listens_on(33, LOOPBACK, 6006) is True  # via a descendant
+    assert (LOOPBACK, 6006) not in table.listen_addresses_with_descendants(30)
+    assert table.listen_addresses_with_descendants(33) == frozenset(
+        {(LOOPBACK, 6006)}
+    )  # via a descendant
+    assert table.with_descendants(33) == frozenset({33, 34})
     with pytest.raises(ps.ProcessInspectionError):
         table._listen_addresses(35)
 
@@ -978,7 +1157,7 @@ def test_every_poll_and_signal_of_the_child_holds_the_process_lock(
     monkeypatch.setattr(ps.subprocess, "Popen", _LockCheckedChild)
 
     assert sup.start(wait_for_health=False) is True
-    harness.table.processes[4321].listening.add((LOOPBACK, 6006))
+    _serve_both(harness, 4321)
     assert sup.running is True
     assert sup.owns_collector() is True
     sup.stop(timeout=1.0)
@@ -1098,7 +1277,7 @@ def test_stop_escalates_to_kill_through_the_handle(tmp_path, harness, monkeypatc
     _nothing_touched(harness)
 
 
-def test_port_held_by_another_reads_the_listener_table_only(
+def test_ports_held_by_another_reads_the_listener_table_only(
     tmp_path, harness, monkeypatch,
 ):
     sup = _supervisor(tmp_path)
@@ -1108,16 +1287,14 @@ def test_port_held_by_another_reads_the_listener_table_only(
         "_port_in_use",
         lambda self, port: (_ for _ in ()).throw(AssertionError("no bind probe")),
     )
-    assert sup.port_held_by_another() is False  # nothing on the port
+    assert sup.ports_held_by_another() == {}  # nothing on either port
 
     harness.table.add(7000)
-    harness.serve(7000, [6006])
-    sup._ownership_verdict = None
-    assert sup.port_held_by_another() is True
+    harness.serve(7000, [4317], host=_GRPC_WILDCARD)
+    assert sup.ports_held_by_another() == {4317: (7000,)}  # a split bind
 
-    harness.table.processes[4321].listening.add((LOOPBACK, 6006))
-    sup._ownership_verdict = None
-    assert sup.port_held_by_another() is False  # the child holds it
+    harness.serve(7000, [6006])
+    assert sup.ports_held_by_another() == {6006: (7000,), 4317: (7000,)}
 
 
 def test_a_child_binding_inside_the_cache_window_is_not_another_holder(
@@ -1133,26 +1310,27 @@ def test_a_child_binding_inside_the_cache_window_is_not_another_holder(
     child = _Child.instances[-1]
     assert sup.owns_collector() is False  # cached: the child has not bound yet
 
-    harness.serve(child.pid, [6006])  # it binds before the cache expires
+    _serve_both(harness, child.pid)  # it binds before the cache expires
     harness.table.add(7000)
     harness.serve(7000, [6006], host="0.0.0.0")
-    assert sup.port_held_by_another() is False
+    assert sup.ports_held_by_another() == {}
 
 
-def test_a_childs_descendant_on_the_port_is_not_another_holder(tmp_path, harness):
-    """A worker of the child on another address is the child, not a collision."""
+def test_a_childs_descendant_on_the_ports_is_not_another_holder(tmp_path, harness):
+    """A worker of the child on other addresses is the child, not a collision."""
     sup = _supervisor(tmp_path)
     assert sup.start(wait_for_health=False) is True
     child = _Child.instances[-1]
     harness.table.add(4400, parent=child.pid)
     harness.serve(4400, [6006], host="0.0.0.0")
+    harness.serve(4400, [4317], host=_GRPC_WILDCARD)
 
-    assert sup.owns_collector() is False  # not on the loopback address
-    assert sup.port_held_by_another() is False
+    assert sup.owns_collector() is False  # HTTP not on the loopback address
+    assert sup.ports_held_by_another() == {}
 
     harness.table.add(7000)
     harness.serve(7000, [6006])
-    assert sup.port_held_by_another() is True
+    assert sup.ports_held_by_another() == {6006: (7000,)}
 
 
 def test_unlistable_descendants_count_every_holder_as_another(
@@ -1167,19 +1345,16 @@ def test_unlistable_descendants_count_every_holder_as_another(
         raise ps.ProcessInspectionError(f"cannot list children of PID {pid}")
 
     monkeypatch.setattr(type(harness.table), "_descendants", unreadable)
-    assert sup.port_held_by_another() is True
+    assert sup.ports_held_by_another() == {6006: (child.pid,)}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("held_by_another", [True, False])
-async def test_budget_expiry_withdraws_the_endpoint_only_on_a_collision(
-    monkeypatch, held_by_another,
-):
+@pytest.mark.parametrize("held", [{6006: (7000,)}, {}])
+async def test_budget_expiry_names_a_collision_or_a_slow_start(monkeypatch, held):
+    """The budget alone proves neither; the reason says which it saw."""
     from kestrel_sovereign import server
 
     monkeypatch.setattr(server, "_PHOENIX_STARTUP_BUDGET_SECONDS", 0.0)
-    endpoint = "http://127.0.0.1:6006"
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
 
     class _Sup:
         def start(self, *, wait_for_health=True):
@@ -1192,22 +1367,22 @@ async def test_budget_expiry_withdraws_the_endpoint_only_on_a_collision(
         async def is_reachable(self, timeout=2.0):
             return False
 
-        def port_held_by_another(self):
-            return held_by_another
+        def ports_held_by_another(self):
+            return held
 
     app = types.SimpleNamespace(
         state=types.SimpleNamespace(
-            phoenix=object(),
-            phoenix_disabled_reason=None,
-            phoenix_start_task=None,
-            phoenix_autowired_env={"OTEL_EXPORTER_OTLP_ENDPOINT": endpoint},
+            phoenix=object(), phoenix_disabled_reason=None, phoenix_start_task=None
         )
     )
 
     await server._supervise_phoenix_startup(app, _Sup())
 
-    assert "did not become reachable" in app.state.phoenix_disabled_reason
-    assert ("OTEL_EXPORTER_OTLP_ENDPOINT" in os.environ) is (not held_by_another)
+    reason = app.state.phoenix_disabled_reason
+    if held:
+        assert "another process holds this host's Phoenix ports (port 6006 by PID 7000)" in reason
+    else:
+        assert "did not become reachable" in reason
 
 
 # ---------------------------------------------------------------------------
@@ -1244,13 +1419,12 @@ async def test_phoenix_setup_under_pytest_supervises_nothing(setup_env, harness)
 
     assert setup_env.state.phoenix is None
     assert setup_env.state.phoenix_task is None
-    assert setup_env.state.phoenix_autowired_env == {}
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
     assert _Child.instances == []
 
 
 @pytest.mark.asyncio
-async def test_phoenix_setup_does_not_autowire_when_custody_fails(
+async def test_phoenix_setup_when_custody_fails_supervises_nothing(
     setup_env, harness, monkeypatch,
 ):
     from kestrel_sovereign import server
@@ -1266,13 +1440,12 @@ async def test_phoenix_setup_does_not_autowire_when_custody_fails(
 
     assert setup_env.state.phoenix is None
     assert "custody could not be established" in setup_env.state.phoenix_disabled_reason
-    assert setup_env.state.phoenix_autowired_env == {}
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
     assert "KESTREL_OTEL_PROJECT" not in os.environ
 
 
 @pytest.mark.asyncio
-async def test_phoenix_setup_does_not_advertise_otlp_for_a_foreign_collector(
+async def test_phoenix_setup_refuses_a_foreign_collector(
     setup_env, harness, monkeypatch,
 ):
     from kestrel_sovereign import server
@@ -1286,7 +1459,6 @@ async def test_phoenix_setup_does_not_advertise_otlp_for_a_foreign_collector(
 
     assert setup_env.state.phoenix is None
     assert "did not spawn" in setup_env.state.phoenix_disabled_reason
-    assert setup_env.state.phoenix_autowired_env == {}
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
     assert "KESTREL_OTEL_PROJECT" not in os.environ
     assert _Child.instances == []
@@ -1294,11 +1466,11 @@ async def test_phoenix_setup_does_not_advertise_otlp_for_a_foreign_collector(
 
 
 @pytest.mark.asyncio
-async def test_phoenix_setup_autowires_and_supervises_when_ports_are_clear(
+async def test_phoenix_setup_supervises_without_an_endpoint_when_ports_are_clear(
     setup_env, harness, monkeypatch,
 ):
-    """Clear ports: the endpoint and project are auto-wired, recorded as this
-    host's own, and background supervision starts with this supervisor."""
+    """Clear ports: background supervision starts with this supervisor and the
+    project is defaulted, but no OTLP endpoint is set (rv-4668-1)."""
     from kestrel_sovereign import server
 
     monkeypatch.setattr(ps, "should_supervise_phoenix", lambda: True)
@@ -1312,24 +1484,20 @@ async def test_phoenix_setup_autowires_and_supervises_when_ports_are_clear(
     await server._start_phoenix_supervision(setup_env)
     await setup_env.state.phoenix_task
 
-    endpoint = f"http://127.0.0.1:{ps.DEFAULT_PHOENIX_PORT}"
     assert isinstance(setup_env.state.phoenix, ps.PhoenixSupervisor)
     assert supervised == [setup_env.state.phoenix]
     assert setup_env.state.phoenix_disabled_reason is None
-    assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == endpoint
-    assert setup_env.state.phoenix_autowired_env == {
-        "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
-        "KESTREL_OTEL_PROJECT": ps.DEFAULT_OTEL_PROJECT,
-    }
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
+    assert os.environ["KESTREL_OTEL_PROJECT"] == ps.DEFAULT_OTEL_PROJECT
     assert _Child.instances == []  # spawning is the background task's job
     _nothing_touched(harness)
 
 
 @pytest.mark.asyncio
-async def test_phoenix_setup_failing_after_autowiring_withdraws_the_endpoint(
+async def test_phoenix_setup_error_is_reported_and_supervises_nothing(
     setup_env, harness, monkeypatch,
 ):
-    """A setup error after the endpoint is set leaves nothing advertised."""
+    """A setup error leaves tracing off with the reason recorded."""
     from kestrel_sovereign import server
 
     monkeypatch.setattr(ps, "should_supervise_phoenix", lambda: True)
@@ -1345,7 +1513,6 @@ async def test_phoenix_setup_failing_after_autowiring_withdraws_the_endpoint(
     assert setup_env.state.phoenix_task is None
     assert "supervision setup failed" in setup_env.state.phoenix_disabled_reason
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
-    assert setup_env.state.phoenix_autowired_env == {}
     assert _Child.instances == []
     _nothing_touched(harness)
 
@@ -1387,47 +1554,3 @@ def test_new_childs_identity_is_read_under_the_process_lock(tmp_path, harness, m
     assert sup.start(wait_for_health=False) is True
     assert unlocked == []
     assert json.loads(sup.pid_file.read_text())["pid"] == 4321
-
-
-@pytest.mark.asyncio
-async def test_unexpected_supervision_error_withdraws_the_autowired_endpoint(monkeypatch):
-    from kestrel_sovereign import server
-
-    endpoint = "http://127.0.0.1:6006"
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
-
-    class _Sup:
-        def start(self, *, wait_for_health=True):
-            raise RuntimeError("probe socket exhausted")
-
-    app = types.SimpleNamespace(
-        state=types.SimpleNamespace(
-            phoenix=object(),
-            phoenix_disabled_reason=None,
-            phoenix_start_task=None,
-            phoenix_autowired_env={"OTEL_EXPORTER_OTLP_ENDPOINT": endpoint},
-        )
-    )
-
-    await server._supervise_phoenix_startup(app, _Sup())
-
-    assert "background supervision error" in app.state.phoenix_disabled_reason
-    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
-
-
-def test_withdrawal_leaves_the_project_when_the_operator_owns_the_endpoint(monkeypatch):
-    """The operator exported to their own collector; Kestrel only auto-set the
-    project. A local Phoenix failure must not regroup traces there."""
-    from kestrel_sovereign import server
-
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.internal:4318")
-    monkeypatch.setenv("KESTREL_OTEL_PROJECT", ps.DEFAULT_OTEL_PROJECT)
-    app = types.SimpleNamespace(
-        state=types.SimpleNamespace(
-            phoenix_autowired_env={"KESTREL_OTEL_PROJECT": ps.DEFAULT_OTEL_PROJECT}
-        )
-    )
-
-    assert server._withdraw_phoenix_autowiring(app) == ()
-    assert os.environ["KESTREL_OTEL_PROJECT"] == ps.DEFAULT_OTEL_PROJECT
-    assert app.state.phoenix_autowired_env == {}
