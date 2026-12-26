@@ -18,7 +18,7 @@ class NativeStoreSchema(Enum):
     payload encoding. A standalone TaskStore never proves the other stores.
     """
 
-    CORE = ("core", 7)
+    CORE = ("core", 8)
     MEMORY = ("memory", 1)
     FEEDBACK = ("feedback", 1)
     PUSH = ("push", 4)
@@ -36,7 +36,8 @@ ADDITIVE_ONLINE_UPGRADES = MappingProxyType(
     {
         # 6: a2a_tool_dispatches.dispatch_id and parent_dispatch_id (#3995).
         # 7: nullable native action identity on the canonical dispatch row.
-        NativeStoreSchema.CORE.value[0]: frozenset({5, 6}),
+        # 8: nullable per-call cost columns on a2a_llm_calls (#4614).
+        NativeStoreSchema.CORE.value[0]: frozenset({5, 6, 7}),
     }
 )
 

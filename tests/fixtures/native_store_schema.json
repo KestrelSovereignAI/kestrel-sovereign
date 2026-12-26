@@ -106,7 +106,7 @@
         "table": "a2a_tool_dispatches"
       }
     },
-    "revision": 7,
+    "revision": 8,
     "tables": {
       "a2a_contexts": {
         "columns": [
@@ -275,9 +275,37 @@
             false,
             "'{}'",
             0
+          ],
+          [
+            "cost_usd",
+            "REAL",
+            false,
+            null,
+            0
+          ],
+          [
+            "cost_basis",
+            "TEXT",
+            false,
+            null,
+            0
+          ],
+          [
+            "cost_reason",
+            "TEXT",
+            false,
+            null,
+            0
+          ],
+          [
+            "cost_computed_usd",
+            "REAL",
+            false,
+            null,
+            0
           ]
         ],
-        "sql": "CREATE TABLE a2a_llm_calls ( id TEXT PRIMARY KEY, timestamp TEXT DEFAULT (datetime('now')), agent_did TEXT, session_id TEXT, companion_id TEXT, user_id TEXT, provider TEXT NOT NULL, model TEXT NOT NULL, system_prompt_preview TEXT, user_prompt_preview TEXT, response_preview TEXT, input_tokens INTEGER, output_tokens INTEGER, duration_ms INTEGER NOT NULL, success INTEGER DEFAULT 1, error_message TEXT, tool_calls TEXT, metadata TEXT DEFAULT '{}' )"
+        "sql": "CREATE TABLE a2a_llm_calls ( id TEXT PRIMARY KEY, timestamp TEXT DEFAULT (datetime('now')), agent_did TEXT, session_id TEXT, companion_id TEXT, user_id TEXT, provider TEXT NOT NULL, model TEXT NOT NULL, system_prompt_preview TEXT, user_prompt_preview TEXT, response_preview TEXT, input_tokens INTEGER, output_tokens INTEGER, duration_ms INTEGER NOT NULL, success INTEGER DEFAULT 1, error_message TEXT, tool_calls TEXT, metadata TEXT DEFAULT '{}', cost_usd REAL, cost_basis TEXT, cost_reason TEXT, cost_computed_usd REAL )"
       },
       "a2a_native_question_wakes": {
         "columns": [

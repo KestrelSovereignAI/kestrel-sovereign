@@ -29,6 +29,7 @@ from kestrel_sovereign.execution_custody import (
     execution_cleanup_debts,
 )
 from dataclasses import replace
+from decimal import Decimal, InvalidOperation
 import httpx
 from typing import List, Optional, Dict, Any, Type, AsyncIterator, TYPE_CHECKING, Union
 import openai
@@ -47,12 +48,53 @@ from kestrel_sdk.llm.decisions import (
 )
 from .decisions.http import post_systemone, systemone_body
 from .openai_adapter import OpenAIAdapter
-from .model_metadata import ModelInfo, ModelCategory
+from .model_metadata import TOKENS_PER_PRICE_UNIT, ModelInfo, ModelCategory, ModelPricing
 from .output_ceiling import reported_token_limit
 from kestrel_sovereign.kestrel_config.constants import HTTP_TIMEOUT_DEFAULT
 from kestrel_sovereign.kestrel_config.defaults import get_openrouter_api_base
 
 logger = logging.getLogger(__name__)
+
+
+def _per_token_to_per_million(value: Any) -> Optional[float]:
+    """An OpenRouter per-token USD price string as USD per 1M tokens.
+
+    ``None`` when the value is absent, unreadable or negative: OpenRouter
+    lists ``"-1"`` for routers whose price varies by the model they pick.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        per_token = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    if not per_token.is_finite() or per_token < 0:
+        return None
+    return float(per_token * TOKENS_PER_PRICE_UNIT)
+
+
+def openrouter_listed_pricing(raw: Any) -> Optional[ModelPricing]:
+    """The price OpenRouter's ``/models`` lists for a model (#4614, #2814).
+
+    ``None`` unless the listing prices both prompt and completion tokens. A
+    model with a per-request fee is also ``None``: its token price alone
+    would understate every call. A missing price is unknown, never ``$0``.
+    """
+    if not isinstance(raw, dict):
+        return None
+    prompt = _per_token_to_per_million(raw.get("prompt"))
+    completion = _per_token_to_per_million(raw.get("completion"))
+    if prompt is None or completion is None:
+        return None
+    request_fee = raw.get("request")
+    if request_fee is not None and _per_token_to_per_million(request_fee) != 0:
+        return None
+    return ModelPricing(
+        input=prompt,
+        output=completion,
+        cache_read=_per_token_to_per_million(raw.get("input_cache_read")),
+        cache_write=_per_token_to_per_million(raw.get("input_cache_write")),
+    )
 
 
 class OpenRouterAdapter(ModelKeyedEmbeddingSpace, OpenAIAdapter):
@@ -365,20 +407,6 @@ class OpenRouterAdapter(ModelKeyedEmbeddingSpace, OpenAIAdapter):
                 supports_vision = "image" in input_modalities
                 supports_tools = "tools" in supported_params or "tool_choice" in supported_params
 
-                # Parse pricing (OpenRouter uses per-token pricing)
-                # #2814: neither local is read — ModelInfo has no pricing field,
-                # so this conversion is discarded and OpenRouter cost is never
-                # surfaced. Either wire pricing onto ModelInfo or drop the block;
-                # kept for now so the unfinished intent stays visible.
-                pricing = m.get("pricing", {})
-                # OpenRouter prices are strings like "0.00001" per token
-                try:
-                    input_price = float(pricing.get("prompt", "0")) * 1_000_000  # noqa: F841 - see #2814
-                    output_price = float(pricing.get("completion", "0")) * 1_000_000  # noqa: F841 - see #2814
-                except (ValueError, TypeError):
-                    input_price = 0.0  # noqa: F841 - see #2814
-                    output_price = 0.0  # noqa: F841 - see #2814
-
                 # Determine category
                 category = ModelCategory.CHAT
                 if "embedding" in model_id.lower():
@@ -410,6 +438,9 @@ class OpenRouterAdapter(ModelKeyedEmbeddingSpace, OpenAIAdapter):
                     # ``anthropic/claude-3-opus``) so UI can facet the
                     # meta-provider catalog without re-parsing ids (#2262).
                     underlying_provider=underlying_provider,
+                    # The listed price is the canonical pricing's cross-check
+                    # for the ``usage.cost`` each generation reports (#4614).
+                    pricing=openrouter_listed_pricing(m.get("pricing")),
                 ))
 
             logger.info(f"OpenRouter: discovered {len(models)} models")

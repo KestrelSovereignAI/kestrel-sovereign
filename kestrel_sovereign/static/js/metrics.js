@@ -4,6 +4,7 @@
  */
 
 import API from './api.js';
+import { renderModelCostTable } from './model_costs.mjs';
 
 // ============================================================================
 // DOM References & State
@@ -95,6 +96,9 @@ export async function loadMetrics() {
     // #879: deep-link defense — no /api/observability fetches when the host
     // opted out of the metrics surface.
     if (!API.hasCapability('metrics')) return;
+    // #4614: the cost card loads on its own, so its failure cannot blank
+    // the rest of the panel, nor theirs the cost card.
+    const costs = loadModelCosts();
     try {
         // #2317: core no longer serves an agent-scoped
         // /api/observability/events — the fleet host feature owns the raw
@@ -124,6 +128,25 @@ export async function loadMetrics() {
                 </div>
             `;
         }
+    }
+    await costs;
+}
+
+// ============================================================================
+// Model Cost (#4614)
+// ============================================================================
+
+async function loadModelCosts() {
+    const container = document.getElementById('metrics-model-costs');
+    if (!container) return;
+    try {
+        const data = await API.request('/api/observability/costs?period=week');
+        container.innerHTML = renderModelCostTable(data, escapeHtml);
+    } catch (e) {
+        console.error('Failed to load model costs:', e);
+        container.innerHTML = `
+            <p class="text-muted text-sm">Unable to load model costs: ${escapeHtml(e.message)}</p>
+        `;
     }
 }
 

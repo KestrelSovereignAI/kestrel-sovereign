@@ -62,10 +62,12 @@ initializers under the shared schema lease and advances the stored revision in
 the same transaction. No row is converted. Every other stored revision still
 refuses startup and needs an offline migration.
 
-The one such upgrade today is CORE revision 5 to 6, which adds the
-`a2a_tool_dispatches` dispatch ids (#4002). A database already at a newer
-revision is refused by an older release, so after a host crosses revision 6,
-rolling back to an earlier release means restoring the pre-upgrade backup.
+CORE revisions 5, 6 and 7 are crossed this way to revision 8. Revision 6
+adds the `a2a_tool_dispatches` dispatch ids (#4002), revision 7 their native
+action identity, and revision 8 the per-call cost columns on `a2a_llm_calls`
+(#4614). A database already at a newer revision is refused by an older
+release, so after a host crosses a revision, rolling back to an earlier
+release means restoring the pre-upgrade backup.
 
 ## Prepare the old host
 

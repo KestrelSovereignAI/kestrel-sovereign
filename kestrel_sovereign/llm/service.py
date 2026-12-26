@@ -62,6 +62,7 @@ from .output_ceiling import (
     response_stop_reason,
 )
 from .rate_limit_headers import RATE_LIMIT_HEADERS_KEY, response_rate_limit_headers
+from .call_cost import CallCost, compute_call_cost, resolve_model_pricing, route_billing
 from .generation_gate import UnfinishedAfterInlineToolsError
 from .discovery_deadline import discovery_route_deadline_seconds
 from .model_discovery import ModelDiscoveryMixin, discovery_call
@@ -4441,6 +4442,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     config=getattr(provider, "_kestrel_decision_config", None)
                     or DecisionRouteConfig()
                 ),
+                # #4614 the route's configured ``billing``; ``None`` defers to
+                # the adapter's declaration (``call_cost.route_billing``).
+                "billing": getattr(provider, "_kestrel_billing", None),
             })
         return out
 
@@ -4891,6 +4895,53 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if usage is None and isinstance(raw, dict):
             usage = raw.get("usage")
         return provider_usage_cost(usage)
+
+    def _call_cost(
+        self,
+        *,
+        provider: str,
+        model: str,
+        provider_reported_usd: Optional[float],
+        input_tokens: Optional[int],
+        output_tokens: Optional[int],
+        cache_creation_input_tokens: Optional[int],
+        cache_read_input_tokens: Optional[int],
+        usage_available: bool,
+    ) -> CallCost:
+        """The canonical cost of one recorded call (#4614).
+
+        ``provider`` is the route the call went to. Its billing comes from the
+        route's ``billing`` setting or its adapter's declaration; its price
+        from :func:`~kestrel_sovereign.llm.call_cost.resolve_model_pricing`.
+        """
+        from .model_cache import get_shared_model_cache
+        from .model_catalog import get_catalog_service
+
+        route = next(
+            (
+                entry for entry in getattr(self, "providers", None) or ()
+                if isinstance(entry, dict) and entry.get("name") == provider
+            ),
+            None,
+        )
+        pricing = resolve_model_pricing(
+            model,
+            vendor=route.get("vendor") if route else None,
+            catalog=get_catalog_service(),
+            discovered=get_shared_model_cache().get_any() or (),
+        )
+        return compute_call_cost(
+            route=provider,
+            model=model,
+            billing=route_billing(route),
+            provider_reported_usd=provider_reported_usd,
+            pricing=pricing,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+            usage_available=usage_available,
+        )
 
     @execution_work_operation
     async def _finalize_invocation(
@@ -5394,6 +5445,35 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if not usage_available:
             record_metadata.setdefault("usage_available", False)
 
+        # #4614: the call's canonical cost, computed once here and carried by
+        # every sink below. A pricing failure must not cost the call its
+        # record, so it is recorded as unpriced, with the failure as reason.
+        try:
+            call_cost = self._call_cost(
+                provider=provider,
+                model=model,
+                provider_reported_usd=cost,
+                input_tokens=input_tokens,
+                # An embedding produces no output tokens; that is a count of
+                # zero, not a missing one.
+                output_tokens=(
+                    0 if output_tokens is None and modality == "embedding"
+                    else output_tokens
+                ),
+                cache_creation_input_tokens=cache_creation_input_tokens,
+                cache_read_input_tokens=cache_read_input_tokens,
+                usage_available=usage_available,
+            )
+        except Exception as exc:  # noqa: BLE001 - recorded as the unpriced reason
+            if is_execution_control_error(exc):
+                raise
+            logger.warning(
+                "Could not price LLM call %s/%s: %s", provider, model, exc
+            )
+            call_cost = CallCost.unpriced(
+                f"the cost could not be computed ({type(exc).__name__})"
+            )
+
         # ``input_tokens`` follows the SDK's cache-aware contract and excludes
         # separately reported cache buckets.  The older observability row and
         # Prometheus counter have only one input field, so preserve their
@@ -5432,6 +5512,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     metadata=record_metadata,
                     input_tokens=legacy_input_tokens,
                     output_tokens=output_tokens,
+                    cost=call_cost,
                 )
             except asyncio.CancelledError:
                 raise
@@ -5562,6 +5643,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 "tools": tools_used,
                 "structured_output": structured_output,
                 "cost": cost,
+                "call_cost": call_cost.to_dict(),
                 "usage_available": usage_available,
                 "stop_reason": record_metadata.get("stop_reason"),
                 "session_id": context.session_id,

@@ -137,6 +137,18 @@ class UnifiedStoreBase:
             return "BOOLEAN"
         return "INTEGER"
 
+    def float_type(self) -> str:
+        """
+        Get SQL type for double-precision floating-point columns.
+
+        Returns:
+            "DOUBLE PRECISION" for PostgreSQL, "REAL" for SQLite
+            (SQLite's REAL is an 8-byte IEEE float)
+        """
+        if self.is_postgres:
+            return "DOUBLE PRECISION"
+        return "REAL"
+
     def integer_primary_key_type(self) -> str:
         """
         Get SQL type for an auto-generated integer primary key.

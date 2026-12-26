@@ -227,3 +227,70 @@ async def get_metric_summary(
     except Exception as e:
         logger.error(f"Error getting metric summary for {metric_name}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to get metric summary")
+
+
+#: The calendar periods ``/api/observability/costs`` reports, in UTC.
+COST_PERIODS = ("day", "week", "month")
+
+
+def cost_period_window(period: str, now: datetime) -> tuple[datetime, datetime]:
+    """The UTC calendar period that contains ``now``, up to ``now``.
+
+    ``day`` starts at midnight, ``week`` on Monday (ISO week), ``month`` on
+    the 1st.
+    """
+    now = now.astimezone(timezone.utc)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "day":
+        return midnight, now
+    if period == "week":
+        return midnight - timedelta(days=midnight.weekday()), now
+    if period == "month":
+        return midnight.replace(day=1), now
+    raise ValueError(f"unknown cost period {period!r}; expected one of {COST_PERIODS}")
+
+
+@router.get("/api/observability/costs")
+async def get_model_costs(
+    request: Request,
+    period: str = Query(
+        "week",
+        pattern="^(day|week|month)$",
+        description="Calendar period in UTC: day, week (from Monday) or month",
+    ),
+) -> Dict[str, Any]:
+    """What each model cost this agent, per route, over a calendar period.
+
+    Reads the canonical per-call cost each LLM call row stores (#4614,
+    ``kestrel_sovereign.llm.call_cost``); it computes no cost itself. Spend
+    is ``None`` rather than ``0`` when no call was priced; subscription
+    (plan) calls report no money, only an estimate labelled as one; unpriced
+    calls carry their reasons.
+
+    Scoped to the routed agent, like the other observability reads (#3215).
+    A fleet view asks each agent's route.
+    """
+    agent = get_agent(request)
+
+    obs_store = getattr(agent, 'observability_store', None)
+    if not obs_store:
+        raise HTTPException(status_code=503, detail="Observability store not available")
+
+    scope_did = _scope_did(agent)
+
+    try:
+        since, until = cost_period_window(period, datetime.now(timezone.utc))
+        stats = await obs_store.get_llm_stats(
+            since=since, until=until, agent_did=scope_did,
+        )
+        return {
+            "period": period,
+            "since": since.isoformat(),
+            "until": until.isoformat(),
+            "agent_did": scope_did,
+            "rows": stats["cost_by_agent_model_route"],
+            "totals": stats["cost_totals"],
+        }
+    except Exception as e:
+        logger.error(f"Error getting model costs: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to get model costs")

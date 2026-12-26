@@ -228,6 +228,18 @@ openai = ["babbage-002", "davinci-002"]
 [llm.catalog.route_context_caps]
 "openai:plan" = 20480
 
+# Model prices, in USD per 1M tokens, for the per-call cost shown in
+# observability (#4614). Only for models whose provider lists no price:
+# OpenRouter prices come from its /models listing and need no entry. A model
+# with no price is shown as "unpriced", never as $0. An entry here wins over a
+# listed price. Keys are exact model ids; an entry also prices the id's dated
+# snapshots (`claude-sonnet-4-5` prices `claude-sonnet-4-5-20250929`).
+# cache_read / cache_write are needed only when calls use prompt caching.
+# Copy the vendor's published price list; the values below are placeholders.
+# Subscription (plan) routes never report money, priced or not.
+# [llm.catalog.pricing]
+# "claude-sonnet-4-5" = { input = 3.0, output = 15.0, cache_read = 0.3, cache_write = 3.75 }
+
 # Context limit overrides (tokens)
 # ONLY for providers whose APIs don't return context window sizes.
 [llm.catalog.context_limits_override]

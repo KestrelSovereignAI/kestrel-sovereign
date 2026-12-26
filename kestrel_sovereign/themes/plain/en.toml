@@ -155,6 +155,7 @@ metrics_tool_duration = "Tool Duration (avg ms)"
 metrics_event_distribution = "Event Distribution"
 metrics_recent_errors = "Recent Errors"
 metrics_no_errors = "No errors recorded"
+metrics_model_cost = "Model Cost (this week)"
 loading_metrics = "Loading metrics..."
 
 # Spawn panel

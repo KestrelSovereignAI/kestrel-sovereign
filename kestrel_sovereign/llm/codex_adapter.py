@@ -4332,6 +4332,10 @@ class CodexAdapter(LLMAdapter):
     def cost_per_1m_tokens(self) -> Optional[Dict[str, float]]:
         return {"input": 0.0, "output": 0.0}
 
+    def billing_mode(self) -> str:
+        # The ChatGPT subscription pays for every call (#4614).
+        return "subscription"
+
     def substrate_type(self) -> Optional[str]:
         return "gpt"
 

@@ -21,11 +21,85 @@ explicitly. ``ModelInfo.from_dict`` preserves the legacy
 written before the field existed.
 """
 
+import math
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 from kestrel_sdk.llm import ModelCategory
 from kestrel_sdk.llm import ModelInfo as _SDKModelInfo
+
+
+#: The token count a :class:`ModelPricing` rate is quoted per.
+TOKENS_PER_PRICE_UNIT = 1_000_000
+
+
+class ModelPricingError(ValueError):
+    """A price entry that cannot be read as a price."""
+
+
+def _rate(value: Any, field_name: str) -> float:
+    """One USD-per-1M-token rate: a finite number, zero or more."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ModelPricingError(f"{field_name} must be a number, got {value!r}")
+    rate = float(value)
+    if not math.isfinite(rate) or rate < 0:
+        raise ModelPricingError(f"{field_name} must be finite and >= 0, got {value!r}")
+    return rate
+
+
+@dataclass(frozen=True)
+class ModelPricing:
+    """What a model charges, in USD per one million tokens (#4614).
+
+    ``input`` and ``output`` are required: a price without both is not a
+    price. ``cache_read`` and ``cache_write`` price the separately reported
+    cache buckets (the SDK's cache-aware usage contract keeps them out of
+    ``input_tokens``); ``None`` means the price for that bucket is unknown,
+    never that it is free.
+
+    Pricing comes from exactly two places, resolved by
+    :func:`kestrel_sovereign.llm.call_cost.resolve_model_pricing`: the
+    operator's ``[llm.catalog.pricing]`` table, or the price a provider's
+    model listing reports (OpenRouter ``/models``). There is no built-in
+    price list.
+    """
+
+    input: float
+    output: float
+    cache_read: Optional[float] = None
+    cache_write: Optional[float] = None
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "ModelPricing":
+        """Read a price entry, refusing anything that is not a price."""
+        if not isinstance(data, Mapping):
+            raise ModelPricingError(f"a price entry must be a table, got {data!r}")
+        unknown = sorted(set(data) - {"input", "output", "cache_read", "cache_write"})
+        if unknown:
+            raise ModelPricingError(f"unknown price fields: {', '.join(unknown)}")
+        missing = [name for name in ("input", "output") if data.get(name) is None]
+        if missing:
+            raise ModelPricingError(f"missing price fields: {', '.join(missing)}")
+        return cls(
+            input=_rate(data["input"], "input"),
+            output=_rate(data["output"], "output"),
+            cache_read=(
+                None if data.get("cache_read") is None
+                else _rate(data["cache_read"], "cache_read")
+            ),
+            cache_write=(
+                None if data.get("cache_write") is None
+                else _rate(data["cache_write"], "cache_write")
+            ),
+        )
+
+    def to_dict(self) -> Dict[str, Optional[float]]:
+        return {
+            "input": self.input,
+            "output": self.output,
+            "cache_read": self.cache_read,
+            "cache_write": self.cache_write,
+        }
 
 
 @dataclass
@@ -56,10 +130,16 @@ class ModelInfo(_SDKModelInfo):
     #: ``underlying_provider``, until the SDK dataclass carries it (#3300).
     output_limit: Optional[int] = None
 
+    #: The price the provider's model listing reports for this model, when it
+    #: reports one (OpenRouter ``/models``). ``None`` when the listing carries
+    #: no price: an unknown price, never a zero one (#4614, #2814).
+    pricing: Optional[ModelPricing] = None
+
     def to_dict(self) -> Dict[str, Any]:
         data = super().to_dict()
         data["underlying_provider"] = self.underlying_provider
         data["output_limit"] = self.output_limit
+        data["pricing"] = self.pricing.to_dict() if self.pricing else None
         return data
 
     @classmethod
@@ -71,7 +151,19 @@ class ModelInfo(_SDKModelInfo):
         model = super().from_dict(data)
         model.underlying_provider = data.get("underlying_provider")
         model.output_limit = data.get("output_limit")
+        pricing = data.get("pricing")
+        try:
+            model.pricing = ModelPricing.from_mapping(pricing) if pricing else None
+        except ModelPricingError:
+            # A cached price that no longer reads as one is an unknown price.
+            model.pricing = None
         return model
 
 
-__all__ = ["ModelCategory", "ModelInfo"]
+__all__ = [
+    "TOKENS_PER_PRICE_UNIT",
+    "ModelCategory",
+    "ModelInfo",
+    "ModelPricing",
+    "ModelPricingError",
+]

@@ -21,6 +21,12 @@ from pydantic import BaseModel
 from kestrel_sovereign.a2a.stores.base import generate_id, json_dumps, json_loads
 from kestrel_sovereign.a2a.stores.unified.base import UnifiedStoreBase
 from kestrel_sovereign.execution_custody import execution_terminal_error
+from kestrel_sovereign.llm.call_cost import (
+    COST_DISAGREEMENT_USD,
+    SPEND_BASES,
+    CallCost,
+    CostBasis,
+)
 from kestrel_sovereign.logging_config import exception_log_summary
 from kestrel_sovereign.security.access_log import (
     private_capability_tool_name, redact_private_capability_tool_calls,
@@ -163,6 +169,9 @@ class LLMCallEvent(BaseModel):
     # as the only entry (see ``_tool_calls_from_column``).
     tool_calls: Optional[list[dict]]
     metadata: dict[str, Any]
+    # The call's canonical cost (#4614), ``CallCost.to_dict()``. A row
+    # recorded without one reads back ``unpriced`` with a reason, never $0.
+    cost: dict[str, Any] = {}
 
 
 @dataclass(frozen=True)
@@ -372,6 +381,7 @@ class ObservabilityStore(UnifiedStoreBase):
         json_type = self.json_type()
         bool_type = self.boolean_type()
         int_pk_type = self.integer_primary_key_type()
+        float_type = self.float_type()
 
         # Original observability table for tool calls, metrics, etc.
         await self._backend.execute_script(f"""
@@ -419,7 +429,11 @@ class ObservabilityStore(UnifiedStoreBase):
                 success {bool_type} DEFAULT {self.to_bool_param(True)},
                 error_message TEXT,
                 tool_calls {json_type},
-                metadata {json_type} DEFAULT '{{}}'
+                metadata {json_type} DEFAULT '{{}}',
+                cost_usd {float_type},
+                cost_basis TEXT,
+                cost_reason TEXT,
+                cost_computed_usd {float_type}
             )
         """)
 
@@ -427,6 +441,14 @@ class ObservabilityStore(UnifiedStoreBase):
             "CREATE INDEX IF NOT EXISTS idx_llm_calls_timestamp ON a2a_llm_calls(timestamp)"
         )
         await self.add_column_if_missing("a2a_llm_calls", "agent_did", "TEXT")
+        # #4614: the call's canonical cost (``kestrel_sovereign.llm.call_cost``).
+        # Rows written before these columns keep NULL and read back unpriced.
+        await self.add_column_if_missing("a2a_llm_calls", "cost_usd", float_type)
+        await self.add_column_if_missing("a2a_llm_calls", "cost_basis", "TEXT")
+        await self.add_column_if_missing("a2a_llm_calls", "cost_reason", "TEXT")
+        await self.add_column_if_missing(
+            "a2a_llm_calls", "cost_computed_usd", float_type
+        )
         await self._backend.execute(
             "CREATE INDEX IF NOT EXISTS idx_llm_calls_agent ON a2a_llm_calls(agent_did)"
         )
@@ -1168,6 +1190,7 @@ class ObservabilityStore(UnifiedStoreBase):
         tool_calls: Optional[list[dict]] = None,
         metadata: Optional[dict[str, Any]] = None,
         agent_did: Optional[str] = None,
+        cost: Optional[CallCost] = None,
     ) -> str:
         """
         Log an LLM call with full details for observability.
@@ -1192,6 +1215,9 @@ class ObservabilityStore(UnifiedStoreBase):
             tool_calls: List of tool calls if any
             metadata: Additional metadata dict
             agent_did: Agent DID that owns the LLM call
+            cost: The call's canonical cost (#4614). Content-free, so it is
+                stored outside the privacy gate, like the token counts.
+                ``None`` stores no cost; the row then reads back unpriced.
 
         Returns:
             event_id for the logged call
@@ -1235,8 +1261,9 @@ class ObservabilityStore(UnifiedStoreBase):
             (id, timestamp, agent_did, session_id, companion_id, user_id, provider, model,
              system_prompt_preview, user_prompt_preview, response_preview,
              input_tokens, output_tokens, duration_ms, success, error_message,
-             tool_calls, metadata)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             tool_calls, metadata,
+             cost_usd, cost_basis, cost_reason, cost_computed_usd)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 event_id,
@@ -1257,6 +1284,10 @@ class ObservabilityStore(UnifiedStoreBase):
                 error_message,
                 tool_calls_json,
                 json_dumps(metadata or {}),
+                cost.amount_usd if cost else None,
+                cost.basis.value if cost else None,
+                cost.reason if cost else None,
+                cost.computed_usd if cost else None,
             ),
         )
 
@@ -1337,7 +1368,8 @@ class ObservabilityStore(UnifiedStoreBase):
                 id, timestamp, agent_did, session_id, companion_id, user_id,
                 provider, model, system_prompt_preview, user_prompt_preview,
                 response_preview, input_tokens, output_tokens, duration_ms,
-                success, error_message, tool_calls, metadata
+                success, error_message, tool_calls, metadata,
+                cost_usd, cost_basis, cost_reason, cost_computed_usd
             FROM a2a_llm_calls
             {where}
             ORDER BY timestamp DESC
@@ -1351,9 +1383,13 @@ class ObservabilityStore(UnifiedStoreBase):
         self,
         since: Optional[datetime] = None,
         until: Optional[datetime] = None,
+        agent_did: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Get aggregated LLM usage statistics.
+
+        ``agent_did`` limits every figure to that agent's calls; ``None``
+        reads every row the table holds.
 
         Returns:
             Dictionary with stats:
@@ -1364,10 +1400,15 @@ class ObservabilityStore(UnifiedStoreBase):
             - total_output_tokens
             - calls_by_provider
             - calls_by_model
+            - cost_by_agent_model_route: see :meth:`_cost_breakdown`
+            - cost_totals: the breakdown summed over its rows
         """
         conditions = []
         params: list[Any] = []
 
+        if agent_did:
+            conditions.append("agent_did = ?")
+            params.append(agent_did)
         if since:
             conditions.append("timestamp >= ?")
             params.append(self.to_timestamp_param(since))
@@ -1422,6 +1463,8 @@ class ObservabilityStore(UnifiedStoreBase):
         )
         calls_by_model = {r[0]: r[1] for r in model_rows}
 
+        cost_rows = await self._cost_breakdown(where, params)
+
         return {
             "total_calls": total_calls,
             "success_rate": round(success_rate, 2),
@@ -1430,7 +1473,129 @@ class ObservabilityStore(UnifiedStoreBase):
             "total_output_tokens": row[4] if row else 0,
             "calls_by_provider": calls_by_provider,
             "calls_by_model": calls_by_model,
+            "cost_by_agent_model_route": cost_rows,
+            "cost_totals": _cost_totals(cost_rows),
         }
+
+    async def _cost_breakdown(
+        self, where: str, params: list[Any]
+    ) -> list[dict[str, Any]]:
+        """What each model cost, per agent and route, over the filtered calls.
+
+        Sums the canonical per-call cost each row stores (#4614); it computes
+        no cost itself. One entry per ``(agent_did, route, model)``:
+
+        - ``spend_usd``: money spent, the ``provider_reported`` and
+          ``computed`` amounts summed. ``None`` when no call was priced,
+          never ``0``.
+        - ``by_basis``: per basis present, its call count and figures.
+          ``subscription`` carries ``estimate_usd``, an API-equivalent
+          estimate that is never spend; ``unpriced`` carries its reasons;
+          ``provider_reported`` carries the canonical pricing's
+          ``computed_usd`` and the number of ``disagreeing_calls``.
+        """
+        rows = await self._backend.fetch_all(
+            f"""
+            SELECT
+                agent_did, provider, model, cost_basis, cost_reason,
+                CASE WHEN cost_usd IS NULL THEN 0
+                     WHEN cost_usd >= 0 THEN 1
+                     ELSE 2 END,
+                COUNT(*),
+                SUM(input_tokens),
+                SUM(output_tokens),
+                SUM(cost_usd),
+                SUM(cost_computed_usd),
+                COUNT(cost_computed_usd),
+                SUM(CASE WHEN cost_usd IS NOT NULL
+                          AND cost_computed_usd IS NOT NULL
+                          AND ABS(cost_usd - cost_computed_usd) >= ?
+                    THEN 1 ELSE 0 END)
+            FROM a2a_llm_calls
+            {where}
+            GROUP BY agent_did, provider, model, cost_basis, cost_reason,
+                CASE WHEN cost_usd IS NULL THEN 0
+                     WHEN cost_usd >= 0 THEN 1
+                     ELSE 2 END
+            """,
+            (COST_DISAGREEMENT_USD, *params),
+        )
+
+        entries: dict[tuple[Any, str, str], dict[str, Any]] = {}
+        for (
+            agent, route, model, raw_basis, raw_reason, amount_state, calls,
+            input_tokens, output_tokens, amount, computed, computed_calls,
+            disagreeing,
+        ) in rows:
+            # The group's rows share basis, reason and whether their amount
+            # is absent (0), readable (1) or not (2), so one read decides
+            # them all, by the same rule that reads a single call back.
+            read = CallCost.from_record(
+                amount_usd=None if int(amount_state) == 0 else amount,
+                basis=raw_basis,
+                reason=raw_reason,
+                computed_usd=None,
+            )
+            basis, reason = read.basis, read.reason
+            entry = entries.setdefault(
+                (agent, route, model),
+                {
+                    "agent_did": agent,
+                    "route": route,
+                    "model": model,
+                    "calls": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "spend_usd": None,
+                    "priced_calls": 0,
+                    "by_basis": {},
+                },
+            )
+            calls = int(calls or 0)
+            entry["calls"] += calls
+            entry["input_tokens"] += int(input_tokens or 0)
+            entry["output_tokens"] += int(output_tokens or 0)
+            slot = entry["by_basis"].setdefault(basis.value, {"calls": 0})
+            slot["calls"] += calls
+
+            if basis in SPEND_BASES:
+                spent = float(read.amount_usd)
+                entry["spend_usd"] = (entry["spend_usd"] or 0.0) + spent
+                entry["priced_calls"] += calls
+                slot["amount_usd"] = slot.get("amount_usd", 0.0) + spent
+            if basis is CostBasis.PROVIDER_REPORTED:
+                slot["computed_calls"] = slot.get("computed_calls", 0) + int(
+                    computed_calls or 0
+                )
+                if computed is not None:
+                    slot["computed_usd"] = slot.get("computed_usd", 0.0) + float(
+                        computed
+                    )
+                slot["disagreeing_calls"] = slot.get("disagreeing_calls", 0) + int(
+                    disagreeing or 0
+                )
+            elif basis is CostBasis.SUBSCRIPTION:
+                slot["estimate_calls"] = slot.get("estimate_calls", 0) + int(
+                    computed_calls or 0
+                )
+                if computed is not None:
+                    slot["estimate_usd"] = slot.get("estimate_usd", 0.0) + float(
+                        computed
+                    )
+            elif basis is CostBasis.UNPRICED:
+                reasons = slot.setdefault("reasons", {})
+                reasons[reason] = reasons.get(reason, 0) + calls
+
+        return sorted(
+            entries.values(),
+            key=lambda e: (
+                -(e["spend_usd"] or 0.0),
+                -e["calls"],
+                e["agent_did"] or "",
+                e["route"],
+                e["model"],
+            ),
+        )
 
     def _row_to_llm_call(self, row: tuple) -> LLMCallEvent:
         """
@@ -1441,7 +1606,8 @@ class ObservabilityStore(UnifiedStoreBase):
         5: user_id, 6: provider, 7: model, 8: system_prompt_preview,
         9: user_prompt_preview, 10: response_preview, 11: input_tokens,
         12: output_tokens, 13: duration_ms, 14: success, 15: error_message,
-        16: tool_calls, 17: metadata
+        16: tool_calls, 17: metadata, 18: cost_usd, 19: cost_basis,
+        20: cost_reason, 21: cost_computed_usd
         """
         return LLMCallEvent(
             event_id=row[0],
@@ -1462,7 +1628,37 @@ class ObservabilityStore(UnifiedStoreBase):
             error_message=row[15],
             tool_calls=_tool_calls_from_column(row[16]),
             metadata=json_loads(row[17]) if row[17] else {},
+            cost=CallCost.from_record(
+                amount_usd=row[18],
+                basis=row[19],
+                reason=row[20],
+                computed_usd=row[21],
+            ).to_dict(),
         )
+
+
+def _cost_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The cost breakdown summed: spend stays ``None`` until a call is priced."""
+    totals: dict[str, Any] = {
+        "calls": 0,
+        "spend_usd": None,
+        "priced_calls": 0,
+        "subscription_calls": 0,
+        "unpriced_calls": 0,
+    }
+    for row in rows:
+        totals["calls"] += row["calls"]
+        totals["priced_calls"] += row["priced_calls"]
+        if row["spend_usd"] is not None:
+            totals["spend_usd"] = (totals["spend_usd"] or 0.0) + row["spend_usd"]
+        by_basis = row["by_basis"]
+        totals["subscription_calls"] += by_basis.get(
+            CostBasis.SUBSCRIPTION.value, {}
+        ).get("calls", 0)
+        totals["unpriced_calls"] += by_basis.get(
+            CostBasis.UNPRICED.value, {}
+        ).get("calls", 0)
+    return totals
 
 
 def _tool_calls_from_column(raw: Any) -> Optional[list[dict]]:

@@ -6,7 +6,7 @@ skips the CORE initializers for a database already at the runtime revision,
 so no existing database received the columns, and the required dispatch audit
 #3999 introduced failed every tool call.
 
-CORE is now revision 7, and revisions 5/6 have additive online upgrades: under
+CORE is now revision 8, and revisions 5/6/7 have additive online upgrades: under
 the schema lease, ``TaskManager.initialize`` re-runs the idempotent CORE
 initializers and advances the stored row. No row is converted; every other
 stored revision still requires the offline migration.

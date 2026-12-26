@@ -81,5 +81,12 @@ class ClaudeMaxAdapter(AnthropicAdapter):
     def display_name(self):
         return "Claude (Max plan)"
 
+    def billing_mode(self) -> str:
+        # Billed by the subscription when the route holds the plan's OAuth
+        # login; a route configured with only an API key is metered (#4614).
+        if getattr(self, "_oauth_token_manager", None) is not None:
+            return "subscription"
+        return "metered"
+
     def key_env_var(self):
         return "ANTHROPIC_AUTH_TOKEN"

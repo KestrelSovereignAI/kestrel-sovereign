@@ -257,6 +257,10 @@ class ClaudeCliAdapter(AnthropicAdapter):
     def cost_per_1m_tokens(self):
         return {"input": 0.0, "output": 0.0}
 
+    def billing_mode(self) -> str:
+        # Claude Code's subscription login pays for every call (#4614).
+        return "subscription"
+
     @asynccontextmanager
     async def _client(self, cli_path, cancel_token=None, **options):
         from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient

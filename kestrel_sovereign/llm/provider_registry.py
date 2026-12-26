@@ -50,6 +50,7 @@ try:
 except ImportError:
     ollama = None
 
+from .call_cost import parse_route_billing
 from .decisions.config import parse_route_decision_config
 from .discovery_deadline import discovery_route_deadline_seconds
 from kestrel_sdk.llm import LLMAdapter as _SDKLLMAdapter, ProviderInfo
@@ -424,6 +425,12 @@ class ProviderRegistry:
         # ``decision_state`` by ``LLMService._convert_providers_format``.
         info._kestrel_decision_config = parse_route_decision_config(  # type: ignore[attr-defined]
             vendor, route, route_cfg
+        )
+        # #4614: how the route is billed, when the operator says so. Unset,
+        # the adapter's own ``billing_mode()`` declaration decides (see
+        # ``call_cost.route_billing``).
+        info._kestrel_billing = parse_route_billing(  # type: ignore[attr-defined]
+            vendor, route, route_cfg.get("billing")
         )
         return info
 

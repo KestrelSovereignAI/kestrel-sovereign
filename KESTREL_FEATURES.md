@@ -973,6 +973,7 @@ Runtime security policy can still deny a discovered tool at call time; static ge
   - `POST /v1/chat/completions`
   - `GET /v1/models`
 - [`kestrel_sovereign/endpoints/observability.py`](kestrel_sovereign/endpoints/observability.py)
+  - `GET /api/observability/costs`
   - `GET /api/observability/metrics/{metric_name}`
   - `GET /api/observability/summary`
 - [`kestrel_sovereign/endpoints/rasa_shim.py`](kestrel_sovereign/endpoints/rasa_shim.py)

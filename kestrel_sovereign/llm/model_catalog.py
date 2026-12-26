@@ -12,6 +12,7 @@ import logging
 import os
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -20,7 +21,7 @@ try:
 except ImportError:
     import tomli as tomllib
 
-from .model_metadata import ModelInfo, ModelCategory
+from .model_metadata import ModelInfo, ModelCategory, ModelPricing, ModelPricingError
 
 
 # ID fragments that signal a dated snapshot (vendor-specific pinned version):
@@ -209,6 +210,36 @@ def _apply_recency_visibility(
 
 logger = logging.getLogger(__name__)
 
+@dataclass(frozen=True)
+class CatalogPricing:
+    """One ``[llm.catalog.pricing]`` entry, as the operator wrote it.
+
+    ``key`` is the model id the entry is written under. An entry that does
+    not read as a price keeps its ``error`` instead of a ``pricing``, so a
+    call it would have priced reports the broken entry rather than another
+    source's price (#4614).
+    """
+
+    key: str
+    pricing: Optional[ModelPricing]
+    error: Optional[str] = None
+
+
+def _parse_pricing_table(table: object) -> Dict[str, CatalogPricing]:
+    """Read ``[llm.catalog.pricing]``: model id -> USD per 1M tokens."""
+    if not isinstance(table, dict):
+        logger.error("[llm.catalog.pricing] must be a table, got %r; ignored", table)
+        return {}
+    entries: Dict[str, CatalogPricing] = {}
+    for key, value in table.items():
+        try:
+            entries[key] = CatalogPricing(key=key, pricing=ModelPricing.from_mapping(value))
+        except ModelPricingError as error:
+            logger.error("[llm.catalog.pricing] %r is invalid: %s", key, error)
+            entries[key] = CatalogPricing(key=key, pricing=None, error=str(error))
+    return entries
+
+
 # Default paths
 DEFAULT_CATALOG_PATH = Path("model_catalog.toml")
 DEFAULT_CACHE_PATH = Path(__file__).parent.parent / "model_discovery_cache.json"
@@ -309,6 +340,7 @@ class ModelCatalogService:
     - categories: embedding/image/audio classification
     - context_limits_override: context window sizes for providers that don't report them
     - display_name_overrides: optional display name fixes
+    - pricing: USD per 1M tokens for models whose API reports no price
 
     Featured status is NOT managed here — it's computed dynamically:
     - Models configured in kestrel.toml [llm] are featured
@@ -353,6 +385,8 @@ class ModelCatalogService:
         # knob.
         self._discovered_route_context_caps: Dict[str, int] = {}
         self._display_names: Dict[str, str] = {}
+        # Operator prices (#4614), keyed by model id. See ``get_model_pricing``.
+        self._pricing: Dict[str, CatalogPricing] = {}
         self._tool_support: Dict[str, bool] = {}
         # vendor -> {"small": model_id, "medium": ..., "large": ...}
         self._size_tiers: Dict[str, Dict[str, str]] = {}
@@ -448,6 +482,10 @@ class ModelCatalogService:
                 self._config.get("display_name_overrides", {})
                 or self._config.get("display_names", {})
             )
+
+            # Operator prices (#4614): the canonical pricing for models whose
+            # provider reports none. Read by ``call_cost.resolve_model_pricing``.
+            self._pricing = _parse_pricing_table(self._config.get("pricing", {}))
 
             # Parse tool support overrides
             self._tool_support = self._config.get("tool_support", {})
@@ -720,6 +758,21 @@ class ModelCatalogService:
 
         # Layer 3: static config (kestrel.toml + model_catalog.toml).
         return _best_for(self._route_context_caps)
+
+    def get_model_pricing(self, model_id: str) -> Optional[CatalogPricing]:
+        """The operator's ``[llm.catalog.pricing]`` entry for a model, if any.
+
+        Matches the exact model id first, then the id without its date suffix
+        (``claude-sonnet-4-5-20250929`` -> ``claude-sonnet-4-5``). Nothing
+        looser: a price written for one model never prices another, so
+        ``gpt-5`` does not price ``gpt-5-mini``.
+        """
+        self._ensure_loaded()
+        for key in (model_id, _strip_date_suffix(model_id)):
+            entry = self._pricing.get(key)
+            if entry is not None:
+                return entry
+        return None
 
     def get_context_limit(self, model_id: str) -> Optional[int]:
         """

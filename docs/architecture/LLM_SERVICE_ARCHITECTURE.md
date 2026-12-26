@@ -602,6 +602,80 @@ calibration, is [llm/DECISIONS.md](llm/DECISIONS.md) (draft, epic #3424).
 
 ---
 
+## Per-call cost
+
+Every recorded LLM call (chat, decision and embedding) carries one cost,
+computed once when `LLMService._log_llm_call` records it (#4614). The
+computation is `compute_call_cost` in `kestrel_sovereign.llm.call_cost`.
+Nothing else computes a cost. The result is stored with the call in the
+`a2a_llm_calls` row (`cost_usd`, `cost_basis`, `cost_reason`,
+`cost_computed_usd`) and logged in the `llm.usage` line as `call_cost`.
+Every surface reads what was stored.
+
+A cost is `{amount_usd, basis, reason}`, plus `computed_usd` when a price
+list could price the call. `basis` is one of:
+
+| Basis | When | `amount_usd` |
+|---|---|---|
+| `provider_reported` | A metered route whose provider reported the call's charge. This wins over a computed price. When the two differ, `computed_usd` keeps the computed price and `disagrees` is true. | The provider's charge |
+| `computed` | A metered route with no usable provider charge, priced from the call's token usage and the model's price. | The computed price |
+| `subscription` | A plan route. The subscription bills the call, not the tokens. | Always `null`. A price list may give `computed_usd`, labelled as an API-equivalent estimate, never spend. |
+| `unpriced` | Anything else: no token usage, no known price, an invalid price entry, or cache tokens with no cache price. | Always `null`. `reason` says why. |
+
+Only `provider_reported` and `computed` are spend. No path reports `$0` for
+a call it could not price, and calls recorded before #4614 read back as
+`unpriced`, with that as the reason.
+
+### Where prices come from
+
+There is no price list in code. A model's price, in USD per 1M tokens,
+comes from the first of:
+
+1. `[llm.catalog.pricing]` in `kestrel.toml`, keyed by model id. An entry
+   matches the exact id, or the id with its date suffix removed
+   (`claude-sonnet-4-5` prices `claude-sonnet-4-5-20250929`). It never
+   matches by prefix, so `gpt-5` does not price `gpt-5-mini`. Fields:
+   `input` and `output` (required), `cache_read` and `cache_write` (needed
+   only for calls that use prompt caching). An invalid entry makes the model
+   `unpriced` with the error as the reason, and is logged at load; it does
+   not fall through to a listed price.
+2. The price the route's vendor lists for the model in discovery. Today
+   that is OpenRouter's `/models` listing. A listing with no price, a
+   negative price or a per-request fee lists no price.
+
+Adapter `cost_per_1m_tokens` values are family-level guesses and are not
+used. To add or update a price, edit `[llm.catalog.pricing]` from the
+vendor's published price list (`kestrel.toml.example` has a commented
+example) and restart the host. Prices apply to calls recorded after the
+change; stored costs are not recomputed.
+
+### Route billing
+
+A route is a subscription route when its `[llm.vendors.<v>.routes.<r>]`
+table sets `billing = "subscription"`, or when it sets nothing and its
+adapter declares subscription billing (`billing_mode()`): `CodexAdapter`,
+`ClaudeCliAdapter`, and `ClaudeMaxAdapter` signed in with OAuth. Every
+other route is metered. `billing = "metered"` overrides an adapter. Any
+other value is refused at registration: the route is not initialized, and
+the registry's warning names the setting.
+
+### Reading costs
+
+`GET /api/observability/costs?period=day|week|month` returns the routed
+agent's calls in the current UTC calendar day, week (from Monday) or month,
+summed per agent × route × model from the stored costs:
+
+- each row's `spend_usd` (or `null` when no call was spend),
+- its calls per basis, with the API-equivalent estimate for subscription
+  calls, the disagreeing provider charges, and the unpriced reasons,
+- and the period's totals.
+
+The same breakdown is in `ObservabilityStore.get_llm_stats` as
+`cost_by_agent_model_route` and `cost_totals`. The console's Metrics panel
+shows it as **Model Cost (this week)**.
+
+---
+
 ## No hardcoded model IDs in code
 
 Model identifiers must never appear as literals inside `kestrel_sovereign/**/*.py`, `endpoints/**/*.py`, or frontend JS.
@@ -611,6 +685,7 @@ Model identifiers must never appear as literals inside `kestrel_sovereign/**/*.p
 - `model_catalog.toml` — `featured_models`, `display_overrides`, `[hidden]`. Config.
 - `model_mandate.toml` — `defaults.preferred`, `defaults.cheap_model`, role mandates. Config.
 - `kestrel.toml` `[llm]` (or `[llm.vendors.*.routes.*]`) — `selection_hints` (substring patterns, not IDs), `model = "auto"`. Config.
+- `kestrel.toml` `[llm.catalog.pricing]` — per-model prices, keyed by model id. Config.
 - Parameterized test fixtures — documented as historical examples.
 - This spec, when giving an example — marked as "example as of YYYY-MM; consult discovery" so the doc never becomes a source of truth for specific IDs.
 
