@@ -8,7 +8,7 @@ from fastapi import FastAPI
 
 from kestrel_sovereign._async_ownership import await_owned_task, create_owned_task
 from kestrel_sovereign.execution_custody import _explicit_control_chain, execution_cleanup_debts
-from kestrel_sovereign.phoenix_supervisor import PhoenixSupervisor
+from kestrel_sovereign.phoenix_supervisor import PhoenixSupervisor, ProcessIdentity
 from kestrel_sovereign.server import _shutdown_phoenix
 from tests.integration.test_execution_authority_postgres import native_pg as _native_pg
 from tests.integration.test_maintenance_original_retirement import _original_control
@@ -38,7 +38,9 @@ async def original_proxy(tmp_path):
     client = httpx.AsyncClient(trust_env=False)
     supervisor = PhoenixSupervisor(working_dir=tmp_path)
     supervisor._client = client
-    supervisor.pid_file.write_text("declared fixture; no launched or adopted process")
+    # A record this supervisor wrote itself, for no running process: stop()
+    # removes only its own record (#4668).
+    supervisor._write_pid_record(ProcessIdentity(4321, 4321.0, None))
     try:
         assert supervisor.process is None
         assert (await client.get("http://127.0.0.1:" + str(server.sockets[0].getsockname()[1]) + "/original")).status_code == 200

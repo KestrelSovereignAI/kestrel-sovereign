@@ -13,7 +13,7 @@ from kestrel_sdk.signals import Signal, SignalMode
 
 from kestrel_sovereign._async_ownership import await_owned_task, create_owned_task
 from kestrel_sovereign.execution_custody import _explicit_control_chain, execution_cleanup_debts
-from kestrel_sovereign.phoenix_supervisor import PhoenixSupervisor
+from kestrel_sovereign.phoenix_supervisor import PhoenixSupervisor, ProcessIdentity
 from kestrel_sovereign.server import _shutdown_phoenix
 from kestrel_sovereign.signals import DurableConsumerRegistration
 from tests.integration.test_execution_authority_postgres import native_pg as _native_pg
@@ -53,7 +53,10 @@ async def test_phoenix_proxy_publication_keeps_original_http_client_and_stops_in
     client = httpx.AsyncClient(trust_env=False)
     supervisor = PhoenixSupervisor(working_dir=tmp_path)
     supervisor._client = client
-    supervisor.pid_file.write_text("declared fixture; no process or adopted PID")
+    # A record this supervisor wrote itself, for no running process: stop()
+    # removes only its own record (#4668), so the record's removal shows that
+    # the actual stop ran.
+    supervisor._write_pid_record(ProcessIdentity(4321, 4321.0, None))
     assert supervisor.process is None
     app = FastAPI()
     app.state.phoenix = supervisor
