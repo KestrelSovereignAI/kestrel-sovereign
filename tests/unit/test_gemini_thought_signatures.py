@@ -172,6 +172,106 @@ async def _follow_up(route, wire: _Gemini, messages, path: str) -> Any:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["generate", "stream"])
 @pytest.mark.parametrize("route", ROUTES, ids=ROUTE_IDS)
+@pytest.mark.parametrize("native_ids", [
+    (None,),
+    (None, None),
+    ("server-tokyo", None),
+    ("server-tokyo", "server-osaka"),
+], ids=["single-idless", "parallel-idless", "parallel-mixed-ids", "parallel-native-ids"])
+async def test_gemini_tool_replies_preserve_native_ids_and_call_order(route, path, native_ids):
+    locations = ("Tokyo", "Osaka")[:len(native_ids)]
+    call_parts = []
+    expected_responses = []
+    for location, native_id in zip(locations, native_ids):
+        call = {"name": "get_weather", "args": {"location": location}}
+        reply = {"name": "get_weather", "response": {"result": f"Weather in {location}"}}
+        if native_id is not None:
+            call["id"] = reply["id"] = native_id
+        call_parts.append({"functionCall": call})
+        expected_responses.append({"functionResponse": reply})
+    wire = _Gemini(call_parts)
+
+    response = await route.adapter().get_response(
+        client=route.client(wire), model=MODEL, messages=FIRST_TURN, tools=TOOLS,
+    )
+    replies = [
+        {"tool_call_id": call.id, "content": f"Weather in {location}"}
+        for call, location in zip(response.tool_calls, locations, strict=True)
+    ]
+    messages = [*FIRST_TURN, _history_message(response), *tool_result_messages(replies[::-1])]
+    await _follow_up(route, wire, json.loads(json.dumps(messages)), path)
+
+    assert wire.follow_up()["contents"] == [
+        WIRE_QUESTION,
+        {"role": "model", "parts": call_parts},
+        {"role": "user", "parts": expected_responses},
+    ]
+    local_ids = {call.id for call in response.tool_calls}
+    assert len(local_ids) == len(locations)
+    assert local_ids.isdisjoint(native_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ROUTES, ids=ROUTE_IDS)
+@pytest.mark.parametrize("mismatch, match", [
+    pytest.param("duplicate-reply", "duplicate tool result", id="duplicate-reply"),
+    pytest.param("missing-reply", "missing tool results", id="missing-reply"),
+    pytest.param("interrupted-replies", "missing tool results", id="interrupted-replies"),
+    pytest.param("unknown-reply", "answers no tool call", id="unknown-reply"),
+    pytest.param("missing-local-id", "no local tool call ID", id="missing-local-id"),
+    pytest.param("duplicate-local-id", "duplicate tool call ID", id="duplicate-local-id"),
+    pytest.param("invalid-native-id", "invalid Gemini native call ID", id="invalid-native-id"),
+    pytest.param("reused-native-id", "duplicate Gemini native call ID", id="reused-native-id"),
+    pytest.param("native-id-as-local-id", "answers no tool call", id="native-id-as-local-id"),
+])
+async def test_gemini_refuses_mismatched_tool_history_before_sending(route, mismatch, match):
+    second_call = {"name": "get_weather", "args": {"location": "Osaka"}}
+    if mismatch == "reused-native-id":
+        second_call["id"] = "server-tokyo"
+    wire = _Gemini([
+        {"functionCall": {**WEATHER_CALL["functionCall"], "id": "server-tokyo"}},
+        {"functionCall": second_call},
+    ])
+    adapter, client = route.adapter(), route.client(wire)
+    response = await adapter.get_response(client=client, model=MODEL, messages=FIRST_TURN, tools=TOOLS)
+    first, second = response.tool_calls
+    assistant = _history_message(response)
+    replies = [
+        {"tool_call_id": first.id, "content": "Weather in Tokyo"},
+        {"tool_call_id": second.id, "content": "Weather in Osaka"},
+    ]
+    messages = [*FIRST_TURN, assistant]
+    if mismatch == "duplicate-reply":
+        replies[1]["tool_call_id"] = first.id
+    elif mismatch == "missing-reply":
+        replies.pop()
+    elif mismatch == "interrupted-replies":
+        messages.extend(tool_result_messages(replies[:1]))
+        messages.append({"role": "user", "content": "And tomorrow?"})
+        replies = []
+    elif mismatch == "unknown-reply":
+        replies[1]["tool_call_id"] = "unrelated-call"
+    elif mismatch == "missing-local-id":
+        del assistant["tool_calls"][1]["id"]
+    elif mismatch == "duplicate-local-id":
+        assistant["tool_calls"][1]["id"] = first.id
+        replies.pop()
+    elif mismatch == "invalid-native-id":
+        assistant["tool_calls"][0]["extra_content"] = {"google": {"native_call_id": []}}
+    elif mismatch == "native-id-as-local-id":
+        replies[0]["tool_call_id"] = "server-tokyo"
+
+    requests_before = list(wire.requests)
+    with pytest.raises(ValueError, match=match):
+        await adapter.continue_with_tool_results(
+            client=client, model=MODEL, messages=messages, tool_results=replies, tools=TOOLS,
+        )
+    assert wire.requests == requests_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["generate", "stream"])
+@pytest.mark.parametrize("route", ROUTES, ids=ROUTE_IDS)
 async def test_a_signed_calls_follow_up_sends_its_signature_back(route, path):
     wire = _Gemini([{"text": "Let me check."}, _signed(WEATHER_CALL)])
 
@@ -302,7 +402,8 @@ async def test_the_agents_streaming_entry_point_keeps_the_signature(route):
 @pytest.mark.asyncio
 async def test_a_call_streamed_by_vertex_keeps_its_signature():
     """Vertex reads calls off its stream onto the terminal response (#2811)."""
-    wire = _Gemini([_signed(WEATHER_CALL), PEERS_CALL])
+    weather_call = {"functionCall": {**WEATHER_CALL["functionCall"], "id": "server-tokyo"}}
+    wire = _Gemini([_signed(weather_call), PEERS_CALL])
     adapter, client = VertexAIAdapter(), _vertex_client(wire)
 
     items = [item async for item in adapter._stream_with_usage(
@@ -310,7 +411,9 @@ async def test_a_call_streamed_by_vertex_keeps_its_signature():
     )]
     response = items[-1]
     first, second = response.tool_calls
-    assert first.extra_content == {"google": {"thought_signature": WIRE_SIGNATURE}}
+    assert first.extra_content == {"google": {
+        "native_call_id": "server-tokyo", "thought_signature": WIRE_SIGNATURE,
+    }}
     assert type(second) is ToolCall
 
     [item async for item in adapter._stream_with_usage(
@@ -319,7 +422,7 @@ async def test_a_call_streamed_by_vertex_keeps_its_signature():
 
     replayed_first, replayed_second = _model_turn(wire.follow_up())["parts"]
     assert _wire_bytes(replayed_first.pop("thoughtSignature")) == SIGNATURE
-    assert replayed_first == WEATHER_CALL
+    assert replayed_first == weather_call
     assert replayed_second == PEERS_CALL
 
 
@@ -454,18 +557,14 @@ def test_a_feature_subagents_history_entry_carries_extra_content():
 
 
 def test_conversion_restores_the_signature_onto_its_own_part_only():
-    messages = [
-        {"role": "user", "content": "go"},
-        {"role": "assistant", "content": "", "tool_calls": copy.deepcopy(
-            EXPECTED_HISTORY_CALLS,
-        )},
-    ]
+    messages = _tool_round(_signed_response())
     sent = copy.deepcopy(messages)
 
     _, contents = to_gemini_contents(messages)
 
     assert messages == sent
-    assert contents[-1] == {"role": "model", "parts": [
+    assert contents[-2] == {"role": "model", "parts": [
+        {"text": "Let me check."},
         {"function_call": {"name": "get_weather", "args": {"location": "Tokyo"}},
          "thought_signature": SIGNATURE},
         {"function_call": {"name": "list_peers", "args": {}}},
@@ -481,11 +580,14 @@ def test_a_call_without_a_gemini_signature_converts_as_before(extra_content):
     if extra_content is not None:
         call["extra_content"] = extra_content
 
-    _, contents = to_gemini_contents([{"role": "assistant", "tool_calls": [call]}])
+    _, contents = to_gemini_contents([
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c0", "content": WEATHER_RESULT},
+    ])
 
-    assert contents == [{"role": "model", "parts": [
+    assert contents[0] == {"role": "model", "parts": [
         {"function_call": {"name": "get_weather", "args": {}}},
-    ]}]
+    ]}
 
 
 @pytest.mark.parametrize("extra_content, match", [

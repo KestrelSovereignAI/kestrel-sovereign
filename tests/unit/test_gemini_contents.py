@@ -404,11 +404,11 @@ def test_tool_call_arguments_are_json_decoded(arguments, expected):
     _, contents = to_gemini_contents([{"role": "assistant", "tool_calls": [
         {"id": "c0", "type": "function",
          "function": {"name": "get_weather", "arguments": arguments}},
-    ]}])
+    ]}, _result("c0")])
 
-    assert contents == [{"role": "model", "parts": [
+    assert contents[0] == {"role": "model", "parts": [
         {"function_call": {"name": "get_weather", "args": expected}},
-    ]}]
+    ]}
 
 
 @pytest.mark.parametrize("arguments", ["not json", "[1, 2]", "3"])
@@ -456,7 +456,7 @@ def test_a_tool_result_is_named_from_the_model_turn_it_follows():
         _result("vertex_call_0"),
     ])
 
-    assert _response_names(contents) == [["get_weather"], ["get_weather", "list_peers"]]
+    assert _response_names(contents) == [["get_weather"], ["list_peers", "get_weather"]]
     assert [turn["role"] for turn in contents] == ["user", "model", "user", "model", "user"]
 
 
@@ -474,7 +474,7 @@ def test_a_system_turn_between_tool_results_keeps_them_in_one_turn():
 
 @pytest.mark.parametrize("messages", [
     [{"role": "user", "content": "go"}, _result("c0")],
-    [_calls(("c0", "get_weather")), {"role": "user", "content": "go"}, _result("c0")],
+    [_calls(("c0", "get_weather")), _result("c0"), {"role": "user", "content": "go"}, _result("c0")],
     [_calls(("c0", "get_weather")), _result("c1")],
     [_calls(("c0", "get_weather")), {"role": "tool", "content": "ok"}],
 ], ids=["no-call", "call-before-user-turn", "other-id", "no-id"])
