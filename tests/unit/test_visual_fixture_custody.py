@@ -142,14 +142,18 @@ async def test_a_completed_run_removes_its_image_and_intermediates():
 
 @pytest.mark.asyncio
 async def test_an_image_tagged_after_the_build_timed_out_is_still_found_and_removed():
-    """The ID was never recorded; the run's label finds it."""
+    """The ID was never recorded; the run's label finds it.
+
+    Still unconfirmed: the build's end was never observed.
+    """
     daemon = Daemon()
     window = await BuildWindow.open(daemon)
     final = daemon.image("late", tags=[TAG], labels=PROOF)
     daemon.container("worker", final, {**PROOF, LABEL: "lease"})
     custody = _custody()
 
-    assert await _retire(daemon, custody, window) is True
+    assert await _retire(daemon, custody, window) is False
+    assert custody["build_end_observed"] is False
     assert custody["image_id"] == final
     assert final not in daemon.images and not daemon.containers
     assert custody["forced_cleanup_containers"] == ["worker".ljust(64, "c")]
@@ -184,6 +188,7 @@ async def test_images_that_existed_before_the_build_are_never_candidates():
     daemon = Daemon()
     daemon.image("dangling-before")
     window = await BuildWindow.open(daemon)
+    await window.close(daemon)
     custody = _custody()
 
     assert await _retire(daemon, custody, window) is True
@@ -195,8 +200,36 @@ async def test_a_tagged_image_from_another_workload_is_not_a_candidate():
     daemon = Daemon()
     window = await BuildWindow.open(daemon)
     daemon.image("other", tags=["someone/else:latest"])
+    custody = _custody()
 
-    assert await _retire(daemon, _custody(), window) is True
+    await _retire(daemon, custody, window)
+    assert custody["build_orphan_candidates"] == {}
+
+
+class LateCommit(Daemon):
+    """A step commits just after the cleanup's own scan of the build window."""
+
+    armed = False
+
+    async def invoke(self, arguments, **options):
+        reply = await super().invoke(arguments, **options)
+        if self.armed and arguments == ["image", "ls", "-aq", "--no-trunc"]:
+            self.armed = False
+            self.image("late-step")
+        return reply
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_build_is_never_confirmed_even_when_nothing_is_seen():
+    """Review P1: a commit after the last scan is invisible to it."""
+    daemon = LateCommit()
+    window = await BuildWindow.open(daemon)
+    daemon.armed = True
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is False
+    assert custody["build_orphan_candidates"] == {} and _id("late-step") in daemon.images
+    assert custody["build_end_observed"] is False
 
 
 @pytest.mark.asyncio
@@ -216,9 +249,13 @@ async def test_a_container_with_the_label_on_a_foreign_image_is_refused():
     foreign = daemon.image("foreign", tags=["other:1"])
     daemon.container("impostor", foreign, PROOF)
 
+    custody = _custody(final)
     with pytest.raises(RuntimeError, match="not proven this run's"):
-        await _retire(daemon, _custody(final), None)
+        await _retire(daemon, custody, None)
     assert "impostor".ljust(64, "c") in daemon.containers
+    # Recorded before the refusal is raised; the run's image stays with it.
+    assert custody["owned_images_left"] == [final] and final in daemon.images
+    assert custody["cleanup_refusals"] == ["container " + "impostor".ljust(64, "c")[:12] + ": not proven this run's"]
 
 
 @pytest.mark.asyncio
@@ -227,9 +264,11 @@ async def test_a_container_of_the_image_without_the_label_is_refused():
     final = daemon.image("final", tags=[TAG], labels=PROOF)
     daemon.container("unlabelled", final, {})
 
+    custody = _custody(final)
     with pytest.raises(RuntimeError, match="not proven this run's"):
-        await _retire(daemon, _custody(final), None)
+        await _retire(daemon, custody, None)
     assert "unlabelled".ljust(64, "c") in daemon.containers
+    assert custody["owned_images_left"] == [final]
 
 
 @pytest.mark.asyncio
@@ -237,9 +276,11 @@ async def test_a_tag_moved_to_an_unlabelled_image_is_refused():
     daemon = Daemon()
     daemon.image("moved", tags=[TAG])
 
+    custody = _custody()
     with pytest.raises(RuntimeError, match="without the run's label"):
-        await _retire(daemon, _custody(), None)
+        await _retire(daemon, custody, None)
     assert _id("moved") in daemon.images
+    assert custody["owned_images_left"] == [] and "build_orphan_candidates" in custody
 
 
 @pytest.mark.asyncio

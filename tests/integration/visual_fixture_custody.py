@@ -16,6 +16,14 @@ on 2026-12-26:
   image's untagged intermediate parents.
 * ``docker image ls -a --filter label=...`` still lists a labelled image after
   it has lost its tag. Without ``-a``, the listing hides it.
+* The daemon uses the containerd image store. ``image inspect`` reports
+  ``RepoTags: []`` for a build intermediate. A base image pulled by
+  ``name:tag@digest`` during the build keeps ``name:tag@digest`` in its
+  ``RepoTags``.
+
+Nothing observes when a legacy build ends once its client is gone. A step or
+the tag could land after any snapshot this module takes. A build whose end was
+not observed is therefore never confirmed clean, whatever the snapshots show.
 
 So the fixture does three things:
 
@@ -23,12 +31,18 @@ So the fixture does three things:
 * It finds its final image and containers by the run's label, listing with
   ``-a``, whether or not the image is still tagged. An image ID would only be
   recorded after the build succeeds.
-* It records the untagged images that appeared while its build ran, but never
-  removes them. They are build cache: the same Dockerfile steps any build of it
-  produces, so nothing proves they belong to this run alone. Removing images
-  by ID is not done here, because its behaviour with shared references and
-  retags is unproven. Any such image leaves cleanup unconfirmed, so an
-  operator must check it with ``docker image history <id>`` before removing it.
+* It records the untagged images that appeared while an unfinished build ran,
+  and does not remove them by ID. They are build cache: the same Dockerfile
+  steps any build of it produces, so nothing proves they belong to this run
+  alone. Removing images by ID is not done here, because its behaviour with
+  shared references and retags is unproven. Any such image leaves cleanup
+  unconfirmed, so an operator must check it with ``docker image history <id>``
+  before removing it.
+
+One removal does reach untagged images: ``image rm <the run's tag>`` lets
+Docker prune the image's untagged parents that nothing else references (no
+tag, digest, child or container). When the build reused cached steps, those
+parents can be older than the run. ``main`` removed the image the same way.
 """
 
 import json
@@ -74,8 +88,9 @@ class BuildWindow:
     async def created(self, boundary):
         """Images that appeared during the build.
 
-        For an unfinished build the window runs to now, because the daemon may
-        still commit a step after the client is gone.
+        For an unfinished build the window runs to now. That catches only
+        commits that landed before this scan, which is why an unfinished build
+        is never confirmed.
         """
         end = self.after if self.after is not None else await _all_images(boundary)
         return end - self.before
@@ -85,12 +100,14 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     """Remove this run's containers and image, and record anything left that cannot be removed.
 
     ``window`` is ``None`` when the build never started. The return value is
-    true only when nothing this run created remains. A container or an image
-    that carries the run's tag or label but fails the ownership checks is
-    refused, not removed.
+    true only when the build's end was observed and nothing this run created
+    remains. A container or an image that carries the run's tag or label but
+    fails the ownership checks is refused, not removed. Refusals are raised
+    only after everything left has been recorded.
     """
     proof_key = f"{label}.proof"
     proof = f"label={proof_key}={identity}"
+    refusals = []
     owned = set(await _all_images(boundary, "--filter", proof))
     custody["owned_images_found"] = sorted(owned)
 
@@ -103,19 +120,23 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
         except ResourceNotFound:
             continue
         if record["Image"] not in owned or (record["Config"].get("Labels") or {}).get(proof_key) != identity:
-            raise RuntimeError(f"refusing to remove container {container[:12]}: not proven this run's")
+            refusals.append(f"container {container[:12]}: not proven this run's")
+            continue
         custody["forced_cleanup_containers"].append(record["Id"])
         await boundary.invoke(["container", "rm", "--force", record["Id"]])
 
     image = await _image(boundary, tag)
     if image is not None:
         if (image.get("Config", {}).get("Labels") or {}).get(proof_key) != identity:
-            raise RuntimeError("refusing image cleanup: the run's tag names an image without the run's label")
-        if custody.get("image_id") is None:
+            refusals.append("the run's tag names an image without the run's label")
+        elif custody.get("image_id") not in (None, image["Id"]):
+            refusals.append("the run's tag names a different image")
+        else:
             custody["image_id"] = image["Id"]
-        elif image["Id"] != custody["image_id"]:
-            raise RuntimeError("refusing image cleanup: the run's tag names a different image")
-        await boundary.invoke(["image", "rm", tag])
+            # A refused container may still be using the image: leave both,
+            # recorded below, rather than meet the daemon's conflict.
+            if not refusals:
+                await boundary.invoke(["image", "rm", tag])
 
     left = set(await _all_images(boundary, "--filter", proof))
     custody["owned_images_left"] = sorted(left)
@@ -131,4 +152,9 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
                                               candidate])).decode().splitlines()
             orphans[candidate] = history[0] if history else ""
     custody["build_orphan_candidates"] = orphans
-    return not (custody["owned_images_left"] or custody["owned_containers_left"] or orphans)
+    custody["build_end_observed"] = window is None or window.after is not None
+    custody["cleanup_refusals"] = refusals
+    if refusals:
+        raise RuntimeError("refusing cleanup: " + "; ".join(refusals))
+    return custody["build_end_observed"] and not (
+        custody["owned_images_left"] or custody["owned_containers_left"] or orphans)

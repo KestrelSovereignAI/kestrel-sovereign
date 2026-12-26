@@ -182,6 +182,11 @@ async def test_real_local_visual_product(tmp_path, monkeypatch):
             record()
         custody["source_unchanged"]=source_identity()==custody["source_before"]
         assert custody["source_unchanged"]
+    except BaseException as error:
+        # Name the primary failure before cleanup, whose own assertion would
+        # otherwise be the one reported. Re-raised unchanged.
+        custody["primary_failure"]={"type":type(error).__qualname__,"reason":str(error)[:300]};record()
+        raise
     finally:
         custody["physical_cleanup_confirmed"]=False
         custody["forced_cleanup_containers"]=[]
@@ -211,7 +216,7 @@ async def test_real_local_visual_product(tmp_path, monkeypatch):
                 retired=await retire_fixture_resources(boundary,label=LABEL,identity=identity,tag=tag,
                                                        custody=custody,window=window)
             assert not custody["forced_cleanup_containers"], "host left fixture containers requiring forced cleanup"
-            assert retired, "fixture resources remain; see custody.json"
+            assert retired, "fixture cleanup unconfirmed; see custody.json"
             custody["physical_cleanup_confirmed"]=True
         finally:
             record()
