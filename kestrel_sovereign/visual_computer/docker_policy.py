@@ -16,7 +16,10 @@ HOST_CONFIG_SHA256 = "5b9799bdf8e9f9292554007d64778a9941dedd78dee2797dac362e881c
 
 def admitted_platform(info) -> bool:
     """Whether ``docker info`` describes an admitted engine on the reviewed OS, architecture and runtime."""
-    return (isinstance(info, dict) and info.get("ServerVersion") in ADMITTED_ENGINE_VERSIONS
+    # A non-string version is refused, not raised: an unhashable one would
+    # otherwise escape the set lookup as TypeError instead of a refusal.
+    version = info.get("ServerVersion") if isinstance(info, dict) else None
+    return (isinstance(version, str) and version in ADMITTED_ENGINE_VERSIONS
             and info.get("OSType") == "linux" and info.get("Architecture") == "aarch64"
             and info.get("DefaultRuntime") == "runc")
 

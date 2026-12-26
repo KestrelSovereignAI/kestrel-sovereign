@@ -47,6 +47,8 @@ async def test_reviewed_platform_is_accepted(version):
         ("ServerVersion", "29.10.3"),
         ("ServerVersion", "29.8.3"),
         ("ServerVersion", None),
+        ("ServerVersion", ["29.8.2"]),
+        ("ServerVersion", {"29.10.2": True}),
         ("OSType", "windows"),
         ("Architecture", "x86_64"),
         ("DefaultRuntime", "other"),
@@ -114,7 +116,7 @@ async def test_the_two_domain_worker_admits_the_same_engines(version):
     assert commands[-1][:2] == ["image", "inspect"]
 
 
-@pytest.mark.parametrize("version", ["29.9.0", "29.10.3"])
+@pytest.mark.parametrize("version", ["29.9.0", "29.10.3", ["29.10.2"]])
 @pytest.mark.asyncio
 async def test_the_two_domain_worker_refuses_an_unmeasured_engine_before_any_resource(version):
     resource, commands = worker_with_info({**REVIEWED, "ServerVersion": version})
