@@ -76,6 +76,8 @@ class TestModelSetRouting:
         """Create a mock LLMService with vendor/route-shaped providers."""
         service = MagicMock()
         service.set_model_preference = MagicMock()
+        # The model tool awaits the plan pin for OpenAI selectors.
+        service.prepare_plan_pin = AsyncMock(return_value=None)
         service.get_current_mandate = MagicMock(return_value={"preference": {}})
         # Composite names under the new schema.
         service.providers = [
@@ -102,6 +104,7 @@ class TestModelSetRouting:
         result = await model_agent.set_model("google/gemini-3-pro-preview")
 
         assert result.status is ToolResultStatus.OK
+        mock_llm_service.prepare_plan_pin.assert_not_awaited()
         mock_llm_service.set_model_preference.assert_called_once()
         model_name, vendor, route = mock_llm_service.set_model_preference.call_args[0]
 
@@ -149,6 +152,9 @@ class TestModelSetRouting:
         result = await model_agent.set_model("openai/gpt-5")
 
         assert result.status is ToolResultStatus.OK
+        mock_llm_service.prepare_plan_pin.assert_awaited_once_with(
+            "gpt-5", "openai", None
+        )
         model_name, vendor, route = mock_llm_service.set_model_preference.call_args[0]
 
         # This IS a direct vendor format
@@ -298,6 +304,7 @@ class TestModelSetResponseFormat:
         agent = ModelAgent(agent=_make_parent_agent())
         agent.llm_service = MagicMock()
         agent.llm_service.set_model_preference = MagicMock()
+        agent.llm_service.prepare_plan_pin = AsyncMock(return_value=None)
         return agent
 
     @pytest.mark.asyncio
@@ -350,6 +357,7 @@ class TestExplicitVendorPassing:
         agent = ModelAgent(agent=_make_parent_agent())
         agent.llm_service = MagicMock()
         agent.llm_service.set_model_preference = MagicMock()
+        agent.llm_service.prepare_plan_pin = AsyncMock(return_value=None)
         return agent
 
     @pytest.mark.asyncio
