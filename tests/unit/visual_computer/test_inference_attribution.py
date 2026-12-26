@@ -431,7 +431,9 @@ async def _gated_store(x, tmp_path, privacy_mode, failure):
     ``None`` binds no privacy provider, the store's legacy pass-through. Its
     first write raises ``failure``; every later write goes through.
     """
-    from kestrel_sovereign.a2a.stores.unified.observability_store import ObservabilityStore
+    from kestrel_sovereign.a2a.stores.unified.observability_store import (
+        ObservabilityStore,
+    )
     from kestrel_sovereign.privacy import get_privacy_preset
     from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
 
