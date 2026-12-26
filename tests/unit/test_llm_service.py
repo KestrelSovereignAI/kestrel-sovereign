@@ -2987,6 +2987,37 @@ class TestInvocationBoundary:
         assert failed["session_id"] == "fallback-session"
 
     @pytest.mark.asyncio
+    async def test_configured_route_stream_reports_the_route_it_was_dispatched_to(
+        self, llm_service, mock_adapter, caplog
+    ):
+        """#3712: a streamed response on a configured route is stamped with
+        the locality its dispatch line, row and usage line carry, not
+        ``unknown``."""
+
+        async def stream(**_kwargs):
+            yield "chunk"
+            yield _finished(LLMResponse(content="answer", input_tokens=3, output_tokens=2))
+
+        mock_adapter.get_streaming_response_with_tools = stream
+        store = AsyncMock()
+        llm_service.set_observability_store(store)
+        with caplog.at_level("INFO", logger="kestrel_sovereign.llm.service"):
+            items = [
+                item
+                async for item in llm_service.stream_with_tool_detection(
+                    messages=[{"role": "user", "content": "hello"}],
+                    tools=[{"type": "function", "function": {"name": "lookup"}}],
+                )
+            ]
+
+        final = items[-1]
+        assert isinstance(final, LLMResponse)
+        (dispatched,) = _dispatch_lines(caplog)
+        assert (final.provider, final.locality) == (dispatched["provider"], "remote")
+        metadata = store.log_llm_call.await_args.kwargs["metadata"]
+        assert (metadata["attempt_id"], metadata["locality"]) == (dispatched["attempt_id"], "remote")
+
+    @pytest.mark.asyncio
     async def test_remote_tool_stream_finalizes_terminal_response_once(
         self, llm_service, caplog
     ):
@@ -3031,6 +3062,7 @@ class TestInvocationBoundary:
 
         assert items[0] == "remote chunk"
         assert isinstance(items[1], LLMResponse)
+        assert items[1].locality == "remote"  # stamped like its row (#3712)
         llm_service._track_model_usage.assert_awaited_once_with(
             "remote-model", "remote_gpu", tokens=11
         )

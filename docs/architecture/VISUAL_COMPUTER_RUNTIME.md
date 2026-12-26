@@ -277,17 +277,21 @@ Visual prompts, images, answers and provider exception chains are withheld from
 LLM telemetry. Content-free model/usage/failure classification remains available.
 
 Which route saw an observation is reported, not inferred (#3712, rulings
-rv-3712-1, rv-3712-1a and rv-3712-1b). Each plan gets its own correlation ID.
+rv-3712-1, rv-3712-1a, rv-3712-1b and rv-3712-1c). Each plan gets its own
+random correlation ID.
 The trail has two kinds of record, joined by a per-attempt `attempt_id`:
 
-- An `llm.dispatch:` line means the attempt was dispatched to that route. Each
-  generation attempt runner, non-streaming and streaming, writes one after its
-  guards and immediately before it calls the adapter; an attempt a guard
-  refuses writes none. It cannot tell whether the call reached the wire, so
-  the dispatch lines are an upper bound on which routes saw the screenshot,
-  not an exact list. Its fields are a closed set: `attempt_id`, `provider`,
-  `model` (the model the attempt asked for), `path`, `locality`,
-  `correlation_id` and `record_labels`.
+- An `llm.dispatch:` line means the attempt was dispatched to that route. The
+  non-streaming runner (the one visual inference uses) writes it after the
+  attempt's guards, with nothing awaited between it and the adapter call; an
+  attempt its guards refuse writes none. The streaming runners write it after
+  their entry guards, and the stream's own admission re-checks and task
+  hand-off come after the line, so a refusal there leaves a line for an
+  adapter that never ran. Either way the line cannot tell whether the call
+  reached the wire, so the dispatch lines are an upper bound on which routes
+  saw the screenshot, not an exact list. Its fields are a closed set:
+  `attempt_id`, `provider`, `model` (the model the attempt asked for), `path`,
+  `locality` and `correlation_id`.
 - An `llm_calls` row and an `llm.usage:` line mean the attempt ended under
   authority, with an answer or with an error (including one that failed
   before a fallback answered). They carry the same `attempt_id`, correlation
@@ -296,28 +300,36 @@ The trail has two kinds of record, joined by a per-attempt `attempt_id`:
 A dispatch line with neither means the outcome was not recorded: the attempt
 was cancelled (including by the plan's own time limit), or the plan lost its
 execution authority after the screenshot was dispatched. Nothing is accounted
-in either case, by design. `record_labels` hold `visual_session_id`, plus
-`visual_action_id` for a step whose ID is an SDK token. They sit under their
-own key, from a closed set of keys, so they can never replace a field the LLM
-service writes. A route is `local` only when it is marked `is_local`, the same
-test the local-only routing filter applies. Other configured routes and the
-managed inference lease are `remote`. An attempt recorded without its route is
-`unknown`, never local.
-`visual_plan` and the first `visual_computer_step` call return `attribution`:
-`provider`, `model`, `locality` and `correlation_id`, all taken from the
-response the LLM service stamped. An unstamped response reports `unknown`;
-nothing is filled from the requested model or configuration. A repeated step ID
-returns `attribution: null` with `attribution_state: "not_retained"`, because
-step records do not store it. The rows are the durable account of attempts
-that ended, including after a crash before the step record finished. They
-exist only where an observability store is configured; otherwise the
-`llm.usage:` line is the only record of them. The dispatch and usage lines are
-written to the same logger at the same level (INFO), so a log configuration
-that drops one drops both; they are log lines, not store records.
-The store's privacy mode applies to the row's metadata too. In EPHEMERAL,
-ISOLATED and DEIDENTIFIED modes the whole metadata (locality, attempt ID,
-correlation ID, labels) is withheld from the row, and in ANONYMOUS mode its
-strings are anonymized. In those modes, too, the log lines are the only record.
+in either case, by design. The row alone also holds `record_labels`:
+`visual_session_id`, plus `visual_action_id` for a step whose ID is an SDK
+token. Computer IDs are private metadata, as in the access log, so neither log
+line, no span and no logged error carries them, in any privacy mode; when the
+store fails to write a row with labels or redacted content, its warning names
+the exception class only. The labels sit under their own key, from a closed set
+of keys, so they can never replace a field the LLM service writes. A route is
+`local` only when its `is_local` flag is `True`. (The local-only routing filter
+accepts any truthy flag, so a route with a truthy non-boolean flag is routed as
+local but reported `remote`, which errs on the safe side.) Other configured
+routes and the managed inference lease are `remote`. An attempt recorded
+without its route is `unknown`, never local. `visual_plan` and the first
+`visual_computer_step` call return `attribution`: `provider`, `model` and
+`locality` taken from the response the LLM service stamped, and the plan's own
+`correlation_id`. An unstamped response reports `unknown`; nothing is filled
+from the requested model or configuration. A repeated step ID returns
+`attribution: null` with `attribution_state: "not_retained"`, because step
+records do not store it. The rows are the durable account of attempts that
+ended, including after a crash before the step record finished. They exist only
+where an observability store is configured; otherwise the `llm.usage:` line is
+the only record of them. The dispatch and usage lines are written to the same
+logger at the same level (INFO), so a log configuration that drops one drops
+both; they are log lines, not store records. The store's privacy mode applies
+to the row's metadata too. In EPHEMERAL, ISOLATED and DEIDENTIFIED modes the
+whole metadata (locality, attempt ID, correlation ID, labels) is withheld from
+the row, and in ANONYMOUS mode its strings are anonymized. In those modes, too,
+the log lines are the only record, and they carry no visual IDs. With no store,
+or in a mode that withholds row metadata, the only join from a visual session
+to its log lines is the `attribution.correlation_id` that `plan` returns; after
+a crash before `plan` returns there is none. That gap is accepted (rv-3712-1c).
 Structured decisions (`decide`) and the other modality recorders do not write
 dispatch lines; they do not carry screenshots.
 Private artifact/computer HTTP URLs are excluded before optional OTel span

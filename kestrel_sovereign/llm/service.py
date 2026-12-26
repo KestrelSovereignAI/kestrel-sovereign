@@ -886,7 +886,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         attempt's row and usage line, and a dispatch line with neither is an
         attempt whose outcome was not recorded. The line goes to the logger
         and level of ``llm.usage:``, so a log configuration keeps or drops
-        both. Its fields are a closed, content-free set.
+        both. Its fields are a closed, content-free set. Caller
+        ``record_labels`` are not among them: they are private metadata, and
+        only the privacy-gated row holds them (rv-3712-1c).
         """
         dispatch = AttemptDispatch(uuid4().hex, self._attempt_locality(provider_name, route))
         line = {
@@ -897,9 +899,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             "locality": dispatch.locality,
             "correlation_id": None if invocation_context is None else invocation_context.correlation_id,
         }
-        if invocation_context is not None and invocation_context.record_labels:
-            line["record_labels"] = dict(invocation_context.record_labels)
-        logger.info("llm.dispatch: %s", json.dumps(line))
+        logger.info("llm.dispatch: %s", json.dumps(line, default=str))
         return dispatch
 
     @staticmethod
@@ -5298,6 +5298,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             self._guard_dispatch(
                 provider_name, model, path=path, force_local_only=force_local_only
             )
+            # rv-3712-1b: after every guard, with no await before the adapter
+            # call below; inside this block so a failure to write it still
+            # closes the attempt it would have dispatched.
+            dispatch = self._log_attempt_dispatch(
+                provider_name, model, route=route, path=path, invocation_context=invocation_context,
+            )
         except BaseException:
             # Refused before the adapter runs: its call is never awaited.
             if inspect.iscoroutine(attempt):
@@ -5305,9 +5311,6 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             raise
         with bind_execution_runtime(self):
             report_call_attempt(provider_name, model)
-            dispatch = self._log_attempt_dispatch(
-                provider_name, model, route=route, path=path, invocation_context=invocation_context,
-            )
             started = time.monotonic()
             try:
                 response = await adapter_call(bound_attempt_call(route, provider_name, model, attempt))
@@ -5545,7 +5548,14 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             except Exception as exc:  # noqa: BLE001 - independent best-effort sink
                 if is_execution_control_error(exc):
                     raise
-                logger.warning("Observability store failed for LLM call: %s", exc)
+                # The store's exception text can echo the row it failed to
+                # write. A row with redacted content, or with private caller
+                # labels (#3712, rv-3712-1c), is reported by the class alone.
+                withheld = getattr(context, "redact_content", False) or bool(context.record_labels)
+                logger.warning(
+                    "Observability store failed for LLM call: %s",
+                    type(exc).__name__ if withheld else exc,
+                )
 
         # Prometheus metrics (no-op when prometheus-client not installed)
         try:
@@ -5676,10 +5686,6 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 "locality": record_metadata.get("locality"),
                 "attempt_id": record_metadata.get("attempt_id"),
             }
-            # #3712: the caller's content-free labels, so the line alone can
-            # attribute an attempt when no observability store is configured.
-            if context.record_labels:
-                usage_log["record_labels"] = dict(context.record_labels)
             if modality != "chat":
                 usage_log["modality"] = modality
                 usage_log["caller"] = caller

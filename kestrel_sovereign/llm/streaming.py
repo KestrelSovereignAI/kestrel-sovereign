@@ -1376,7 +1376,8 @@ class StreamingMixin:
                         # Identity must be available before a consumer chooses to
                         # stop immediately after the terminal protocol event.
                         self._stamp_response_identity(
-                            item, model=model, provider=provider_name
+                            item, model=model, provider=provider_name,
+                            locality=None if dispatch is None else dispatch.locality,
                         )
                         reject_unfinished(item)
                         terminal_delivered = True

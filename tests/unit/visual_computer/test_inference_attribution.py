@@ -6,6 +6,7 @@ model sees pixels.
 """
 import asyncio
 import base64
+import inspect
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -29,6 +30,7 @@ from kestrel_sovereign.llm.invocation_context import (
     resolve_invocation_context,
 )
 from kestrel_sovereign.llm.service import REMOTE_ROUTE_NAME, LLMService
+from kestrel_sovereign.privacy import PRIVACY_PRESETS
 from kestrel_sovereign.visual_computer.inference import VisualInference
 from tests.unit.visual_computer.test_inference import PNG
 from tests.unit.visual_computer.test_inference import (
@@ -75,7 +77,8 @@ def _dispatch_lines(caplog):
     return _lines(caplog, "llm.dispatch: ")
 
 
-DISPATCH_FIELDS = {"attempt_id", "provider", "model", "path", "locality", "correlation_id", "record_labels"}
+# rv-3712-1b condition 4 as amended by rv-3712-1c: no caller labels on any line.
+DISPATCH_FIELDS = {"attempt_id", "provider", "model", "path", "locality", "correlation_id"}
 
 
 def _failing_first_route(x):
@@ -118,7 +121,7 @@ async def test_plan_reports_the_route_that_answered_and_labels_its_row(inference
     assert row["metadata"]["record_labels"] == {"visual_session_id": x.session.session_id}
     (line,) = _usage_lines(caplog)
     assert line["correlation_id"] == attribution["correlation_id"]
-    assert line["locality"] == "local" and line["record_labels"] == {"visual_session_id": x.session.session_id}
+    assert line["locality"] == "local" and "record_labels" not in line  # rv-3712-1c: the row only
 
 
 @pytest.mark.asyncio
@@ -151,12 +154,15 @@ async def test_every_route_that_received_the_screenshot_is_attributed(inference,
     assert [(line["provider"], line["locality"]) for line in dispatched] == [
         ("openai:first", "remote"), ("openai:second", "local")]
     assert [line["attempt_id"] for line in dispatched] == [row["metadata"]["attempt_id"] for row in (failed, answered)]
-    assert [line["attempt_id"] for line in dispatched] == [line["attempt_id"] for line in _usage_lines(caplog)]
     assert len({line["attempt_id"] for line in dispatched}) == 2
-    for line in dispatched:
-        assert set(line) == DISPATCH_FIELDS
-        assert line["correlation_id"] == attribution["correlation_id"]
-        assert line["record_labels"] == {"visual_session_id": x.session.session_id}
+    # rv-3712-1c condition 5: each line shares correlation_id and attempt_id
+    # with its attempt's row, which is the only sink that holds the labels.
+    for row, dispatch_line, usage_line in zip((failed, answered), dispatched, _usage_lines(caplog), strict=True):
+        key = (row["metadata"]["correlation_id"], row["metadata"]["attempt_id"])
+        assert (dispatch_line["correlation_id"], dispatch_line["attempt_id"]) == key
+        assert (usage_line["correlation_id"], usage_line["attempt_id"]) == key
+        assert key[0] == attribution["correlation_id"]
+        assert set(dispatch_line) == DISPATCH_FIELDS and "record_labels" not in usage_line
 
 
 @pytest.mark.asyncio
@@ -293,7 +299,7 @@ async def test_caller_metadata_cannot_replace_fields_the_service_writes(inferenc
     assert metadata["record_labels"] == {"visual_session_id": "real-session"}
     (line,) = _usage_lines(caplog)
     assert (line["locality"], line["attempt_id"]) == ("remote", "real-attempt")
-    assert line["record_labels"] == {"visual_session_id": "real-session"}
+    assert "record_labels" not in line
 
 
 @pytest.mark.asyncio
@@ -316,7 +322,7 @@ async def test_a_cancelled_attempt_leaves_its_dispatch_line_and_no_row(inference
     assert [host for host, _ in x.posts] == ["first.test"]
     (dispatched,) = _dispatch_lines(caplog)
     assert (dispatched["provider"], dispatched["locality"]) == ("openai:first", "local")
-    assert dispatched["record_labels"] == {"visual_session_id": x.session.session_id}
+    assert "record_labels" not in dispatched
     assert _rows(store) == [] and _usage_lines(caplog) == []
 
 
@@ -368,3 +374,66 @@ async def test_an_attempt_refused_by_its_guards_writes_no_dispatch_line(inferenc
             invocation_context=LLMInvocationContext(record_labels=(("visual_session_id", "s"),)), route=route)
     assert adapter_ran == []
     assert _dispatch_lines(caplog) == [] and _rows(store) == [] and _usage_lines(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_a_dispatch_line_that_cannot_be_written_closes_the_attempt(inference, monkeypatch):
+    # The line is written inside the guard block: if writing it fails, the
+    # attempt is refused like any guard refusal and its coroutine is closed,
+    # never left un-awaited.
+    x = inference
+    route = x.service.providers[0]
+
+    def unwritable(*args, **kwargs):
+        raise RuntimeError("synthetic logging failure")
+
+    monkeypatch.setattr(x.service, "_log_attempt_dispatch", unwritable)
+    adapter_ran = []
+
+    async def adapter_call():
+        adapter_ran.append(True)
+
+    attempt = adapter_call()
+    with x.h.bind(x.ctx), pytest.raises(RuntimeError, match="synthetic logging failure"):
+        await x.service._run_provider_attempt(
+            attempt, route["name"], "gpt-4o", path="generate",
+            invocation_context=LLMInvocationContext(), route=route)
+    assert adapter_ran == [] and inspect.getcoroutinestate(attempt) == inspect.CORO_CLOSED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("privacy_mode", sorted(PRIVACY_PRESETS))
+async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inference, caplog, privacy_mode):
+    # rv-3712-1c conditions 1, 3 and 5: computer IDs are private metadata.
+    # Every log record of a labelled visual step, including a failed attempt
+    # and a store that fails to write the row, omits both label values; the
+    # row handed to the store is the only place they go.
+    x = inference
+    x.service.set_force_local_only_provider(lambda: not PRIVACY_PRESETS[privacy_mode].allows_cloud_llm())
+    action_id = "label-sentinel-step-3712"
+    store = _store(x)
+    store.log_llm_call.side_effect = [
+        RuntimeError(f"insert failed for session {x.session.session_id}, action {action_id}"), None]
+    caplog.set_level(logging.DEBUG)
+    x.state.answer = {"action": None, "answer": "Finished"}
+    client = _failing_first_route(x)  # both routes are local, so every mode may use them
+    try:
+        with x.h.bind(x.ctx):
+            result = await step(x, x.ctx, x.session.session_id, identifier=action_id)
+    finally:
+        await client.close()
+    assert [host for host, _ in x.posts] == ["first.test", "second.test"]
+    assert result["attribution"]["provider"] == "openai:second"
+    rows = _rows(store)
+    assert [row["metadata"]["record_labels"] for row in rows] == [
+        {"visual_session_id": x.session.session_id, "visual_action_id": action_id}] * 2
+    assert len(_dispatch_lines(caplog)) == 2 and len(_usage_lines(caplog)) == 2
+    assert any("Observability store failed" in record.getMessage() for record in caplog.records)
+    # aiosqlite's DEBUG tracer echoes every SQL parameter the visual
+    # repository binds, the action ID included: a store-wide exposure outside
+    # the LLM layer, tracked in the #3712 debt issue. Every other logger,
+    # Kestrel's at DEBUG included, is held to the rule.
+    records = [record for record in caplog.records if not record.name.startswith("aiosqlite")]
+    logged = "".join(record.getMessage() + str(record.exc_info) + str(record.exc_text) for record in records)
+    assert x.session.session_id not in logged
+    assert action_id not in logged

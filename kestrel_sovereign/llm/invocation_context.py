@@ -44,9 +44,11 @@ class LLMInvocationContext:
     ``record_labels`` are content-free ``(key, identifier)`` pairs that the
     caller wants on every provider attempt's telemetry row, failed or not, for
     example the visual session and action an observation belongs to (#3712).
-    The service writes them under the row's, usage line's and dispatch
-    line's own ``record_labels`` key, so a label can never replace a field
-    the service sets. They are identifiers only: a key is one of
+    The service writes them only into the attempt's ``llm_calls`` row, under
+    its own ``record_labels`` key, so a label can never replace a field the
+    service sets. They are private metadata (rv-3712-1c): no log line, span
+    or error text carries them, and the row is held to the store's privacy
+    mode. They are identifiers only: a key is one of
     ``RECORD_LABEL_KEYS`` and a value an SDK stable token, so no prompt,
     answer or image can ride in one.
     Like ``budgeted_plan_model`` they belong to the explicit invocation;
