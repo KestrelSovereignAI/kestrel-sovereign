@@ -495,20 +495,30 @@ def test_stop_leaves_a_record_another_host_wrote_over_its_own(tmp_path, harness)
 def test_a_record_replaced_while_being_discarded_refuses_the_spawn(
     tmp_path, harness, monkeypatch,
 ):
-    """A stale record is deleted only while it is still the stale one."""
+    """A stale record is deleted only while it is still the stale one.
+
+    The record is judged twice: by the pre-storage gate, then by the discard
+    path just before it deletes. The replacement lands after the second
+    judgement, so the only thing that can stop the spawn is the discard
+    re-reading the record and finding another host's entry in its place."""
     sup = _supervisor(tmp_path)
     _write_record(sup, ps.ProcessIdentity(31337, 3.0, "linux:31337"))  # gone
     fresh = harness.table.add(5150, started_at=500.0)
     judge = ps.PhoenixSupervisor._check_recorded_child
+    judged: list[int] = []
 
     def judge_then_another_host_writes(self, record):
         judge(self, record)
-        _write_record(self, fresh)
+        judged.append(record.pid)
+        if len(judged) == 2:
+            _write_record(self, fresh)
 
     monkeypatch.setattr(
         ps.PhoenixSupervisor, "_check_recorded_child", judge_then_another_host_writes
     )
     assert sup.start(wait_for_health=False) is False
+    assert judged == [31337, 31337]
+    assert "changed while its stale entry was being discarded" in sup.last_refusal
     assert json.loads(sup.pid_file.read_text())["pid"] == 5150
     assert _Child.instances == []
     _nothing_touched(harness)

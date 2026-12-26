@@ -1,9 +1,14 @@
 """Tests for the host-supervised Phoenix subprocess + reverse proxy (#2570).
 
 No real Phoenix is needed: the subprocess is stubbed and the reverse proxy is
-driven through an ``httpx.MockTransport`` upstream. No test reads or signals a
-real process or touches a real port: ``tests.shared.phoenix_processes``
-replaces the process table, listener lookup, bind probe and HTTP probe.
+driven through an ``httpx.MockTransport`` upstream.
+``tests.shared.phoenix_processes`` replaces the process table, listener lookup,
+bind probe and HTTP probe, so no test reads, signals or binds anything it did
+not create itself. The exceptions are self-owned. The sidecar-permission test
+spawns a tiny real Python child (not Phoenix) that writes three files and
+exits before ``stop()``; the harness swallows any signal sent to it. The
+real-lifespan tests start the whole host in-process and rely on the suite's
+conftest isolation, not on this harness alone.
 """
 
 import builtins
