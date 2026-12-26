@@ -3,8 +3,10 @@
 Item 2: under ``redact_content`` every content column of the durable
 ``llm_calls`` row is blanked to a length-tagged marker. The system prompt was
 the one column left raw, and the store keeps its first characters as
-``system_prompt_preview``. Channel turns and audited turns set the flag and do
-carry a system prompt.
+``system_prompt_preview``. No caller found today sends a private system prompt
+with the flag set (the audit call's is fixed text; channel and agent turns go
+through messages, which write no previews), but the flag's promise does not
+depend on what the caller sends.
 
 Item 4: discovery's per-model vision flag is evidence only from the route's
 own vendor. A catalog entry that names no provider used to match every route,
@@ -143,6 +145,8 @@ def test_two_vendors_sharing_an_id_each_answer_for_their_own_routes(monkeypatch)
     # accepted it would answer for both vendors from it.
     _catalog(
         monkeypatch,
+        # Another model of the same vendor says nothing about this one.
+        {"id": "other-7b", "provider": "openai", "supports_vision": True},
         {"id": "shared-7b", "provider": None, "supports_vision": True},
         {"id": "shared-7b", "provider": "anthropic", "supports_vision": True},
         {"id": "shared-7b", "provider": "openai", "supports_vision": False},
@@ -176,3 +180,12 @@ def test_eager_vision_ignores_a_provider_less_text_only_entry(monkeypatch):
     _catalog(monkeypatch, {"id": "shared-7b", "provider": None, "supports_vision": False})
     svc = StreamingMixin.__new__(StreamingMixin)
     assert svc._turn_can_see_images(OpenAIAdapter(), "openai:api", "shared-7b") is True
+
+
+def test_route_qualified_entry_answers_only_for_its_own_route(monkeypatch):
+    """An external adapter's catalog may name the full route it registered
+    (``ModelInfo.provider`` is "the name as registered in the framework").
+    That entry speaks for its route, not for the vendor's other routes."""
+    _catalog(monkeypatch, {"id": "plan-model", "provider": "openai:plan", "supports_vision": True})
+    assert _vision("openai:plan", "plan-model") is True
+    assert _vision("openai:api", "plan-model") is None

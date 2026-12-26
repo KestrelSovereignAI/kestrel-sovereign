@@ -5367,9 +5367,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if getattr(context, "redact_content", False):
             # The system prompt is a content column too (#4699 item 2): the
             # store keeps its first characters as ``system_prompt_preview``,
-            # and a channel or audited turn's system prompt can carry the
-            # same private context the user prompt does. The span helper
-            # already withholds it with the rest of the input.
+            # and the flag promises every content column is blanked, whatever
+            # the caller puts in it. The span helper already withholds it with
+            # the rest of the input.
             if system_prompt is not None:
                 system_prompt = _redacted_content_marker(system_prompt)
             if user_prompt is not None:
