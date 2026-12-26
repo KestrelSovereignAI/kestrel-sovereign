@@ -281,6 +281,8 @@ def _names_local_port(endpoint: str, ports: frozenset[int]) -> bool:
         address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    # ``::ffff:127.0.0.1`` is loopback. Recent releases say so themselves,
+    # older ones (3.11.1 checked) do not, so unwrap it here.
     mapped = getattr(address, "ipv4_mapped", None)
     if mapped is not None:
         address = mapped
