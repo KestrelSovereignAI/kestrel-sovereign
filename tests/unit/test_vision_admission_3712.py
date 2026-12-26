@@ -175,6 +175,20 @@ async def test_a_lease_is_refused_without_reading_the_shared_model_cache(lease_s
 
 
 @pytest.mark.asyncio
+async def test_a_gate_that_runs_again_reports_only_its_last_run(lease_service):
+    # A refreshed Codex prompt turn re-renders its attempt through the gate
+    # with the same admission record; the checks are not counted twice.
+    _seed(("vision-model", "openai"))
+    admission = VisionAdmission()
+    for _ in range(2):
+        lease_service.service._required_image_messages(
+            OpenAIAdapter(), copy.deepcopy(QUESTION), [PNG], "openai:api", "vision-model",
+            {"supports_vision": True}, admission=admission,
+        )
+    assert admission.checks == [ROUTE_DECLARED, TRANSPORT_FORMAT, ADAPTER_ATTACH, MODEL_DISCOVERED]
+
+
+@pytest.mark.asyncio
 async def test_codex_leaves_its_model_check_to_its_own_attempt(lease_service):
     # rv-3712-2 condition 4: the gate knows nothing about the model Codex
     # selects, so it records only what it checked.
@@ -431,6 +445,28 @@ async def test_the_codex_attempt_records_the_model_it_checked_and_what_it_sent(l
     else:
         assert (metadata["image_transport"], metadata["vision_admission"]) == (NOT_SENT, gate)
         assert metadata["refused_check"] == CODEX_CATALOG
+
+
+@pytest.mark.asyncio
+async def test_a_prepared_codex_turn_is_refused_by_name_before_dispatch(lease_service):
+    # With an attempt formatter, the catalog check runs before dispatch, so
+    # the walk records it: no attempt_id, nothing sent, the formatter unused.
+    service = lease_service.service
+    app = _codex_service(service, plan_accepts_images=False)
+    store = _store(service)
+    prepare_attempt = AsyncMock()
+    with pytest.raises(LLMServiceError):
+        await service.generate_with_messages(
+            messages=[{"role": "user", "content": "describe the image"}], images=[PNG],
+            model_override="openai:plan/auto", prepare_attempt=prepare_attempt,
+        )
+    prepare_attempt.assert_not_awaited()
+    assert all(method != "turn/start" for method, _ in app.requests)
+    (row,) = _rows(store)
+    metadata = row["metadata"]
+    assert (metadata["refused_check"], metadata["image_transport"]) == (CODEX_CATALOG, NOT_SENT)
+    assert metadata["vision_admission"] == [ROUTE_DECLARED, TRANSPORT_FORMAT, ADAPTER_ATTACH]
+    assert "attempt_id" not in metadata
 
 
 @pytest.mark.asyncio

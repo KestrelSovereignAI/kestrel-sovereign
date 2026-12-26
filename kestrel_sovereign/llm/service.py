@@ -7563,8 +7563,10 @@ No other text or formatting.
                             **({"capabilities": capabilities, "admission": admission} if require_images else {}),
                             message_end=image_end,
                         )
-                        if admission is not None:
-                            self._admit_sent_images(admission, attempt_messages)
+                        # The gate refuses every visual call here until a
+                        # lease carries model-level vision evidence (#4698).
+                        # Admitting one must hold the attempt to its payload
+                        # and record it, as the provider walk below does.
                         dispatched = True
                         remote_response = await self._run_provider_attempt(
                             remote_route.adapter.get_response(
@@ -7588,7 +7590,6 @@ No other text or formatting.
                                 self._managed_remote_failure_message
                             ),
                             require_completion=True,
-                            image_admission=admission,
                         )
                         if prepared:
                             await prepared.accept()
