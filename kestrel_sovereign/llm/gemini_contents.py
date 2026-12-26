@@ -13,9 +13,11 @@ through :func:`to_gemini_contents` (#3608):
   ``image_url``) becomes ``parts``, with ``assistant`` sent as ``model``;
 * ``assistant.tool_calls`` become ``function_call`` parts, their arguments
   JSON-decoded;
-* ``tool`` results become ``function_response`` parts. Gemini matches a
-  response to its call by function name, so the name is recovered from the
-  ``tool_calls`` of the model turn the result answers, by ``tool_call_id``.
+* ``tool`` results become ``function_response`` parts. Each model turn's
+  calls must have exactly one result per local ``tool_call_id``. The responses
+  go out together in call order so Gemini can pair repeated function names
+  even when it supplied no IDs. Only server-issued IDs are replayed on the
+  ``function_call`` and ``function_response`` parts.
 
 A message already in Gemini shape (it carries ``parts``) is sent unchanged.
 
@@ -41,9 +43,9 @@ from .adapter import ToolCall, ToolCallWithExtraContent
 #: The role ``VertexAIAdapter.create_messages`` gives its system prompt.
 SYSTEM_MARKER_ROLE = "_system"
 
-#: The ``extra_content`` namespace of an OpenAI-format tool call that holds
-#: Gemini's data, and the key of a call's thought signature within it.
+#: The ``extra_content`` namespace and keys for Gemini call replay data.
 GOOGLE_EXTRA_CONTENT = "google"
+NATIVE_CALL_ID = "native_call_id"
 THOUGHT_SIGNATURE = "thought_signature"
 
 
@@ -52,30 +54,32 @@ def tool_call_from_part(part: Any, call_id: str) -> Optional[ToolCall]:
 
     google-genai's ``Part`` always has a ``function_call`` attribute (``None``
     on a text or thought-signature part), so the value decides, never
-    ``hasattr``. A call Gemini signed keeps its ``thought_signature`` bytes,
-    base64-encoded, as the call's ``extra_content``; an unsigned call is a
-    plain :class:`ToolCall`, exactly as before #3619.
+    ``hasattr``. The server ID and base64-encoded thought signature travel in
+    ``extra_content`` when present. ``call_id`` is the local tool-loop ID.
     """
     fc = getattr(part, "function_call", None)
     if fc is None:
         return None
     args = dict(fc.args) if getattr(fc, "args", None) else {}
-    native_call_id = getattr(fc, "id", None) or call_id
+    google_data = {}
+    native_call_id = getattr(fc, "id", None)
+    if native_call_id:
+        google_data[NATIVE_CALL_ID] = native_call_id
     signature = getattr(part, "thought_signature", None)
-    if signature is None:
-        return ToolCall(id=native_call_id, name=fc.name, arguments=args)
-    if not isinstance(signature, bytes):
-        raise TypeError(
-            f"function call {fc.name!r} has a thought_signature of type "
-            f"{type(signature).__name__}, not bytes"
-        )
+    if signature is not None:
+        if not isinstance(signature, bytes):
+            raise TypeError(
+                f"function call {fc.name!r} has a thought_signature of type "
+                f"{type(signature).__name__}, not bytes"
+            )
+        google_data[THOUGHT_SIGNATURE] = base64.b64encode(signature).decode("ascii")
+    if not google_data:
+        return ToolCall(id=call_id, name=fc.name, arguments=args)
     return ToolCallWithExtraContent(
-        id=native_call_id,
+        id=call_id,
         name=fc.name,
         arguments=args,
-        extra_content={GOOGLE_EXTRA_CONTENT: {
-            THOUGHT_SIGNATURE: base64.b64encode(signature).decode("ascii"),
-        }},
+        extra_content={GOOGLE_EXTRA_CONTENT: google_data},
     )
 
 
@@ -84,19 +88,14 @@ def to_gemini_contents(
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
     """Split ``messages`` into Gemini's ``system_instruction`` and ``contents``.
 
-    Raises :class:`ValueError` for a message Gemini cannot be sent: an unknown
-    role, a content part with no Gemini equivalent, tool-call arguments that
-    are not a JSON object, or a tool result that answers no call of the model
-    turn before it.
+    Raises :class:`ValueError` for unsupported messages, malformed calls, or
+    results that do not match the preceding model turn's calls one to one.
     """
     system_texts: List[str] = []
     contents: List[Dict[str, Any]] = []
-    # The function names of the latest model turn's calls, by tool_call_id.
-    # Calls are numbered per response, so ids repeat across turns; only the
-    # turn a result follows can answer it.
-    call_names: Dict[str, str] = {}
-    # The function-response turn consecutive tool results are gathered into.
-    response_turn: Optional[Dict[str, Any]] = None
+    # Local IDs can repeat across model turns. Retain only the current round.
+    calls: Dict[str, Dict[str, Any]] = {}
+    results: Dict[str, str] = {}
 
     for message in messages:
         role = message.get("role")
@@ -106,18 +105,20 @@ def to_gemini_contents(
                 system_texts.append(text)
             continue
         if role == "tool" and "parts" not in message:
-            part = {"function_response": {
-                "name": _answered_call_name(message, call_names),
-                "response": {"result": _text_of(message.get("content"))},
-            }}
-            if response_turn is None:
-                response_turn = {"role": "user", "parts": []}
-                contents.append(response_turn)
-            response_turn["parts"].append(part)
+            call_id = message.get("tool_call_id")
+            if not isinstance(call_id, str) or call_id not in calls:
+                raise ValueError(
+                    f"tool result {call_id!r} answers no tool call of the model turn before it"
+                )
+            if call_id in results:
+                raise ValueError(f"duplicate tool result for call {call_id!r}")
+            results[call_id] = _text_of(message.get("content"))
             continue
 
-        response_turn = None
-        call_names = {}
+        if calls:
+            contents.append(_tool_response_turn(calls, results))
+            calls.clear()
+            results.clear()
         if "parts" in message:
             contents.append(message)
         elif role == "user":
@@ -125,22 +126,14 @@ def to_gemini_contents(
             if parts:
                 contents.append({"role": "user", "parts": parts})
         elif role == "assistant":
-            parts = _content_parts(message.get("content"))
-            for call in message.get("tool_calls") or ():
-                name, args = _function_call(call)
-                call_id = call.get("id")
-                if isinstance(call_id, str) and call_id:
-                    call_names[call_id] = name
-                part = {"function_call": {"name": name, "args": args}}
-                signature = _thought_signature(call, name)
-                if signature is not None:
-                    part["thought_signature"] = signature
-                parts.append(part)
+            parts, calls = _assistant_parts(message)
             if parts:
                 contents.append({"role": "model", "parts": parts})
         else:
             raise ValueError(f"a message with role {role!r} cannot be sent to Gemini")
 
+    if calls:
+        contents.append(_tool_response_turn(calls, results))
     return ("\n\n".join(system_texts) or None), contents
 
 
@@ -236,6 +229,41 @@ def _image_part(image_url: Any) -> Dict[str, Any]:
     return {"file_data": {"file_uri": url, "mime_type": mime_type}}
 
 
+def _assistant_parts(
+    message: Dict[str, Any],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """Project the model turn and index its wire calls by local ID in call order."""
+    parts = _content_parts(message.get("content"))
+    calls: Dict[str, Dict[str, Any]] = {}
+    native_ids: set[str] = set()
+    for call in message.get("tool_calls") or ():
+        name, args = _function_call(call)
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            raise ValueError(f"tool call {name!r} has no local tool call ID")
+        if call_id in calls:
+            raise ValueError(f"duplicate tool call ID {call_id!r} in one model turn")
+
+        google_data = _google_extra_content(call, name)
+        function_call: Dict[str, Any] = {"name": name, "args": args}
+        native_call_id = google_data.get(NATIVE_CALL_ID)
+        if native_call_id is not None:
+            if not isinstance(native_call_id, str) or not native_call_id:
+                raise ValueError(f"tool call {name!r} has an invalid Gemini native call ID")
+            if native_call_id in native_ids:
+                raise ValueError(f"duplicate Gemini native call ID {native_call_id!r}")
+            native_ids.add(native_call_id)
+            function_call["id"] = native_call_id
+
+        calls[call_id] = function_call
+        part: Dict[str, Any] = {"function_call": function_call}
+        signature = _thought_signature(google_data, name)
+        if signature is not None:
+            part["thought_signature"] = signature
+        parts.append(part)
+    return parts, calls
+
+
 def _function_call(call: Any) -> Tuple[str, Dict[str, Any]]:
     """An OpenAI ``tool_calls`` entry's function name and decoded arguments."""
     function = call.get("function") if isinstance(call, dict) else None
@@ -257,22 +285,25 @@ def _function_call(call: Any) -> Tuple[str, Dict[str, Any]]:
     return name, arguments
 
 
-def _thought_signature(call: Dict[str, Any], name: str) -> Optional[bytes]:
-    """The thought signature :func:`tool_call_from_part` kept on ``call``, as
-    the bytes Gemini sent, or None for a call it did not sign."""
+def _google_extra_content(call: Dict[str, Any], name: str) -> Dict[str, Any]:
     extra_content = call.get("extra_content")
     if extra_content is None:
-        return None
+        return {}
     if not isinstance(extra_content, dict):
         raise ValueError(f"tool call {name!r} has an extra_content that is not an object")
     google = extra_content.get(GOOGLE_EXTRA_CONTENT)
     if google is None:
-        return None
+        return {}
     if not isinstance(google, dict):
         raise ValueError(
             f"tool call {name!r} has Gemini extra_content that is not an object"
         )
-    signature = google.get(THOUGHT_SIGNATURE)
+    return google
+
+
+def _thought_signature(google_data: Dict[str, Any], name: str) -> Optional[bytes]:
+    """Decode the original signature bytes from the tool history."""
+    signature = google_data.get(THOUGHT_SIGNATURE)
     if signature is None:
         return None
     if not isinstance(signature, str):
@@ -287,12 +318,17 @@ def _thought_signature(call: Dict[str, Any], name: str) -> Optional[bytes]:
         ) from exc
 
 
-def _answered_call_name(message: Dict[str, Any], call_names: Dict[str, str]) -> str:
-    call_id = message.get("tool_call_id")
-    name = call_names.get(call_id) if isinstance(call_id, str) else None
-    if name is None:
-        raise ValueError(
-            f"tool result {call_id!r} answers no tool call of the model turn "
-            "before it; Gemini names a function response after its call"
-        )
-    return name
+def _tool_response_turn(
+    calls: Dict[str, Dict[str, Any]], results: Dict[str, str],
+) -> Dict[str, Any]:
+    missing_ids = calls.keys() - results.keys()
+    if missing_ids:
+        raise ValueError(f"missing tool results for calls {sorted(missing_ids)!r}")
+
+    parts = []
+    for call_id, call in calls.items():
+        response = {"name": call["name"], "response": {"result": results[call_id]}}
+        if "id" in call:
+            response["id"] = call["id"]
+        parts.append({"function_response": response})
+    return {"role": "user", "parts": parts}
