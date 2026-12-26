@@ -33,6 +33,8 @@ from urllib.request import Request, urlopen
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from kestrel_sovereign.paths import MODEL_DISCOVERY_CACHE_FILE_ENV
+
 from .capabilities import SemanticRuntimeCapabilities, semantic_capabilities_from_config
 from .registry import get_knowledge_registry
 from .release_evidence_models import (
@@ -245,6 +247,9 @@ class KiteIsolationConfig:
         }
         isolated_db = self.home / "kite-evidence.sqlite3"
         env["KESTREL_HOME"] = str(self.home)
+        # Unset, the model discovery cache sits beside the package, in the
+        # checkout this harness runs from.
+        env[MODEL_DISCOVERY_CACHE_FILE_ENV] = str(self.home / "model_discovery_cache.json")
         # The signer treats this fresh, owner-only home as its explicit trust
         # anchor.  It may safely be located beneath a system temporary root.
         env["KESTREL_KITE_RELEASE_EVIDENCE_ROOT"] = str(self.home)

@@ -96,6 +96,8 @@ ISOLATED_LAYOUT: dict[str, Optional[str]] = {
     paths.SERVE_STATE_DIR_ENV: "serve-state",
     # Default: ``~/.kestrel/discovered_context_limits.json``.
     paths.CONTEXT_LIMITS_CACHE_FILE_ENV: "discovered_context_limits.json",
+    # Default: ``model_discovery_cache.json`` beside the package (the checkout).
+    paths.MODEL_DISCOVERY_CACHE_FILE_ENV: "model_discovery_cache.json",
     paths.PROJECT_ROOT_ENV: None,
     # A registry nothing creates: unset, the host loads a cwd-relative
     # ``multi_agent.toml``, which in the operator's checkout names the
