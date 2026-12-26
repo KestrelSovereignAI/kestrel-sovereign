@@ -368,6 +368,33 @@ def test_symlinked_record_is_refused_without_reading_the_target(tmp_path, harnes
     _nothing_touched(harness)
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
+def test_fifo_at_the_record_path_is_refused_without_blocking(tmp_path, harness):
+    """A FIFO there must not hang the boot waiting for a writer."""
+    sup = _supervisor(tmp_path)
+    sup.working_dir.mkdir(parents=True)
+    os.mkfifo(sup.pid_file)
+    outcome: list = []
+
+    def reconcile():
+        try:
+            sup.reconcile_storage_conflict()
+        except ps.PhoenixOwnershipError as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=reconcile, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    blocked = worker.is_alive()
+    if blocked:
+        # Release the blocked open so the thread does not outlive the test.
+        os.close(os.open(sup.pid_file, os.O_WRONLY | os.O_NONBLOCK))
+        worker.join(timeout=5)
+    assert not blocked, "opening a FIFO record blocked the reconcile"
+    assert len(outcome) == 1 and "not a single-link regular file" in str(outcome[0])
+    _nothing_touched(harness)
+
+
 def test_child_whose_birth_identity_cannot_be_read_is_discarded(
     tmp_path, harness, monkeypatch,
 ):
@@ -440,6 +467,41 @@ def test_stop_never_removes_a_record_it_did_not_write(tmp_path, harness):
 
     sup.stop()
     assert json.loads(sup.pid_file.read_text())["pid"] == 31337
+    _nothing_touched(harness)
+
+
+def test_stop_leaves_a_record_another_host_wrote_over_its_own(tmp_path, harness):
+    """Two hosts on one store: the loser of the spawn window keeps its hands off."""
+    sup = _supervisor(tmp_path)
+    assert sup.start(wait_for_health=False) is True
+    winner = harness.table.add(5150, started_at=500.0)
+    _write_record(sup, winner)  # a second host on this store replaced it
+
+    sup.stop()
+    assert json.loads(sup.pid_file.read_text())["pid"] == 5150
+    assert 5150 in harness.table.processes
+    _nothing_touched(harness)
+
+
+def test_a_record_replaced_while_being_discarded_refuses_the_spawn(
+    tmp_path, harness, monkeypatch,
+):
+    """A stale record is deleted only while it is still the stale one."""
+    sup = _supervisor(tmp_path)
+    _write_record(sup, ps.ProcessIdentity(31337, 3.0, "linux:31337"))  # gone
+    fresh = harness.table.add(5150, started_at=500.0)
+    judge = ps.PhoenixSupervisor._check_recorded_child
+
+    def judge_then_another_host_writes(self, record):
+        judge(self, record)
+        _write_record(self, fresh)
+
+    monkeypatch.setattr(
+        ps.PhoenixSupervisor, "_check_recorded_child", judge_then_another_host_writes
+    )
+    assert sup.start(wait_for_health=False) is False
+    assert json.loads(sup.pid_file.read_text())["pid"] == 5150
+    assert _Child.instances == []
     _nothing_touched(harness)
 
 
@@ -1058,6 +1120,56 @@ def test_port_held_by_another_reads_the_listener_table_only(
     assert sup.port_held_by_another() is False  # the child holds it
 
 
+def test_a_child_binding_inside_the_cache_window_is_not_another_holder(
+    tmp_path, harness,
+):
+    """The budget-expiry check never reuses a cached "not yet" verdict.
+
+    Another process on the wildcard address makes the verdict decide: with
+    the stale "not yet", it would be the only holder left.
+    """
+    sup = _supervisor(tmp_path)
+    assert sup.start(wait_for_health=False) is True
+    child = _Child.instances[-1]
+    assert sup.owns_collector() is False  # cached: the child has not bound yet
+
+    harness.serve(child.pid, [6006])  # it binds before the cache expires
+    harness.table.add(7000)
+    harness.serve(7000, [6006], host="0.0.0.0")
+    assert sup.port_held_by_another() is False
+
+
+def test_a_childs_descendant_on_the_port_is_not_another_holder(tmp_path, harness):
+    """A worker of the child on another address is the child, not a collision."""
+    sup = _supervisor(tmp_path)
+    assert sup.start(wait_for_health=False) is True
+    child = _Child.instances[-1]
+    harness.table.add(4400, parent=child.pid)
+    harness.serve(4400, [6006], host="0.0.0.0")
+
+    assert sup.owns_collector() is False  # not on the loopback address
+    assert sup.port_held_by_another() is False
+
+    harness.table.add(7000)
+    harness.serve(7000, [6006])
+    assert sup.port_held_by_another() is True
+
+
+def test_unlistable_descendants_count_every_holder_as_another(
+    tmp_path, harness, monkeypatch,
+):
+    sup = _supervisor(tmp_path)
+    assert sup.start(wait_for_health=False) is True
+    child = _Child.instances[-1]
+    harness.serve(child.pid, [6006], host="0.0.0.0")
+
+    def unreadable(self, pid):
+        raise ps.ProcessInspectionError(f"cannot list children of PID {pid}")
+
+    monkeypatch.setattr(type(harness.table), "_descendants", unreadable)
+    assert sup.port_held_by_another() is True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("held_by_another", [True, False])
 async def test_budget_expiry_withdraws_the_endpoint_only_on_a_collision(
@@ -1210,6 +1322,31 @@ async def test_phoenix_setup_autowires_and_supervises_when_ports_are_clear(
         "KESTREL_OTEL_PROJECT": ps.DEFAULT_OTEL_PROJECT,
     }
     assert _Child.instances == []  # spawning is the background task's job
+    _nothing_touched(harness)
+
+
+@pytest.mark.asyncio
+async def test_phoenix_setup_failing_after_autowiring_withdraws_the_endpoint(
+    setup_env, harness, monkeypatch,
+):
+    """A setup error after the endpoint is set leaves nothing advertised."""
+    from kestrel_sovereign import server
+
+    monkeypatch.setattr(ps, "should_supervise_phoenix", lambda: True)
+
+    def broken(env):
+        raise RuntimeError("project wiring broke")
+
+    monkeypatch.setattr(ps, "autowire_otel_project", broken)
+
+    await server._start_phoenix_supervision(setup_env)
+
+    assert setup_env.state.phoenix is None
+    assert setup_env.state.phoenix_task is None
+    assert "supervision setup failed" in setup_env.state.phoenix_disabled_reason
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
+    assert setup_env.state.phoenix_autowired_env == {}
+    assert _Child.instances == []
     _nothing_touched(harness)
 
 

@@ -2200,7 +2200,10 @@ async def _start_phoenix_supervision(app) -> None:
                 # collector for this process AND for env inherited by spawned
                 # agents, unless the operator already set it.
                 app.state.phoenix = supervisor
+                # Published before the first write and filled as each setting
+                # is set, so a failure part-way still knows what to withdraw.
                 autowired: dict = {}
+                app.state.phoenix_autowired_env = autowired
                 endpoint = autowire_otlp_endpoint(os.environ)
                 if endpoint:
                     autowired["OTEL_EXPORTER_OTLP_ENDPOINT"] = endpoint
@@ -2219,7 +2222,6 @@ async def _start_phoenix_supervision(app) -> None:
                         "KESTREL_OTEL_PROJECT auto-set to '%s' (fleet-scoped traces)",
                         project,
                     )
-                app.state.phoenix_autowired_env = autowired
                 # Non-blocking first boot (#2589): Phoenix's first start (SQLite
                 # schema creation) can exceed the launcher's health window. Bring
                 # it up in the BACKGROUND (collision checks + retry) so the host's
@@ -2247,7 +2249,10 @@ async def _start_phoenix_supervision(app) -> None:
                 )
     except Exception as exc:  # noqa: BLE001 - Phoenix must never block startup
         # Never a silent-off boot (#2690): ERROR once with an operator action,
-        # and surface the reason on /health/detailed.
+        # and surface the reason on /health/detailed. Supervision never
+        # starts, so withdraw whatever was already auto-wired, as after a
+        # refused start.
+        _withdraw_phoenix_autowiring(app)
         reason = f"supervision setup failed: {exc}"
         logger.error(
             "Phoenix tracing DISABLED — %s. Operator action: check the host logs "

@@ -478,6 +478,13 @@ class _PidRecord:
     birth_id: Optional[str] = None
 
 
+def _record_key(
+    entry: ProcessIdentity | _PidRecord,
+) -> tuple[int, Optional[float], Optional[str]]:
+    """The fields that tell one recorded process lifetime from another."""
+    return (entry.pid, entry.started_at, entry.birth_id)
+
+
 class ProcessTable:
     """Process facts for the supervisor; it never signals anything.
 
@@ -586,6 +593,17 @@ class ProcessTable:
             for conn in connections
             if conn.status == psutil.CONN_LISTEN and conn.laddr
         )
+
+    def with_descendants(self, pid: int) -> frozenset[int]:
+        """``pid`` and every PID descending from it.
+
+        Only for the child the caller holds through its own unreaped
+        ``Popen`` handle, like :meth:`pid_listens_on`.
+
+        Raises:
+            ProcessInspectionError: the descendants cannot be listed.
+        """
+        return frozenset((pid, *self._descendants(pid)))
 
     def pid_listens_on(self, pid: int, host: str, port: int) -> bool:
         """Whether ``pid``, or a descendant, listens on exactly ``host:port``.
@@ -711,9 +729,9 @@ class PhoenixSupervisor:
         # Identity of the child this supervisor spawned, for ``phoenix.pid``.
         # Ownership checks use the handle's own ``pid``, never this.
         self._spawned_identity: Optional[ProcessIdentity] = None
-        # Whether ``phoenix.pid`` describes this supervisor's own child, so
-        # shutdown removes only a record it wrote.
-        self._record_owned = False
+        # The identity this supervisor last wrote to ``phoenix.pid``. Shutdown
+        # removes the record only while it still names exactly that child.
+        self._written_record: Optional[ProcessIdentity] = None
         # (handle, monotonic time, verdict) from the last ownership check.
         self._ownership_verdict: Optional[
             tuple[Optional[subprocess.Popen], float, bool]
@@ -856,9 +874,12 @@ class PhoenixSupervisor:
             PhoenixOwnershipError: the record exists but is unreadable,
                 linked, multiply linked, oversized, or malformed.
         """
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        # O_NONBLOCK so a FIFO planted at the record's path cannot block the
+        # open (and with it the lifespan); fstat then refuses it as no regular
+        # file. Ignored for the regular file a record should be.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(self.pid_file, os.O_RDONLY | nofollow)
+            fd = os.open(self.pid_file, flags)
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -972,7 +993,7 @@ class PhoenixSupervisor:
             raise PhoenixStorageError(
                 f"cannot persist private Phoenix PID record {self.pid_file}: {exc}"
             ) from exc
-        self._record_owned = True
+        self._written_record = identity
 
     @staticmethod
     def _pid_alive(pid: Optional[int]) -> bool:
@@ -1127,7 +1148,8 @@ class PhoenixSupervisor:
         orphan, or any holder of a configured port, raises with what to stop.
 
         Raises:
-            PhoenixOwnershipError: possible orphan, or a port collision.
+            PhoenixOwnershipError: possible orphan, a record that changed
+                while it was being discarded, or a port collision.
         """
         record = self._read_pid_record()
         if record is not None:
@@ -1137,7 +1159,13 @@ class PhoenixSupervisor:
                 "is gone.",
                 record.pid,
             )
-            self._clear_pid()
+            if not self._remove_record_naming(record):
+                raise PhoenixOwnershipError(
+                    f"Phoenix PID record {self.pid_file} changed while its "
+                    "stale entry was being discarded; another host may be "
+                    "starting Phoenix on this trace store. Confirm that no "
+                    "Phoenix serves it, then restart Kestrel."
+                )
         self._assess_ports()
 
     # -- the child handle: every poll, signal and reap goes through here ----
@@ -1204,10 +1232,34 @@ class PhoenixSupervisor:
         a probe bind could race the child's own bind for the port. A holder
         the table cannot name is not reported (a false ``False``, which only
         means the auto-wired endpoint is kept, as before).
+
+        The verdict is fresh, never the cached one :meth:`owns_collector`
+        reuses, and the child's own PID and descendants never count as
+        another holder: a child that binds just before this runs is not a
+        collision. Everything happens under ``_process_lock``, so the child
+        cannot be reaped, and its PID reused, between the listener read and
+        the exclusion. If the child's descendants cannot be listed, every
+        listener counts as another's (fail closed: the endpoint is withdrawn).
         """
-        if self.owns_collector():
-            return False
-        return bool(self._port_listener_pids(self.port))
+        with self._process_lock:
+            self._ownership_verdict = None
+            if self.owns_collector():
+                return False
+            holders = set(self._port_listener_pids(self.port))
+            proc = self._live_child()
+            if holders and proc is not None:
+                try:
+                    holders -= self._processes.with_descendants(proc.pid)
+                except ProcessInspectionError as exc:
+                    logger.warning(
+                        "Cannot list the descendants of this host's Phoenix "
+                        "child (PID %s), so every holder of port %s counts as "
+                        "another process: %s",
+                        proc.pid,
+                        self.port,
+                        exc,
+                    )
+            return bool(holders)
 
     def owns_collector(self) -> bool:
         """Whether this supervisor's own child listens on ``host:port``.
@@ -1507,20 +1559,22 @@ class PhoenixSupervisor:
         Nothing else is ever signalled: the child is stopped through its own
         ``Popen`` handle, whose unreaped PID cannot belong to another process.
         ``phoenix.pid`` is removed only when this supervisor wrote it; a record
-        it never wrote is evidence for the next boot and stays, as does the
-        record of a child that could not be confirmed stopped.
+        it never wrote is evidence for the next boot and stays, as does a
+        record another host has written over it since, and the record of a
+        child that could not be confirmed stopped.
 
         Every poll and signal goes through the ``_process_lock`` helpers, so
         a concurrent ownership check cannot reap the child between a poll and
-        a signal here. The handle stays published until the child has exited,
-        so those checks keep seeing it as running until then.
+        a signal here. The handle stays published while the child is being
+        stopped, so those checks see it as running until it exits or the kill
+        wait is spent. It is then detached either way; a child that outlived
+        SIGKILL keeps its record, so the next boot refuses to start beside it.
         """
         with self._process_lock:
             proc = self.process
             self._ownership_verdict = None
         if proc is None:
-            if self._record_owned:
-                self._clear_pid()
+            self._remove_written_record()
             return
         if self._live_child() is proc:
             logger.info("Stopping Phoenix (PID %s)...", proc.pid)
@@ -1542,14 +1596,47 @@ class PhoenixSupervisor:
                 proc.pid,
             )
             return
-        if self._record_owned:
-            self._clear_pid()
+        self._remove_written_record()
         logger.info("Phoenix stopped")
 
-    def _clear_pid(self) -> None:
-        """Remove ``phoenix.pid``; callers have proven it is theirs or stale."""
-        _unlink_quietly(self.pid_file)
-        self._record_owned = False
+    def _remove_written_record(self) -> None:
+        """Remove the record this supervisor wrote, if it still names that child."""
+        written = self._written_record
+        if written is not None:
+            self._remove_record_naming(written)
+
+    def _remove_record_naming(self, expected: ProcessIdentity | _PidRecord) -> bool:
+        """Delete ``phoenix.pid`` only while it still names ``expected``.
+
+        The one way this supervisor removes a record: a stale one being
+        discarded before a spawn, or its own at shutdown. The record is read
+        again first, because another host on this store may have replaced it
+        since it was judged, and that record is evidence for the next boot.
+        A record that can no longer be read as one stays too. Returns whether
+        no record naming another process remains. The read and the unlink
+        are separate steps, so a replacement between them is not excluded;
+        the port gate still refuses a second child beside a live one.
+        """
+        try:
+            current = self._read_pid_record()
+        except PhoenixOwnershipError as exc:
+            logger.warning("Leaving Phoenix PID record in place: %s", exc)
+            return False
+        if current is not None:
+            if _record_key(current) != _record_key(expected):
+                logger.warning(
+                    "Leaving Phoenix PID record %s: it now names PID %s, not "
+                    "PID %s.",
+                    self.pid_file,
+                    current.pid,
+                    expected.pid,
+                )
+                return False
+            _unlink_quietly(self.pid_file)
+        written = self._written_record
+        if written is not None and _record_key(written) == _record_key(expected):
+            self._written_record = None
+        return True
 
     async def aclose(self) -> None:
         """Close the proxy httpx client, if opened."""

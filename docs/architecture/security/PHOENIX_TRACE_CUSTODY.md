@@ -39,7 +39,8 @@ agents, the supervisor performs a custody preflight:
 - every existing regular file is restricted to `0600`;
 - symbolic links, multiply linked files, and special files fail closed;
 - `phoenix.log` and `phoenix.pid` are opened without following links and made
-  `0600` before data is written; and
+  `0600` before data is written, and `phoenix.pid` is read without blocking,
+  so a FIFO planted there is refused rather than hanging the boot; and
 - the Phoenix child starts with `umask 077`, so `phoenix.db`, `-wal`, `-shm`,
   temporary files, and future child-created files are private from their first
   inode.
@@ -133,7 +134,10 @@ descendant) holds a listening socket on exactly `127.0.0.1:<port>`. The child's
 exit is seen on the next check, and a verdict for a running child is cached for
 one second. If the check fails, the proxy returns `503` ("Phoenix not served by
 this host") without contacting the port. Shutdown removes `phoenix.pid` only
-when this host wrote it.
+when this host wrote it and it still names this host's child; a record another
+host on the same store wrote over it stays. A stale record is likewise deleted
+only while it is still the one judged stale; if it changed meanwhile, the spawn
+is refused.
 
 Kestrel withdraws the `OTEL_EXPORTER_OTLP_ENDPOINT` and
 `KESTREL_OTEL_PROJECT` values it auto-wired, so agents started from then on do
@@ -141,11 +145,13 @@ not export to whatever holds the port, in three cases:
 
 - supervision ends without a running child (a refused start or restart, after
   which nothing retries);
-- the background supervision fails with an unexpected error (nothing retries
-  either);
+- setup, or the background supervision, fails with an unexpected error
+  (nothing retries either);
 - the startup budget (180 s) runs out without the child ever holding its port
   while the listener table names another holder of it (a lost bind race; the
-  child can linger, for instance when only one of its ports failed).
+  child can linger, for instance when only one of its ports failed). This
+  check is fresh, never the cached verdict, and the child and its descendants
+  never count as another holder.
 
 A slow first boot with no other holder keeps the endpoint, so a late start
 still traces agents started afterwards. A value the operator set, or changed
