@@ -4,10 +4,11 @@ The real router and OpenAI image transport run against a scripted model
 server. These prove the attribution and telemetry contract, not that a live
 model sees pixels.
 """
+import asyncio
 import base64
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -18,8 +19,15 @@ import openai
 import pytest
 from kestrel_sdk.computer_use import ScreenFrame, ScreenObservation
 
+from kestrel_sovereign.execution_custody import (
+    ExecutionAuthorityError,
+    bind_native_execution_admission,
+)
 from kestrel_sovereign.llm.adapter import LLMResponse
-from kestrel_sovereign.llm.invocation_context import LLMInvocationContext, resolve_invocation_context
+from kestrel_sovereign.llm.invocation_context import (
+    LLMInvocationContext,
+    resolve_invocation_context,
+)
 from kestrel_sovereign.llm.service import REMOTE_ROUTE_NAME, LLMService
 from kestrel_sovereign.visual_computer.inference import VisualInference
 from tests.unit.visual_computer.test_inference import PNG
@@ -54,9 +62,20 @@ def _rows(store):
     return [call.kwargs for call in store.log_llm_call.await_args_list]
 
 
+def _lines(caplog, prefix):
+    return [json.loads(record.getMessage().split(prefix, 1)[1])
+            for record in caplog.records if record.getMessage().startswith(prefix)]
+
+
 def _usage_lines(caplog):
-    return [json.loads(record.getMessage().split("llm.usage: ", 1)[1])
-            for record in caplog.records if record.getMessage().startswith("llm.usage: ")]
+    return _lines(caplog, "llm.usage: ")
+
+
+def _dispatch_lines(caplog):
+    return _lines(caplog, "llm.dispatch: ")
+
+
+DISPATCH_FIELDS = {"attempt_id", "provider", "model", "path", "locality", "correlation_id", "record_labels"}
 
 
 def _failing_first_route(x):
@@ -126,13 +145,26 @@ async def test_every_route_that_received_the_screenshot_is_attributed(inference,
         assert row["metadata"]["correlation_id"] == attribution["correlation_id"]
         assert row["metadata"]["record_labels"]["visual_session_id"] == x.session.session_id
     assert [line["locality"] for line in _usage_lines(caplog)] == ["remote", "local"]
+    # rv-3712-1b: one dispatch line per attempt, each joined by attempt_id to
+    # the row and usage line its attempt left.
+    dispatched = _dispatch_lines(caplog)
+    assert [(line["provider"], line["locality"]) for line in dispatched] == [
+        ("openai:first", "remote"), ("openai:second", "local")]
+    assert [line["attempt_id"] for line in dispatched] == [row["metadata"]["attempt_id"] for row in (failed, answered)]
+    assert [line["attempt_id"] for line in dispatched] == [line["attempt_id"] for line in _usage_lines(caplog)]
+    assert len({line["attempt_id"] for line in dispatched}) == 2
+    for line in dispatched:
+        assert set(line) == DISPATCH_FIELDS
+        assert line["correlation_id"] == attribution["correlation_id"]
+        assert line["record_labels"] == {"visual_session_id": x.session.session_id}
 
 
 @pytest.mark.asyncio
 async def test_no_visual_content_reaches_any_attribution_sink(inference, caplog):
     # rv-3712-1 condition 5 as amended by rv-3712-1a: checked at the sinks
-    # (store record, usage line, returned attribution), with a failed attempt
-    # whose error text carries a sentinel.
+    # (store record, usage line, returned attribution, and the dispatch line
+    # rv-3712-1b adds), with a failed attempt whose error text carries a
+    # sentinel.
     x = inference
     _sentinel_screen(x)
     x.state.answer = {"action": None, "answer": ANSWER_SENTINEL}
@@ -152,6 +184,8 @@ async def test_no_visual_content_reaches_any_attribution_sink(inference, caplog)
         assert row["user_prompt"] is None
         assert _contains_private(row) == []
     assert _contains_private(_usage_lines(caplog)) == []
+    assert len(_dispatch_lines(caplog)) == 2
+    assert _contains_private(_dispatch_lines(caplog)) == []
     assert _contains_private(result["attribution"]) == []
 
 
@@ -220,6 +254,8 @@ def test_attempt_locality_is_local_only_for_a_local_route(provider_name, route, 
     [("visual_session_id", "s")],
     (("visual_session_id", "has space"),),
     (("Visual", "s"),),
+    (("correlation_id", "s"),),
+    (("visual_task_id", "s"),),
     (("visual_session_id", "s"), ("visual_session_id", "t")),
     (("visual_session_id",),),
     (("visual_session_id", ""),),
@@ -238,24 +274,97 @@ def test_record_labels_never_come_from_ambient_context():
 
 
 @pytest.mark.asyncio
-async def test_labels_and_caller_metadata_cannot_replace_fields_the_service_writes(inference, caplog):
-    # A label named like a service field, or caller metadata naming a
-    # locality, must not change what the row and the usage line report.
+async def test_caller_metadata_cannot_replace_fields_the_service_writes(inference, caplog):
+    # Locality, the attempt key and the labels belong to the service: caller
+    # metadata naming them does not change what the row and usage line say.
     x = inference
     store = _store(x)
     caplog.set_level(logging.INFO, logger="kestrel_sovereign.llm.service")
-    forged = (("correlation_id", "forged"), ("stop_reason", "forged"),
-              ("inference_lease_id", "forged"), ("locality", "forged"))
+    labels = (("visual_session_id", "real-session"),)
     await x.service._finalize_successful_invocation(
         LLMResponse(content="answer", input_tokens=1, output_tokens=1), "openai:api", "gpt-4o",
-        path="generate", invocation_context=LLMInvocationContext(correlation_id="real-corr", record_labels=forged),
-        metadata={"locality": "local"}, locality="remote",
+        path="generate", invocation_context=LLMInvocationContext(correlation_id="real-corr", record_labels=labels),
+        metadata={"locality": "local", "attempt_id": "forged", "record_labels": {"visual_session_id": "forged"}},
+        locality="remote", attempt_id="real-attempt",
     )
     (row,) = _rows(store)
     metadata = row["metadata"]
-    assert (metadata["correlation_id"], metadata["locality"]) == ("real-corr", "remote")
-    assert "inference_lease_id" not in metadata and metadata.get("stop_reason") != "forged"
-    assert metadata["record_labels"] == dict(forged)
+    assert (metadata["locality"], metadata["attempt_id"]) == ("remote", "real-attempt")
+    assert metadata["record_labels"] == {"visual_session_id": "real-session"}
     (line,) = _usage_lines(caplog)
-    assert (line["correlation_id"], line["locality"]) == ("real-corr", "remote")
-    assert line["stop_reason"] != "forged" and line["record_labels"] == dict(forged)
+    assert (line["locality"], line["attempt_id"]) == ("remote", "real-attempt")
+    assert line["record_labels"] == {"visual_session_id": "real-session"}
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_attempt_leaves_its_dispatch_line_and_no_row(inference, caplog):
+    # rv-3712-1b condition 7: the plan is cancelled (as its own time limit
+    # would) while the route is answering. The #2550 contract stands: no row,
+    # no usage line. The dispatch line says the screenshot went to the route.
+    x = inference
+    store = _store(x)
+    caplog.set_level(logging.INFO, logger="kestrel_sovereign.llm.service")
+    answering = asyncio.Event()
+    x.state.during_response = answering.wait  # never set: the route stays mid-answer
+    with x.h.bind(x.ctx):
+        task = asyncio.create_task(x.planner.plan(x.ctx, x.session.session_id, "inspect"))
+        while not x.posts:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert [host for host, _ in x.posts] == ["first.test"]
+    (dispatched,) = _dispatch_lines(caplog)
+    assert (dispatched["provider"], dispatched["locality"]) == ("openai:first", "local")
+    assert dispatched["record_labels"] == {"visual_session_id": x.session.session_id}
+    assert _rows(store) == [] and _usage_lines(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_that_loses_authority_after_answering_leaves_its_dispatch_line_and_no_row(
+        inference, caplog):
+    # rv-3712-1b condition 7: the provider answers, but by then the
+    # screenshot is past its freshness window, so the plan's execution
+    # authority is gone. Nothing is accounted after custody loss; the dispatch
+    # line still names the route the screenshot went to.
+    x = inference
+    store = _store(x)
+    caplog.set_level(logging.INFO, logger="kestrel_sovereign.llm.service")
+    runtime = x.planner.runtime
+    now = runtime._now
+
+    async def age_the_screenshot():
+        runtime._now = lambda: now() + timedelta(seconds=120)
+
+    x.state.during_response = age_the_screenshot
+    with x.h.bind(x.ctx), pytest.raises(ExecutionAuthorityError):
+        await x.planner.plan(x.ctx, x.session.session_id, "inspect")
+    assert [host for host, _ in x.posts] == ["first.test"]
+    (dispatched,) = _dispatch_lines(caplog)
+    assert dispatched["provider"] == "openai:first"
+    assert _rows(store) == [] and _usage_lines(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_refused_by_its_guards_writes_no_dispatch_line(inference, caplog):
+    # rv-3712-1b condition 2: the line comes after the guards. An attempt
+    # its execution admission refuses was never dispatched.
+    x = inference
+    store = _store(x)
+    caplog.set_level(logging.INFO, logger="kestrel_sovereign.llm.service")
+    route = x.service.providers[0]
+
+    async def refuse():
+        raise ExecutionAuthorityError("synthetic admission refusal")
+
+    adapter_ran = []
+
+    async def attempt():
+        adapter_ran.append(True)
+
+    with x.h.bind(x.ctx), bind_native_execution_admission(refuse), pytest.raises(ExecutionAuthorityError):
+        await x.service._run_provider_attempt(
+            attempt(), route["name"], "gpt-4o", path="generate",
+            invocation_context=LLMInvocationContext(record_labels=(("visual_session_id", "s"),)), route=route)
+    assert adapter_ran == []
+    assert _dispatch_lines(caplog) == [] and _rows(store) == [] and _usage_lines(caplog) == []

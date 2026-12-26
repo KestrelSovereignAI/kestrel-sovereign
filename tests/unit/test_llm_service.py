@@ -6,6 +6,7 @@ No real API calls are made.
 """
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -44,6 +45,15 @@ from kestrel_sovereign.storage.memory_answerability import (
 )
 from tests.utils.anthropic_client import anthropic_client
 from tests.utils.override_writers import as_operator
+
+
+def _dispatch_lines(caplog):
+    """The ``llm.dispatch:`` lines a test captured (#3712, rv-3712-1b)."""
+    return [
+        json.loads(record.message.removeprefix("llm.dispatch: "))
+        for record in caplog.records
+        if record.message.startswith("llm.dispatch: ")
+    ]
 
 
 def _ready_remote_lease(*, expired: bool = False) -> InferenceLease:
@@ -2895,6 +2905,7 @@ class TestInvocationBoundary:
             "companion-remote",
             "user-remote",
         )
+        attempt_id = logged["metadata"].pop("attempt_id")
         assert logged["metadata"] == {
             "path": "generate.remote_gpu",
             "locality": "remote",
@@ -2904,6 +2915,16 @@ class TestInvocationBoundary:
             "correlation_id": "correlation-remote",
             "provider_reported_cost_usd": 0.0125,
         }
+        # rv-3712-1b: the row joins the line written when the attempt was
+        # dispatched, and that line carries only its closed field set.
+        assert _dispatch_lines(caplog) == [{
+            "attempt_id": attempt_id,
+            "provider": "remote_gpu",
+            "model": "remote-model",
+            "path": "generate.remote_gpu",
+            "locality": "remote",
+            "correlation_id": "correlation-remote",
+        }]
         assert meter_calls == [
             {
                 "companion_id": "companion-remote",
@@ -2967,7 +2988,7 @@ class TestInvocationBoundary:
 
     @pytest.mark.asyncio
     async def test_remote_tool_stream_finalizes_terminal_response_once(
-        self, llm_service
+        self, llm_service, caplog
     ):
         adapter = self._activate_fake_remote(llm_service, _finished(LLMResponse(content="unused")))
 
@@ -2997,15 +3018,16 @@ class TestInvocationBoundary:
             correlation_id="stream-correlation",
         )
 
-        items = [
-            item
-            async for item in llm_service.stream_with_tool_detection(
-                messages=[{"role": "user", "content": "hello"}],
-                tools=[{"type": "function", "function": {"name": "lookup"}}],
-                session_id="stream-session",
-                invocation_context=context,
-            )
-        ]
+        with caplog.at_level("INFO", logger="kestrel_sovereign.llm.service"):
+            items = [
+                item
+                async for item in llm_service.stream_with_tool_detection(
+                    messages=[{"role": "user", "content": "hello"}],
+                    tools=[{"type": "function", "function": {"name": "lookup"}}],
+                    session_id="stream-session",
+                    invocation_context=context,
+                )
+            ]
 
         assert items[0] == "remote chunk"
         assert isinstance(items[1], LLMResponse)
@@ -3015,6 +3037,7 @@ class TestInvocationBoundary:
         store.log_llm_call.assert_awaited_once()
         logged = store.log_llm_call.await_args.kwargs
         assert logged["session_id"] == "stream-session"
+        attempt_id = logged["metadata"].pop("attempt_id")
         assert logged["metadata"] == {
             "streamed": True,
             "path": "stream_with_tool_detection",
@@ -3023,6 +3046,15 @@ class TestInvocationBoundary:
             "correlation_id": "stream-correlation",
             "stop_reason": "stop",
         }
+        # rv-3712-1b: the streaming runner writes the same dispatch line.
+        assert _dispatch_lines(caplog) == [{
+            "attempt_id": attempt_id,
+            "provider": "remote_gpu",
+            "model": "remote-model",
+            "path": "stream_with_tool_detection",
+            "locality": "remote",
+            "correlation_id": "stream-correlation",
+        }]
         assert len(meter_calls) == 1
         assert meter_calls[0]["companion_id"] == "stream-companion"
         assert meter_calls[0]["user_id"] == "stream-user"

@@ -10,7 +10,6 @@ explicit context they can pass through the invocation boundary.
 
 from __future__ import annotations
 
-import re
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -45,10 +44,11 @@ class LLMInvocationContext:
     ``record_labels`` are content-free ``(key, identifier)`` pairs that the
     caller wants on every provider attempt's telemetry row, failed or not, for
     example the visual session and action an observation belongs to (#3712).
-    The service writes them under the row's and usage line's own
-    ``record_labels`` key, so a label can never replace a field the service
-    sets. They are identifiers only: a key is a short snake_case name and a
-    value an SDK stable token, so no prompt, answer or image can ride in one.
+    The service writes them under the row's, usage line's and dispatch
+    line's own ``record_labels`` key, so a label can never replace a field
+    the service sets. They are identifiers only: a key is one of
+    ``RECORD_LABEL_KEYS`` and a value an SDK stable token, so no prompt,
+    answer or image can ride in one.
     Like ``budgeted_plan_model`` they belong to the explicit invocation;
     ambient state never supplies them.
     """
@@ -69,17 +69,21 @@ class LLMInvocationContext:
                 type(label) is not tuple
                 or len(label) != 2
                 or type(label[0]) is not str
-                or not _RECORD_LABEL_KEY.fullmatch(label[0])
+                or label[0] not in RECORD_LABEL_KEYS
                 for label in labels
             )
             or len({key for key, _ in labels}) != len(labels)
         ):
-            raise ValueError("record_labels must be unique (snake_case key, value) pairs")
+            raise ValueError(
+                f"record_labels must be unique (key, value) pairs with keys from {sorted(RECORD_LABEL_KEYS)}"
+            )
         for key, value in labels:
             stable_token(value, f"record label {key}")
 
 
-_RECORD_LABEL_KEY = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# The label keys are a closed set (#3712, rv-3712-1b): adding one is a
+# reviewed change here, never something a caller can do.
+RECORD_LABEL_KEYS = frozenset({"visual_session_id", "visual_action_id"})
 
 
 _EMPTY_INVOCATION_CONTEXT = LLMInvocationContext()

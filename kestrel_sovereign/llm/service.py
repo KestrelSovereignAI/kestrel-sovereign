@@ -21,7 +21,8 @@ from kestrel_sovereign._async_ownership import await_owned_task, raise_owned_out
 from kestrel_sovereign.security.access_log import redact_private_capability_tool_calls
 from kestrel_sovereign.llm.retry import state_aggregate_verdicts
 from kestrel_sovereign.kestrel_config.constants import STORAGE_CACHE_TTL_SECONDS
-from typing import AsyncIterator, Awaitable, Callable, List, Dict, Any, Mapping, Optional, Sequence, Union, Type, TYPE_CHECKING
+from typing import AsyncIterator, Awaitable, Callable, List, Dict, Any, Mapping, NamedTuple, Optional, Sequence, Union, Type, TYPE_CHECKING
+from uuid import uuid4
 
 import openai
 import httpx
@@ -485,6 +486,13 @@ def _warn_no_llm_config_found() -> None:
     logger.warning("\n  ".join(hint_lines))
 
 
+class AttemptDispatch(NamedTuple):
+    """One provider attempt as it was dispatched to a route (#3712, rv-3712-1b)."""
+
+    attempt_id: str
+    locality: str
+
+
 class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMixin, ModelMandateMixin, UsageTrackingMixin, StreamingMixin, ConstitutionalAwarenessMixin, RemoteBackendMixin):
     """Unified LLM service with provider fallback and remote GPU support."""
 
@@ -852,6 +860,47 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if route is None:
             return "unknown"
         return "local" if route.get("is_local") is True else "remote"
+
+    def _log_attempt_dispatch(
+        self,
+        provider_name: str,
+        model: str,
+        *,
+        route: Optional[Mapping[str, Any]],
+        path: str,
+        invocation_context: Optional[LLMInvocationContext],
+    ) -> AttemptDispatch:
+        """Say that an attempt is dispatched to a route, before it is awaited.
+
+        An attempt that passed its guards can end with no row and no
+        ``llm.usage:`` line: cancelled, or its execution authority lost after
+        the provider was called. Its input has still gone to the route
+        (#3712, rv-3712-1b). So every attempt runner writes this line once,
+        synchronously, after its guards and before the adapter call, with no
+        await between the two.
+
+        It means "dispatched to", not "received": it cannot know whether the
+        call reached the wire, so the dispatch lines bound from above which
+        routes saw an input. ``model`` is the model the attempt asked for; the
+        row names the one that answered. ``attempt_id`` joins the line to the
+        attempt's row and usage line, and a dispatch line with neither is an
+        attempt whose outcome was not recorded. The line goes to the logger
+        and level of ``llm.usage:``, so a log configuration keeps or drops
+        both. Its fields are a closed, content-free set.
+        """
+        dispatch = AttemptDispatch(uuid4().hex, self._attempt_locality(provider_name, route))
+        line = {
+            "attempt_id": dispatch.attempt_id,
+            "provider": provider_name,
+            "model": model,
+            "path": path,
+            "locality": dispatch.locality,
+            "correlation_id": None if invocation_context is None else invocation_context.correlation_id,
+        }
+        if invocation_context is not None and invocation_context.record_labels:
+            line["record_labels"] = dict(invocation_context.record_labels)
+        logger.info("llm.dispatch: %s", json.dumps(line))
+        return dispatch
 
     @staticmethod
     def _response_model_id(
@@ -4938,6 +4987,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         track_model_usage: Optional[bool] = None,
         meter_usage: Optional[bool] = None,
         locality: Optional[str] = None,
+        attempt_id: Optional[str] = None,
     ) -> None:
         """Record one provider attempt while isolating every telemetry sink.
 
@@ -5017,6 +5067,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         record_metadata["locality"] = locality
         if invocation_context.record_labels:
             record_metadata["record_labels"] = dict(invocation_context.record_labels)
+        if attempt_id is not None:
+            # rv-3712-1b: joins the row to the attempt's dispatch line.
+            record_metadata["attempt_id"] = attempt_id
         if force_local_only is not None:
             record_metadata.setdefault("force_local_only", force_local_only)
         if provider_name == REMOTE_ROUTE_NAME:
@@ -5106,6 +5159,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         publish_identity: bool = True,
         usage_available: Optional[bool] = None,
         locality: Optional[str] = None,
+        attempt_id: Optional[str] = None,
     ) -> None:
         """Finalize one successful provider attempt exactly once."""
 
@@ -5128,6 +5182,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             usage_available=usage_available,
             track_model_usage=None,
             locality=locality,
+            attempt_id=attempt_id,
         )
 
     async def _finalize_failed_invocation(
@@ -5151,6 +5206,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         track_model_usage: bool = False,
         meter_usage: bool = False,
         locality: Optional[str] = None,
+        attempt_id: Optional[str] = None,
     ) -> None:
         """Record one failed provider attempt without publishing its identity."""
 
@@ -5175,6 +5231,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             track_model_usage=track_model_usage,
             meter_usage=meter_usage,
             locality=locality,
+            attempt_id=attempt_id,
         )
 
     async def _run_provider_attempt(
@@ -5231,8 +5288,6 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 return LLMServiceError(error_message_override)
             return error
 
-        locality = self._attempt_locality(provider_name, route)
-
         try:
             from ..services.sponsor_dispatch import require_sponsor_adapter
 
@@ -5250,6 +5305,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             raise
         with bind_execution_runtime(self):
             report_call_attempt(provider_name, model)
+            dispatch = self._log_attempt_dispatch(
+                provider_name, model, route=route, path=path, invocation_context=invocation_context,
+            )
             started = time.monotonic()
             try:
                 response = await adapter_call(bound_attempt_call(route, provider_name, model, attempt))
@@ -5289,7 +5347,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     # Preserve main's capped-attempt usage without granting
                     # accounting authority after native custody loss.
                     meter_usage=usage_available,
-                    locality=locality,
+                    locality=dispatch.locality,
+                    attempt_id=dispatch.attempt_id,
                 )
                 raise
 
@@ -5322,7 +5381,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                         # The provider billed the call; only the gate refused
                         # its answer. Original execution custody still applies.
                         meter_usage=True,
-                        locality=locality,
+                        locality=dispatch.locality,
+                        attempt_id=dispatch.attempt_id,
                     )
                     raise
 
@@ -5341,7 +5401,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 metadata=metadata,
                 tools_used=tools_used,
                 publish_identity=publish_identity,
-                locality=locality,
+                locality=dispatch.locality,
+                attempt_id=dispatch.attempt_id,
             )
             await require_native_execution_admission(self)
             return response
@@ -5613,6 +5674,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 "session_id": context.session_id,
                 "correlation_id": context.correlation_id,
                 "locality": record_metadata.get("locality"),
+                "attempt_id": record_metadata.get("attempt_id"),
             }
             # #3712: the caller's content-free labels, so the line alone can
             # attribute an attempt when no observability store is configured.
