@@ -2443,13 +2443,25 @@ class StreamingMixin:
                     model = self._scrub_auto(model_override) or remote_route.model
                     attempt = PromptAttempt(REMOTE_ROUTE_NAME, REMOTE_ROUTE_NAME, model)
                     provider = {"name": REMOTE_ROUTE_NAME, "adapter": remote_route.adapter}
-                    prepared = await prepare_attempt(attempt, provider, messages, tools) if prepare_attempt else None
+                    # The lease admitted "vision" above. This turn's images
+                    # reach it the way they reach every other route: through
+                    # the attempt's formatter and budget when there is one,
+                    # else folded into the human request (#4583).
+                    prepared = None
+                    if prepare_attempt:
+                        prepared, _ = await self._prepare_multimodal_attempt(
+                            prepare_attempt, attempt, provider, messages, tools, images,
+                            force_local_only=force_local_only,
+                        )
                     async with prepared or nullcontext():
+                        attempt_messages = prepared.messages if prepared else self._apply_eager_vision(
+                            remote_route.adapter, messages, images, REMOTE_ROUTE_NAME, model,
+                        )
                         async with _owned_stream(self, self._stream_adapter_with_usage(
                             adapter=remote_route.adapter,
                             client=remote_route.client,
                             model=model,
-                            messages=prepared.messages if prepared else messages,
+                            messages=attempt_messages,
                             provider_name=REMOTE_ROUTE_NAME,
                             path="stream_with_tool_detection",
                             invocation_context=invocation_context,

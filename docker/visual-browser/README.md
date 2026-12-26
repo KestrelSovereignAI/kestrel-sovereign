@@ -26,8 +26,9 @@ The verified configuration uses a non-root `pwuser`, read-only root filesystem,
 no host mounts or Docker socket, no container capabilities, no privilege gain,
 private process/IPC/UTS/cgroup namespaces, bounded CPU/memory/PIDs and temporary storage,
 no swap, the default runc runtime and the reviewed proc/sys path masks,
-and `network=none`. `host-config.json` is the complete reviewed HostConfig from
-Docker 29.8.2, with local log retention disabled and realtime scheduling denied.
+and `network=none`. `host-config.json` is the complete reviewed HostConfig
+measured on Docker 29.8.2; Docker 29.10.2 applies the same bytes. It has local
+log retention disabled and realtime scheduling denied.
 Its bytes are pinned alongside seccomp; extra, missing or changed daemon fields
 are unsupported until reviewed. The verifier does not accept arbitrary daemon
 defaults. The process independently measures all five Linux capability sets,
@@ -144,7 +145,7 @@ worker first; the adapter never pulls an implicit replacement.
 The canonical reviewed profiles now live in
 [`docker_profile`](../../kestrel_sovereign/visual_computer/docker_profile/).
 The substrate verifier and installed adapters share those exact files. The
-measured Docker 29.8.2 cgroup-v2 API changes `OomKillDisable: false` to `null`
+measured Docker 29.8.2 and 29.10.2 cgroup-v2 APIs change `OomKillDisable: false` to `null`
 after start; the policy explicitly recognizes that serialization only in
 running/exited states. Other changes to the complete HostConfig are refused.
 
@@ -181,6 +182,115 @@ occupies all normal transport slots before priority takeover, rejects stale
 control, checks IPv4/IPv6 network denial, waits for physical autonomous expiry,
 and verifies exact resource cleanup. Its screenshots are synthetic private
 fixtures. This local proof is not a completed product or a remote-provider claim.
+
+The adapters admit only Docker Engine releases on which every proof in this
+document passed: 29.8.2 and 29.10.2 (`ADMITTED_ENGINE_VERSIONS` in
+`docker_policy.py`), on Linux, aarch64, with the runc runtime. Both the browser
+provider and the two-domain worker use that one check. 29.10.2 was admitted on
+2026-12-26, after these all passed on Docker Desktop 29.10.2 (Engine API 1.57)
+with cleanup confirmed:
+
+- the substrate and worker proofs;
+- the adapter acceptance with conformance capture;
+- the egress and TLS proofs;
+- a measurement of the two-domain worker's exact IPC volume and bridge network
+  through its production checks.
+
+Any other release is refused until those proofs pass on it.
+
+Add `--conformance-capture` to also retain raw evidence for reviewing a Docker
+Engine the adapters do not yet admit. Through the same explicit socket it
+keeps `docker info` and `docker version` before the run creates anything and
+again after cleanup, as the run's last Docker operation, whatever failed
+after capture began (`conformance/daemon-*.private.json`). If the capture
+cannot start (for example, `conformance/` cannot be created), the run fails
+with that error and keeps no snapshots. These are daemon-wide: they
+can contain host, proxy, registry and cluster settings, plugin lists, and
+counts of every container and image on the daemon. It also keeps the exact bytes of every `container inspect`
+reply that proves it describes this run's container (owner label, deterministic
+name, immutable ID), at each lifecycle stage observed, before any policy check
+reads it. Only inspections made through the boundaries the verifier attaches
+are kept: its own, the provider's and its drivers'. The driver that the
+provider builds inside its own `inspect` is not attached, so its inspections
+are not kept. Apart from those daemon-wide snapshots, nothing about any other
+resource is written. A daemon whose identity or isolation configuration changes
+before the final snapshot fails the run. The comparison covers its ID, version,
+OS, architecture, kernel, runtimes and default runtime, security options,
+cgroup version and driver, and live-restore setting. Only the start and final
+snapshots are compared, so a restart that changes none of these, or a change
+reverted between the two snapshots, is not detected. Without a final snapshot
+that proves the same daemon, cleanup is never confirmed: its not-found replies
+could have come from a daemon that never held this run's resources.
+The capture's part of `custody.json` names the snapshot files and their
+hashes and keeps the daemon facts in the private snapshots. A passing run's
+result, with or without capture, still records the full `docker version`
+reply (kernel, OS, architecture and component versions). A reply for the owned name that is not exclusively
+the owned container, a missing created, running or exited stage, or a write
+failure fails the run. Capture changes no gate: on a daemon the adapters
+refuse, the run keeps both daemon snapshots and the refusal, and no container
+exists to inspect. The capture is evidence for review, not a conformance
+verdict.
+
+Every run's `custody.json` stays `"custody_state": "provisional"` until all
+Docker operations are over, then becomes `"final"` with `"outcome"` and the
+primary, cleanup, capture and persistence failures recorded separately. A run
+passes only with a result, certain custody, every owned-resource cleanup
+confirmed, every custody and diagnostics write completed and, with capture,
+complete evidence from one unchanged daemon. Cleanup checks ownership before
+removal, and a failed step does not stop the next one. When several failures
+occur they are raised together as one exception group, and none hides
+another. An interruption (Ctrl-C or cancellation) instead keeps its own type,
+and the other failures are attached to it as notes.
+
+Custody is uncertain, and cleanup is never confirmed, after a Docker call
+reports an unknown outcome or the run is interrupted (for example by Ctrl-C)
+while its body runs: the interrupted CLI is reaped, but the daemon can still
+complete the call after cleanup. A body call that the verifier cancels itself
+during cleanup (the `exec` holding the worker's connection slots) does not
+count: it acts only inside the owned container, and cleanup must still confirm
+that container's removal. If the run's failure (its primary failure) records
+a Docker CLI process the boundary could not reap, custody is uncertain,
+whatever the error's type. If that slot-holding call itself ends with an
+unknown outcome or an unreaped process, the run records it as a cleanup
+failure rather than as uncertain custody. Cleanup is unconfirmed either way. A failed diagnostics
+write is kept as a persistence failure beside the unknown outcome, never
+instead of it. A failed custody write after
+a confirmed release is also a persistence failure. Before removing a container
+or image, including releasing the leased container, cleanup writes custody
+naming it. If that write fails, the resource is left in place and cleanup
+fails, naming it. The network fixture's peer containers and network are part
+of the same cleanup. The run closes them once its network check is done. If
+that close fails, the run fails with that as its primary failure, and cleanup
+tries again. If the run failed before that close, its failure stays the
+primary one and cleanup closes them. A failure in cleanup's own attempt leaves
+cleanup unconfirmed. A run refused before any Docker operation (no Docker CLI,
+or a socket path that is not absolute) writes no custody at all.
+
+An interruption during finalization is not survived. The interrupted Docker
+call is reaped, but the remaining cleanup steps and the final snapshot do not
+run, owned resources can remain (they carry this run's owner label), and
+custody stays provisional. The same holds while finalization is joining a body
+call. The body's own failure then survives only as the interruption's
+implicit context and is not written to custody. A provisional record is an
+unfinished run, never a verdict.
+
+These behaviours are shown only by synthetic tests; no daemon has exercised
+them. Only the cancellation and reaping tests replace Docker below the
+boundary's real `invoke`. The rest replace `invoke` itself, so they do not
+exercise the boundary's own ownership and cancellation handling. No test
+drives a run past container acquisition, so the run's own hand-off of its
+body call and network peers to cleanup is untested.
+
+A final `passed` artifact alone is not a successful run: a write can take
+effect and then fail. Require a successful verifier exit as well as the final
+record, and review the evidence independently. A failed or unknown exit leaves
+the artifact untrusted; writes are not proven atomic or crash-safe.
+
+Image cleanup inspects ownership and then removes by tag, so the tag could
+change between those operations. Each run's tag is unique to it, so only an
+actor deliberately retagging that exact tag can cause this. Run the verifier
+only on a daemon you control, where nothing else acts on its resources, until
+cleanup is redesigned to eliminate that race.
 
 Network refusal checks use only a uniquely labelled server on an owned internal
 dual-stack Docker network. A separate bounded peer proves both inspected IPv4

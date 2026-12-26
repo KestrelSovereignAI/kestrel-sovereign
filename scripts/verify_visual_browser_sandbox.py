@@ -26,8 +26,10 @@ from kestrel_sovereign.visual_computer.docker_policy import (
 )
 from kestrel_sovereign.visual_computer.docker import DockerCommandError
 if __package__:
+    from .verify_visual_browser_worker import verify_sandbox_admission
     from .visual_owned_peers import OwnedNetworkPeers
 else:
+    from verify_visual_browser_worker import verify_sandbox_admission
     from visual_owned_peers import OwnedNetworkPeers
 
 def verify_result(result: dict, *, network_fixture: dict) -> bytes:
@@ -38,17 +40,11 @@ def verify_result(result: dict, *, network_fixture: dict) -> bytes:
             or len(network_fixture["targets"]) != 2
             or [target["family"] for target in network_fixture["targets"]] != ["ipv4", "ipv6"]):
         raise RuntimeError("owned dual-stack browser fixture evidence is incomplete")
-    if (result.get("uid") in (None, 0) or result.get("capabilities") != {name: 0 for name in ("CapEff", "CapBnd", "CapPrm", "CapInh", "CapAmb")}
-            or result.get("rtprio_limit") != [0, 0]
-            or not isinstance(result.get("groups"), list) or 0 in result["groups"]
-            or result.get("no_new_privileges") is not True
-            or result.get("fixture_result") != "Persistent local browser draft"
+    verify_sandbox_admission(result)
+    if (result.get("fixture_result") != "Persistent local browser draft"
             or result.get("network_fixture") != network_fixture
             or result.get("refused_peers") != [{**target, "refused":True} for target in network_fixture["targets"]]):
         raise RuntimeError("browser probe evidence is incomplete")
-    for expected in ("PID namespaces\tYes", "Network namespaces\tYes", "Seccomp-BPF sandbox\tYes"):
-        if expected not in result.get("sandbox", ""):
-            raise RuntimeError("Chromium sandbox evidence is incomplete")
     png = base64.b64decode(result["png_base64"], validate=True)
     if not png.startswith(b"\x89PNG\r\n\x1a\n") or hashlib.sha256(png).hexdigest() != result["png_sha256"]:
         raise RuntimeError("browser screenshot failed verification")
@@ -65,7 +61,7 @@ def source_identity() -> dict:
     adapter_root = ROOT / "kestrel_sovereign" / "visual_computer"
     files.update({"host-adapter/" + path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                   for path in sorted(adapter_root.glob("docker*.py"))})
-    for name in ("verify_visual_browser_sandbox.py", "verify_visual_browser_worker.py", "verify_visual_docker_adapters.py", "verify_visual_docker_egress.py", "verify_visual_docker_tls.py", "visual_owned_peers.py"):
+    for name in ("verify_visual_browser_sandbox.py", "verify_visual_browser_worker.py", "verify_visual_docker_adapters.py", "verify_visual_docker_egress.py", "verify_visual_docker_tls.py", "visual_owned_peers.py", "visual_conformance_capture.py"):
         path = ROOT / "scripts" / name
         if path.is_file():
             files["verification/" + name] = hashlib.sha256(path.read_bytes()).hexdigest()
