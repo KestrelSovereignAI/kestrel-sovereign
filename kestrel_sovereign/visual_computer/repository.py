@@ -28,6 +28,7 @@ from kestrel_sdk.security.exceptions import DecryptionError
 from kestrel_sdk.storage.database.interface import TransactionError
 
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError, execution_commit_outcome
+from kestrel_sovereign.llm.invocation_context import RECORD_LABEL_DIGEST_PREFIX
 from kestrel_sovereign.security.envelope_keys import resolve_envelope_key
 from kestrel_sovereign.storage.initialization_errors import repository_initialization_errors
 from .step import PlanningRecord, StepIntent
@@ -106,6 +107,10 @@ class ActionRecord(BaseModel):
     # Legacy receipt-less rows may already have dispatched; never replay them.
     dispatch_started: bool = True
     step_intent: StepIntent | None = None
+
+
+# Separates attribution digests from every custody address made with the same key.
+_ATTRIBUTION_LABEL_DOMAIN = b"llm-attribution-label-v1\0"
 
 
 class VisualCustodyRepository:
@@ -201,6 +206,20 @@ class VisualCustodyRepository:
         if material is None:
             raise RuntimeError("visual custody is not initialized")
         return hmac.new(material, json.dumps(parts, ensure_ascii=True).encode(), hashlib.sha256).hexdigest()
+
+    def attribution_label(self, kind, identifier):
+        """The digest that stands for a visual ID in LLM telemetry rows.
+
+        ``hmac:v1:`` + HMAC-SHA256 under the custody key of a domain tag and
+        the JSON ``[kind, identifier]`` (#3712, rv-3712-1d). Rows hold only
+        this digest, so a known session or action ID is found by computing it
+        here, and only while the same custody key is loaded. ``None`` when no
+        key is loaded: the caller then omits the label, never writes it raw.
+        """
+        if self._key is None:
+            return None
+        message = _ATTRIBUTION_LABEL_DOMAIN + json.dumps([kind, identifier], ensure_ascii=True).encode()
+        return RECORD_LABEL_DIGEST_PREFIX + hmac.new(self._key, message, hashlib.sha256).hexdigest()
 
     async def _private_session_projection(self, owner, identity, payload, *, key=None):
         """Authenticate existing human facts before projecting their parent.

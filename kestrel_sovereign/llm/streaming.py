@@ -1038,6 +1038,30 @@ class StreamingMixin:
             and implementation is not LLMAdapter.get_streaming_response_with_tools
         )
 
+    def _dispatch_streamed_attempt(
+        self,
+        provider_name: str,
+        model: str,
+        *,
+        route: Optional[Mapping[str, Any]],
+        path: str,
+        invocation_context: Optional["LLMInvocationContext"],
+    ) -> Any:
+        """Report the attempt to its bound and write its dispatch line (rv-3712-1b).
+
+        The line is written where this host writes ``llm.usage:`` lines, by the
+        same owner (``LLMService._log_attempt_dispatch``, beside
+        ``_log_llm_call``), so the two are present or absent together. Returns
+        the dispatch, or ``None`` on a host that writes neither.
+        """
+        report_call_attempt(provider_name, model)
+        log_dispatch = getattr(self, "_log_attempt_dispatch", None)
+        if log_dispatch is None:
+            return None
+        return log_dispatch(
+            provider_name, model, route=route, path=path, invocation_context=invocation_context,
+        )
+
     async def _record_streamed_usage(
         self,
         response: Any,
@@ -1053,6 +1077,7 @@ class StreamingMixin:
         publish_identity: bool = True,
         invocation_context: Optional["LLMInvocationContext"] = None,
         meter_usage: Optional[bool] = None,
+        dispatch: Any = None,
     ) -> None:
         """Finalize one streamed provider attempt from honest usage evidence.
 
@@ -1101,6 +1126,8 @@ class StreamingMixin:
                     usage_available=usage_available,
                     track_model_usage=bool(usage_available),
                     meter_usage=meter_usage,
+                    locality=None if dispatch is None else dispatch.locality,
+                    attempt_id=None if dispatch is None else dispatch.attempt_id,
                 )
             except asyncio.CancelledError:
                 raise
@@ -1297,7 +1324,9 @@ class StreamingMixin:
         ):
             usage_kwargs["usage_sink"] = usage_sink
 
-        report_call_attempt(provider_name, model)
+        dispatch = self._dispatch_streamed_attempt(
+            provider_name, model, route=route, path=path, invocation_context=invocation_context,
+        )
         started = time.monotonic()
         final_response: Optional[LLMResponse] = None
         completed = False
@@ -1347,7 +1376,8 @@ class StreamingMixin:
                         # Identity must be available before a consumer chooses to
                         # stop immediately after the terminal protocol event.
                         self._stamp_response_identity(
-                            item, model=model, provider=provider_name
+                            item, model=model, provider=provider_name,
+                            locality=None if dispatch is None else dispatch.locality,
                         )
                         reject_unfinished(item)
                         terminal_delivered = True
@@ -1443,6 +1473,7 @@ class StreamingMixin:
                             publish_identity=False,
                             invocation_context=invocation_context,
                             meter_usage=True,
+                            dispatch=dispatch,
                         )
                     elif refused_usage is not None:
                         # Main's adapter-side refusal retains token counts,
@@ -1454,6 +1485,7 @@ class StreamingMixin:
                             publish_identity=False,
                             invocation_context=invocation_context,
                             meter_usage=True,
+                            dispatch=dispatch,
                         )
                     elif usage_sink:
                         # Preserve the existing partial-usage billing behavior.  The
@@ -1489,6 +1521,7 @@ class StreamingMixin:
                             publish_identity=False,
                             invocation_context=invocation_context,
                             meter_usage=True,
+                            dispatch=dispatch,
                         )
                     elif completed:
                         await self._record_streamed_usage(
@@ -1500,6 +1533,7 @@ class StreamingMixin:
                             usage_available=False,
                             publish_identity=True,
                             invocation_context=invocation_context,
+                            dispatch=dispatch,
                         )
                     elif failure is not None and not isinstance(
                         failure, (asyncio.CancelledError, GeneratorExit)
@@ -1519,6 +1553,7 @@ class StreamingMixin:
                             usage_available=False,
                             publish_identity=False,
                             invocation_context=invocation_context,
+                            dispatch=dispatch,
                         )
             except BaseException as accounting_error:
                 # Cancellation/close does not prove that accounting control
@@ -1584,7 +1619,9 @@ class StreamingMixin:
                 attempt.close()
             raise
 
-        report_call_attempt(provider_name, model)
+        dispatch = self._dispatch_streamed_attempt(
+            provider_name, model, route=route, path=path, invocation_context=invocation_context,
+        )
         started = time.monotonic()
         response = await adapter_call(bound_attempt_call(route, provider_name, model, attempt))
         rejected: Optional[IncompleteGenerationError] = None
@@ -1607,6 +1644,7 @@ class StreamingMixin:
                 publish_identity=rejected is None,
                 invocation_context=invocation_context,
                 meter_usage=True,
+                dispatch=dispatch,
             )
         if rejected is not None:
             raise rejected
