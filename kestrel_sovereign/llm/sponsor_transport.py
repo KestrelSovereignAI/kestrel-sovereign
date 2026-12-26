@@ -35,9 +35,9 @@ class SponsorTransport:
 
     def __init__(self, dispatch: SponsoredDispatch):
         self.dispatch = dispatch
+        self.endpoint = httpx.URL(dispatch.policy.base_url)
 
-    @staticmethod
-    def require_endpoint(base_url: str | httpx.URL) -> None:
+    def require_endpoint(self, base_url: str | httpx.URL) -> None:
         endpoint = httpx.URL(base_url)
         if (
             (
@@ -46,7 +46,7 @@ class SponsorTransport:
                 endpoint.port,
                 endpoint.raw_path.rstrip(b"/"),
             )
-            != ("https", "openrouter.ai", None, b"/api/v1")
+            != ("https", self.endpoint.host, None, b"/api/v1")
             or endpoint.userinfo
             or endpoint.fragment
         ):
@@ -55,9 +55,12 @@ class SponsorTransport:
     def client(self, base_url: str | httpx.URL) -> openai.AsyncOpenAI:
         self.require_endpoint(base_url)
         key = self.dispatch.policy.credential.get_secret_value()
+        headers = {"Authorization": f"Bearer {key}"}
+        if self.dispatch.policy.region == "us":
+            headers["X-OpenRouter-Cache"] = "false"
         return openai.AsyncOpenAI(
             api_key=key,
-            default_headers={"Authorization": f"Bearer {key}"},
+            default_headers=headers,
             base_url=base_url,
             max_retries=0,
             http_client=httpx.AsyncClient(
@@ -79,7 +82,7 @@ class SponsorTransport:
             httpx.AsyncClient(trust_env=False, follow_redirects=False)
         ) as client:
             response = await client.get(
-                f"https://openrouter.ai/api/v1/models/{model}/endpoints"
+                f"{self.endpoint}/models/{model}/endpoints"
             )
             response.raise_for_status()
             self.require_bounded_endpoints(response.json()["data"])
@@ -134,6 +137,24 @@ class SponsorTransport:
         if not matched:
             raise DispatchDenied("Approved sponsor endpoint missing")
 
+    def _provider_preferences(
+        self, prompt_price: float | Decimal, completion_price: float | Decimal
+    ) -> dict[str, Any]:
+        policy = self.dispatch.policy
+        routing: dict[str, Any] = {
+            "only": [policy.provider_slug],
+            "allow_fallbacks": False,
+            "require_parameters": True,
+            "max_price": {
+                "prompt": prompt_price,
+                "completion": completion_price,
+                "request": 0,
+            },
+        }
+        if policy.region == "us":
+            routing.update(zdr=True, data_collection="deny")
+        return routing
+
     def options(self, model: str, options: dict[str, Any]) -> dict[str, Any]:
         policy = self.dispatch.policy
         if model != policy.model:
@@ -161,29 +182,27 @@ class SponsorTransport:
         out["extra_body"] = {
             "usage": {"include": True},
             "session_id": self.dispatch.authority.reference,
-            "provider": {
-                "only": [policy.provider_slug],
-                "allow_fallbacks": False,
-                "require_parameters": True,
-                "max_price": {
-                    "prompt": limit.max_input_rate / 1_000_000,
-                    "completion": limit.max_output_rate / 1_000_000,
-                    "request": 0,
-                },
-            },
+            "provider": self._provider_preferences(
+                limit.max_input_rate / 1_000_000, limit.max_output_rate / 1_000_000
+            ),
         }
+        if policy.region == "us":
+            out["extra_body"]["service_tier"] = "default"
         return out
 
     async def authorize(self, request: httpx.Request) -> None:
         # Validate the final wire body, after all SDK option and extra-body merges.
-        if request.method != "POST" or request.url != httpx.URL(
-            "https://openrouter.ai/api/v1/chat/completions"
-        ):
+        expected_url = self.endpoint.copy_with(path="/api/v1/chat/completions")
+        if request.method != "POST" or request.url != expected_url:
             raise DispatchDenied("Unpriced sponsor endpoint")
         key = self.dispatch.policy.credential.get_secret_value()
         if (
             request.headers.get_list("authorization") != [f"Bearer {key}"]
-            or request.headers.get_list("host") != ["openrouter.ai"]
+            or request.headers.get_list("host") != [self.endpoint.host]
+            or (
+                self.dispatch.policy.region == "us"
+                and request.headers.get_list("x-openrouter-cache") != ["false"]
+            )
             or "x-api-key" in request.headers
             or "proxy-authorization" in request.headers
         ):
@@ -193,9 +212,12 @@ class SponsorTransport:
         tariff = policy.tariff
         output = body.get("max_completion_tokens")
         routing = body.get("provider") or {}
+        regional = policy.region == "us"
         if (
             body.get("model") != policy.model
             or body.get("session_id") != self.dispatch.authority.reference
+            or (regional and body.get("service_tier") != "default")
+            or (not regional and "service_tier" in body)
             or set(body)
             - {
                 "model",
@@ -214,6 +236,7 @@ class SponsorTransport:
                 "frequency_penalty",
                 "presence_penalty",
                 "reasoning_effort",
+                "service_tier",
             }
             or any(tool.get("type") != "function" for tool in body.get("tools", ()))
             or any(
@@ -224,16 +247,10 @@ class SponsorTransport:
             or type(output) is not int
             or not 0 < output <= tariff.output_tokens
             or routing
-            != {
-                "only": [policy.provider_slug],
-                "allow_fallbacks": False,
-                "require_parameters": True,
-                "max_price": {
-                    "prompt": Decimal(tariff.max_input_rate).scaleb(-6),
-                    "completion": Decimal(tariff.max_output_rate).scaleb(-6),
-                    "request": 0,
-                },
-            }
+            != self._provider_preferences(
+                Decimal(tariff.max_input_rate).scaleb(-6),
+                Decimal(tariff.max_output_rate).scaleb(-6),
+            )
         ):
             raise DispatchDenied("Unbounded sponsor request")
         from kestrel_sovereign.execution_custody import (
