@@ -48,7 +48,8 @@ def require_observable(logger: logging.Logger) -> None:
 
     Without them the refusal check would pass on no evidence at all.
     """
-    if logger.disabled or not logger.isEnabledFor(logging.INFO):
+    # ``isEnabledFor`` is also False for a logger that logging config disabled.
+    if not logger.isEnabledFor(logging.INFO):
         raise AssertionError(f"{logger.name} does not emit INFO records; inference calls cannot be observed")
 
 
