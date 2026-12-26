@@ -17,6 +17,8 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 
+from tests.integration.visual_fixture_custody import BuildWindow, build_arguments, retire_fixture_resources
+
 
 @pytest.mark.asyncio
 async def test_real_local_visual_product(tmp_path, monkeypatch):
@@ -60,11 +62,19 @@ async def test_real_local_visual_product(tmp_path, monkeypatch):
     boundary=DockerBoundary(docker_socket)
     tag="kestrel-visual-host-proof:"+identity
     custody["source_before"]=source_identity()
+    # Write ahead: the tag and label that find this run's image even when the
+    # build never returns its ID.
+    custody.update(image_tag=tag,image_label=f"{LABEL}.proof={identity}",build="not started");record()
     agent=llm=runner=serving=None
     app=lifespan=None
     sock=None
+    window=None
     try:
-        build=await boundary.invoke(["build","--label",f"{LABEL}.proof={identity}","--tag",tag,str(CONTEXT)],timeout=600)
+        window=await BuildWindow.open(boundary)
+        custody["build"]="started";record()
+        build=await boundary.invoke(build_arguments(LABEL,identity,tag,CONTEXT),timeout=600)
+        await window.close(boundary)
+        custody["build"]="completed";record()
         (output/"build.log").write_bytes(build)
         image=json.loads(await boundary.invoke(["image","inspect",tag]))[0]
         assert image["Config"]["Labels"][LABEL+".proof"]==identity
@@ -195,18 +205,13 @@ async def test_real_local_visual_product(tmp_path, monkeypatch):
                     await shutdown_fixture_agent(agent)
                 if llm is not None:await llm.close()
             finally:
-                if custody["image_id"] is not None:
-                    remaining=await boundary.invoke(["ps","-aq","--filter","ancestor="+custody["image_id"]])
-                    # Retire only this fixture, even after another cleanup
-                    # failure. Forced test cleanup cannot prove host cleanup.
-                    for cid in remaining.decode().split():
-                        owned=await boundary.inspect(cid)
-                        assert owned["Image"]==custody["image_id"] and owned["Config"]["Labels"][LABEL+".proof"]==identity
-                        custody["forced_cleanup_containers"].append(owned["Id"])
-                        await boundary.invoke(["container","rm","--force",owned["Id"]])
-                    assert not (await boundary.invoke(["ps","-aq","--filter","ancestor="+custody["image_id"]])).strip()
-                    await boundary.invoke(["image","rm",tag])
+                # Retire only this fixture, even after another cleanup failure,
+                # and found by its label even when the build never returned.
+                # Forced test cleanup cannot prove host cleanup.
+                retired=await retire_fixture_resources(boundary,label=LABEL,identity=identity,tag=tag,
+                                                       custody=custody,window=window)
             assert not custody["forced_cleanup_containers"], "host left fixture containers requiring forced cleanup"
+            assert retired, "fixture resources remain; see custody.json"
             custody["physical_cleanup_confirmed"]=True
         finally:
             record()
