@@ -18,6 +18,7 @@ import openai
 import pytest
 from kestrel_sdk.computer_use import ScreenFrame, ScreenObservation
 
+from kestrel_sovereign.llm.adapter import LLMResponse
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext, resolve_invocation_context
 from kestrel_sovereign.llm.service import REMOTE_ROUTE_NAME, LLMService
 from kestrel_sovereign.visual_computer.inference import VisualInference
@@ -94,11 +95,11 @@ async def test_plan_reports_the_route_that_answered_and_labels_its_row(inference
     assert row["provider"] == "openai:first" and row["success"] is True
     assert row["metadata"]["correlation_id"] == attribution["correlation_id"]
     assert row["metadata"]["locality"] == "local"
-    assert row["metadata"]["visual_session_id"] == x.session.session_id
-    assert "visual_action_id" not in row["metadata"]  # visual_plan proposes; it owns no action ID
+    # visual_plan proposes; it owns no action ID.
+    assert row["metadata"]["record_labels"] == {"visual_session_id": x.session.session_id}
     (line,) = _usage_lines(caplog)
     assert line["correlation_id"] == attribution["correlation_id"]
-    assert line["locality"] == "local" and line["visual_session_id"] == x.session.session_id
+    assert line["locality"] == "local" and line["record_labels"] == {"visual_session_id": x.session.session_id}
 
 
 @pytest.mark.asyncio
@@ -123,7 +124,7 @@ async def test_every_route_that_received_the_screenshot_is_attributed(inference,
     assert (answered["provider"], answered["success"], answered["metadata"]["locality"]) == ("openai:second", True, "local")
     for row in (failed, answered):
         assert row["metadata"]["correlation_id"] == attribution["correlation_id"]
-        assert row["metadata"]["visual_session_id"] == x.session.session_id
+        assert row["metadata"]["record_labels"]["visual_session_id"] == x.session.session_id
     assert [line["locality"] for line in _usage_lines(caplog)] == ["remote", "local"]
 
 
@@ -163,7 +164,7 @@ async def test_step_rows_carry_the_action_and_a_repeat_is_not_retained(inference
         first = await step(x, x.ctx, x.session.session_id)
         repeat = await step(x, x.ctx, x.session.session_id)
     (row,) = _rows(store)  # the repeat never plans or sends the screenshot again
-    assert row["metadata"]["visual_action_id"] == "stable-step"
+    assert row["metadata"]["record_labels"]["visual_action_id"] == "stable-step"
     assert row["metadata"]["correlation_id"] == first["attribution"]["correlation_id"]
     assert first["attribution_state"] == "first_call"
     assert (repeat["attribution"], repeat["attribution_state"]) == (None, "not_retained")
@@ -180,7 +181,7 @@ async def test_step_id_that_is_not_a_token_still_plans_without_an_action_label(i
         result = await step(x, x.ctx, x.session.session_id, identifier="step one")
     assert result["state"] == "finished" and result["attribution"]["provider"] == "openai:first"
     (row,) = _rows(store)
-    assert "visual_action_id" not in row["metadata"]
+    assert "visual_action_id" not in row["metadata"]["record_labels"]
     assert row["metadata"]["correlation_id"] == result["attribution"]["correlation_id"]
 
 
@@ -234,3 +235,27 @@ def test_record_labels_never_come_from_ambient_context():
     assert resolve_invocation_context(LLMInvocationContext(), ambient=ambient).record_labels == ()
     explicit = LLMInvocationContext(record_labels=(("visual_session_id", "explicit"),))
     assert resolve_invocation_context(explicit, ambient=ambient).record_labels == explicit.record_labels
+
+
+@pytest.mark.asyncio
+async def test_labels_and_caller_metadata_cannot_replace_fields_the_service_writes(inference, caplog):
+    # A label named like a service field, or caller metadata naming a
+    # locality, must not change what the row and the usage line report.
+    x = inference
+    store = _store(x)
+    caplog.set_level(logging.INFO, logger="kestrel_sovereign.llm.service")
+    forged = (("correlation_id", "forged"), ("stop_reason", "forged"),
+              ("inference_lease_id", "forged"), ("locality", "forged"))
+    await x.service._finalize_successful_invocation(
+        LLMResponse(content="answer", input_tokens=1, output_tokens=1), "openai:api", "gpt-4o",
+        path="generate", invocation_context=LLMInvocationContext(correlation_id="real-corr", record_labels=forged),
+        metadata={"locality": "local"}, locality="remote",
+    )
+    (row,) = _rows(store)
+    metadata = row["metadata"]
+    assert (metadata["correlation_id"], metadata["locality"]) == ("real-corr", "remote")
+    assert "inference_lease_id" not in metadata and metadata.get("stop_reason") != "forged"
+    assert metadata["record_labels"] == dict(forged)
+    (line,) = _usage_lines(caplog)
+    assert (line["correlation_id"], line["locality"]) == ("real-corr", "remote")
+    assert line["stop_reason"] != "forged" and line["record_labels"] == dict(forged)

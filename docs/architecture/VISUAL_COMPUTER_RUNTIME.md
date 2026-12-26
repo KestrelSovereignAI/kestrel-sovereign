@@ -277,11 +277,16 @@ Visual prompts, images, answers and provider exception chains are withheld from
 LLM telemetry. Content-free model/usage/failure classification remains available.
 
 Which route saw an observation is reported, not inferred (#3712, rulings
-rv-3712-1 and rv-3712-1a). Each plan gets its own correlation ID. Every
-provider attempt that received the screenshot, including one that failed
-before a fallback answered, leaves an `llm_calls` row and an `llm.usage:` line
-carrying that ID, the route's `locality`, and `visual_session_id`.
-`visual_action_id` is added for a step whose ID is an SDK token. A route is
+rv-3712-1 and rv-3712-1a). Each plan gets its own correlation ID. A provider
+attempt that received the screenshot and then ended, with an answer or with an
+error (including one that failed before a fallback answered), leaves an
+`llm_calls` row and an `llm.usage:` line carrying that ID and the route's
+`locality`. Its `record_labels` hold `visual_session_id`, plus
+`visual_action_id` for a step whose ID is an SDK token. The labels sit under
+their own key, so they can never replace a field the LLM service writes. An
+attempt cut off by cancellation (including the plan's own time limit) or by
+loss of the plan's execution authority after the image was sent leaves no row
+and no usage line today. A route is
 `local` only when it is marked `is_local`, the same test the local-only routing
 filter applies. Other configured routes and the managed inference lease are
 `remote`. An attempt recorded without its route is `unknown`, never local.
@@ -293,6 +298,10 @@ returns `attribution: null` with `attribution_state: "not_retained"`, because
 step records do not store it. The rows are the durable account, including after
 a crash before the step record finished. They exist only where an observability
 store is configured; otherwise the `llm.usage:` log line is the only record.
+The store's privacy mode applies to the row's metadata too. In EPHEMERAL,
+ISOLATED and DEIDENTIFIED modes the whole metadata (locality, correlation ID,
+labels) is withheld from the row, and in ANONYMOUS mode its strings are
+anonymized. In those modes, too, the usage line is the only record.
 Private artifact/computer HTTP URLs are excluded before optional OTel span
 construction; access and inner error paths redact private identifiers as well.
 

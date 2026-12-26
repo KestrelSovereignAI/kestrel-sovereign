@@ -5010,10 +5010,13 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         record_metadata.setdefault("path", path)
         # #3712: every attempt's row says where its route runs and carries
         # the caller's content-free labels, so a failed attempt that already
-        # sent its input is attributed as well as the one that answered.
-        record_metadata.setdefault("locality", locality)
-        for key, value in invocation_context.record_labels:
-            record_metadata.setdefault(key, value)
+        # sent its input is attributed as well as the one that answered. The
+        # service owns both keys: caller metadata cannot replace the actual
+        # locality, and labels sit under their own key so no label can shadow
+        # a field the service writes (correlation_id, stop_reason, ...).
+        record_metadata["locality"] = locality
+        if invocation_context.record_labels:
+            record_metadata["record_labels"] = dict(invocation_context.record_labels)
         if force_local_only is not None:
             record_metadata.setdefault("force_local_only", force_local_only)
         if provider_name == REMOTE_ROUTE_NAME:
@@ -5613,8 +5616,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             }
             # #3712: the caller's content-free labels, so the line alone can
             # attribute an attempt when no observability store is configured.
-            for key, value in context.record_labels:
-                usage_log.setdefault(key, value)
+            if context.record_labels:
+                usage_log["record_labels"] = dict(context.record_labels)
             if modality != "chat":
                 usage_log["modality"] = modality
                 usage_log["caller"] = caller
