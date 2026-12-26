@@ -509,6 +509,9 @@ async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inferenc
     logged = "".join(record.getMessage() + str(record.exc_info) + str(record.exc_text) for record in records)
     assert x.session.session_id not in logged
     assert action_id not in logged
+    # Nor their digests: rv-3712-1c keeps labels off every log line.
+    assert labels["visual_session_id"] not in logged
+    assert labels["visual_action_id"] not in logged
 
 
 @pytest.mark.asyncio
