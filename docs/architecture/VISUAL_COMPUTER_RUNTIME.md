@@ -322,7 +322,7 @@ logging on, aiosqlite's statement tracer prints the parameters of every SQL
 statement: the visual repository's raw action ID, and a SQLite store's row
 metadata with the label digests, in every mode whose store keeps that
 metadata. Keep the `aiosqlite` logger above DEBUG where these IDs matter; the
-#3712 debt issue tracks it. The labels sit under their own key, from a closed set
+issue #3998 tracks it. The labels sit under their own key, from a closed set
 of keys, so they can never replace a field the LLM service writes. A route is
 `local` only when its `is_local` flag is `True`. (The local-only routing filter
 accepts any truthy flag, so a route with a truthy non-boolean flag is routed as

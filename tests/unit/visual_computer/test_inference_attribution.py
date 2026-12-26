@@ -500,7 +500,7 @@ async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inferenc
         assert stored["record_labels"] == labels
     # aiosqlite's DEBUG tracer echoes every SQL parameter it binds, the
     # visual repository's raw action ID included. That is a store-wide
-    # exposure outside the LLM layer, tracked in the #3712 debt issue and
+    # exposure outside the LLM layer, tracked in #3998 and
     # stated in the runtime doc. Only that tracer is set aside, and
     # only at DEBUG: an aiosqlite warning or error, and every other logger,
     # Kestrel's at DEBUG included, is held to the rule.
