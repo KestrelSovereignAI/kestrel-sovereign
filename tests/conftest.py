@@ -36,6 +36,15 @@ from tests.shared.git_environment import scrub_git_environment as _scrub_git_env
 
 _scrub_git_environment()
 
+# Also before collection: no test may reach the operator's live host through
+# the default host port, a signal to a process this session did not start, or
+# a real `kestrel` child that sees none of its patches (#4605). The markers go
+# into the environment here so every child inherits them; the child guard is
+# installed in ``pytest_configure``.
+from tests.shared import live_host_guard as _live_host_guard
+
+_live_host_guard.install_session_markers()
+
 # Native CI disables third-party pytest autoload. Bind the public factory at
 # the repository root so every test tier receives the same real Agent fixture.
 from kestrel_sovereign.testing.fixtures import (
@@ -211,6 +220,7 @@ def pytest_configure(config):
     # making every full garbage collection longer (#4355).
     _register_session_retention(config)
     REFUSAL_RECORDER.install()
+    _live_host_guard.register(config)
     # The allow-list's third root: an explicit --basetemp may lie outside the
     # system temporary directory, and every tmp_path lives below it.
     basetemp = config.option.basetemp
@@ -476,7 +486,8 @@ def _update_continuation_in_process(monkeypatch):
     tests did exactly that: the child ran the real restart, and its orphan
     reaping killed the operator's host on :8888. In-process, the continuation
     keeps every seam a test patched and still round-trips its argv through the
-    real parser. A test of the spawn itself patches this attribute back.
+    real parser. A test of the spawn itself patches this attribute back, and
+    is marked ``spawns_kestrel_cli`` (``tests/shared/live_host_guard.py``).
     """
     from kestrel_sovereign import cli
 
@@ -492,9 +503,10 @@ def _update_continuation_in_process(monkeypatch):
 def _isolate_otel_export_env(monkeypatch):
     """Strip live OTLP export env from every test and reset the tracer cache.
 
-    ``OTEL_EXPORTER_OTLP_ENDPOINT`` is now a machine default (autowired via the
-    talon launcher's ``~/.config/kestrel-talon/config.env``) and is inherited by
-    the worktree ``pytest`` a talon run spawns for its verification gates.
+    An ``OTEL_EXPORTER_OTLP_ENDPOINT`` can reach ``pytest`` from whatever
+    launched it: a shell, a ``.env``, a launcher's config, or a host whose
+    environment a Talon run inherits for its verification gates. Kestrel no
+    longer sets one itself (#4668), but an inherited one is still live.
     Without this fixture, any test that drives the LLM span chokepoint —
     directly via ``telemetry.llm_span`` or indirectly through
     ``LLMService.get_response`` — would lazily build a real ``OTLPSpanExporter``

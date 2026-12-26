@@ -15,8 +15,12 @@ from kestrel_sovereign.a2a.native_publication import (
     NativeHostingConfiguration,
     unpublished_cohost_warning,
 )
-from kestrel_sovereign.multi_agent.config import HostConfig
+from kestrel_sovereign.multi_agent.config import (
+    TEST_SESSION_HOST_PORT_ENV,
+    HostConfig,
+)
 from kestrel_sovereign.paths import spawned_agent_env
+from tests.shared.environment_guard import unset_environment
 
 REPO = Path(__file__).resolve().parents[2]
 RUNBOOK = REPO / "docs/architecture/a2a/OFFLINE_CUTOVER.md"
@@ -80,8 +84,13 @@ def test_the_documented_lines_reach_the_host_and_publish(tmp_path, monkeypatch):
     assert unpublished_cohost_warning(host_env, agents=2, host_port=8888) is None
 
 
-def test_the_runbook_gives_the_advice_the_startup_warning_gives():
-    """For the default host port, each documented line is the warning's own."""
+def test_the_runbook_gives_the_advice_the_startup_warning_gives(monkeypatch):
+    """For the default host port, each documented line is the warning's own.
+
+    The runbook documents the production default, so the test session's own
+    host port (#4605) is taken away first.
+    """
+    unset_environment(monkeypatch, TEST_SESSION_HOST_PORT_ENV)
     warning = unpublished_cohost_warning({}, agents=2, host_port=HostConfig().port)
     assert warning is not None
     for line in _documented_env_lines():

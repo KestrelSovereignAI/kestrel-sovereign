@@ -12,7 +12,10 @@ import pytest
 import uvicorn
 
 import kestrel_sovereign.server as server
-from kestrel_sovereign.multi_agent.config import MultiAgentConfig
+from kestrel_sovereign.multi_agent.config import (
+    TEST_SESSION_HOST_PORT_ENV,
+    MultiAgentConfig,
+)
 from kestrel_sovereign.multi_agent.process_manager import (
     SERVER_GRACEFUL_SHUTDOWN_SECONDS,
 )
@@ -63,6 +66,8 @@ def test_main_honors_cli_environment_and_default_precedence(
     expected_host,
     expected_port,
 ):
+    # The production default: the suite moves it off :8888 (#4605).
+    unset_environment(monkeypatch, TEST_SESSION_HOST_PORT_ENV)
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
 
@@ -84,6 +89,17 @@ def test_main_honors_cli_environment_and_default_precedence(
     ]
     assert os.environ["KESTREL_SERVER_HOST"] == expected_host
     assert os.environ["PORT"] == str(expected_port)
+
+
+def test_main_defaults_to_the_test_session_port_under_the_harness(monkeypatch):
+    """A test's direct server never defaults onto the live host's :8888 (#4605)."""
+    monkeypatch.setenv(TEST_SESSION_HOST_PORT_ENV, "12345")
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append(kwargs))
+
+    server.main([])
+
+    assert [kwargs["port"] for kwargs in calls] == [12345]
 
 
 @pytest.mark.parametrize("port", ["not-a-port", "0", "65536"])

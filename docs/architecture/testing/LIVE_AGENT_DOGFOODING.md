@@ -44,7 +44,17 @@ enable/disable features on, restart, and feed garbage to. Two rules:
 
 1. **Give it its own port and its own home.** Run it on a spare port (Kite uses **`:8777`** by
    convention) with its own `KESTREL_HOME` (its own `.env` + `agent_data/<name>/kestrel_prime.db`),
-   distinct from any production host on the box.
+   distinct from any production host on the box. Its trace collector needs the same isolation:
+   either set `KESTREL_PHOENIX_ENABLED=0`, or give it its own `KESTREL_PHOENIX_PORT` and
+   `KESTREL_PHOENIX_GRPC_PORT` (the defaults, `6006`/`4317`, are what production uses). Also make
+   sure no `OTEL_EXPORTER_OTLP_ENDPOINT` naming another host's collector is inherited from your
+   shell or a `.env`. A host supervises only the Phoenix child it spawned and refuses to start
+   tracing while anything else holds its ports (see
+   [Phoenix trace custody](../security/PHOENIX_TRACE_CUSTODY.md#port-ownership)), so on shared
+   default ports the test host just runs without tracing. An endpoint naming the test host's own
+   Phoenix ports is withheld, but one naming a different port, such as production's `6006` when
+   the test host uses its own, is an explicit destination and is kept: its spans go wherever
+   that port leads.
 2. **Never target a production agent.** Everything below (enable features, restart, kill) must
    be aimed at the test port only. Confirm the port before any destructive action (see
    *Restarting safely*).

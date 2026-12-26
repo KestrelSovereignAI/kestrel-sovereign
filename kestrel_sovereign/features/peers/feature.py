@@ -61,8 +61,10 @@ def _discover_host_url() -> Optional[str]:
     # paths module so pip-installed users land on their KESTREL_HOME /
     # ~/.kestrel project root rather than the package's site-packages
     # parent (which would never have a multi_agent.toml).
+    from kestrel_sovereign.multi_agent.config import default_host_port
     from kestrel_sovereign.paths import project_dir
 
+    default_port = default_host_port()
     for candidate in [
         Path.cwd() / "multi_agent.toml",
         project_dir() / "multi_agent.toml",
@@ -72,7 +74,7 @@ def _discover_host_url() -> Optional[str]:
                 import toml
 
                 data = toml.load(candidate)
-                port = data.get("host", {}).get("port", 8888)
+                port = data.get("host", {}).get("port", default_port)
                 return f"http://localhost:{port}"
             except Exception as e:
                 logger.debug(f"Could not read {candidate}: {e}")
