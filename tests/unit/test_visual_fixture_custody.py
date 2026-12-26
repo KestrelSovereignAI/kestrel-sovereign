@@ -211,14 +211,49 @@ async def test_images_that_existed_before_the_build_are_never_candidates():
 
 
 @pytest.mark.asyncio
-async def test_a_tagged_image_from_another_workload_is_not_a_candidate():
+async def test_a_tagged_image_that_arrives_during_the_build_is_recorded_not_an_orphan():
+    """A base pulled by the build (or another client's image) is an input: recorded, kept,
+    and no bar to confirmation, which covers what the run built."""
     daemon = Daemon()
     window = await BuildWindow.open(daemon)
-    daemon.image("other", tags=["someone/else:latest"])
-    custody = _custody()
+    base = daemon.image("pulled-base", tags=["mcr.microsoft.com/playwright/python:v1.63.0-noble@sha256:72bd"])
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=base)
+    await window.close(daemon)
+    custody = _custody(final)
 
-    await _retire(daemon, custody, window)
+    assert await _retire(daemon, custody, window) is True
     assert custody["build_orphan_candidates"] == {}
+    assert custody["tagged_images_arrived_during_build"] == {base: daemon.images[base]["tags"]}
+    assert base in daemon.images
+
+
+class FailsAfterRefusal(Daemon):
+    """The label listing after cleanup times out, once a container has been refused."""
+
+    refused = False
+
+    async def inspect(self, container):
+        record = await super().inspect(container)
+        self.refused = True
+        return record
+
+    async def invoke(self, arguments, **options):
+        if self.refused and arguments[:2] == ["ps", "-aq"] and arguments[-1].startswith("label="):
+            raise TimeoutError("boundary timeout")
+        return await super().invoke(arguments, **options)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_survives_a_later_docker_failure():
+    daemon = FailsAfterRefusal()
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    foreign = daemon.image("foreign", tags=["other:1"])
+    daemon.container("impostor", foreign, PROOF)
+    custody = _custody(final)
+
+    with pytest.raises(TimeoutError):
+        await _retire(daemon, custody, None)
+    assert custody["cleanup_refusals"] == ["container " + "impostor".ljust(64, "c")[:12] + ": not proven this run's"]
 
 
 class LateCommit(Daemon):
@@ -275,6 +310,8 @@ async def test_a_container_with_the_label_on_a_foreign_image_is_refused():
 
 @pytest.mark.asyncio
 async def test_a_container_of_the_image_without_the_label_is_refused():
+    """Docker copies image labels into containers, so this takes an explicit
+    label override. The guard is a backstop; isolation is the protection."""
     daemon = Daemon()
     final = daemon.image("final", tags=[TAG], labels=PROOF)
     daemon.container("unlabelled", final, {})

@@ -79,7 +79,10 @@ async def test_real_local_visual_product(tmp_path, monkeypatch):
     window=None
     try:
         window=await BuildWindow.open(boundary)
-        custody["build"]="started";record()
+        # Write ahead what existed before the build, so that a hard kill (whose
+        # cleanup never runs) still leaves what tells the build's images apart.
+        (output/"images-before-build.txt").write_text("".join(i+"\n" for i in sorted(window.before)))
+        custody.update(build="started",build_started_at=datetime.now(UTC).isoformat());record()
         build=await boundary.invoke(build_arguments(LABEL,identity,tag,CONTEXT),timeout=600)
         await window.close(boundary)
         custody["build"]="completed";record()
@@ -223,8 +226,11 @@ async def test_real_local_visual_product(tmp_path, monkeypatch):
                 # Forced test cleanup cannot prove host cleanup.
                 retired=await retire_fixture_resources(boundary,label=LABEL,identity=identity,tag=tag,
                                                        custody=custody,window=window)
-            assert not custody["forced_cleanup_containers"], "host left fixture containers requiring forced cleanup"
-            assert retired, "fixture cleanup unconfirmed; see custody.json"
-            custody["physical_cleanup_confirmed"]=True
+            custody["physical_cleanup_confirmed"]=bool(retired) and not custody["forced_cleanup_containers"]
+            # After a primary failure, custody.json carries the cleanup result.
+            # An assertion here would replace that failure, or an interrupt.
+            if "primary_failure" not in custody:
+                assert not custody["forced_cleanup_containers"], "host left fixture containers requiring forced cleanup"
+                assert retired, "fixture cleanup unconfirmed; see custody.json"
         finally:
             record()

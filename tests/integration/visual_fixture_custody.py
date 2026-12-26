@@ -38,13 +38,15 @@ So the fixture does these things:
 * It finds its final image and containers by the run's label, listing with
   ``-a``, whether or not the image is still tagged. An image ID would only be
   recorded after the build succeeds.
-* It records the untagged images that appeared while an unfinished build ran,
-  and does not remove them by ID. They are build cache: the same Dockerfile
-  steps any build of it produces, so nothing proves they belong to this run
-  alone. Removing images by ID is not done here, because its behaviour with
-  shared references and retags is unproven. Any such image leaves cleanup
-  unconfirmed, so an operator must check it with ``docker image history <id>``
-  before removing it.
+* It records the untagged images that appeared while an unfinished build ran.
+  Their only removal would be by ID, and removing images by ID is not done
+  here, because its behaviour with shared references and retags is unproven.
+  Any such image leaves cleanup unconfirmed, so an operator must check it
+  with ``docker image history <id>`` before removing it.
+* It records, but does not remove, tagged images that arrived during the build.
+  These are the base image it pulled, or another client's images. Confirmed
+  cleanup means nothing this run *built* remains. A pulled base is an input,
+  and on the required disposable daemon it goes with the daemon.
 
 * Before it removes the image through its tag, it proves that every untagged
   parent the removal could prune appeared during the run's build. If any
@@ -54,6 +56,13 @@ So the fixture does these things:
   against what was proven. This catches the tag moving to another image
   between the inspection and the removal. Anything outside the proof is
   recorded and raised.
+
+Labels prove less than they appear to. Docker copies an image's labels into
+every container run from it, and into every image built ``FROM`` it. So a
+container, or a derived image, that another client creates from the run's
+image passes the label checks. That, and the tag race above, are why the
+fixture requires an isolated, disposable daemon that no other client changes
+during the run.
 """
 
 import json
@@ -144,7 +153,7 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     """Remove this run's containers and image, and record anything left that cannot be removed.
 
     ``window`` is ``None`` when the build never started. The return value is
-    true only when the build's end was observed and nothing this run created
+    true only when the build's end was observed and nothing this run built
     remains. A container or an image that carries the run's tag or label but
     fails the ownership checks is refused, not removed. Refusals are raised
     only after everything left has been recorded.
@@ -152,6 +161,8 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     proof_key = f"{label}.proof"
     proof = f"label={proof_key}={identity}"
     refusals = []
+    # Filled in place, so a later Docker failure cannot lose a recorded refusal.
+    custody["cleanup_refusals"] = refusals
     owned = set(await _all_images(boundary, "--filter", proof))
     custody["owned_images_found"] = sorted(owned)
 
@@ -187,18 +198,21 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     custody["owned_images_left"] = sorted(left)
     custody["owned_containers_left"] = sorted(await _ids(boundary, ["ps", "-aq", "--no-trunc", "--filter", proof]))
 
-    orphans = {}
+    orphans, arrived = {}, {}
     if window is not None:
         for candidate in sorted(await window.created(boundary) - left):
             inspected = await _image(boundary, candidate)
-            if inspected is None or inspected.get("RepoTags"):
+            if inspected is None:
+                continue
+            if inspected.get("RepoTags"):
+                arrived[candidate] = inspected["RepoTags"]
                 continue
             history = (await boundary.invoke(["image", "history", "--no-trunc", "--format", "{{.CreatedBy}}",
                                               candidate])).decode().splitlines()
             orphans[candidate] = history[0] if history else ""
     custody["build_orphan_candidates"] = orphans
+    custody["tagged_images_arrived_during_build"] = arrived
     custody["build_end_observed"] = window is None or window.after is not None
-    custody["cleanup_refusals"] = refusals
     if refusals:
         raise RuntimeError("refusing cleanup: " + "; ".join(refusals))
     return custody["build_end_observed"] and not (
