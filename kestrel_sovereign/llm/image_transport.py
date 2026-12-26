@@ -1,0 +1,196 @@
+"""How a strict visual observation reached a model, read from what was sent.
+
+#3712 (rulings rv-3712-2 and rv-3712-3 on that issue) asks every attempt that
+received a visual observation to report the image format actually attached,
+not the one a route declared. The attaching code is each adapter's own
+``create_messages``, and ``attach_images_to_last_user_message`` returns the
+list unchanged when that builds no user message, so a declaration or a passed
+gate is not evidence that an image went out. This module classifies the
+outgoing payload itself. Every value is from a closed set: no provider text,
+no content.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Optional
+
+from kestrel_sdk.llm import VisionInputMode
+
+OPENAI_IMAGE_URL = VisionInputMode.OPENAI_IMAGE_URL.value
+ANTHROPIC_CONTENT_BLOCK = VisionInputMode.ANTHROPIC_CONTENT_BLOCK.value
+GEMINI_INLINE_DATA = VisionInputMode.GEMINI_INLINE_DATA.value
+OLLAMA_IMAGES = VisionInputMode.OLLAMA_IMAGES.value
+# The Codex app-server's own input items, after the adapter has rewritten the
+# OpenAI-shaped parts it was given.
+CODEX_LOCAL_IMAGE = "codex_local_image"
+CODEX_IMAGE_URL = "codex_image_url"
+NOT_SENT = "not_sent"
+UNKNOWN = "unknown"
+
+# What a caller is told when a route cannot take a visual observation. The
+# reason travels separately, as an enumerated check.
+VISION_REFUSAL_TEXT = "selected route cannot transport this visual observation"
+
+# The formats an adapter's ``attach_images_to_last_user_message`` builds.
+ATTACHABLE_FORMATS = frozenset({
+    OPENAI_IMAGE_URL, ANTHROPIC_CONTENT_BLOCK, GEMINI_INLINE_DATA, OLLAMA_IMAGES,
+})
+
+IMAGE_TRANSPORTS = frozenset({
+    OPENAI_IMAGE_URL, ANTHROPIC_CONTENT_BLOCK, GEMINI_INLINE_DATA, OLLAMA_IMAGES,
+    CODEX_LOCAL_IMAGE, CODEX_IMAGE_URL, NOT_SENT, UNKNOWN,
+})
+
+
+# The strict visual gate's checks, in the order they run (rv-3712-2 condition
+# 1, rv-3712-3a Q1 condition 1). An attempt reports the checks that passed and,
+# when refused, the first that failed.
+ROUTE_DECLARED = "route_declared"  # the route says it takes images (only when it says anything)
+TRANSPORT_FORMAT = "transport_format"  # the image format is one an adapter here builds
+ADAPTER_ATTACH = "adapter_attach"  # the adapter can fold images into its request
+MODEL_DISCOVERED = "model_discovered"  # discovery says the concrete model sees images
+LEASE_MODEL_EVIDENCE = "lease_model_evidence"  # a managed lease: no model-level evidence yet (#4698)
+CODEX_CATALOG = "codex_catalog"  # the Codex catalog entry of the model the turn selected
+PAYLOAD_CARRIES_IMAGE = "payload_carries_image"  # the outgoing request holds the image
+
+VISION_CHECKS = frozenset({
+    ROUTE_DECLARED, TRANSPORT_FORMAT, ADAPTER_ATTACH, MODEL_DISCOVERED, LEASE_MODEL_EVIDENCE,
+    CODEX_CATALOG, PAYLOAD_CARRIES_IMAGE,
+})
+
+
+# The row keys :meth:`VisionAdmission.record` writes. The service owns them:
+# caller metadata never supplies one, since health reads ``refused_check``.
+IMAGE_RECORD_KEYS = ("image_transport", "vision_admission", "refused_check")
+
+
+@dataclass
+class VisionAdmission:
+    """What one attempt's strict image admission found, filled as it runs.
+
+    The service records its own checks before dispatch. A Codex attempt,
+    which selects its model and attaches the image itself, records its
+    checks and transport inside the attempt, replacing them on a retried
+    turn. ``record`` is the row metadata, enumerated values only.
+    """
+
+    checks: list[str] = field(default_factory=list)
+    attempt_checks: list[str] = field(default_factory=list)
+    transport: Optional[str] = None
+    refused_check: Optional[str] = None
+
+    def start(self) -> None:
+        """Begin a fresh evaluation: a gate that runs again forgets the last."""
+        self.checks = []
+        self.attempt_checks = []
+        self.transport = None
+        self.refused_check = None
+
+    def passed(self, check: str) -> None:
+        if check not in VISION_CHECKS:
+            raise ValueError(f"unknown vision check {check!r}")
+        self.checks.append(check)
+
+    def begin_attempt(self) -> None:
+        """An adapter's attempt starts and has sent nothing yet.
+
+        Also forgets a previous turn's findings when the adapter retries.
+        Until an adapter calls this, an attempt that never classified its
+        payload reports ``unknown``, not ``not_sent``.
+        """
+        self.attempt_checks = []
+        self.transport = NOT_SENT
+        self.refused_check = None
+
+    def attempt_passed(self, check: str) -> None:
+        if check not in VISION_CHECKS:
+            raise ValueError(f"unknown vision check {check!r}")
+        self.attempt_checks.append(check)
+
+    def sent(self, transport: str) -> None:
+        if transport not in IMAGE_TRANSPORTS:
+            raise ValueError(f"unknown image transport {transport!r}")
+        self.transport = transport
+
+    def refused(self, check: str) -> None:
+        if check not in VISION_CHECKS:
+            raise ValueError(f"unknown vision check {check!r}")
+        self.refused_check = check
+        self.transport = NOT_SENT
+
+    def record(self) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "image_transport": self.transport if self.transport is not None else UNKNOWN,
+            "vision_admission": [*self.checks, *self.attempt_checks],
+        }
+        if self.refused_check is not None:
+            record["refused_check"] = self.refused_check
+        return record
+
+
+def _settle(found: set[str]) -> str:
+    if not found:
+        return NOT_SENT
+    if len(found) == 1:
+        return next(iter(found))
+    return UNKNOWN
+
+
+def _part_transport(part: dict[str, Any]) -> str | None:
+    kind = part.get("type")
+    if kind == "image_url":
+        return OPENAI_IMAGE_URL
+    if kind == "image":
+        source = part.get("source")
+        if isinstance(source, dict) and source.get("type") == "base64":
+            return ANTHROPIC_CONTENT_BLOCK
+        return UNKNOWN
+    if "inline_data" in part:
+        return GEMINI_INLINE_DATA
+    if isinstance(kind, str) and "image" in kind:
+        # An image part in a shape no adapter here builds.
+        return UNKNOWN
+    return None
+
+
+def classify_image_transport(messages: Iterable[Any]) -> str:
+    """The image format carried by an outgoing chat payload.
+
+    Returns one value of :data:`IMAGE_TRANSPORTS` other than the Codex ones:
+    the single format every image part uses, ``not_sent`` when no message
+    carries an image, and ``unknown`` for a shape no adapter here builds or
+    for more than one format in one payload.
+    """
+    found: set[str] = set()
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("images"):
+            found.add(OLLAMA_IMAGES)
+        for key in ("content", "parts"):
+            parts = message.get(key)
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if isinstance(part, dict):
+                    transport = _part_transport(part)
+                    if transport is not None:
+                        found.add(transport)
+    return _settle(found)
+
+
+def classify_codex_turn_input(items: Iterable[Any]) -> str:
+    """The image format carried by a Codex app-server ``turn/start`` input."""
+    found: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "localImage":
+            found.add(CODEX_LOCAL_IMAGE)
+        elif kind == "image":
+            found.add(CODEX_IMAGE_URL)
+        elif isinstance(kind, str) and "image" in kind.lower():
+            found.add(UNKNOWN)
+    return _settle(found)

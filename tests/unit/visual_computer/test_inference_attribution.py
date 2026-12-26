@@ -89,6 +89,9 @@ def _dispatch_lines(caplog):
     return _lines(caplog, "llm.dispatch: ")
 
 
+# Every check a declared, discovered OpenAI route passes, and the payload check.
+ADMITTED = ["route_declared", "transport_format", "adapter_attach", "model_discovered", "payload_carries_image"]
+
 # rv-3712-1b condition 4 as amended by rv-3712-1c: no caller labels on any line.
 DISPATCH_FIELDS = {"attempt_id", "provider", "model", "path", "locality", "correlation_id"}
 
@@ -125,8 +128,12 @@ async def test_plan_reports_the_route_that_answered_and_labels_its_row(inference
     attribution = result["attribution"]
     assert {key: attribution[key] for key in ("provider", "model", "locality")} == {
         "provider": "openai:first", "model": "gpt-4o", "locality": "local"}
+    # rv-3712-2: the format the request carried and the checks that admitted it.
+    assert (attribution["image_transport"], attribution["vision_admission"]) == ("openai_image_url", ADMITTED)
     (row,) = _rows(store)
     assert row["provider"] == "openai:first" and row["success"] is True
+    assert (row["metadata"]["image_transport"], row["metadata"]["vision_admission"]) == (
+        "openai_image_url", ADMITTED)
     assert row["metadata"]["correlation_id"] == attribution["correlation_id"]
     assert row["metadata"]["locality"] == "local"
     # visual_plan proposes; it owns no action ID. The row holds the session's
@@ -204,6 +211,10 @@ async def test_no_visual_content_reaches_any_attribution_sink(inference, caplog)
         assert row["system_prompt"] is None
         assert row["user_prompt"] is None
         assert _contains_private(row) == []
+        # rv-3712-2 condition 6: the image fields are enumerated values on
+        # every attempt's row, the failed one that received the image too.
+        assert (row["metadata"]["image_transport"], row["metadata"]["vision_admission"]) == (
+            "openai_image_url", ADMITTED)
     assert _contains_private(_usage_lines(caplog)) == []
     assert len(_dispatch_lines(caplog)) == 2
     assert _contains_private(_dispatch_lines(caplog)) == []
@@ -253,8 +264,33 @@ async def test_unstamped_response_is_unknown_never_the_requested_model(inference
         result = await VisualInference(x.h.runtime, Unstamped()).plan(
             x.ctx, x.session.session_id, "inspect", model_override="configured-visual-model")
     attribution = result["attribution"]
-    assert {key: attribution[key] for key in ("provider", "model", "locality")} == {
-        "provider": "unknown", "model": "unknown", "locality": "unknown"}
+    assert {key: attribution[key] for key in (
+        "provider", "model", "locality", "image_transport", "vision_admission")} == {
+        "provider": "unknown", "model": "unknown", "locality": "unknown",
+        "image_transport": "unknown", "vision_admission": "unknown"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stamp", [
+    {"image_transport": "IMAGE-SENTINEL-3712", "vision_admission": ["route_declared"]},
+    {"image_transport": "openai_image_url", "vision_admission": ["the model said yes"]},
+    {"image_transport": "openai_image_url", "vision_admission": "route_declared"},
+], ids=["unknown-transport", "unknown-check", "not-a-list"])
+async def test_an_image_stamp_outside_the_closed_sets_is_unknown(inference, stamp):
+    # rv-3712-2 condition 6: enumerated values only, never passed through.
+    x = inference
+
+    class Stamped:
+        async def generate_with_messages(self, **kwargs):
+            return SimpleNamespace(content=json.dumps({"action": None, "answer": "done"}),
+                                   provider="openai:first", model="gpt-4o", locality="local", **stamp)
+
+    with x.h.bind(x.ctx):
+        result = await VisualInference(x.h.runtime, Stamped()).plan(x.ctx, x.session.session_id, "inspect")
+    attribution = result["attribution"]
+    expected_transport = "openai_image_url" if stamp["image_transport"] == "openai_image_url" else "unknown"
+    expected_checks = ["route_declared"] if stamp["vision_admission"] == ["route_declared"] else "unknown"
+    assert (attribution["image_transport"], attribution["vision_admission"]) == (expected_transport, expected_checks)
 
 
 @pytest.mark.parametrize("provider_name,route,expected", [
