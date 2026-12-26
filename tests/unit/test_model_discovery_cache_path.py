@@ -114,6 +114,38 @@ def test_a_missing_configured_file_does_not_fall_back_to_the_default(
     assert _catalog(tmp_path).load_cache() is None
 
 
+@pytest.mark.parametrize("unset", [None, ""])
+def test_the_package_default_is_held_to_the_test_storage_guard(
+    tmp_path, monkeypatch, storage_path_refusals, unset
+):
+    # Only tmp_path/allowed is a storage root; the stand-in for the package
+    # default sits beside it, as the checkout sits outside the real roots.
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    monkeypatch.setenv(paths.STORAGE_ROOTS_ENV, str(allowed))
+    paths.reset_cache()
+    outside = tmp_path / "checkout" / "model_discovery_cache.json"
+    monkeypatch.setattr(model_catalog, "DEFAULT_CACHE_PATH", outside)
+    if unset is None:
+        monkeypatch.delenv(ENV, raising=False)
+    else:
+        monkeypatch.setenv(ENV, unset)
+
+    with pytest.raises(paths.StoragePathOutsideTestRootsError):
+        discovery_cache_file()
+    assert [r.source for r in storage_path_refusals.drain()] == [ENV]
+
+
+def test_a_configured_file_in_a_new_directory_is_written(tmp_path, monkeypatch):
+    target = tmp_path / "fresh-home" / "not-yet" / "model_discovery_cache.json"
+    monkeypatch.setenv(ENV, str(target))
+
+    _catalog(tmp_path).write_cache([_model("synthetic-fresh")])
+
+    written = json.loads(target.read_text(encoding="utf-8"))
+    assert [m["id"] for m in written["models"]] == ["synthetic-fresh"]
+
+
 def test_an_explicit_cache_path_still_wins(tmp_path, default_cache, configured_cache):
     explicit = tmp_path / "explicit.json"
 

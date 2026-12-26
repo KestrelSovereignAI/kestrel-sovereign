@@ -402,6 +402,7 @@ def test_child_environment_is_minimal_and_overrides_production_configuration(
         "KESTREL_LLM_MODEL": "production/model",
         "KESTREL_API_KEY": "production-api-key",
         "KESTREL_TRUST_POLICY": "/production/trust-policy.json",
+        "KESTREL_MODEL_DISCOVERY_CACHE_FILE": "/production/model_discovery_cache.json",
         "SSL_CERT_FILE": "/production/trust.pem",
         "KESTREL_SOVEREIGN_TRUST_ROOT_PATH": "/production/sovereign-root.did.json",
         "KESTREL_CORPUS_EXCLUSIONS_PATH": "/production/corpus-exclusions.json",
@@ -421,6 +422,10 @@ def test_child_environment_is_minimal_and_overrides_production_configuration(
     )
     assert child["DATABASE_URL"] == child["KESTREL_DATABASE_URL"]
     assert child["KESTREL_KITE_RELEASE_EVIDENCE_ROOT"] == str(config.home)
+    # Unset, the discovery cache would be written into the worktree.
+    assert child["KESTREL_MODEL_DISCOVERY_CACHE_FILE"] == str(
+        config.home / "model_discovery_cache.json"
+    )
     assert "KESTREL_API_KEY" not in child
     assert "KESTREL_TRUST_POLICY" not in child
     assert "SSL_CERT_FILE" not in child

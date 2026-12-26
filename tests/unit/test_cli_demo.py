@@ -633,6 +633,7 @@ def test_build_smoke_env_inherits_no_kestrel_setting_or_credential(tmp_path):
         "KESTREL_HOME": "/srv/live",
         "KESTREL_DATABASE_URL": "postgresql://primary/live",
         "KESTREL_SOVEREIGN_TRUST_ROOT_PATH": "/srv/live/trust-root.json",
+        "KESTREL_MODEL_DISCOVERY_CACHE_FILE": "/srv/live/model_discovery_cache.json",
         "ANTHROPIC_API_KEY": "sk-ant-prod",
         "OPENROUTER_API_KEY": "sk-or-prod",
         "ANTHROPIC_AUTH_TOKEN": "oauth-prod",
@@ -660,6 +661,8 @@ def test_build_smoke_env_inherits_no_kestrel_setting_or_credential(tmp_path):
     # Every KESTREL_* setting is the instance's own.
     assert {k: v for k, v in env.items() if k.startswith("KESTREL_")} == {
         "KESTREL_HOME": str(home),
+        # Unset, the discovery cache would be written into the checkout.
+        "KESTREL_MODEL_DISCOVERY_CACHE_FILE": str(home / "model_discovery_cache.json"),
         "KESTREL_SKIP_DOTENV": "1",
         "KESTREL_DATA_KEY": "ephemeral-key",
         "KESTREL_DID_WEB_DOMAIN": "localhost",

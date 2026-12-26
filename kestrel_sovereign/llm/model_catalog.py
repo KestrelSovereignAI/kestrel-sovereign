@@ -223,12 +223,15 @@ def discovery_cache_file() -> Path:
     :data:`DEFAULT_CACHE_PATH`, beside the ``kestrel_sovereign`` package. The
     default is unchanged, and shared by every host run from one checkout; an
     isolated host names its own file. Resolved on call, not at import, so the
-    environment in force when a catalog is built decides it.
+    environment in force when a catalog is built decides it. The default goes
+    through the test storage guard like a configured file does.
     """
-    configured = runtime_path_env(MODEL_DISCOVERY_CACHE_FILE_ENV)
-    if configured:
-        return Path(configured).expanduser()
-    return DEFAULT_CACHE_PATH
+    default = str(DEFAULT_CACHE_PATH)
+    configured = runtime_path_env(MODEL_DISCOVERY_CACHE_FILE_ENV, default)
+    if not configured:
+        # Set but empty means unset: read the default through the same guard.
+        configured = runtime_path_env(MODEL_DISCOVERY_CACHE_FILE_ENV, default, environ={})
+    return Path(configured).expanduser()
 
 
 def _read_kestrel_toml_route_caps(
@@ -965,6 +968,7 @@ class ModelCatalogService:
                 "model_count": len(models),
                 "models": [m.to_dict() for m in models],
             }
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.cache_path, "w") as f:
                 json.dump(cache_data, f, indent=2, default=str)
             logger.info(f"Wrote discovery cache: {len(models)} models to {self.cache_path}")

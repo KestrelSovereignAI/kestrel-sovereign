@@ -137,9 +137,13 @@ object (e.g. `kestrel restart <name>`) does **not** reload changed module code.
 3. **Relaunch** from the worktree venv with the test `KESTREL_HOME` and port, backgrounded, e.g.:
    ```bash
    env -u VIRTUAL_ENV KESTREL_HOME=<test-home> \
+     KESTREL_MODEL_DISCOVERY_CACHE_FILE=<test-home>/model_discovery_cache.json \
      <worktree>/.venv/bin/python -m uvicorn kestrel_sovereign.server:app \
      --host 0.0.0.0 --port 8777 --timeout-graceful-shutdown 5 >> <test-log> 2>&1 &
    ```
+   `KESTREL_HOME` does not move the model discovery cache: unset, it is
+   written beside the package, in the worktree. The 2026-12-21 run left one
+   there.
    This runbook deliberately invokes Uvicorn directly so the test host is
    byte-identical to Kestrel's managed process launcher
    (`process_manager.server_command`). Without `--timeout-graceful-shutdown`
