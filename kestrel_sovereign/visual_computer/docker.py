@@ -40,7 +40,7 @@ from kestrel_sovereign._async_ownership import (
 from kestrel_sovereign.execution_custody import (
     bind_execution_cleanup, execution_cleanup_debts, execution_error_with_cause, execution_terminal_error,
 )
-from .docker_policy import container_arguments, verify_container
+from .docker_policy import admitted_platform, container_arguments, verify_container
 from .docker_egress import DockerEgressPolicy, HTTPGateway, EgressDenied, EgressUnknown
 
 PROVIDER = "local-docker-browser"
@@ -144,7 +144,7 @@ def _docker_resource_absent(arguments, returncode, output, error):
                         + re.escape(target.encode()) + rb"\s*")
     if absent.fullmatch(error):
         return True  # Preserve the original supported daemon formats.
-    # Docker29.8.2's volume/network APIs use these other literal forms.
+    # The volume/network APIs of Docker 29.8.2 and 29.10.2 use these other literal forms.
     # No different status/output or partial/wrong-target diagnostic proves absence.
     if type(returncode) is not int or returncode != 1 or output != b"[]\n":
         return False
@@ -327,10 +327,11 @@ class DockerBoundary:
     async def platform(self):
         try:
             info = json.loads(await self.invoke(["info", "--format", "{{json .}}"] ))
+            if not isinstance(info, dict):
+                raise TypeError
         except (ValueError, TypeError):
             raise ResourceUnsupported("unverified_docker_platform") from None
-        if (info.get("ServerVersion") != "29.8.2" or info.get("OSType") != "linux"
-                or info.get("Architecture") != "aarch64" or info.get("DefaultRuntime") != "runc"):
+        if not admitted_platform(info):
             raise ResourceUnsupported("unsupported_docker_platform_requires_real_conformance")
 
     async def rpc(self, cid, value, *, mode=None, current=None):

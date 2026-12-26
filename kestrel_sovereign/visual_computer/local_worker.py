@@ -37,6 +37,7 @@ from kestrel_sovereign._async_ownership import (
 )
 from kestrel_sovereign.execution_custody import bind_execution_cleanup, execution_terminal_error
 from .docker import DockerBoundary, DockerCommandError, _identity, _json, _now, _record
+from .docker_policy import admitted_platform
 from .dispatch import native_dispatch, native_trace
 from .worker_profile import (
     CONTRACT, DRIVER, LABEL, MAX_REQUEST, OPERATIONS, PRIVATE,
@@ -553,8 +554,7 @@ class _LocalWorkerResources:
 
     async def create(self):
         info = json.loads(await self._command(["info", "--format", "{{json .}}"]))
-        if (info.get("ServerVersion") != "29.8.2" or info.get("OSType") != "linux"
-                or info.get("Architecture") != "aarch64" or info.get("DefaultRuntime") != "runc"):
+        if not admitted_platform(info):
             raise ResourceUnsupported("unsupported_docker_platform_requires_native_conformance")
         for role in ("browser", "broker"):
             image = json.loads(await self._command(["image", "inspect", self.profile.image(role)]))[0]
