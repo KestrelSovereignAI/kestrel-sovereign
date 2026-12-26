@@ -40,7 +40,7 @@ async def original_proxy(tmp_path):
     supervisor._client = client
     supervisor.pid_file.write_text("declared fixture; no launched or adopted process")
     try:
-        assert supervisor.process is None and supervisor._adopted_pid is None
+        assert supervisor.process is None
         assert (await client.get("http://127.0.0.1:" + str(server.sockets[0].getsockname()[1]) + "/original")).status_code == 200
         yield supervisor, client, closed
     finally:

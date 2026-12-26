@@ -44,7 +44,7 @@ async def native_phoenix_proxy(tmp_path):
     supervisor = PhoenixSupervisor(
         working_dir=tmp_path / "private-never-started-phoenix"
     )
-    assert supervisor.process is None and supervisor._adopted_pid is None
+    assert supervisor.process is None
     client = supervisor._proxy_client()
     try:
         assert (

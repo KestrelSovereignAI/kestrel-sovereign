@@ -1,11 +1,14 @@
 """Tests for the host-supervised Phoenix subprocess + reverse proxy (#2570).
 
 No real Phoenix is needed: the subprocess is stubbed and the reverse proxy is
-driven through an ``httpx.MockTransport`` upstream.
+driven through an ``httpx.MockTransport`` upstream. No test reads or signals a
+real process or touches a real port: ``tests.shared.phoenix_processes``
+replaces the process table, listener lookup, bind probe and HTTP probe.
 """
 
 import builtins
 import errno
+import json
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -17,6 +20,7 @@ from fastapi.testclient import TestClient
 
 from kestrel_sovereign import phoenix_supervisor as ps
 from tests.shared import app_state as shared_app_state
+from tests.shared.phoenix_processes import LOOPBACK, install_phoenix_harness
 
 
 def _mode(path):
@@ -29,9 +33,14 @@ def _mode(path):
 
 
 class _StubPopen:
-    """Minimal stand-in for ``subprocess.Popen`` — no real process."""
+    """Minimal stand-in for ``subprocess.Popen`` — no real process.
+
+    It appears in the harness's fake process table while it "runs", so the
+    supervisor can identify the child it just launched.
+    """
 
     instances: list = []
+    table = None
 
     def __init__(self, argv, **kwargs):
         self.argv = argv
@@ -40,27 +49,65 @@ class _StubPopen:
         self._alive = True
         self.signals: list = []
         _StubPopen.instances.append(self)
+        if _StubPopen.table is not None:
+            _StubPopen.table.add(self.pid, started_at=4321.0)
+
+    def _exit(self):
+        self._alive = False
+        if _StubPopen.table is not None:
+            _StubPopen.table.processes.pop(self.pid, None)
 
     def poll(self):
         return None if self._alive else 0
 
     def send_signal(self, sig):
         self.signals.append(sig)
-        self._alive = False
+        self._exit()
 
     def terminate(self):
-        self._alive = False
+        self._exit()
 
     def kill(self):
-        self._alive = False
+        self._exit()
 
     def wait(self, timeout=None):
-        self._alive = False
+        self._exit()
         return 0
 
 
+@pytest.fixture(autouse=True)
+def phoenix_harness(monkeypatch):
+    """Every test here runs against fake OS facts (see module docstring)."""
+    harness = install_phoenix_harness(monkeypatch)
+    monkeypatch.setattr(_StubPopen, "table", harness.table)
+    _StubPopen.instances.clear()
+    return harness
+
+
+def _write_record(sup, pid, started_at, *, birth_id=None):
+    """Write the identity record a supervisor of this store writes for ``pid``.
+
+    By default it carries the kernel birth identity the fake table holds for
+    ``pid``: the record of the process running as ``pid`` now.
+    """
+    process = sup._processes.processes.get(pid)
+    fields = {
+        "pid": pid,
+        "started_at": started_at,
+        "root": str(sup.working_dir),
+        "port": sup.port,
+        "grpc_port": sup.grpc_port,
+    }
+    birth = birth_id or (process.birth_id if process else None)
+    if birth:
+        fields["birth_id"] = birth
+    sup.working_dir.mkdir(parents=True, exist_ok=True)
+    sup.pid_file.write_text(json.dumps(fields))
+
+
 def _running_supervisor(tmp_path, *, root_path="/phoenix", transport=None):
-    """A supervisor that reports running, wired to a mock upstream if given."""
+    """A supervisor whose own child runs and holds its port, wired to a mock
+    upstream if given."""
     sup = ps.PhoenixSupervisor(
         working_dir=tmp_path / "phoenix",
         port=6006,
@@ -68,6 +115,9 @@ def _running_supervisor(tmp_path, *, root_path="/phoenix", transport=None):
         root_path=root_path,
     )
     sup.process = _StubPopen(["stub"])
+    sup._spawned_identity = sup._processes.add(
+        sup.process.pid, started_at=4321.0, listening={(LOOPBACK, 6006)}
+    )
     if transport is not None:
         sup._client = httpx.AsyncClient(transport=transport, follow_redirects=False)
     return sup
@@ -445,10 +495,20 @@ def test_prepare_storage_rejects_symlinked_working_directory(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX umask contract")
 def test_child_created_database_sidecars_are_private_under_permissive_umask(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, phoenix_harness,
 ):
     monkeypatch.setattr(ps, "phoenix_enabled", lambda: True)
     monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: False)
+    real_popen = ps.subprocess.Popen
+
+    def identified_popen(*args, **kwargs):
+        # A real (tiny, non-Phoenix) child; the fake table names it so the
+        # supervisor can record its identity without consulting the OS.
+        child = real_popen(*args, **kwargs)
+        phoenix_harness.table.add(child.pid)
+        return child
+
+    monkeypatch.setattr(ps.subprocess, "Popen", identified_popen)
     working_dir = tmp_path / "phx"
     sup = ps.PhoenixSupervisor(working_dir=working_dir, root_path="/phoenix")
     child_code = (
@@ -509,7 +569,7 @@ def test_start_reaps_child_when_private_pid_file_cannot_be_written(
         ps,
         "_open_private_file",
         lambda *a, **k: (_ for _ in ()).throw(ps.PhoenixStorageError("denied"))
-        if Path(a[0]).name == "phoenix.pid"
+        if "phoenix.pid" in Path(a[0]).name
         else os.open(a[0], a[1], 0o600),
     )
 
@@ -545,9 +605,14 @@ def test_start_and_stop_lifecycle(tmp_path, monkeypatch):
     assert sup.root_path == "/phoenix"
     # Launched with the phoenix serve argv.
     assert _StubPopen.instances[-1].argv == sup.build_command()
-    # PID file tracked on disk.
-    assert sup.pid_file.exists()
-    assert sup.pid_file.read_text() == "4321"
+    # Identity record (PID + start time) tracked on disk, privately.
+    record = json.loads(sup.pid_file.read_text())
+    assert record["pid"] == 4321
+    assert record["started_at"] == 4321.0
+    assert record["root"] == str(sup.working_dir)
+    assert record["birth_id"] == sup._processes.processes[4321].birth_id
+    assert _mode(sup.pid_file) == 0o600
+    assert not list(sup.working_dir.glob(".phoenix.pid.*"))  # no staging left
 
     sup.stop()
     assert sup.running is False
@@ -581,133 +646,98 @@ def test_start_skips_when_disabled(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Adopt-or-reap orphans across restarts (#2589)
+# Orphans and collisions across restarts (#2589): handle-only ownership
 # ---------------------------------------------------------------------------
 
 
-def test_adopt_existing_healthy_phoenix(tmp_path, monkeypatch):
-    """A hard-killed host leaks a still-serving child whose PID is still recorded
-    in the PRIVATE pidfile; the successor ADOPTS it (a verified private-store
-    child) instead of spawning a second child into the held port (#2589/#2690)."""
-    _StubPopen.instances.clear()
+def test_serving_orphan_of_this_store_is_refused_not_adopted(
+    tmp_path, monkeypatch, phoenix_harness,
+):
+    """A hard-killed host leaks a still-serving child whose identity is in the
+    record. The successor neither adopts nor signals it (handle-only
+    ownership) and spawns nothing: it fails closed and names the orphan."""
     monkeypatch.setattr(ps, "phoenix_enabled", lambda: True)
     monkeypatch.setattr(ps.subprocess, "Popen", _StubPopen)
-    # A healthy Phoenix already holds the port, owned by PID 9999.
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [9999]
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: bool(pid))
-    )
+    phoenix_harness.table.add(9999, started_at=50.0)
+    phoenix_harness.serve(9999, [6006])
+    phoenix_harness.healthy_ports.add(6006)
 
     sup = ps.PhoenixSupervisor(working_dir=tmp_path / "phx", port=6006)
-    sup.working_dir.mkdir(parents=True, exist_ok=True)
-    sup.pid_file.write_text("9999")  # prior boot recorded this child as private
+    _write_record(sup, 9999, 50.0)
+    recorded = sup.pid_file.read_text()
 
-    assert sup.start(wait_for_health=False) is True
-    # Adopted, not spawned — no subprocess launched.
+    with pytest.raises(ps.PhoenixOwnershipError, match="orphaned Phoenix"):
+        sup.reconcile_storage_conflict()
+    assert sup.start(wait_for_health=False) is False
     assert _StubPopen.instances == []
-    assert sup._adopted_pid == 9999
     assert sup.process is None
-    # Tracked as running via the adopted PID (liveness), reachable via the port.
-    assert sup.running is True
-    # Pidfile still points at the adopted process so the NEXT successor can reap it.
-    assert sup.pid_file.read_text() == "9999"
+    assert sup.owns_collector() is False
+    assert sup.pid_file.read_text() == recorded  # evidence kept
+    assert phoenix_harness.table.delivered == []
+    assert phoenix_harness.probed_ports == []
 
 
-def test_adopt_reaps_listener_not_matching_private_pidfile(tmp_path, monkeypatch):
-    """#2690 tightens #2589: the port listener (100) does NOT match the PRIVATE
-    pidfile (200). A listener whose PID we did not record is not trustworthy to
-    adopt (it could be a legacy-store Phoenix, an external process, or a reused
-    PID), so reap the untrusted listener AND the stale pidfile PID, then spawn a
-    fresh private-store child — never adopt an unverifiable trace store."""
-    _StubPopen.instances.clear()
+def test_listener_not_matching_record_fails_closed_without_signals(
+    tmp_path, monkeypatch, phoenix_harness,
+):
+    """The record names a live process (200) and another (100) holds the port.
+    Neither is signalled and no child is spawned."""
     monkeypatch.setattr(ps, "phoenix_enabled", lambda: True)
     monkeypatch.setattr(ps.subprocess, "Popen", _StubPopen)
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [100]
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: pid in (100, 200))
-    )
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor,
-        "_terminate_pid",
-        lambda self, pid, **k: reaped.append(pid),
-    )
+    phoenix_harness.table.add(100, started_at=10.0)
+    phoenix_harness.table.add(200, started_at=20.0)
+    phoenix_harness.serve(100, [6006])
+    phoenix_harness.healthy_ports.add(6006)
 
     sup = ps.PhoenixSupervisor(working_dir=tmp_path / "phx", port=6006)
-    sup.working_dir.mkdir(parents=True, exist_ok=True)
-    sup.pid_file.write_text("200")  # pidfile names a different PID than the listener
+    _write_record(sup, 200, 20.0)
 
-    assert sup.start(wait_for_health=False) is True
-    assert sup._adopted_pid is None  # never adopted
-    # Both the untrusted listener and the stale pidfile PID reaped.
-    assert sorted(reaped) == [100, 200]
-    assert len(_StubPopen.instances) == 1  # then a fresh private-store child spawned
-    assert sup.pid_file.read_text() == "4321"
+    assert sup.start(wait_for_health=False) is False
+    assert phoenix_harness.table.delivered == []
+    assert _StubPopen.instances == []
+    assert phoenix_harness.probed_ports == []
+    assert json.loads(sup.pid_file.read_text())["pid"] == 200  # evidence kept
 
 
-def test_reap_stale_child_then_spawn(tmp_path, monkeypatch):
-    """Port not serving, but the pidfile names a live (hung/bound-failed) child.
-    Reap it so a fresh child can bind, then spawn (#2589)."""
-    _StubPopen.instances.clear()
+def test_hung_orphan_of_this_store_is_refused_not_stopped(
+    tmp_path, monkeypatch, phoenix_harness,
+):
+    """The record names a live child of an earlier run that no longer serves
+    the port. Automatic cleanup of it is gone with adoption: the successor
+    refuses rather than signal a process it did not spawn."""
     monkeypatch.setattr(ps, "phoenix_enabled", lambda: True)
     monkeypatch.setattr(ps.subprocess, "Popen", _StubPopen)
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: False)
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: pid == 5150)
-    )
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor,
-        "_terminate_pid",
-        lambda self, pid, **k: reaped.append(pid),
-    )
+    phoenix_harness.table.add(5150, started_at=77.0)
 
     sup = ps.PhoenixSupervisor(working_dir=tmp_path / "phx", port=6006)
-    sup.working_dir.mkdir(parents=True, exist_ok=True)
-    sup.pid_file.write_text("5150")  # leaked child from a hard-killed host
+    _write_record(sup, 5150, 77.0)
+
+    assert sup.start(wait_for_health=False) is False
+    assert phoenix_harness.table.delivered == []
+    assert 5150 in phoenix_harness.table.processes
+    assert _StubPopen.instances == []
+    assert sup.pid_file.exists()
+
+
+def test_stale_record_is_discarded_and_a_child_spawned(
+    tmp_path, monkeypatch, phoenix_harness,
+):
+    """The recorded child is gone: the record is stale, is removed without
+    signalling anyone, and a fresh child is spawned and recorded."""
+    monkeypatch.setattr(ps, "phoenix_enabled", lambda: True)
+    monkeypatch.setattr(ps.subprocess, "Popen", _StubPopen)
+
+    sup = ps.PhoenixSupervisor(working_dir=tmp_path / "phx", port=6006)
+    _write_record(sup, 5150, 77.0)  # PID 5150 is not running
 
     assert sup.start(wait_for_health=False) is True
-    assert reaped == [5150]  # stale child reaped
-    assert len(_StubPopen.instances) == 1  # then a fresh child spawned
-    assert sup._adopted_pid is None
-    assert sup.pid_file.read_text() == "4321"  # fresh child's PID
-
-
-def test_running_and_stop_track_adopted_pid(tmp_path, monkeypatch):
-    """``running`` reflects an adopted PID with no Popen handle, and ``stop``
-    reaps it so a graceful shutdown leaves no orphan (#2589)."""
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: pid == 777)
-    )
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor,
-        "_terminate_pid",
-        lambda self, pid, **k: reaped.append(pid),
-    )
-
-    sup = ps.PhoenixSupervisor(working_dir=tmp_path / "phx", port=6006)
-    sup.working_dir.mkdir(parents=True, exist_ok=True)
-    sup._adopted_pid = 777
-    sup.pid_file.write_text("777")
-
-    assert sup.process is None
-    assert sup.running is True  # tracked purely via the adopted PID
-
-    sup.stop()
-    assert reaped == [777]
-    assert sup._adopted_pid is None
-    assert not sup.pid_file.exists()
+    assert phoenix_harness.table.delivered == []
+    assert len(_StubPopen.instances) == 1
+    assert json.loads(sup.pid_file.read_text())["pid"] == 4321
 
 
 # ---------------------------------------------------------------------------
-# Legacy-store custody vs adopt-or-reap (#2690)
+# Legacy-store custody vs port collisions (#2690)
 # ---------------------------------------------------------------------------
 
 
@@ -728,268 +758,132 @@ def _legacy_home(tmp_path, monkeypatch, *, legacy_pid=None):
     return home, legacy
 
 
-def test_reconcile_reaps_live_legacy_store_phoenix(tmp_path, monkeypatch):
-    """The listener PID matches the LEGACY pidfile → reap it before migration."""
-    _legacy_home(tmp_path, monkeypatch, legacy_pid=13579)
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [13579]
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: pid == 13579)
-    )
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_terminate_pid", lambda self, pid, **k: reaped.append(pid)
-    )
+def test_reconcile_refuses_live_legacy_store_phoenix(
+    tmp_path, monkeypatch, phoenix_harness,
+):
+    """A Phoenix still serving the legacy store holds the port: reconcile
+    fails closed and signals nothing; the operator stops it, as the custody
+    runbook says."""
+    _home, legacy = _legacy_home(tmp_path, monkeypatch, legacy_pid=13579)
+    phoenix_harness.table.add(13579)
+    phoenix_harness.serve(13579, [6006])
 
-    ps.PhoenixSupervisor().reconcile_storage_conflict()
-    assert reaped == [13579]
+    with pytest.raises(ps.PhoenixOwnershipError, match="legacy trace store is still present"):
+        ps.PhoenixSupervisor().reconcile_storage_conflict()
+    assert phoenix_harness.table.delivered == []
+    assert legacy.exists()
 
 
-def test_reconcile_reaps_unidentified_squatter(tmp_path, monkeypatch):
-    """Listener matches NEITHER pidfile (legacy left no pidfile) → reap
-    conservatively rather than adopt an unidentifiable squatter."""
+def test_reconcile_refuses_unidentified_squatter(tmp_path, monkeypatch, phoenix_harness):
     _legacy_home(tmp_path, monkeypatch, legacy_pid=None)
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [24680]
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: pid == 24680)
-    )
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_terminate_pid", lambda self, pid, **k: reaped.append(pid)
-    )
+    phoenix_harness.table.add(24680)
+    phoenix_harness.serve(24680, [6006])
+
+    with pytest.raises(ps.PhoenixOwnershipError, match="held by PID 24680"):
+        ps.PhoenixSupervisor().reconcile_storage_conflict()
+    assert phoenix_harness.table.delivered == []
+
+
+def test_reconcile_noop_when_ports_free(tmp_path, monkeypatch, phoenix_harness):
+    _legacy_home(tmp_path, monkeypatch, legacy_pid=13579)
 
     ps.PhoenixSupervisor().reconcile_storage_conflict()
-    assert reaped == [24680]
+    assert phoenix_harness.table.delivered == []
 
 
-def test_reconcile_leaves_private_store_child(tmp_path, monkeypatch):
-    """Listener matches the PRIVATE pidfile → adoptable, never reaped."""
-    _legacy_home(tmp_path, monkeypatch, legacy_pid=13579)
-    sup = ps.PhoenixSupervisor()
-    sup.working_dir.mkdir(parents=True, exist_ok=True)
-    sup.pid_file.write_text("55555")  # a private-store child holds the port
-
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [55555]
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: pid == 55555)
-    )
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_terminate_pid", lambda self, pid, **k: reaped.append(pid)
-    )
-
-    sup.reconcile_storage_conflict()
-    assert reaped == []
-
-
-def test_reconcile_noop_when_port_not_serving(tmp_path, monkeypatch):
-    """Idempotence: nothing serving the port → no reap (the reap already ran)."""
-    _legacy_home(tmp_path, monkeypatch, legacy_pid=13579)
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: False)
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_terminate_pid", lambda self, pid, **k: reaped.append(pid)
-    )
-
-    ps.PhoenixSupervisor().reconcile_storage_conflict()
-    assert reaped == []
-
-
-def test_reconcile_noop_for_explicit_working_dir(tmp_path, monkeypatch):
-    """An explicit KESTREL_PHOENIX_WORKING_DIR never migrates → never reaps."""
+def test_reconcile_refuses_any_listener_for_explicit_working_dir(
+    tmp_path, monkeypatch, phoenix_harness,
+):
+    """The collision gate is not limited to the legacy-migration case."""
     monkeypatch.setenv(ps.PHOENIX_WORKING_DIR_ENV, str(tmp_path / "dedicated"))
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [999]
-    )
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_terminate_pid", lambda self, pid, **k: reaped.append(pid)
-    )
+    phoenix_harness.table.add(999)
+    phoenix_harness.serve(999, [6006])
 
-    ps.PhoenixSupervisor().reconcile_storage_conflict()
-    assert reaped == []
+    with pytest.raises(ps.PhoenixOwnershipError, match="did not spawn"):
+        ps.PhoenixSupervisor().reconcile_storage_conflict()
+    assert phoenix_harness.table.delivered == []
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX migration contract")
-def test_start_reaps_live_legacy_then_migrates_then_spawns(tmp_path, monkeypatch):
-    """Acceptance (#2690): a live legacy-store Phoenix holding the port is
-    reaped, the legacy store is migrated to private host-data, and a fresh
-    private-store child is spawned (not the divergent legacy Phoenix adopted)."""
-    _StubPopen.instances.clear()
+def test_start_refuses_live_legacy_phoenix_then_migrates_once_it_stops(
+    tmp_path, monkeypatch, phoenix_harness,
+):
+    """#2690 acceptance, fail-closed form: while a legacy-store Phoenix holds
+    the port, start() signals nothing, migrates nothing and spawns nothing.
+    Once the operator stops it, the legacy store migrates to private
+    host-data and a fresh private-store child is spawned."""
     home, legacy = _legacy_home(tmp_path, monkeypatch, legacy_pid=31337)
     monkeypatch.setattr(ps, "phoenix_enabled", lambda: True)
     monkeypatch.setattr(ps.subprocess, "Popen", _StubPopen)
-
-    live = {31337}
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: pid in live)
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "is_healthy", lambda self, **k: 31337 in live
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor,
-        "_port_listener_pids",
-        lambda self: [31337] if 31337 in live else [],
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_terminate_pid", lambda self, pid, **k: live.discard(pid)
-    )
+    phoenix_harness.table.add(31337)
+    phoenix_harness.serve(31337, [6006])
+    phoenix_harness.healthy_ports.add(6006)
 
     sup = ps.PhoenixSupervisor()
+    assert sup.start(wait_for_health=False) is False
+    assert phoenix_harness.table.delivered == []
+    assert phoenix_harness.probed_ports == []
+    assert legacy.exists() and (legacy / "phoenix.db").read_text() == "legacy-history"
+    assert _StubPopen.instances == []
+
+    # The operator stops the legacy Phoenix; the next start migrates + spawns.
+    del phoenix_harness.table.processes[31337]
+    phoenix_harness.healthy_ports.clear()
 
     assert sup.start(wait_for_health=False) is True
-    # Legacy Phoenix reaped.
-    assert 31337 not in live
-    # Legacy store migrated to the private host-data directory (history kept).
     assert not legacy.exists()
     assert sup.working_dir == (home / "host-data" / "phoenix").resolve()
     assert (sup.working_dir / "phoenix.db").read_text() == "legacy-history"
-    # A fresh private-store child was spawned, not the legacy Phoenix adopted.
     assert len(_StubPopen.instances) == 1
-    assert sup._adopted_pid is None
-    assert sup.pid_file.read_text() == "4321"
+    # The migrated bare legacy record named a dead PID: discarded as stale.
+    assert json.loads(sup.pid_file.read_text())["pid"] == 4321
 
 
-def test_repeat_boot_adopts_private_store_child(tmp_path, monkeypatch):
-    """Acceptance (#2690): the repeat boot (legacy already gone, a healthy
-    private-store child on the port) ADOPTS the private-store child."""
-    _StubPopen.instances.clear()
-    home = tmp_path / "kestrel-home"
-    home.mkdir()
-    monkeypatch.setenv("KESTREL_HOME", str(home))
-    monkeypatch.delenv(ps.PHOENIX_WORKING_DIR_ENV, raising=False)
-    monkeypatch.setattr(ps, "phoenix_enabled", lambda: True)
-    monkeypatch.setattr(ps.subprocess, "Popen", _StubPopen)
-
-    sup = ps.PhoenixSupervisor()  # default resolver, no legacy store present
-    sup.working_dir.mkdir(parents=True, exist_ok=True)
-    sup.pid_file.write_text("8080")  # private-store child from the prior boot
-
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [8080]
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: pid == 8080)
-    )
-
-    assert sup.start(wait_for_health=False) is True
-    assert _StubPopen.instances == []  # adopted, not spawned
-    assert sup._adopted_pid == 8080
-    assert sup.pid_file.read_text() == "8080"
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX PID contract")
-def test_adopt_or_reap_never_adopts_legacy_store_phoenix(tmp_path, monkeypatch):
-    """Backstop: even reached directly, adopt-or-reap reaps (never adopts) a
-    Phoenix whose PID matches the legacy pidfile (#2690)."""
-    _legacy_home(tmp_path, monkeypatch, legacy_pid=42042)
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [42042]
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: pid == 42042)
-    )
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_terminate_pid", lambda self, pid, **k: reaped.append(pid)
-    )
-
-    sup = ps.PhoenixSupervisor()
-    sup.working_dir.mkdir(parents=True, exist_ok=True)
-    adopted = sup._adopt_or_reap()
-    assert adopted is False  # not adopted → caller spawns a private-store child
-    assert reaped == [42042]
-    assert sup._adopted_pid is None
-
-
-def test_adopt_or_reap_reaps_unknown_listener_after_legacy_migrated(
-    tmp_path, monkeypatch,
+def test_clear_way_for_spawn_refuses_unknown_listener_after_legacy_migrated(
+    tmp_path, monkeypatch, phoenix_harness,
 ):
-    """P1 (#2690): once the legacy store has migrated away, ``reconcile`` no-ops
-    and adopt-or-reap is the sole custody gate. A healthy listener whose PID does
-    NOT match the private pidfile is an UNKNOWN squatter — reap it and spawn a
-    fresh private child, never mislabel it as private and later stop it."""
     home = tmp_path / "kestrel-home"
     home.mkdir()  # NO legacy store present (already migrated on a prior boot)
     monkeypatch.setenv("KESTREL_HOME", str(home))
     monkeypatch.delenv(ps.PHOENIX_WORKING_DIR_ENV, raising=False)
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [4444]
-    )
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: pid == 4444)
-    )
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_terminate_pid", lambda self, pid, **k: reaped.append(pid)
-    )
+    phoenix_harness.table.add(4444)
+    phoenix_harness.serve(4444, [6006])
+    phoenix_harness.healthy_ports.add(6006)
 
-    sup = ps.PhoenixSupervisor()  # default resolver, no legacy, no private pidfile
+    sup = ps.PhoenixSupervisor()
     sup.working_dir.mkdir(parents=True, exist_ok=True)
 
-    # reconcile is a no-op (no legacy store) — the port owner is unknown.
-    sup.reconcile_storage_conflict()
-    assert reaped == []
-
-    assert sup._adopt_or_reap() is False  # not adopted → caller spawns fresh
-    assert reaped == [4444]  # the unknown squatter reaped instead of adopted
-    assert sup._adopted_pid is None
+    with pytest.raises(ps.PhoenixOwnershipError, match="held by PID 4444"):
+        sup._clear_way_for_spawn()
+    assert phoenix_harness.table.delivered == []
     assert not sup.pid_file.exists()
 
 
-def test_adopt_or_reap_fails_closed_when_owner_unidentifiable(tmp_path, monkeypatch):
-    """P1/P2 (#2690): the port is healthy but no owning PID can be identified
-    (no psutil/lsof, or another user's process). Custody fails CLOSED — a pidfile
-    PID is never treated as proof of ownership, so the unverifiable store is not
-    adopted."""
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [])
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: bool(pid))
-    )
+def test_clear_way_for_spawn_fails_closed_when_holder_unidentifiable(
+    tmp_path, phoenix_harness,
+):
+    """The port is bound but no PID can be named (no psutil/lsof answer, or
+    another user's process): refused, nothing signalled."""
+    phoenix_harness.bound.add(6006)
 
     sup = ps.PhoenixSupervisor(working_dir=tmp_path / "phx", port=6006)
-    sup.working_dir.mkdir(parents=True, exist_ok=True)
-    sup.pid_file.write_text("7777")  # a live pidfile PID is NOT proof of ownership
-
-    with pytest.raises(ps.PhoenixStorageError, match="cannot be identified"):
-        sup._adopt_or_reap()
+    with pytest.raises(ps.PhoenixOwnershipError, match="cannot be identified"):
+        sup._clear_way_for_spawn()
+    assert phoenix_harness.table.delivered == []
 
 
-def test_port_listener_pids_uses_process_manager_not_pidfile(tmp_path, monkeypatch):
-    """P2 (#2690): listener discovery goes through the cross-platform
-    ``ProcessManager.find_pids_on_port`` (psutil → netstat/lsof) and NEVER
-    substitutes a pidfile PID as proof of port ownership."""
+def test_port_listener_pids_use_process_manager_not_pidfile(tmp_path, monkeypatch):
+    """Listener discovery goes through the shared
+    ``ProcessManager.find_pids_on_port`` and never substitutes a recorded PID;
+    the result only names holders in the refusal message."""
     from kestrel_sovereign.multi_agent.process_manager import ProcessManager
 
     sup = ps.PhoenixSupervisor(working_dir=tmp_path / "phx", port=6006)
-    sup.working_dir.mkdir(parents=True, exist_ok=True)
-    sup.pid_file.write_text("9999")  # a live pidfile PID that does NOT own the port
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_pid_alive", staticmethod(lambda pid: True)
-    )
+    _write_record(sup, 9999, 1.0)
 
-    # No process actually listening on the port → nothing returned (the pidfile
-    # PID is NOT used as a fallback, as the pre-fix code did).
-    monkeypatch.setattr(
-        ProcessManager, "find_pids_on_port", staticmethod(lambda port: [])
-    )
-    assert sup._port_listener_pids() == []
+    monkeypatch.setattr(ProcessManager, "find_pids_on_port", staticmethod(lambda port: []))
+    assert sup._port_listener_pids(6006) == []
 
-    # When ProcessManager finds a real listener for our port, it IS returned.
     seen: list = []
 
     def _find(port):
@@ -997,25 +891,21 @@ def test_port_listener_pids_uses_process_manager_not_pidfile(tmp_path, monkeypat
         return [1234]
 
     monkeypatch.setattr(ProcessManager, "find_pids_on_port", staticmethod(_find))
-    assert sup._port_listener_pids() == [1234]
-    assert seen == [6006]  # queried our configured Phoenix port
+    assert sup._port_listener_pids(6006) == [1234]
+    assert seen == [6006]
 
 
-def test_reconcile_fails_closed_when_owner_unidentifiable(tmp_path, monkeypatch):
-    """P2 (#2690): a legacy store is present and the port is healthy, but no
-    listener PID can be identified. Reconcile fails CLOSED rather than letting the
-    migration proceed and adopt-or-reap adopt an unidentifiable listener."""
+def test_reconcile_fails_closed_when_holder_unidentifiable(
+    tmp_path, monkeypatch, phoenix_harness,
+):
+    """A legacy store is present and the port is bound, but no listener PID can
+    be named. Reconcile fails CLOSED rather than letting the migration run."""
     _legacy_home(tmp_path, monkeypatch, legacy_pid=None)
-    monkeypatch.setattr(ps.PhoenixSupervisor, "is_healthy", lambda self, **k: True)
-    monkeypatch.setattr(ps.PhoenixSupervisor, "_port_listener_pids", lambda self: [])
-    reaped: list = []
-    monkeypatch.setattr(
-        ps.PhoenixSupervisor, "_terminate_pid", lambda self, pid, **k: reaped.append(pid)
-    )
+    phoenix_harness.bound.add(6006)
 
     with pytest.raises(ps.PhoenixStorageError, match="cannot be identified"):
         ps.PhoenixSupervisor().reconcile_storage_conflict()
-    assert reaped == []  # nothing reaped — the legacy store is left untouched
+    assert phoenix_harness.table.delivered == []
 
 
 # ---------------------------------------------------------------------------
@@ -1494,6 +1384,9 @@ async def test_background_startup_surfaces_budget_expiry(monkeypatch):
 
         async def is_reachable(self, timeout=2.0):
             return False
+
+        def port_held_by_another(self):
+            return False  # a slow first boot, not a collision
 
     await srv._supervise_phoenix_startup(app, _Sup())
 

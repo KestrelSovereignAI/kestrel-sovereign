@@ -54,7 +54,7 @@ async def test_phoenix_proxy_publication_keeps_original_http_client_and_stops_in
     supervisor = PhoenixSupervisor(working_dir=tmp_path)
     supervisor._client = client
     supervisor.pid_file.write_text("declared fixture; no process or adopted PID")
-    assert supervisor.process is None and supervisor._adopted_pid is None
+    assert supervisor.process is None
     app = FastAPI()
     app.state.phoenix = supervisor
     fault = NativeAdmissionFault(lambda operation: getattr(operation, "cr_code", None) is PhoenixSupervisor.aclose.__code__, source.error, mode, eager=eager)
