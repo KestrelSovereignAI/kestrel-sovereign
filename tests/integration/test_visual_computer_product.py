@@ -2,6 +2,13 @@
 
 Only an explicitly named already installed LOCAL Ollama model is used. This
 test provisions no cloud resource and never downloads model weights.
+
+Run it only against an isolated, disposable Docker daemon that no other client
+changes from the first build snapshot through cleanup, named explicitly by
+``KESTREL_VISUAL_TEST_DOCKER_SOCKET``. There is no default socket. Cleanup
+detects, but cannot prevent, the run's tag being moved to another image
+between its inspection and its removal. Only control of the image store makes
+that removal safe. See ``tests/integration/visual_fixture_custody.py``.
 """
 import asyncio
 from datetime import UTC, datetime, timedelta
@@ -17,14 +24,17 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 
+from tests.integration.visual_fixture_custody import BuildWindow, build_arguments, retire_fixture_resources
+
 
 @pytest.mark.asyncio
 async def test_real_local_visual_product(tmp_path, monkeypatch):
     model = os.environ.get("KESTREL_VISUAL_TEST_LOCAL_MODEL")
     destination = os.environ.get("KESTREL_VISUAL_TEST_EVIDENCE")
-    docker_socket = os.environ.get("KESTREL_VISUAL_TEST_DOCKER_SOCKET", "/var/run/docker.sock")
-    if not model or not destination:
-        pytest.skip("Requires explicit installed local vision model and private evidence directory")
+    docker_socket = os.environ.get("KESTREL_VISUAL_TEST_DOCKER_SOCKET")
+    if not model or not destination or not docker_socket:
+        pytest.skip("Requires an explicit installed local vision model, a private evidence directory "
+                    "and the socket of an isolated, disposable Docker daemon")
     output = Path(destination)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     identity = uuid4().hex
@@ -60,11 +70,22 @@ async def test_real_local_visual_product(tmp_path, monkeypatch):
     boundary=DockerBoundary(docker_socket)
     tag="kestrel-visual-host-proof:"+identity
     custody["source_before"]=source_identity()
+    # Write ahead: the tag and label that find this run's image even when the
+    # build never returns its ID.
+    custody.update(image_tag=tag,image_label=f"{LABEL}.proof={identity}",build="not started");record()
     agent=llm=runner=serving=None
     app=lifespan=None
     sock=None
+    window=None
     try:
-        build=await boundary.invoke(["build","--label",f"{LABEL}.proof={identity}","--tag",tag,str(CONTEXT)],timeout=600)
+        window=await BuildWindow.open(boundary)
+        # Write ahead what existed before the build, so that a hard kill (whose
+        # cleanup never runs) still leaves what tells the build's images apart.
+        (output/"images-before-build.txt").write_text("".join(i+"\n" for i in sorted(window.before)))
+        custody.update(build="started",build_started_at=datetime.now(UTC).isoformat());record()
+        build=await boundary.invoke(build_arguments(LABEL,identity,tag,CONTEXT),timeout=600)
+        await window.close(boundary)
+        custody["build"]="completed";record()
         (output/"build.log").write_bytes(build)
         image=json.loads(await boundary.invoke(["image","inspect",tag]))[0]
         assert image["Config"]["Labels"][LABEL+".proof"]==identity
@@ -172,6 +193,11 @@ async def test_real_local_visual_product(tmp_path, monkeypatch):
             record()
         custody["source_unchanged"]=source_identity()==custody["source_before"]
         assert custody["source_unchanged"]
+    except BaseException as error:
+        # Name the primary failure before cleanup, whose own assertion would
+        # otherwise be the one reported. Re-raised unchanged.
+        custody["primary_failure"]={"type":type(error).__qualname__,"reason":str(error)[:300]};record()
+        raise
     finally:
         custody["physical_cleanup_confirmed"]=False
         custody["forced_cleanup_containers"]=[]
@@ -195,18 +221,16 @@ async def test_real_local_visual_product(tmp_path, monkeypatch):
                     await shutdown_fixture_agent(agent)
                 if llm is not None:await llm.close()
             finally:
-                if custody["image_id"] is not None:
-                    remaining=await boundary.invoke(["ps","-aq","--filter","ancestor="+custody["image_id"]])
-                    # Retire only this fixture, even after another cleanup
-                    # failure. Forced test cleanup cannot prove host cleanup.
-                    for cid in remaining.decode().split():
-                        owned=await boundary.inspect(cid)
-                        assert owned["Image"]==custody["image_id"] and owned["Config"]["Labels"][LABEL+".proof"]==identity
-                        custody["forced_cleanup_containers"].append(owned["Id"])
-                        await boundary.invoke(["container","rm","--force",owned["Id"]])
-                    assert not (await boundary.invoke(["ps","-aq","--filter","ancestor="+custody["image_id"]])).strip()
-                    await boundary.invoke(["image","rm",tag])
-            assert not custody["forced_cleanup_containers"], "host left fixture containers requiring forced cleanup"
-            custody["physical_cleanup_confirmed"]=True
+                # Retire only this fixture, even after another cleanup failure,
+                # and found by its label even when the build never returned.
+                # Forced test cleanup cannot prove host cleanup.
+                retired=await retire_fixture_resources(boundary,label=LABEL,identity=identity,tag=tag,
+                                                       custody=custody,window=window)
+            custody["physical_cleanup_confirmed"]=bool(retired) and not custody["forced_cleanup_containers"]
+            # After a primary failure, custody.json carries the cleanup result.
+            # An assertion here would replace that failure, or an interrupt.
+            if "primary_failure" not in custody:
+                assert not custody["forced_cleanup_containers"], "host left fixture containers requiring forced cleanup"
+                assert retired, "fixture cleanup unconfirmed; see custody.json"
         finally:
             record()
