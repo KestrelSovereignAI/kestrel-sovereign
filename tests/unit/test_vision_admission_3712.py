@@ -540,6 +540,78 @@ async def test_a_retried_codex_turn_reports_only_its_own_findings():
                                   "vision_admission": [ROUTE_DECLARED, CODEX_CATALOG, PAYLOAD_CARRIES_IMAGE]}
 
 
+class _StallingAppServer:
+    """The scripted app-server, whose first turn stalls after ``turn/start``.
+
+    The stall is the idle timeout under the cap with no events, which the
+    retry wrapper retries on a fresh thread. ``second_turn`` then decides how
+    the second turn ends before it sends anything.
+    """
+
+    def __init__(self, second_turn):
+        from tests.unit.test_codex_adapter import _TEXT_TURN, _FakeAppServer
+
+        self.app = _FakeAppServer(_TEXT_TURN)
+        self.turns = []
+        self.second_turn = second_turn
+        self.model_lists = 0
+        original_request = self.app.request
+
+        async def request(method, params=None, *, timeout=120):
+            if method == "model/list":
+                self.model_lists += 1
+                self.app.requests.append((method, params))
+                modalities = ["text"] if self.second_turn == "catalog" and self.turns else ["text", "image"]
+                return {"data": [{"model": "live-plan-model", "isDefault": True, "inputModalities": modalities}]}
+            if method == "thread/start" and self.turns and self.second_turn == "thread":
+                from kestrel_sovereign.llm.codex_app_server import CodexAppServerError
+
+                raise CodexAppServerError("thread/start failed on the wedged app-server")
+            if method == "turn/start":
+                self.turns.append([item["type"] for item in params["input"]])
+            return await original_request(method, params, timeout=timeout)
+
+        async def iter_turn_events(sink, **_kwargs):
+            from kestrel_sovereign.llm.codex_app_server import (
+                CodexAppServerTransportError,
+            )
+
+            error = CodexAppServerTransportError("turn idle for 120s with no completion")
+            error.exceeds_cap = False
+            raise error
+            yield  # pragma: no cover - makes this an async generator
+
+        self.app.request = request
+        self.app.iter_turn_events = iter_turn_events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_turn", ["thread", "catalog"])
+async def test_a_retried_turn_that_sends_nothing_keeps_what_the_first_turn_sent(monkeypatch, second_turn):
+    # Opus review 5 (P2): the first turn sends the screenshot and stalls; the
+    # retry fails, or is refused at the catalog, before sending. The attempt
+    # did send the image, so its record says so and claims no refusal, which
+    # would also have hidden the stall from the health check.
+    from kestrel_sovereign.llm import codex_adapter as module
+    from kestrel_sovereign.llm.codex_app_server import CodexAppServerError
+
+    monkeypatch.setattr(module, "_codex_retry_wait_seconds", lambda: 0.0)
+    server = _StallingAppServer(second_turn)
+    adapter = CodexAdapter()
+    adapter._client = server.app
+    admission = VisionAdmission()
+    admission.start()
+    admission.passed(ROUTE_DECLARED)
+    with pytest.raises(CodexAppServerError):
+        await adapter.get_response(
+            None, "auto", [{"role": "user", "content": "describe the image"}], session_id="retry-3712",
+            eager_images=[PNG], require_images=True, image_admission=admission,
+        )
+    assert server.turns == [["text", "localImage"]]  # the first turn sent it; the retry sent nothing
+    assert admission.record() == {"image_transport": CODEX_LOCAL_IMAGE,
+                                  "vision_admission": [ROUTE_DECLARED, CODEX_CATALOG, PAYLOAD_CARRIES_IMAGE]}
+
+
 def test_an_attempt_that_never_reached_its_payload_reports_not_sent():
     admission = VisionAdmission()
     admission.start()

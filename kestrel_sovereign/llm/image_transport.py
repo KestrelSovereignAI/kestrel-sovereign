@@ -71,14 +71,20 @@ class VisionAdmission:
 
     The service records its own checks before dispatch. A Codex attempt,
     which selects its model and attaches the image itself, records its
-    checks and transport inside the attempt, replacing them on a retried
-    turn. ``record`` is the row metadata, enumerated values only.
+    checks and transport inside the attempt, once per turn it runs. One
+    attempt can run a second turn (the idle retry), so the record keeps the
+    last turn that sent the image: a later turn that fails or is refused
+    before sending cannot report the attempt as ``not_sent``, nor mark it
+    refused. ``record`` is the row metadata, enumerated values only.
     """
 
     checks: list[str] = field(default_factory=list)
     attempt_checks: list[str] = field(default_factory=list)
     transport: Optional[str] = None
     refused_check: Optional[str] = None
+    # The checks and format of the last turn of this attempt that sent the
+    # image. Kept across turns and gate re-runs: what was sent stays sent.
+    delivered: Optional[tuple[tuple[str, ...], str]] = None
 
     def start(self) -> None:
         """Begin a fresh evaluation: a gate that runs again forgets the last."""
@@ -112,6 +118,8 @@ class VisionAdmission:
         if transport not in IMAGE_TRANSPORTS:
             raise ValueError(f"unknown image transport {transport!r}")
         self.transport = transport
+        if transport != NOT_SENT:
+            self.delivered = (tuple(self.attempt_checks), transport)
 
     def refused(self, check: str) -> None:
         if check not in VISION_CHECKS:
@@ -120,6 +128,9 @@ class VisionAdmission:
         self.transport = NOT_SENT
 
     def record(self) -> dict[str, Any]:
+        if self.delivered is not None:
+            attempt_checks, transport = self.delivered
+            return {"image_transport": transport, "vision_admission": [*self.checks, *attempt_checks]}
         record: dict[str, Any] = {
             "image_transport": self.transport if self.transport is not None else UNKNOWN,
             "vision_admission": [*self.checks, *self.attempt_checks],
