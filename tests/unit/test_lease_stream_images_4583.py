@@ -275,8 +275,16 @@ async def test_lease_without_vision_refuses_images_before_any_dispatch(lease_ser
     assert lease_service.cloud.calls == 0
 
 
-def _turn_formatter(monkeypatch, window: int):
-    """The real per-turn attempt formatter, as the orchestrator builds it."""
+OPERATOR_NOTICE = {"role": "user", "content": "Operator notice: synthetic."}
+
+
+def _turn_formatter(monkeypatch, window: int, *, notice: bool = False):
+    """The real per-turn attempt formatter, as the orchestrator builds it.
+
+    ``notice`` adds a user-role operator notice right after the human request,
+    where ``TurnPrompt.prepare`` places a fallback notice: a later image fold
+    would land on it, so the attempt must be sent exactly as prepared.
+    """
     from kestrel_sovereign.agent.context_manager import ContextResult
     from kestrel_sovereign.agent.streaming import TurnPrompt
     from kestrel_sovereign.agent.system_prompt_assembler import PromptPreamble
@@ -296,20 +304,25 @@ def _turn_formatter(monkeypatch, window: int):
 
     async def prepare_attempt(attempt, provider, messages, tools, **options):
         seen.append({"attempt": attempt, **options})
-        return await turn.prepare(attempt, provider, messages, tools, **options)
+        prepared = await turn.prepare(attempt, provider, messages, tools, **options)
+        if notice:
+            prepared.messages.insert(prepared.eager_image_message_end, dict(OPERATOR_NOTICE))
+        seen[-1]["prepared"] = copy.deepcopy(prepared.messages)
+        return prepared
 
     return prepare_attempt, seen
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notice", [False, True], ids=["plain", "operator_notice"])
 @pytest.mark.parametrize("continuation", [False, True], ids=["initial", "continuation"])
 async def test_lease_stream_formats_the_image_through_the_turn_attempt(
-    lease_service, monkeypatch, continuation,
+    lease_service, monkeypatch, continuation, notice,
 ):
     # Room for the text and one image's fixed allowance, but nowhere near the
     # image's encoded bytes: admitted only if the bytes are not counted.
     window = IMAGE_CONTEXT_RESERVE + 2_000
-    prepare_attempt, seen = _turn_formatter(monkeypatch, window)
+    prepare_attempt, seen = _turn_formatter(monkeypatch, window, notice=notice)
     adapter = await lease_service.activate(WITH_VISION)
     messages = _turn(continuation)
 
@@ -322,6 +335,9 @@ async def test_lease_stream_formats_the_image_through_the_turn_attempt(
     assert callable(options.get("format_images"))
     assert options.get("project_images_only") is False
     [sent] = adapter.sent
+    # The lease sends the attempt exactly as the turn prepared and budgeted it.
+    assert sent == options["prepared"]
+    assert (OPERATOR_NOTICE in sent) is notice
     _assert_image_once_on_the_human_request(sent, human_index=1)
     projected, image_tokens = project_image_budget(sent)
     assert image_tokens == IMAGE_CONTEXT_RESERVE
