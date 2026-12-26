@@ -305,7 +305,12 @@ in either case, by design. The row alone also holds `record_labels`:
 token. Computer IDs are private metadata, as in the access log, so neither log
 line, no span and no logged error carries them, in any privacy mode; when the
 store fails to write a row with labels or redacted content, its warning names
-the exception class only. The labels sit under their own key, from a closed set
+the exception class only. One exposure sits outside the LLM layer: with
+DEBUG logging on, aiosqlite's statement tracer prints the parameters of every
+SQL statement, including a SQLite store's row metadata (labels included) and
+the visual repository's action ID, in every mode whose store keeps that
+metadata. Keep the `aiosqlite` logger above DEBUG where these IDs matter; the
+#3712 debt issue tracks it. The labels sit under their own key, from a closed set
 of keys, so they can never replace a field the LLM service writes. A route is
 `local` only when its `is_local` flag is `True`. (The local-only routing filter
 accepts any truthy flag, so a route with a truthy non-boolean flag is routed as

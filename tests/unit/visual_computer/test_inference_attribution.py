@@ -401,39 +401,113 @@ async def test_a_dispatch_line_that_cannot_be_written_closes_the_attempt(inferen
     assert adapter_ran == [] and inspect.getcoroutinestate(attempt) == inspect.CORO_CLOSED
 
 
+async def _gated_store(x, tmp_path, privacy_mode, failure):
+    """A real SQLite observability store under ``privacy_mode``'s own gate.
+
+    Its first write raises ``failure``; every later write goes through.
+    """
+    from kestrel_sovereign.a2a.stores.unified.observability_store import ObservabilityStore
+    from kestrel_sovereign.privacy import get_privacy_preset
+    from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
+
+    backend = SQLiteBackend(str(tmp_path / "observability.db"))
+    await backend.connect()
+    store = ObservabilityStore(backend)
+    await store.initialize()
+    store.set_privacy_config_provider(lambda: get_privacy_preset(privacy_mode))
+    write = store.log_llm_call
+    pending = [failure]
+
+    async def log_llm_call(**row):
+        if pending:
+            raise pending.pop()
+        return await write(**row)
+
+    store.log_llm_call = log_llm_call
+    x.service.set_observability_store(store)
+    return backend, store
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("privacy_mode", sorted(PRIVACY_PRESETS))
-async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inference, caplog, privacy_mode):
+async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inference, caplog, tmp_path, privacy_mode):
     # rv-3712-1c conditions 1, 3 and 5: computer IDs are private metadata.
     # Every log record of a labelled visual step, including a failed attempt
-    # and a store that fails to write the row, omits both label values; the
-    # row handed to the store is the only place they go.
+    # and a store that fails to write the row, omits both label values. Each
+    # mode runs both of its privacy inputs: the LLM layer's local-only rule
+    # and a real store's own gate, which decides what the persisted row keeps.
     x = inference
-    x.service.set_force_local_only_provider(lambda: not PRIVACY_PRESETS[privacy_mode].allows_cloud_llm())
+    preset = PRIVACY_PRESETS[privacy_mode]
+    x.service.set_force_local_only_provider(lambda: not preset.allows_cloud_llm())
     action_id = "label-sentinel-step-3712"
-    store = _store(x)
-    store.log_llm_call.side_effect = [
-        RuntimeError(f"insert failed for session {x.session.session_id}, action {action_id}"), None]
+    backend, store = await _gated_store(x, tmp_path, privacy_mode, RuntimeError(
+        f"insert failed for session {x.session.session_id}, action {action_id}"))
     caplog.set_level(logging.DEBUG)
     x.state.answer = {"action": None, "answer": "Finished"}
     client = _failing_first_route(x)  # both routes are local, so every mode may use them
     try:
         with x.h.bind(x.ctx):
             result = await step(x, x.ctx, x.session.session_id, identifier=action_id)
+        rows = await backend.fetch_all("SELECT metadata FROM a2a_llm_calls")
     finally:
         await client.close()
+        await store.close()
     assert [host for host, _ in x.posts] == ["first.test", "second.test"]
     assert result["attribution"]["provider"] == "openai:second"
-    rows = _rows(store)
-    assert [row["metadata"]["record_labels"] for row in rows] == [
-        {"visual_session_id": x.session.session_id, "visual_action_id": action_id}] * 2
     assert len(_dispatch_lines(caplog)) == 2 and len(_usage_lines(caplog)) == 2
     assert any("Observability store failed" in record.getMessage() for record in caplog.records)
-    # aiosqlite's DEBUG tracer echoes every SQL parameter the visual
-    # repository binds, the action ID included: a store-wide exposure outside
-    # the LLM layer, tracked in the #3712 debt issue. Every other logger,
+    # The first attempt's row failed to write; the second persisted as the
+    # mode allows: labels kept in NORMAL and PUBLIC, the whole metadata
+    # elided where no raw content persists.
+    [(metadata,)] = rows
+    stored = json.loads(metadata)
+    labels = {"visual_session_id": x.session.session_id, "visual_action_id": action_id}
+    if preset.is_ephemeral() or preset.uses_temp_storage() or preset.requires_deidentification():
+        assert "record_labels" not in stored and x.session.session_id not in metadata
+    elif preset.requires_anonymization():
+        assert set(stored["record_labels"]) == set(labels)
+    else:
+        assert stored["record_labels"] == labels
+    # aiosqlite's DEBUG tracer echoes every SQL parameter it binds: the visual
+    # repository's action ID and the LLM row's metadata JSON. That is a
+    # store-wide exposure outside the LLM layer, tracked in the #3712 debt
+    # issue and stated in the runtime doc. Only that tracer is set aside, and
+    # only at DEBUG: an aiosqlite warning or error, and every other logger,
     # Kestrel's at DEBUG included, is held to the rule.
-    records = [record for record in caplog.records if not record.name.startswith("aiosqlite")]
+    records = [record for record in caplog.records
+               if not (record.name.startswith("aiosqlite") and record.levelno == logging.DEBUG)]
     logged = "".join(record.getMessage() + str(record.exc_info) + str(record.exc_text) for record in records)
     assert x.session.session_id not in logged
     assert action_id not in logged
+
+
+STORE_TEXT_SENTINEL = "STORE-TEXT-SENTINEL-3712"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("context", "withheld"), [
+    (LLMInvocationContext(record_labels=(("visual_session_id", "labelled-session"),)), True),
+    (LLMInvocationContext(redact_content=True), True),
+    (LLMInvocationContext(), False),
+], ids=["labels-only", "redaction-only", "neither"])
+async def test_a_failed_store_write_names_only_the_class_when_the_row_is_private(
+    inference, caplog, context, withheld,
+):
+    # Review P3-1: each half of the store-failure guard on its own. A row with
+    # private labels, or with redacted content, is reported by the exception
+    # class, because the store's text can echo the row; any other row keeps
+    # the full text, as before #3712.
+    x = inference
+    store = _store(x)
+    store.log_llm_call.side_effect = RuntimeError(f"could not insert {STORE_TEXT_SENTINEL}")
+    caplog.set_level(logging.WARNING)
+    await x.service._log_llm_call(
+        provider="openai:first", model="gpt-4o", duration_ms=1, success=True,
+        metadata={}, invocation_context=context,
+    )
+    [warning] = [record.getMessage() for record in caplog.records
+                 if record.getMessage().startswith("Observability store failed")]
+    if withheld:
+        assert warning == "Observability store failed for LLM call: RuntimeError"
+    else:
+        assert STORE_TEXT_SENTINEL in warning
