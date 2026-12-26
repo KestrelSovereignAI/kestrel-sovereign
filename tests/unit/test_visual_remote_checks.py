@@ -11,9 +11,12 @@ import pytest
 
 from kestrel_sovereign.llm import service as llm_module
 from tests.integration.visual_remote_checks import (
+    RECORDED_BY_CALLBACKS,
     REMOTE_ROUTE_ADAPTERS,
     USAGE_LOGGER,
     UsageRecords,
+    check_callbacks_recorded,
+    check_cloud_permitted,
     check_local_only_refusal,
     check_served_by,
     remote_llm_config,
@@ -22,6 +25,7 @@ from tests.integration.visual_remote_checks import (
 
 ROUTE = "openai:plan"
 MODEL = "gpt-6.2-sol"
+REFUSED = {"error": {"code": "visual_unsupported"}}
 
 
 def call(provider=ROUTE, model=MODEL, success=True):
@@ -80,20 +84,51 @@ def test_require_observable_refuses_a_silenced_logger():
         logger.disabled = False
 
 
-def test_refusal_passes_on_a_failed_plan_that_called_nothing():
-    check_local_only_refusal(500, [], ROUTE)
-    check_local_only_refusal(409, [call(provider="ollama:local", success=False)], ROUTE)
+def test_refusal_passes_on_the_planner_refusal_with_no_call():
+    check_local_only_refusal(422, REFUSED, [])
 
 
-def test_refusal_fails_when_planning_succeeded():
-    with pytest.raises(AssertionError, match="succeeded while processing was local-only"):
-        check_local_only_refusal(200, [], ROUTE)
+@pytest.mark.parametrize("status,body", [(200, {"frame": {}}), (500, {"error": {"code": "visual_service_error"}}),
+                                         (409, {"error": {"code": "visual_conflict"}}),
+                                         (503, {"error": {"code": "visual_outcome_unknown"}}),
+                                         (422, {"error": {"code": "invalid_visual_request"}}), (422, "")])
+def test_refusal_fails_on_any_other_answer(status, body):
+    with pytest.raises(AssertionError, match="not the refusal"):
+        check_local_only_refusal(status, body, [])
 
 
-@pytest.mark.parametrize("success", [True, False])
-def test_refusal_fails_when_the_remote_route_was_called(success):
-    with pytest.raises(AssertionError, match="called the remote route openai:plan"):
-        check_local_only_refusal(500, [call(success=success)], ROUTE)
+@pytest.mark.parametrize("reached", [call(), call(success=False), call(provider="openai:api"),
+                                     call(provider="ollama:local", success=False)])
+def test_refusal_fails_on_any_inference_call(reached):
+    with pytest.raises(AssertionError, match="made inference calls"):
+        check_local_only_refusal(422, REFUSED, [reached])
+
+
+@pytest.mark.parametrize("mode", ["normal", "public"])
+def test_cloud_permitted_by_the_agent(mode):
+    check_cloud_permitted(mode, "cloud")
+
+
+@pytest.mark.parametrize("mode,processing", [("ephemeral", "local"), ("deidentified", "trusted"),
+                                             ("normal", "local")])
+def test_cloud_not_permitted_by_the_agent(mode, processing):
+    with pytest.raises(AssertionError, match="must be permitted by the agent"):
+        check_cloud_permitted(mode, processing)
+
+
+def test_callbacks_recorded_requires_every_check():
+    check_callbacks_recorded({key: {} for key in RECORDED_BY_CALLBACKS})
+    for key in RECORDED_BY_CALLBACKS:
+        with pytest.raises(AssertionError, match=key):
+            check_callbacks_recorded({other: {} for other in RECORDED_BY_CALLBACKS if other != key})
+
+
+def test_shared_run_asserts_are_rewritten():
+    # Its asserts explain a failure in custody.json and survive ``python -O``.
+    from _pytest.assertion.rewrite import AssertionRewritingHook
+
+    from tests.integration import visual_product_run
+    assert isinstance(visual_product_run.__loader__, AssertionRewritingHook)
 
 
 def test_served_by_passes_when_every_call_names_route_and_model():
@@ -138,38 +173,44 @@ def test_remote_config_refuses_an_unnamed_model(model):
 # drives its callbacks the way ``run_visual_product`` does.
 
 class FakeResponse:
-    def __init__(self, status_code):
-        self.status_code, self.text = status_code, ""
+    def __init__(self, status_code, body):
+        self.status_code, self.body, self.text = status_code, body, json.dumps(body)
+
+    def json(self):
+        return self.body
 
 
 class FakeAgent:
-    def __init__(self):
-        from kestrel_sovereign.privacy import PrivacyConfig
-        self.privacy_config = PrivacyConfig()
+    def __init__(self, mode):
+        from kestrel_sovereign.privacy import PrivacyMode, privacy_mode_to_config
+        self.privacy_mode = PrivacyMode(mode)
+        self.privacy_config = privacy_mode_to_config(self.privacy_mode)
 
 
-def fake_run(*, refusal, planning, seen):
+def fake_run(*, refusal, planning, seen, mode="normal", skip=()):
     """A run whose refusal POST and plan log the given usage lines."""
     async def run(tmp_path, monkeypatch, *, inference, custody, record, **_):
-        agent = FakeAgent()
-        inference.configure_agent(agent)
+        agent = FakeAgent(mode)
+        if "configure_agent" not in skip:
+            inference.configure_agent(agent)
 
         class Client:
             async def post(self, url, **request):
                 seen.append(agent.privacy_config.processing)
-                status, calls = refusal
+                status, body, calls = refusal
                 for line in calls:
                     llm_module.logger.info("llm.usage: %s", json.dumps(line))
-                return FakeResponse(status)
+                return FakeResponse(status, body)
 
-        await inference.before_plan(agent, Client(), "/plan", {"prompt": "p"})
+        if "before_plan" not in skip:
+            await inference.before_plan(agent, Client(), "/plan", {"prompt": "p"})
         seen.append(agent.privacy_config.processing)
         for line in planning:
             llm_module.logger.info("llm.usage: %s", json.dumps(line))
-        inference.after_plan(custody)
+        if "after_plan" not in skip:
+            inference.after_plan(custody)
         record()
     return run
-
 
 
 @pytest.fixture
@@ -179,61 +220,82 @@ def remote_opt_in(tmp_path, monkeypatch):
                         "KESTREL_VISUAL_TEST_EVIDENCE": str(evidence),
                         "KESTREL_VISUAL_TEST_DOCKER_SOCKET": "unix:///nonexistent.sock"}.items():
         monkeypatch.setenv(name, value)
+    (tmp_path / "run").mkdir()
     return evidence
 
 
-async def drive(tmp_path, monkeypatch, *, refusal, planning):
+async def drive(tmp_path, monkeypatch, *, refusal=(422, REFUSED, []), planning=(call(),), **run):
     from tests.integration import test_visual_computer_remote_inference as fixture
     seen = []
-    monkeypatch.setattr(fixture, "run_visual_product", fake_run(refusal=refusal, planning=planning, seen=seen))
+    monkeypatch.setattr(fixture, "run_visual_product",
+                        fake_run(refusal=refusal, planning=planning, seen=seen, **run))
     await fixture.test_real_remote_inference_visual_product(tmp_path / "run", monkeypatch)
     return seen
 
 
 @pytest.mark.asyncio
 async def test_fixture_refuses_while_local_then_plans_on_cloud(tmp_path, monkeypatch, remote_opt_in):
-    (tmp_path / "run").mkdir()
-    seen = await drive(tmp_path, monkeypatch, refusal=(500, []), planning=[call()])
+    seen = await drive(tmp_path, monkeypatch)
     assert seen == ["local", "cloud"]
     custody = json.loads((remote_opt_in / "custody.json").read_text())
-    assert custody["local_only_refusal"] == {"status": 500, "calls": []}
+    assert custody["privacy_permits_cloud"] == {"mode": "normal", "processing": "cloud"}
+    assert custody["local_only_refusal"] == {"status": 422, "body": REFUSED, "calls": []}
     assert custody["inference_calls"] == [call()]
-    assert custody["privacy_processing"] == "cloud"
+
+
+@pytest.mark.asyncio
+async def test_fixture_never_grants_cloud_itself(tmp_path, monkeypatch, remote_opt_in):
+    with pytest.raises(AssertionError, match="must be permitted by the agent"):
+        await drive(tmp_path, monkeypatch, mode="ephemeral")
+    custody = json.loads((remote_opt_in / "custody.json").read_text())
+    assert custody["privacy_permits_cloud"] == {"mode": "ephemeral", "processing": "local"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skipped,missing", [("configure_agent", "privacy_permits_cloud"),
+                                             ("before_plan", "local_only_refusal"),
+                                             ("after_plan", "inference_calls")])
+async def test_fixture_fails_when_the_run_skips_a_check(tmp_path, monkeypatch, remote_opt_in, skipped, missing):
+    with pytest.raises(AssertionError, match=missing):
+        await drive(tmp_path, monkeypatch, skip=(skipped,))
 
 
 @pytest.mark.asyncio
 async def test_fixture_fails_when_local_only_planning_succeeds(tmp_path, monkeypatch, remote_opt_in):
-    (tmp_path / "run").mkdir()
-    with pytest.raises(AssertionError, match="succeeded while processing was local-only"):
-        await drive(tmp_path, monkeypatch, refusal=(200, []), planning=[call()])
+    with pytest.raises(AssertionError, match="not the refusal"):
+        await drive(tmp_path, monkeypatch, refusal=(200, {"frame": {}}, []))
 
 
 @pytest.mark.asyncio
-async def test_fixture_fails_when_local_only_planning_reaches_the_route(tmp_path, monkeypatch, remote_opt_in):
-    (tmp_path / "run").mkdir()
-    with pytest.raises(AssertionError, match="called the remote route"):
-        await drive(tmp_path, monkeypatch, refusal=(500, [call(success=False)]), planning=[call()])
-
-
-@pytest.mark.asyncio
-async def test_fixture_judges_only_the_calls_after_the_refusal(tmp_path, monkeypatch, remote_opt_in):
-    # A call logged during the refusal must not count toward the plan.
-    (tmp_path / "run").mkdir()
-    with pytest.raises(AssertionError, match="no inference call"):
-        await drive(tmp_path, monkeypatch, refusal=(500, [call(provider="ollama:local")]), planning=[])
+async def test_fixture_fails_when_local_only_planning_reaches_a_provider(tmp_path, monkeypatch, remote_opt_in):
+    with pytest.raises(AssertionError, match="made inference calls"):
+        await drive(tmp_path, monkeypatch, refusal=(422, REFUSED, [call(success=False)]))
 
 
 @pytest.mark.asyncio
 async def test_fixture_fails_when_the_plan_went_to_another_model(tmp_path, monkeypatch, remote_opt_in):
-    (tmp_path / "run").mkdir()
     with pytest.raises(AssertionError, match="something other than"):
-        await drive(tmp_path, monkeypatch, refusal=(500, []), planning=[call(model="gpt-6.3-astra")])
+        await drive(tmp_path, monkeypatch, planning=(call(model="gpt-6.3-astra"),))
+
+
+@pytest.mark.asyncio
+async def test_fixture_observes_a_logger_whose_info_answer_was_cached_off(tmp_path, monkeypatch, remote_opt_in):
+    # A logger asked about INFO while at WARNING caches "disabled"; the fixture
+    # must clear that when it lowers the level, and restore it afterwards.
+    logger = logging.getLogger(USAGE_LOGGER)
+    level = logger.level
+    logger.setLevel(logging.WARNING)
+    try:
+        assert not logger.isEnabledFor(logging.INFO)
+        await drive(tmp_path, monkeypatch)
+        assert logger.level == logging.WARNING and not logger.isEnabledFor(logging.INFO)
+    finally:
+        logger.setLevel(level)
 
 
 @pytest.mark.asyncio
 async def test_fixture_refuses_an_unsupported_route_before_writing_evidence(tmp_path, monkeypatch, remote_opt_in):
     monkeypatch.setenv("KESTREL_VISUAL_TEST_REMOTE_ROUTE", "openai:api")
-    (tmp_path / "run").mkdir()
     with pytest.raises(ValueError, match="unsupported remote route"):
-        await drive(tmp_path, monkeypatch, refusal=(500, []), planning=[call()])
+        await drive(tmp_path, monkeypatch)
     assert not remote_opt_in.exists()

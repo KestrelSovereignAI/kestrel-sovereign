@@ -19,6 +19,14 @@ USAGE_FORMAT = "llm.usage: %s"
 #: The fields of each call kept in the custody record.
 CALL_FIELDS = ("provider", "model", "success", "duration_ms")
 
+#: What the plan endpoint answers when visual inference fails: the planner
+#: maps every provider failure to ``ResourceUnsupported`` without its cause.
+LOCAL_ONLY_REFUSAL = (422, {"error": {"code": "visual_unsupported"}})
+
+#: What the fixture must have recorded once the run returns: each is written
+#: by one of its callbacks, so a run that skipped one cannot pass.
+RECORDED_BY_CALLBACKS = ("privacy_permits_cloud", "local_only_refusal", "inference_calls")
+
 
 def remote_llm_config(route: str, model: str) -> dict:
     """The host's whole ``[llm]`` section: one cloud route, nothing to fall back to."""
@@ -57,17 +65,40 @@ def summarize(calls: list) -> list:
     return [{field: call.get(field) for field in CALL_FIELDS} for call in calls]
 
 
-def check_local_only_refusal(status: int, calls: list, route: str) -> None:
-    """Planning while local-only must fail without calling the remote route."""
-    if status == 200:
-        raise AssertionError("planning succeeded while processing was local-only")
-    reached = [call for call in calls if call.get("provider") == route]
-    if reached:
-        raise AssertionError(f"local-only planning called the remote route {route}: {summarize(reached)}")
+def check_cloud_permitted(mode: str, processing: str) -> None:
+    """The agent itself must permit cloud inference; the fixture never grants it."""
+    if processing != "cloud":
+        raise AssertionError(f"the agent's privacy mode {mode!r} keeps processing {processing!r}; "
+                             "remote inference must be permitted by the agent, not by the fixture")
+
+
+def check_local_only_refusal(status: int, body, calls: list) -> None:
+    """Planning while local-only must be refused, with no inference call at all.
+
+    The host has no local route, so any call in the refusal window reached a
+    provider it must not have. A call cancelled mid-flight writes no usage
+    line; the refusal's own answer is checked as well for that reason.
+    """
+    if (status, body) != LOCAL_ONLY_REFUSAL:
+        raise AssertionError(f"planning while local-only answered {status} {body!r}, "
+                             f"not the refusal {LOCAL_ONLY_REFUSAL}")
+    if calls:
+        raise AssertionError(f"local-only planning made inference calls: {summarize(calls)}")
+
+
+def check_callbacks_recorded(custody: dict) -> None:
+    """Every check ran: the shared run called each of the fixture's callbacks."""
+    missing = [key for key in RECORDED_BY_CALLBACKS if key not in custody]
+    if missing:
+        raise AssertionError(f"the run returned without the fixture's checks recording {missing}")
 
 
 def check_served_by(calls: list, route: str, model: str) -> None:
-    """Every planning call named the route and model, and one succeeded."""
+    """Every planning call named the route and model, and one succeeded.
+
+    For ``openai:plan`` the logged model is the one Codex reports having run
+    (``LLMService._response_model_id``), not only the one requested.
+    """
     if not calls:
         raise AssertionError("no inference call was recorded for the plan")
     elsewhere = [call for call in calls if call.get("provider") != route or call.get("model") != model]

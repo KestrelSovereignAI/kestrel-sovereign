@@ -15,10 +15,13 @@ Opt in with all of:
 - ``KESTREL_VISUAL_TEST_EVIDENCE`` and ``KESTREL_VISUAL_TEST_DOCKER_SOCKET``,
   as for the local fixture.
 
-Before the real plan, the run proves local-only still refuses: with the
-agent's processing set to ``local``, planning must fail and the named route
-must not be called. Then, with processing ``cloud``, every inference call
-during planning must name the route and model, and at least one must succeed.
+The agent's own privacy mode must permit cloud processing: the fixture never
+grants it. Before the real plan, the run proves local-only still refuses: with
+the agent's processing set to ``local``, planning must be refused
+(``visual_unsupported``) with no inference call at all. Then, with processing
+put back, every inference call during planning must name the route and model,
+and at least one must succeed. Once the run returns, each of those checks must
+have recorded its result, so a shared run that skipped one cannot pass.
 Both read the ``llm.usage`` lines the inference router logs. The positive
 check also guards the refusal check: if those lines stopped being observed,
 the refusal would pass on no calls, but planning would then record none.
@@ -37,6 +40,8 @@ from tests.integration.visual_product_run import InferenceUnderTest, isolate_env
 from tests.integration.visual_remote_checks import (
     USAGE_LOGGER,
     UsageRecords,
+    check_callbacks_recorded,
+    check_cloud_permitted,
     check_local_only_refusal,
     check_served_by,
     remote_llm_config,
@@ -68,35 +73,40 @@ async def test_real_remote_inference_visual_product(tmp_path, monkeypatch):
 
     usage = UsageRecords()
     usage_logger = logging.getLogger(USAGE_LOGGER)
-    monkeypatch.setattr(usage_logger, "level", logging.INFO)
-    usage_logger.addHandler(usage)
     planning_from = None
 
-    def allow_cloud(agent):
-        agent.privacy_config.processing = "cloud"
-        if not agent.privacy_config.allows_cloud_llm():
-            raise AssertionError("processing 'cloud' does not allow cloud inference")
-        custody["privacy_processing"] = agent.privacy_config.processing
+    def cloud_permitted(agent):
+        mode, processing = agent.privacy_mode.value, agent.privacy_config.processing
+        custody["privacy_permits_cloud"] = {"mode": mode, "processing": processing}
+        record()
+        check_cloud_permitted(mode, processing)
 
     async def refuse_while_local(agent, client, plan_url, payload):
         nonlocal planning_from
         require_observable(usage_logger)
         # Only the processing dimension, which the planner reads at each call,
-        # is flipped. A full privacy-mode transition would also move storage
-        # in the middle of the session.
+        # is flipped, and then put back. A full privacy-mode transition would
+        # also move storage in the middle of the session.
+        permitted = agent.privacy_config.processing
         agent.privacy_config.processing = "local"
         before = len(usage.records)
         try:
             refused = await client.post(plan_url, json=payload)
         finally:
-            agent.privacy_config.processing = "cloud"
+            agent.privacy_config.processing = permitted
         calls = usage.records[before:]
-        custody["local_only_refusal"] = {"status": refused.status_code, "calls": summarize(calls)}
+        try:
+            body = refused.json()
+        except ValueError:
+            body = refused.text[:500]
+        custody["local_only_refusal"] = {"status": refused.status_code, "body": body, "calls": summarize(calls)}
         record()
-        check_local_only_refusal(refused.status_code, calls, route)
+        check_local_only_refusal(refused.status_code, body, calls)
         planning_from = len(usage.records)
 
     def served_by_named_route(evidence):
+        if planning_from is None:
+            raise AssertionError("the plan was checked before local_only_refusal ran")
         calls = usage.records[planning_from:]
         evidence["inference_calls"] = summarize(calls)
         check_served_by(calls, route, model)
@@ -104,12 +114,19 @@ async def test_real_remote_inference_visual_product(tmp_path, monkeypatch):
     inference = InferenceUnderTest(
         visual_model=f"{route}/{model}",
         llm_config=llm_config,
-        configure_agent=allow_cloud,
+        configure_agent=cloud_permitted,
         before_plan=refuse_while_local,
         after_plan=served_by_named_route,
     )
+    # ``setLevel``, not the attribute: it also clears the loggers' cached
+    # answers to "is INFO enabled?".
+    level = usage_logger.level
+    usage_logger.setLevel(logging.INFO)
+    usage_logger.addHandler(usage)
     try:
         await run_visual_product(tmp_path, monkeypatch, inference=inference, key=key, docker_socket=docker_socket,
                                  output=output, identity=identity, custody=custody, record=record)
     finally:
         usage_logger.removeHandler(usage)
+        usage_logger.setLevel(level)
+    check_callbacks_recorded(custody)
