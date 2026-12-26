@@ -602,6 +602,7 @@ class ProviderRegistry:
             # the injected client works. Point the adapter at the resolved
             # key so both surfaces authenticate with the same credential.
             adapter.api_key = api_key
+            adapter.base_url = str(client.base_url).rstrip("/")
             return client, adapter
 
         # --- Ollama (local or remote via OLLAMA_HOST) ---

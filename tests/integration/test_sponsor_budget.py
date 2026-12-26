@@ -453,9 +453,10 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger,
 @pytest.mark.parametrize(
     ("stream", "withdraw"), [(False, False), (True, False), (True, True)]
 )
+@pytest.mark.parametrize("region", ["global", "us"])
 @pytest.mark.parametrize("ledger", [1_000_000], indirect=True)
 async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
-    ledger, stream, withdraw, monkeypatch, tmp_path
+    ledger, stream, withdraw, region, monkeypatch, tmp_path
 ):
     import json
     import secrets
@@ -463,7 +464,7 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
     import openai
     from kestrel_sdk.spending import InferenceTariff
 
-    from kestrel_sovereign.llm.openrouter_adapter import OpenRouterAdapter
+    from kestrel_sovereign.llm.provider_registry import ProviderRegistry
     from kestrel_sovereign.llm.service import LLMService
     from kestrel_sovereign.llm.sponsor_transport import SponsorTransport
     from kestrel_sovereign.services.sponsor_dispatch import (
@@ -476,12 +477,17 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
 
     pool, budget, window = ledger
     tariff = InferenceTariff(400000, 500, 750000, 4500000, 550)
+    regional = region == "us"
+    us_url = "https://us.openrouter.ai/api/v1"
+    global_url = "https://openrouter.ai/api/v1"
+    base_url, other_url = (us_url, global_url) if regional else (global_url, us_url)
     policy = SponsorPolicy(
-        model="openai/gpt-5.4-mini",
-        provider_slug="openai",
+        model="deepseek/deepseek-v4.1-flash-1214" if regional else "openai/gpt-5.4-mini",
+        provider_slug="fireworks/us" if regional else "openai",
         provider_context_tokens=400000,
         credential=secrets.token_hex(24),
         tariff=tariff,
+        region=region,
     )
     async with pool.acquire() as conn, conn.transaction():
         assert await budget.reserve(
@@ -508,15 +514,25 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
             provider_slug=policy.provider_slug,
             provider_context_tokens=400001,
         )
-    adapter = OpenRouterAdapter()
+    registered = ProviderRegistry({})._build_route(
+        "openrouter",
+        "sponsored",
+        {"is_cloud": True},
+        {
+            "adapter": "OpenRouterAdapter",
+            "base_url": base_url + "/",
+            "api_key": secrets.token_hex(24),
+        },
+    )
+    assert registered is not None
+    adapter = registered.adapter
+    assert adapter.base_url == base_url
     grant = DispatchAuthority(
         pool, budget, window, b"operation", b"binding", window.ends_at, active
     )
     assert grant.reference == replace(grant).reference
     assert grant.reference != replace(grant, budget=SponsorBudget("other")).reference
-    async with openai.AsyncOpenAI(
-        api_key=secrets.token_hex(24), base_url="https://openrouter.ai/api/v1"
-    ) as owner:
+    async with registered.client as owner:
         async with adapter._client_lifetime(owner) as original:
             assert original is owner
         with sponsored_dispatch(grant, policy):
@@ -533,7 +549,9 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                     "vendor": "openrouter",
                     "route": "sponsored",
                     "adapter": adapter,
+                    "client": owner,
                     "model": policy.model,
+                    "base_url": base_url,
                     "is_local": False,
                     "is_cloud": True,
                 }
@@ -575,14 +593,23 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
             guard = SponsorTransport(current_dispatch())
             from kestrel_sovereign.services.sponsor_dispatch import sponsor_routes
 
-            public = {"adapter": adapter, "base_url": "https://openrouter.ai/api/v1"}
+            public = {"adapter": adapter, "base_url": base_url}
             assert sponsor_routes(
                 [
                     {"adapter": adapter, "base_url": "https://example.org/api/v1"},
+                    {"adapter": adapter, "base_url": other_url},
                     {"adapter": adapter, "local": True},
                     public,
                 ]
             ) == [public]
+            if regional:
+                async with openai.AsyncOpenAI(
+                    api_key=owner.api_key, base_url=global_url
+                ) as global_client:
+                    implicit_global = {"adapter": adapter, "client": global_client}
+                    assert sponsor_routes(
+                        [implicit_global, {**public, "client": global_client}, public]
+                    ) == [public]
             endpoint = {
                 "tag": policy.provider_slug,
                 "context_length": policy.provider_context_tokens,
@@ -608,7 +635,7 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
             ):
                 other = {
                     **endpoint,
-                    "tag": "openai/variant",
+                    "tag": f"{policy.provider_slug}/variant",
                     "pricing": {**endpoint["pricing"], key: price},
                 }
                 with pytest.raises(DispatchDenied):
@@ -620,6 +647,8 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                     guard.require_bounded_endpoints({**catalog, "endpoints": invalid})
             with pytest.raises(DispatchDenied):
                 guard.client("https://example.org/api/v1")
+            with pytest.raises(DispatchDenied):
+                guard.client(other_url)
             with pytest.raises(DispatchDenied):
                 LLMService._resolve_concrete_model(
                     None, policy.model, {"adapter": owner}
@@ -674,9 +703,17 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                 )
                 assert body["session_id"] == grant.reference
                 assert body["provider"]["only"] == [policy.provider_slug]
+                if regional:
+                    assert body["provider"]["zdr"] is True
+                    assert body["provider"]["data_collection"] == "deny"
+                    assert body["service_tier"] == "default"
+                    assert client.default_headers["X-OpenRouter-Cache"] == "false"
+                else:
+                    assert "zdr" not in body["provider"]
+                    assert "service_tier" not in body
 
                 # Exercise the transport's guard offline without sending requests.
-                async def check(*, headers=None, **replace):
+                async def check(*, headers=None, destination=None, **replace):
                     from openai._models import FinalRequestOptions
 
                     req = client._build_request(
@@ -687,15 +724,22 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                             headers=headers or {},
                         )
                     )
+                    if destination:
+                        req.url = req.url.copy_with(host=destination)
                     assert json.loads(req.content)["stream"] is stream
                     await wire_guard.authorize(req)
 
                 with pytest.raises(DispatchDenied, match="authorization"):
                     await check(headers={"Authorization": f"Bearer {owner.api_key}"})
+                with pytest.raises(DispatchDenied, match="endpoint"):
+                    await check(destination="openrouter.ai" if regional else "us.openrouter.ai")
 
                 for invalid in (
                     {"provider": {}},
                     {"provider": {**body["provider"], "only": ["other"]}},
+                    {"provider": {**body["provider"], "only": ["deepseek"]}},
+                    {"provider": {**body["provider"], "allow_fallbacks": True}},
+                    {"service_tier": "spot"},
                     {"n": 2},
                     {"max_completion_tokens": 501},
                     {"tools": [{"type": "web_search"}]},
@@ -703,6 +747,12 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                 ):
                     with pytest.raises(DispatchDenied):
                         await check(**invalid)
+                if regional:
+                    with pytest.raises(DispatchDenied, match="authorization"):
+                        await check(headers={"X-OpenRouter-Cache": "true"})
+                    for policy_override in ({"zdr": False}, {"data_collection": "allow"}):
+                        with pytest.raises(DispatchDenied, match="Unbounded"):
+                            await check(provider={**body["provider"], **policy_override})
                 if withdraw:
                     from kestrel_sovereign.execution_custody import (
                         bind_native_execution_admission,
