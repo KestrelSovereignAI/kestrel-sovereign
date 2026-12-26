@@ -14,7 +14,6 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
 from kestrel_sdk.computer_use import ActionRequest, Click, Key, Navigate, Scroll, TypeText, Wait
-from kestrel_sdk._validation import stable_token
 from kestrel_sdk.resources import ResourceConflict, ResourceUnsupported
 
 from kestrel_sovereign.execution_custody import (
@@ -50,14 +49,6 @@ class VisualProposal(BaseModel):
 
 
 _LOCALITIES = frozenset({"local", "remote", "unknown"})
-
-
-def _is_stable_token(value):
-    try:
-        stable_token(value, "visual_action_id")
-    except ValueError:
-        return False
-    return True
 
 
 def _attribution(result, correlation_id):
@@ -136,16 +127,16 @@ class VisualInference:
                     raise ExecutionAuthorityError("visual inference authority expired")
                 # One correlation ID and the visual subject on every attempt's
                 # telemetry row, including routes that failed after receiving
-                # the screenshot. Identifiers only; content stays redacted.
+                # the screenshot. The subject is written as custody-keyed
+                # digests, never the IDs (rv-3712-1d); with no custody key a
+                # label is omitted. Content stays redacted.
                 correlation_id = uuid4().hex
-                labels = (("visual_session_id", session_id),)
+                subject = [("visual_session_id", session_id)]
                 if _step_owner is not None:
-                    action_id = _step_owner.proposal_action_id()
-                    # A step ID need not be an SDK token (a finished step never
-                    # builds an ActionRequest); such a row is found through its
-                    # correlation ID alone.
-                    if _is_stable_token(action_id):
-                        labels += (("visual_action_id", action_id),)
+                    subject.append(("visual_action_id", _step_owner.proposal_action_id()))
+                labels = tuple(
+                    (kind, digest) for kind, identifier in subject
+                    if (digest := self.runtime.repository.attribution_label(kind, identifier)) is not None)
                 with bind_native_execution_admission(admit):
                     async with asyncio.timeout(remaining):
                         result = await self.llm_service.generate_with_messages(

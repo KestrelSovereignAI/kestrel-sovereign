@@ -54,6 +54,18 @@ def _sentinel_screen(x):
     x.h.adapter.observe = screenshot
 
 
+# Any well-formed label value, for tests of the LLM layer alone.
+DIGEST = "hmac:v1:" + "0" * 64
+OTHER_DIGEST = "hmac:v1:" + "f" * 64
+
+
+def _digest(x, kind, identifier):
+    """The row's stand-in for a visual ID: the custody repository's digest."""
+    digest = x.h.runtime.repository.attribution_label(kind, identifier)
+    assert digest is not None and identifier not in digest
+    return digest
+
+
 def _store(x):
     store = AsyncMock()
     x.service.set_observability_store(store)
@@ -117,8 +129,10 @@ async def test_plan_reports_the_route_that_answered_and_labels_its_row(inference
     assert row["provider"] == "openai:first" and row["success"] is True
     assert row["metadata"]["correlation_id"] == attribution["correlation_id"]
     assert row["metadata"]["locality"] == "local"
-    # visual_plan proposes; it owns no action ID.
-    assert row["metadata"]["record_labels"] == {"visual_session_id": x.session.session_id}
+    # visual_plan proposes; it owns no action ID. The row holds the session's
+    # digest, never the ID (rv-3712-1d).
+    assert row["metadata"]["record_labels"] == {
+        "visual_session_id": _digest(x, "visual_session_id", x.session.session_id)}
     (line,) = _usage_lines(caplog)
     assert line["correlation_id"] == attribution["correlation_id"]
     assert line["locality"] == "local" and "record_labels" not in line  # rv-3712-1c: the row only
@@ -146,7 +160,8 @@ async def test_every_route_that_received_the_screenshot_is_attributed(inference,
     assert (answered["provider"], answered["success"], answered["metadata"]["locality"]) == ("openai:second", True, "local")
     for row in (failed, answered):
         assert row["metadata"]["correlation_id"] == attribution["correlation_id"]
-        assert row["metadata"]["record_labels"]["visual_session_id"] == x.session.session_id
+        assert row["metadata"]["record_labels"]["visual_session_id"] == _digest(
+            x, "visual_session_id", x.session.session_id)
     assert [line["locality"] for line in _usage_lines(caplog)] == ["remote", "local"]
     # rv-3712-1b: one dispatch line per attempt, each joined by attempt_id to
     # the row and usage line its attempt left.
@@ -204,16 +219,16 @@ async def test_step_rows_carry_the_action_and_a_repeat_is_not_retained(inference
         first = await step(x, x.ctx, x.session.session_id)
         repeat = await step(x, x.ctx, x.session.session_id)
     (row,) = _rows(store)  # the repeat never plans or sends the screenshot again
-    assert row["metadata"]["record_labels"]["visual_action_id"] == "stable-step"
+    assert row["metadata"]["record_labels"]["visual_action_id"] == _digest(x, "visual_action_id", "stable-step")
     assert row["metadata"]["correlation_id"] == first["attribution"]["correlation_id"]
     assert first["attribution_state"] == "first_call"
     assert (repeat["attribution"], repeat["attribution_state"]) == (None, "not_retained")
 
 
 @pytest.mark.asyncio
-async def test_step_id_that_is_not_a_token_still_plans_without_an_action_label(inference):
+async def test_step_id_that_is_not_a_token_is_labelled_by_its_digest(inference):
     # A finished step never builds an ActionRequest, so its ID need not be an
-    # SDK token. Labelling must not turn such a step into a failure.
+    # SDK token. Its digest is a valid label all the same.
     x = inference
     store = _store(x)
     x.state.answer = {"action": None, "answer": "Finished"}
@@ -221,7 +236,7 @@ async def test_step_id_that_is_not_a_token_still_plans_without_an_action_label(i
         result = await step(x, x.ctx, x.session.session_id, identifier="step one")
     assert result["state"] == "finished" and result["attribution"]["provider"] == "openai:first"
     (row,) = _rows(store)
-    assert "visual_action_id" not in row["metadata"]["record_labels"]
+    assert row["metadata"]["record_labels"]["visual_action_id"] == _digest(x, "visual_action_id", "step one")
     assert row["metadata"]["correlation_id"] == result["attribution"]["correlation_id"]
 
 
@@ -257,25 +272,34 @@ def test_attempt_locality_is_local_only_for_a_local_route(provider_name, route, 
 
 
 @pytest.mark.parametrize("labels", [
-    [("visual_session_id", "s")],
-    (("visual_session_id", "has space"),),
-    (("Visual", "s"),),
-    (("correlation_id", "s"),),
-    (("visual_task_id", "s"),),
-    (("visual_session_id", "s"), ("visual_session_id", "t")),
+    [("visual_session_id", DIGEST)],
+    (("visual_session_id", "raw-session-id"),),  # rv-3712-1d: an ID is never a label value
+    (("visual_session_id", "hmac:v1:" + "0" * 63),),
+    (("visual_session_id", "hmac:v1:" + "A" * 64),),
+    (("visual_session_id", "hmac:v2:" + "0" * 64),),
+    (("visual_session_id", DIGEST + "\n"),),
+    (("visual_session_id", b"hmac:v1:" + b"0" * 64),),
+    (("Visual", DIGEST),),
+    (("correlation_id", DIGEST),),
+    (("visual_task_id", DIGEST),),
+    (("visual_session_id", DIGEST), ("visual_session_id", OTHER_DIGEST)),
     (("visual_session_id",),),
     (("visual_session_id", ""),),
-    (("visual_session_id", "x" * 257),),
 ])
-def test_record_labels_hold_only_identifiers(labels):
+def test_record_labels_hold_only_digests_under_closed_keys(labels):
     with pytest.raises(ValueError):
         LLMInvocationContext(record_labels=labels)
 
 
+def test_record_labels_accept_a_digest_under_each_key():
+    labels = (("visual_session_id", DIGEST), ("visual_action_id", OTHER_DIGEST))
+    assert LLMInvocationContext(record_labels=labels).record_labels == labels
+
+
 def test_record_labels_never_come_from_ambient_context():
-    ambient = LLMInvocationContext(record_labels=(("visual_session_id", "ambient"),))
+    ambient = LLMInvocationContext(record_labels=(("visual_session_id", DIGEST),))
     assert resolve_invocation_context(LLMInvocationContext(), ambient=ambient).record_labels == ()
-    explicit = LLMInvocationContext(record_labels=(("visual_session_id", "explicit"),))
+    explicit = LLMInvocationContext(record_labels=(("visual_session_id", OTHER_DIGEST),))
     assert resolve_invocation_context(explicit, ambient=ambient).record_labels == explicit.record_labels
 
 
@@ -286,7 +310,7 @@ async def test_caller_metadata_cannot_replace_fields_the_service_writes(inferenc
     x = inference
     store = _store(x)
     caplog.set_level(logging.INFO, logger="kestrel_sovereign.llm.service")
-    labels = (("visual_session_id", "real-session"),)
+    labels = (("visual_session_id", DIGEST),)
     await x.service._finalize_successful_invocation(
         LLMResponse(content="answer", input_tokens=1, output_tokens=1), "openai:api", "gpt-4o",
         path="generate", invocation_context=LLMInvocationContext(correlation_id="real-corr", record_labels=labels),
@@ -296,7 +320,7 @@ async def test_caller_metadata_cannot_replace_fields_the_service_writes(inferenc
     (row,) = _rows(store)
     metadata = row["metadata"]
     assert (metadata["locality"], metadata["attempt_id"]) == ("remote", "real-attempt")
-    assert metadata["record_labels"] == {"visual_session_id": "real-session"}
+    assert metadata["record_labels"] == {"visual_session_id": DIGEST}
     (line,) = _usage_lines(caplog)
     assert (line["locality"], line["attempt_id"]) == ("remote", "real-attempt")
     assert "record_labels" not in line
@@ -371,7 +395,7 @@ async def test_an_attempt_refused_by_its_guards_writes_no_dispatch_line(inferenc
     with x.h.bind(x.ctx), bind_native_execution_admission(refuse), pytest.raises(ExecutionAuthorityError):
         await x.service._run_provider_attempt(
             attempt(), route["name"], "gpt-4o", path="generate",
-            invocation_context=LLMInvocationContext(record_labels=(("visual_session_id", "s"),)), route=route)
+            invocation_context=LLMInvocationContext(record_labels=(("visual_session_id", DIGEST),)), route=route)
     assert adapter_ran == []
     assert _dispatch_lines(caplog) == [] and _rows(store) == [] and _usage_lines(caplog) == []
 
@@ -404,7 +428,8 @@ async def test_a_dispatch_line_that_cannot_be_written_closes_the_attempt(inferen
 async def _gated_store(x, tmp_path, privacy_mode, failure):
     """A real SQLite observability store under ``privacy_mode``'s own gate.
 
-    Its first write raises ``failure``; every later write goes through.
+    ``None`` binds no privacy provider, the store's legacy pass-through. Its
+    first write raises ``failure``; every later write goes through.
     """
     from kestrel_sovereign.a2a.stores.unified.observability_store import ObservabilityStore
     from kestrel_sovereign.privacy import get_privacy_preset
@@ -414,7 +439,8 @@ async def _gated_store(x, tmp_path, privacy_mode, failure):
     await backend.connect()
     store = ObservabilityStore(backend)
     await store.initialize()
-    store.set_privacy_config_provider(lambda: get_privacy_preset(privacy_mode))
+    if privacy_mode is not None:
+        store.set_privacy_config_provider(lambda: get_privacy_preset(privacy_mode))
     write = store.log_llm_call
     pending = [failure]
 
@@ -429,7 +455,8 @@ async def _gated_store(x, tmp_path, privacy_mode, failure):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("privacy_mode", sorted(PRIVACY_PRESETS))
+@pytest.mark.parametrize("privacy_mode", [*sorted(PRIVACY_PRESETS), None],
+                         ids=[*sorted(PRIVACY_PRESETS), "no-privacy-provider"])
 async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inference, caplog, tmp_path, privacy_mode):
     # rv-3712-1c conditions 1, 3 and 5: computer IDs are private metadata.
     # Every log record of a labelled visual step, including a failed attempt
@@ -437,7 +464,7 @@ async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inferenc
     # mode runs both of its privacy inputs: the LLM layer's local-only rule
     # and a real store's own gate, which decides what the persisted row keeps.
     x = inference
-    preset = PRIVACY_PRESETS[privacy_mode]
+    preset = PRIVACY_PRESETS[privacy_mode or "normal"]
     x.service.set_force_local_only_provider(lambda: not preset.allows_cloud_llm())
     action_id = "label-sentinel-step-3712"
     backend, store = await _gated_store(x, tmp_path, privacy_mode, RuntimeError(
@@ -457,21 +484,24 @@ async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inferenc
     assert len(_dispatch_lines(caplog)) == 2 and len(_usage_lines(caplog)) == 2
     assert any("Observability store failed" in record.getMessage() for record in caplog.records)
     # The first attempt's row failed to write; the second persisted as the
-    # mode allows: labels kept in NORMAL and PUBLIC, the whole metadata
-    # elided where no raw content persists.
+    # mode allows: digests kept in NORMAL, PUBLIC and with no provider bound,
+    # passed through the anonymizer in ANONYMOUS, the whole metadata elided
+    # where no raw content persists. No mode stores either ID (rv-3712-1d).
     [(metadata,)] = rows
+    assert x.session.session_id not in metadata and action_id not in metadata
     stored = json.loads(metadata)
-    labels = {"visual_session_id": x.session.session_id, "visual_action_id": action_id}
+    labels = {"visual_session_id": _digest(x, "visual_session_id", x.session.session_id),
+              "visual_action_id": _digest(x, "visual_action_id", action_id)}
     if preset.is_ephemeral() or preset.uses_temp_storage() or preset.requires_deidentification():
-        assert "record_labels" not in stored and x.session.session_id not in metadata
+        assert "record_labels" not in stored
     elif preset.requires_anonymization():
         assert set(stored["record_labels"]) == set(labels)
     else:
         assert stored["record_labels"] == labels
-    # aiosqlite's DEBUG tracer echoes every SQL parameter it binds: the visual
-    # repository's action ID and the LLM row's metadata JSON. That is a
-    # store-wide exposure outside the LLM layer, tracked in the #3712 debt
-    # issue and stated in the runtime doc. Only that tracer is set aside, and
+    # aiosqlite's DEBUG tracer echoes every SQL parameter it binds, the
+    # visual repository's raw action ID included. That is a store-wide
+    # exposure outside the LLM layer, tracked in the #3712 debt issue and
+    # stated in the runtime doc. Only that tracer is set aside, and
     # only at DEBUG: an aiosqlite warning or error, and every other logger,
     # Kestrel's at DEBUG included, is held to the rule.
     records = [record for record in caplog.records
@@ -481,12 +511,69 @@ async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inferenc
     assert action_id not in logged
 
 
+@pytest.mark.asyncio
+async def test_a_known_session_finds_its_rows_through_the_digest_helper(inference, tmp_path):
+    # rv-3712-1d: rows hold digests, so an operator who knows a session ID
+    # finds that session's attempts by computing its digest, and nothing else.
+    x = inference
+    backend, store = await _gated_store(x, tmp_path, "normal", RuntimeError("first write fails"))
+    client = _failing_first_route(x)
+    try:
+        with x.h.bind(x.ctx):
+            await x.planner.plan(x.ctx, x.session.session_id, "inspect")  # its first row fails to write
+            await x.planner.plan(x.ctx, x.session.session_id, "inspect")
+        rows = [json.loads(metadata) for (metadata,) in
+                await backend.fetch_all("SELECT metadata FROM a2a_llm_calls")]
+    finally:
+        await client.close()
+        await store.close()
+    wanted = x.h.runtime.repository.attribution_label("visual_session_id", x.session.session_id)
+    found = [row for row in rows if row["record_labels"]["visual_session_id"] == wanted]
+    # Three attempts (a failed and an answered one, then an answer); the
+    # first attempt's row failed to write.
+    assert len(found) == len(rows) == 2
+    assert x.h.runtime.repository.attribution_label("visual_session_id", "another-session") != wanted
+    assert x.h.runtime.repository.attribution_label("visual_action_id", x.session.session_id) != wanted
+
+
+@pytest.mark.asyncio
+async def test_the_digest_is_the_ruled_construction(inference):
+    # rv-3712-1d pins the format, so an operator can recompute it: hmac:v1:
+    # and HMAC-SHA256 under the custody key of a domain tag and [kind, id].
+    import hashlib
+    import hmac
+
+    repository = inference.h.runtime.repository
+    await repository.ensure_initialized()
+    message = b"llm-attribution-label-v1\0" + json.dumps(["visual_action_id", "step one"]).encode()
+    expected = "hmac:v1:" + hmac.new(repository._key, message, hashlib.sha256).hexdigest()
+    assert repository.attribution_label("visual_action_id", "step one") == expected
+
+
+def test_no_custody_key_means_no_digest():
+    from kestrel_sovereign.visual_computer.repository import VisualCustodyRepository
+
+    assert VisualCustodyRepository(db=None).attribution_label("visual_session_id", "s") is None
+
+
+@pytest.mark.asyncio
+async def test_a_label_without_a_digest_is_omitted_never_written_raw(inference, monkeypatch):
+    x = inference
+    store = _store(x)
+    monkeypatch.setattr(x.h.runtime.repository, "attribution_label", lambda kind, identifier: None)
+    with x.h.bind(x.ctx):
+        result = await x.planner.plan(x.ctx, x.session.session_id, "inspect")
+    (row,) = _rows(store)
+    assert "record_labels" not in row["metadata"]
+    assert row["metadata"]["correlation_id"] == result["attribution"]["correlation_id"]
+
+
 STORE_TEXT_SENTINEL = "STORE-TEXT-SENTINEL-3712"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("context", "withheld"), [
-    (LLMInvocationContext(record_labels=(("visual_session_id", "labelled-session"),)), True),
+    (LLMInvocationContext(record_labels=(("visual_session_id", DIGEST),)), True),
     (LLMInvocationContext(redact_content=True), True),
     (LLMInvocationContext(), False),
 ], ids=["labels-only", "redaction-only", "neither"])

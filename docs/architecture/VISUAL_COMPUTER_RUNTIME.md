@@ -301,16 +301,24 @@ A dispatch line with neither means the outcome was not recorded: the attempt
 was cancelled (including by the plan's own time limit), or the plan lost its
 execution authority after the screenshot was dispatched. Nothing is accounted
 in either case, by design. The row alone also holds `record_labels`:
-`visual_session_id`, plus `visual_action_id` for a step whose ID is an SDK
-token. Computer IDs are private metadata, as in the access log, so neither log
-line, no span and no logged error carries them, in any privacy mode; when the
-store fails to write a row with labels or redacted content, its warning names
-the exception class only. One exposure sits outside the LLM layer: with
-DEBUG logging on, aiosqlite's statement tracer prints the parameters of every
-SQL statement, including a SQLite store's row metadata (labels included) and
-the visual repository's action ID, in every mode whose store keeps that
-metadata. Keep the `aiosqlite` logger above DEBUG where these IDs matter; the
-#3712 debt issue tracks it. The labels sit under their own key, from a closed set
+`visual_session_id`, plus `visual_action_id` for a step. Each value is a
+digest, never the ID: `hmac:v1:` and an HMAC-SHA256, under the visual custody
+key, of a domain tag and `[kind, id]`. The visual layer computes it
+(`VisualCustodyRepository.attribution_label`), so the LLM service and the row
+never see a raw ID, and the invocation context refuses any label value that
+is not such a digest. Rows are durable history, so this holds in every
+privacy mode, including with no privacy provider bound; the mode's gate
+still applies on top. To find a known session's or step's attempts, compute
+its digest with the same helper. That works only while the same custody key
+is loaded, and with no key loaded a label is omitted, never written raw.
+Computer IDs are private metadata, as in the access log, so neither log line,
+no span and no logged error carries them or their digests; when the store
+fails to write a row with labels or redacted content, its warning names the
+exception class only. One exposure sits outside the LLM layer: with DEBUG
+logging on, aiosqlite's statement tracer prints the parameters of every SQL
+statement, including the visual repository's raw action ID. Keep the
+`aiosqlite` logger above DEBUG where these IDs matter; the #3712 debt issue
+tracks it. The labels sit under their own key, from a closed set
 of keys, so they can never replace a field the LLM service writes. A route is
 `local` only when its `is_local` flag is `True`. (The local-only routing filter
 accepts any truthy flag, so a route with a truthy non-boolean flag is routed as

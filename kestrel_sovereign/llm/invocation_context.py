@@ -10,13 +10,12 @@ explicit context they can pass through the invocation boundary.
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Iterator, Optional
-
-from kestrel_sdk._validation import stable_token
 
 from kestrel_sovereign.logging_config import correlation_id_var, session_id_var
 from kestrel_sovereign.turn_scope import turn_scoped
@@ -48,9 +47,10 @@ class LLMInvocationContext:
     its own ``record_labels`` key, so a label can never replace a field the
     service sets. They are private metadata (rv-3712-1c): no log line, span
     or error text carries them, and the row is held to the store's privacy
-    mode. They are identifiers only: a key is one of
-    ``RECORD_LABEL_KEYS`` and a value an SDK stable token, so no prompt,
-    answer or image can ride in one.
+    mode. A key is one of ``RECORD_LABEL_KEYS`` and a value is a keyed digest
+    of the identifier (``RECORD_LABEL_DIGEST``, rv-3712-1d), never the
+    identifier itself, so neither a raw ID nor any prompt, answer or image
+    can ride in one. The caller that owns the identifier computes the digest.
     Like ``budgeted_plan_model`` they belong to the explicit invocation;
     ambient state never supplies them.
     """
@@ -80,12 +80,18 @@ class LLMInvocationContext:
                 f"record_labels must be unique (key, value) pairs with keys from {sorted(RECORD_LABEL_KEYS)}"
             )
         for key, value in labels:
-            stable_token(value, f"record label {key}")
+            if type(value) is not str or RECORD_LABEL_DIGEST.fullmatch(value) is None:
+                raise ValueError(f"record label {key} must be an {RECORD_LABEL_DIGEST_PREFIX} digest")
 
 
 # The label keys are a closed set (#3712, rv-3712-1b): adding one is a
 # reviewed change here, never something a caller can do.
 RECORD_LABEL_KEYS = frozenset({"visual_session_id", "visual_action_id"})
+# A label value is ``hmac:v1:`` and a hex HMAC-SHA256 (rv-3712-1d): rows are
+# durable history, so they hold digests the identifier's owner can recompute,
+# never the identifier.
+RECORD_LABEL_DIGEST_PREFIX = "hmac:v1:"
+RECORD_LABEL_DIGEST = re.compile(re.escape(RECORD_LABEL_DIGEST_PREFIX) + "[0-9a-f]{64}")
 
 
 _EMPTY_INVOCATION_CONTEXT = LLMInvocationContext()
