@@ -37,7 +37,10 @@ from pydantic import SecretStr
 
 from kestrel_sovereign.llm.adapter import LLMResponse
 from kestrel_sovereign.llm.error_handling import LLMError
-from kestrel_sovereign.llm.image_utils import IMAGE_CONTEXT_RESERVE, project_image_budget
+from kestrel_sovereign.llm.image_utils import (
+    IMAGE_CONTEXT_RESERVE,
+    project_image_budget,
+)
 from kestrel_sovereign.llm.model_cache import get_shared_model_cache
 from kestrel_sovereign.llm.openai_adapter import OpenAIAdapter
 from kestrel_sovereign.llm.output_ceiling import attach_stop_reason
