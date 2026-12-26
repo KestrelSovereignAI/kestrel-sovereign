@@ -357,8 +357,8 @@ observability = [
 ]
 # Host-supervised Arize Phoenix trace backend (OTel pivot, #2570). On host
 # start the server supervises a local Phoenix subprocess (loopback HTTP, SQLite
-# storage). Nothing exports to it until the operator sets
-# OTEL_EXPORTER_OTLP_ENDPOINT (#4668; see PHOENIX_TRACE_CUSTODY.md).
+# storage). Nothing exports traces to it yet: an endpoint naming its ports is
+# withheld (#4668, #4676; see PHOENIX_TRACE_CUSTODY.md).
 # Phoenix 22.3 uses its own log handler with current OpenTelemetry.
 # Phoenix 23 requires Google Gen AI 3, which the Gemini adapter
 # does not yet declare.

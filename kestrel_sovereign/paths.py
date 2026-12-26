@@ -181,6 +181,10 @@ def spawned_agent_env(project_dir: Path) -> dict:
             if value is not None
         })
     withhold_ask_api_key(env)
+    # Imported here: the supervisor imports this module at load time.
+    from kestrel_sovereign.phoenix_supervisor import withhold_own_collector_endpoint
+
+    withhold_own_collector_endpoint(env)
     return env
 
 

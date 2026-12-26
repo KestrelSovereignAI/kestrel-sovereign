@@ -9,6 +9,7 @@ a self-owned ephemeral socket.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import socket
@@ -729,7 +730,7 @@ async def test_child_exit_then_takeover_is_not_queried_or_signalled(tmp_path, ha
 
 
 # ---------------------------------------------------------------------------
-# No automatic export: a lost startup race reaches nobody (rv-4668-1)
+# No export to this host's collector: a lost startup race reaches nobody (rv-4668-1)
 # ---------------------------------------------------------------------------
 
 
@@ -910,6 +911,54 @@ async def test_an_operator_endpoint_is_kept_and_reported_without_its_url(
     await client.aclose()
 
 
+@pytest.mark.asyncio
+async def test_an_endpoint_an_older_host_set_is_withheld_and_reported(
+    setup_env, harness, monkeypatch, telemetry_state,
+):
+    """Older hosts set ``OTEL_EXPORTER_OTLP_ENDPOINT`` to their own collector
+    in their own environment, and a coordinator restart hands that
+    environment to this host. It is withheld before Phoenix setup, so neither
+    the host nor any agent it starts exports to the port, and health says why
+    without showing the URL."""
+    inherited = "http://127.0.0.1:6006"  # what the older host set
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", inherited)
+    server = await _race(setup_env, harness, monkeypatch, "owned")
+    _contacted, client = _recording_upstream(monkeypatch)
+
+    await server._start_phoenix_supervision(setup_env)
+    _assert_nothing_exports(telemetry_state)  # the host and its boot agents
+    await setup_env.state.phoenix_task
+    _assert_nothing_exports(telemetry_state)  # agents started from now on
+
+    assert setup_env.state.phoenix_withheld_endpoint == ("OTEL_EXPORTER_OTLP_ENDPOINT",)
+    tracing = await server._phoenix_tracing_status(setup_env)
+    assert tracing["otlp_export"] == (
+        "off: withheld an endpoint naming this host's own Phoenix ports (#4668)"
+    )
+    assert inherited not in json.dumps(tracing)
+    setup_env.state.phoenix.stop()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_endpoint_is_withheld_even_when_phoenix_is_not_supervised(
+    setup_env, harness, monkeypatch, telemetry_state,
+):
+    """Another host's Phoenix may hold the port this host would have used, so
+    the endpoint is withheld whether or not this host supervises Phoenix."""
+    from kestrel_sovereign import server
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://localhost:6006/v1/traces")
+
+    await server._start_phoenix_supervision(setup_env)  # pytest: not supervised
+
+    assert setup_env.state.phoenix is None
+    assert setup_env.state.phoenix_withheld_endpoint == (
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    )
+    _assert_nothing_exports(telemetry_state)
+
+
 def test_no_endpoint_means_no_exporter_even_with_tracing_forced_on(
     monkeypatch, telemetry_state,
 ):
@@ -926,11 +975,94 @@ def test_no_endpoint_means_no_exporter_even_with_tracing_forced_on(
     assert telemetry_state.otlp_endpoint_configured() is False
 
 
-def test_the_guidance_endpoint_names_only_the_http_port(monkeypatch):
-    monkeypatch.setenv("KESTREL_PHOENIX_PORT", "6206")
-    monkeypatch.setenv("KESTREL_PHOENIX_GRPC_PORT", "4517")
+_OTLP_VARIABLES = ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
 
-    assert ps.phoenix_otlp_endpoint() == "http://127.0.0.1:6206"
+
+@pytest.mark.parametrize("variable", _OTLP_VARIABLES)
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://127.0.0.1:6006",  # what older hosts set automatically
+        "http://localhost:6006/",
+        "https://LOCALHOST:6006/v1/traces",
+        "http://127.0.0.2:6006",
+        "http://[::1]:4317",
+        "http://0.0.0.0:4317",
+        "http://[::]:6006",
+        "http://[::ffff:127.0.0.1]:6006",
+    ],
+)
+def test_an_endpoint_naming_this_hosts_phoenix_ports_is_withheld(
+    monkeypatch, caplog, variable, endpoint,
+):
+    unset_environment(monkeypatch, "KESTREL_PHOENIX_PORT", "KESTREL_PHOENIX_GRPC_PORT")
+    env = {variable: endpoint, "PATH": "/usr/bin"}
+
+    with caplog.at_level(logging.WARNING, logger=ps.__name__):
+        assert ps.withhold_own_collector_endpoint(env) == (variable,)
+
+    assert env == {"PATH": "/usr/bin"}
+    assert variable in caplog.text
+    assert endpoint not in caplog.text  # the value is never logged
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://collector.internal:4318",
+        "http://127.0.0.1:4318",  # this machine, another port
+        "http://10.0.0.5:6006",  # another machine, the same port
+        "http://127.0.0.1",  # port 80
+        "http://127.0.0.1:notaport",
+        "not a url",
+    ],
+)
+def test_an_endpoint_naming_another_collector_is_kept(monkeypatch, endpoint):
+    unset_environment(monkeypatch, "KESTREL_PHOENIX_PORT", "KESTREL_PHOENIX_GRPC_PORT")
+    env = {name: endpoint for name in _OTLP_VARIABLES}
+
+    assert ps.withhold_own_collector_endpoint(env) == ()
+    assert env == {name: endpoint for name in _OTLP_VARIABLES}
+
+
+def test_own_ports_are_read_from_the_environment_being_built(monkeypatch):
+    """A child's environment is judged by the ports in it, not this process's."""
+    monkeypatch.setenv("KESTREL_PHOENIX_PORT", "6006")
+    monkeypatch.setenv("KESTREL_PHOENIX_GRPC_PORT", "4317")
+    env = {
+        "KESTREL_PHOENIX_PORT": "6206",
+        "KESTREL_PHOENIX_GRPC_PORT": "4517",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:6006",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:4517/v1/traces",
+    }
+
+    assert ps.withhold_own_collector_endpoint(env) == ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",)
+    assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://127.0.0.1:6006"
+
+
+def test_the_launcher_withholds_an_own_collector_endpoint_from_every_child(
+    tmp_path, monkeypatch,
+):
+    """The restart CLI starts the host, and the host starts its agents,
+    through one environment builder. An own-collector endpoint inherited from
+    an older host, or written in ``.env``, reaches neither; an endpoint naming
+    another collector does."""
+    from kestrel_sovereign import paths
+
+    unset_environment(
+        monkeypatch, "KESTREL_PHOENIX_PORT", "KESTREL_PHOENIX_GRPC_PORT", *_OTLP_VARIABLES
+    )
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:6006")
+    env_file = tmp_path / ".env"
+    env_file.write_text("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4317\n")
+
+    for built in (paths.spawned_agent_env(tmp_path), ProcessManager(tmp_path)._load_env()):
+        assert not set(_OTLP_VARIABLES) & set(built)
+    assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://127.0.0.1:6006"  # a copy
+
+    env_file.write_text("OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.internal:4318\n")
+    built = ProcessManager(tmp_path)._load_env()
+    assert built["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://collector.internal:4318"
 
 
 # ---------------------------------------------------------------------------
@@ -953,12 +1085,11 @@ def test_hosts_on_separate_ports_do_not_see_each_other(tmp_path, harness):
     _nothing_touched(harness)
 
 
-def test_port_settings_drive_endpoint_proxy_target_and_child(tmp_path, monkeypatch):
+def test_port_settings_drive_proxy_target_and_child(tmp_path, monkeypatch):
     monkeypatch.setenv("KESTREL_PHOENIX_PORT", "6206")
     monkeypatch.setenv("KESTREL_PHOENIX_GRPC_PORT", "4517")
     sup = ps.PhoenixSupervisor(working_dir=tmp_path / "host-b")
 
-    assert ps.phoenix_otlp_endpoint() == "http://127.0.0.1:6206"
     assert sup.upstream_url("v1/traces") == "http://127.0.0.1:6206/v1/traces"
     child_env = sup.build_env(base_env={})
     assert (child_env["PHOENIX_PORT"], child_env["PHOENIX_GRPC_PORT"]) == ("6206", "4517")
@@ -1287,6 +1418,63 @@ def test_stop_escalates_to_kill_through_the_handle(tmp_path, harness, monkeypatc
     _nothing_touched(harness)
 
 
+class _Unkillable(_Child):
+    """A child that ignores every signal, as one stuck in the kernel does."""
+
+    def terminate(self):
+        self.signals.append("terminate")
+
+    def kill(self):
+        self.signals.append("kill")
+
+
+def test_a_child_that_outlives_sigkill_keeps_its_record(
+    tmp_path, harness, monkeypatch, caplog,
+):
+    """Its record stays, so the next boot refuses to start beside it."""
+    monkeypatch.setattr(ps.subprocess, "Popen", _Unkillable)
+    monkeypatch.setattr(ps, "_KILL_WAIT_SECONDS", 0.05)
+    sup = _supervisor(tmp_path)
+    assert sup.start(wait_for_health=False) is True
+    child = _Child.instances[-1]
+    written = sup.pid_file.read_bytes()
+
+    with caplog.at_level(logging.ERROR, logger=ps.__name__):
+        sup.stop(timeout=0.05)
+
+    assert child.signals == ["terminate", "kill"]
+    assert sup.pid_file.read_bytes() == written
+    assert sup.process is None  # detached either way
+    assert f"PID {child.pid}) did not exit after SIGKILL" in caplog.text
+    assert _supervisor(tmp_path).start(wait_for_health=False) is False
+    assert len(_Child.instances) == 1
+    _nothing_touched(harness)
+
+
+def test_a_discarded_child_that_ignores_sigterm_is_killed_through_its_handle(
+    tmp_path, harness, monkeypatch,
+):
+    """When start() gives up on a child it just spawned, it escalates."""
+
+    class _Stubborn(_Child):
+        def terminate(self):
+            self.signals.append("terminate")  # ignored: still running
+
+    def unsecured(self, identity):
+        raise ps.PhoenixStorageError("record directory replaced")
+
+    monkeypatch.setattr(ps.subprocess, "Popen", _Stubborn)
+    monkeypatch.setattr(ps, "_KILL_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(ps.PhoenixSupervisor, "_write_pid_record", unsecured)
+    sup = _supervisor(tmp_path)
+
+    assert sup.start(wait_for_health=False) is False
+    assert "PID file could not be secured" in sup.last_refusal
+    assert _Child.instances[-1].signals == ["terminate", "kill"]
+    assert sup.process is None
+    _nothing_touched(harness)
+
+
 def test_ports_held_by_another_reads_the_listener_table_only(
     tmp_path, harness, monkeypatch,
 ):
@@ -1449,7 +1637,9 @@ async def test_phoenix_setup_when_custody_fails_supervises_nothing(
     await server._start_phoenix_supervision(setup_env)
 
     assert setup_env.state.phoenix is None
-    assert "custody could not be established" in setup_env.state.phoenix_disabled_reason
+    assert setup_env.state.phoenix_disabled_reason.startswith(
+        "private trace-store custody could not be established: test custody denial"
+    )
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
     assert "KESTREL_OTEL_PROJECT" not in os.environ
 
@@ -1468,7 +1658,9 @@ async def test_phoenix_setup_refuses_a_foreign_collector(
     await server._start_phoenix_supervision(setup_env)
 
     assert setup_env.state.phoenix is None
-    assert "did not spawn" in setup_env.state.phoenix_disabled_reason
+    reason = setup_env.state.phoenix_disabled_reason
+    assert reason.startswith("its ports or PID record are not clear: ")  # as start() says
+    assert "did not spawn" in reason and "custody" not in reason
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
     assert "KESTREL_OTEL_PROJECT" not in os.environ
     assert _Child.instances == []

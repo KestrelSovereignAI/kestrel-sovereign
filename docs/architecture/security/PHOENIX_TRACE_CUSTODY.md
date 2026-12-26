@@ -87,8 +87,8 @@ stored record. Two assumptions remain:
 
 Kestrel checks two things twice: in the host lifespan before the custody
 preflight, and again in the background start just before launching. It fails
-closed if either is not clear. Nothing exports to the collector automatically
-either way (see *No automatic export* below):
+closed if either is not clear. Nothing exports to the collector either way
+(see *No export to this host's collector* below):
 
 - **The PID record.** `phoenix.pid` holds the last child's `pid`,
   `started_at`, `root`, `port`, `grpc_port` and, where the kernel provides one,
@@ -135,36 +135,50 @@ ports are free, then remove `phoenix.pid` if it is still present and unchanged
 (a stale record is also discarded on its own), and restart Kestrel. Never stop
 whatever PID the record contains without that check, and never remove a record
 another host has since written. A launcher that stops Phoenix when the host
-dies is tracked separately.
+dies is tracked in #4677.
 
-### No automatic export
+### No export to this host's collector
 
-Kestrel never sets `OTEL_EXPORTER_OTLP_ENDPOINT` itself (#4668, ruling
-rv-4668-1). An exporter holds a bare URL such as `http://127.0.0.1:6006`, not
-an owner. Whoever holds that port when a span is sent receives it: another
-host that won the port during this host's startup, or a process that binds it
-after this host's child exits. Changing the environment later cannot recall an
-endpoint already copied into an agent, or a span already sent. So the host's
-own tracer and every agent it starts export nothing unless the operator sets
-an endpoint. Kestrel still defaults `KESTREL_OTEL_PROJECT` to `kestrel-fleet`,
-because a project names no destination.
+Nothing exports traces to this host's Phoenix (#4668, ruling rv-4668-1). An
+exporter holds a bare URL such as `http://127.0.0.1:6006`, not an owner.
+Whoever holds that port when a span is sent receives it: another host that won
+the port during this host's startup, or a process that binds it after this
+host's child exits. Changing the environment later cannot recall an endpoint
+already copied into an agent, or a span already sent. Kestrel still defaults
+`KESTREL_OTEL_PROJECT` to `kestrel-fleet`, because a project names no
+destination.
 
-**Coverage cost.** With no operator endpoint, the local Phoenix records no
-traces at all: not the host's, not the agents' started at boot, and not those
-started later. `/health/detailed` shows this as
-`tracing.otlp_export: "off: set OTEL_EXPORTER_OTLP_ENDPOINT to export (#4668)"`,
-or `"operator-configured"` when an endpoint is set (the URL is not shown). With
-no endpoint, nothing exports: the Kestrel SDK builds no exporter without one,
-even when `KESTREL_TRACING_ENABLED=1`.
+**An endpoint naming this host's ports is withheld.** Kestrel removes
+`OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` when
+either names this machine (`localhost`, a loopback address, or `0.0.0.0` /
+`::`) at this host's `KESTREL_PHOENIX_PORT` or `KESTREL_PHOENIX_GRPC_PORT`,
+whoever set it. It does so in two places: the host's own environment, at
+Phoenix setup and before any tracer or agent reads it, whether or not this host
+supervises Phoenix; and every environment the launcher builds for a child,
+which is how `kestrel start` and `kestrel restart` start the host and how the
+host starts its agents. Older hosts set exactly such an endpoint in their own
+environment, and a coordinator restart hands that environment to the new host,
+where it would otherwise look like an operator's choice. A warning names the
+variable, never its value. A name that only resolves to this machine is not
+recognised, because nothing is resolved.
 
-**Opting in.** An operator who accepts the risk can set
-`OTEL_EXPORTER_OTLP_ENDPOINT` to this host's collector (the host logs it at
-startup, `http://127.0.0.1:<KESTREL_PHOENIX_PORT>`). Kestrel then neither
-changes nor withdraws it, and none of the checks below govern it: a collector
-that replaces this host's child on that port receives every later span. Do
-this only on a machine where no other host can bind those ports.
+**An endpoint naming another collector is kept.** Kestrel neither changes nor
+withdraws it, and none of the checks below govern it. That includes a port on
+this machine that is not this host's: two hosts on one machine with separate
+ports can still send one host's spans to the other's collector if an operator
+points them there.
 
-**What would restore automatic export safely** (tracked separately): an
+**Coverage cost.** Unless the operator names another collector, Phoenix
+records no traces at all: not the host's, not the agents' started at boot, and
+not those started later. `/health/detailed` reports `tracing.otlp_export` as
+`"operator-configured"` (an endpoint naming another collector; the URL is not
+shown), `"off: withheld an endpoint naming this host's own Phoenix ports
+(#4668)"`, or `"off: set OTEL_EXPORTER_OTLP_ENDPOINT to a collector other than
+this host's Phoenix to export (#4668)"`. With no endpoint, nothing exports: the
+Kestrel SDK builds no exporter without one, even when
+`KESTREL_TRACING_ENABLED=1`.
+
+**What would restore export to this collector safely** (#4676): an
 authenticated relay on an endpoint the host itself holds. It would admit only
 this host's senders, forward only to this host's own child, and drop spans,
 including queued retries, once that proof is lost. A boolean check followed by
@@ -177,7 +191,7 @@ The `/phoenix` proxy, the embed-session mint, the startup health wait and
 descendant) holds **both** of its listeners: one on exactly `127.0.0.1:<port>`
 (HTTP) and one on `<grpc_port>` (Phoenix binds gRPC on the IPv6 wildcard `[::]`
 itself, in the 17.7 and 20.23 releases checked, so any address the child holds
-there counts). A split bind, where another process won one of the two ports, is
+there counts; whether that exposes the receiver beyond this machine is #4681). A split bind, where another process won one of the two ports, is
 not ownership. The child's exit is seen on the next check, and a verdict for a
 running child is cached for one second. If the check fails, the proxy returns
 `503` ("Phoenix not served by this host") without contacting the port.
@@ -198,9 +212,10 @@ supervising: the reason clears itself once the child holds both ports.
 Give each host its own `KESTREL_HOME` (or `KESTREL_PHOENIX_WORKING_DIR`)
 **and** its own `KESTREL_PHOENIX_PORT` and `KESTREL_PHOENIX_GRPC_PORT`, or
 disable tracing on one with `KESTREL_PHOENIX_ENABLED=0`. Also make sure the
-second host does not inherit an explicit `OTEL_EXPORTER_OTLP_ENDPOINT` from its
-shell or `.env` files: Kestrel never changes an operator-supplied endpoint, so
-these checks do not govern it.
+second host does not inherit an `OTEL_EXPORTER_OTLP_ENDPOINT` naming the first
+host's ports from its shell or `.env` files: only an endpoint naming a host's
+own ports is withheld, so one naming the other host's ports is kept and these
+checks do not govern it.
 
 ### Limits
 
@@ -224,9 +239,12 @@ These checks do not give exclusive ownership of the ports.
   IPv6-only and dual-stack (`[::]`) holders are not probed.
 - **The collision check matches by port.** Any listener on a configured port,
   on any address, refuses the boot, including an unrelated OpenTelemetry
-  collector on 4317. That fails closed; narrowing it is tracked separately.
+  collector on 4317. That fails closed; narrowing it is #4680.
 - **Only the child is signalled.** A descendant that outlives the child and
-  keeps a port makes later starts refuse until the operator stops it.
+  keeps a port makes later starts refuse until the operator stops it (#4679).
+- **The ownership check runs on the event loop.** The proxy and the
+  reachability check read the child's descendants and sockets synchronously,
+  at most once a second per supervisor (#4678).
 - **Staleness without birth identity.** Where the kernel provides no birth
   identity (Windows, or a PID namespace whose `/proc` is not its own), a
   record whose PID was reused within the shared 0.05 s start-time tolerance

@@ -24,15 +24,17 @@ spawned in this host process, held through its own ``Popen`` handle. It never
 adopts or signals any other process on the strength of a PID record or a
 listener table. At boot, if a configured Phoenix port is held by anything at
 all, or this store's PID record names a process that may still run (a
-possible orphan of an earlier run), supervision fails closed before the OTLP
-endpoint is advertised, with a message naming what to stop; nothing is
-contacted or signalled. The cost is that an orphan left by a hard-killed host
-is no longer cleaned up automatically. After startup the proxy, mint and
-health check that the child holds the port before each use, but a connection
-made after a successful check is not bound to the checked process, and an
-exporter endpoint already advertised is never re-checked. Those are limits
-documented in ``docs/architecture/security/PHOENIX_TRACE_CUSTODY.md``; this
-module does not claim exclusive ownership of the endpoint.
+possible orphan of an earlier run), supervision fails closed with a message
+on how to verify what holds it; nothing is contacted or signalled. The cost
+is that an orphan left by a hard-killed host is no longer cleaned up
+automatically. Nothing exports traces to this host's collector: an exporter
+holds a bare URL, not an owner, so an OTLP endpoint naming this host's
+Phoenix ports is withheld (:func:`withhold_own_collector_endpoint`). After
+startup the proxy, mint and health check that the child holds both of its
+ports before each use, but a connection made after a successful check is not
+bound to the checked process. Those are limits documented in
+``docs/architecture/security/PHOENIX_TRACE_CUSTODY.md``; this module does not
+claim exclusive ownership of either port.
 
 Graceful degrade is a hard requirement: if ``arize-phoenix`` is not importable,
 :func:`phoenix_available` returns ``False`` and the host is unaffected — one log
@@ -44,6 +46,7 @@ from __future__ import annotations
 
 import errno
 import importlib.util
+import ipaddress
 import json
 import logging
 import os
@@ -59,7 +62,9 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Mapping, MutableMapping
 from typing import TYPE_CHECKING, Optional
+from urllib.parse import urlsplit
 
 import httpx
 import itsdangerous
@@ -68,6 +73,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from kestrel_sovereign.paths import PHOENIX_WORKING_DIR_ENV, runtime_path_env
+from kestrel_sovereign.telemetry import OTLP_ENDPOINT_VARIABLES
 from kestrel_sovereign.private_storage import (
     PRIVATE_DIRECTORY_MODE,
     PRIVATE_FILE_MODE,
@@ -90,8 +96,8 @@ PHOENIX_BIND_HOST = "127.0.0.1"
 
 #: Default Phoenix HTTP/UI port (also serves HTTP OTLP at ``/v1/traces``).
 DEFAULT_PHOENIX_PORT = 6006
-#: Default Phoenix gRPC OTLP collector port (what ``OTEL_EXPORTER_OTLP_ENDPOINT``
-#: points at — the framework's exporter in ``telemetry.py`` is gRPC).
+#: Default Phoenix gRPC OTLP collector port. Phoenix binds it on the IPv6
+#: wildcard itself (#4681); ownership requires the child to hold it too.
 DEFAULT_PHOENIX_GRPC_PORT = 4317
 
 #: Sub-path the UI is served under for same-origin embedding.
@@ -191,19 +197,28 @@ def should_supervise_phoenix() -> bool:
     return phoenix_enabled()
 
 
-def phoenix_port() -> int:
-    """Phoenix HTTP/UI port (``KESTREL_PHOENIX_PORT``, default 6006)."""
+def phoenix_port(env: Optional[Mapping[str, str]] = None) -> int:
+    """Phoenix HTTP/UI port (``KESTREL_PHOENIX_PORT``, default 6006).
+
+    Read from ``env`` when given (an environment being built for a child),
+    otherwise from this process's environment.
+    """
+    source = os.environ if env is None else env
     try:
-        return int(os.environ.get("KESTREL_PHOENIX_PORT", DEFAULT_PHOENIX_PORT))
+        return int(source.get("KESTREL_PHOENIX_PORT", DEFAULT_PHOENIX_PORT))
     except (TypeError, ValueError):
         return DEFAULT_PHOENIX_PORT
 
 
-def phoenix_grpc_port() -> int:
-    """Phoenix gRPC OTLP port (``KESTREL_PHOENIX_GRPC_PORT``, default 4317)."""
+def phoenix_grpc_port(env: Optional[Mapping[str, str]] = None) -> int:
+    """Phoenix gRPC OTLP port (``KESTREL_PHOENIX_GRPC_PORT``, default 4317).
+
+    Read from ``env`` when given, as :func:`phoenix_port` is.
+    """
+    source = os.environ if env is None else env
     try:
         return int(
-            os.environ.get("KESTREL_PHOENIX_GRPC_PORT", DEFAULT_PHOENIX_GRPC_PORT)
+            source.get("KESTREL_PHOENIX_GRPC_PORT", DEFAULT_PHOENIX_GRPC_PORT)
         )
     except (TypeError, ValueError):
         return DEFAULT_PHOENIX_GRPC_PORT
@@ -243,18 +258,68 @@ def legacy_phoenix_working_dir() -> Path:
     return _absolute_without_following_leaf(project_dir() / "phoenix")
 
 
-def phoenix_otlp_endpoint() -> str:
-    """The OTLP/HTTP endpoint of this host's collector, for operator guidance.
+def _names_local_port(endpoint: str, ports: frozenset[int]) -> bool:
+    """Whether ``endpoint`` is a URL on this machine at one of ``ports``.
 
-    Nothing sets it automatically (#4668): an operator who wants the host and
-    agents to export here sets ``OTEL_EXPORTER_OTLP_ENDPOINT`` to it. Every
-    Kestrel emitter uses ``opentelemetry-exporter-otlp-proto-http``
-    (POST ``{endpoint}/v1/traces``), which Phoenix serves on its main HTTP
-    port — NOT the gRPC collector port (4317). Pointing the HTTP exporter at
-    the gRPC port yields ``BadStatusLine`` errors (HTTP/2 frames in an
-    HTTP/1.1 response) and no spans.
+    This machine means ``localhost``, a loopback address, or an unspecified
+    address (``0.0.0.0``, ``::``), which a connect also sends here. A name
+    that only resolves here is not recognised: nothing is resolved.
     """
-    return f"http://{PHOENIX_BIND_HOST}:{phoenix_port()}"
+    try:
+        parts = urlsplit(endpoint.strip())
+        port = parts.port
+    except ValueError:
+        return False
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parts.scheme.lower())
+    host = (parts.hostname or "").lower()
+    if port not in ports or not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return address.is_loopback or address.is_unspecified
+
+
+def withhold_own_collector_endpoint(env: MutableMapping[str, str]) -> tuple[str, ...]:
+    """Remove every OTLP endpoint in ``env`` that names this host's Phoenix ports.
+
+    No exporter can be held to this host's own child (#4668, ruling
+    rv-4668-1): it sends to whoever holds the port when a span leaves. So an
+    endpoint on this machine at this host's ``KESTREL_PHOENIX_PORT`` or
+    ``KESTREL_PHOENIX_GRPC_PORT`` is never kept, whoever set it. That
+    includes the value older Kestrel hosts set automatically, which a restart
+    carries into the new host's environment, where it would otherwise look
+    like an operator's choice. An endpoint naming any other destination is
+    the operator's and is left alone. The ports are read from ``env`` itself,
+    so an environment built for a child is judged by that child's ports.
+
+    Logs a warning naming each variable removed, never its value, and
+    returns their names.
+    """
+    ports = frozenset({phoenix_port(env), phoenix_grpc_port(env)})
+    removed = []
+    for name in OTLP_ENDPOINT_VARIABLES:
+        value = env.get(name)
+        if value and _names_local_port(value, ports):
+            del env[name]
+            removed.append(name)
+    if removed:
+        logger.warning(
+            "Withheld %s: it names this host's own Phoenix ports (%s), and no "
+            "exporter can be held to this host's own collector (#4668). "
+            "Nothing exports traces unless an endpoint names another "
+            "collector; see PHOENIX_TRACE_CUSTODY.md.",
+            ", ".join(removed),
+            ", ".join(str(port) for port in sorted(ports)),
+        )
+    return tuple(removed)
 
 
 def autowire_otel_project(env: Optional[dict] = None) -> Optional[str]:
@@ -337,13 +402,6 @@ def _secure_storage_tree(root: Path) -> None:
             ) from exc
 
 
-def _read_pid_file(path: Path) -> Optional[int]:
-    try:
-        return int(path.read_text().strip())
-    except (ValueError, OSError):
-        return None
-
-
 def _copy_store_across_filesystems(source: Path, destination: Path) -> None:
     """Copy a stopped, already-hardened store through a private staging dir."""
     try:
@@ -422,8 +480,8 @@ class PhoenixOwnershipError(PhoenixStorageError):
     Raised when a port is held by anything at all before this host spawns its
     child, or when the record names a process that may still run (a possible
     orphan of an earlier run). A subclass of the custody error, so every
-    caller that already fails closed on custody (no OTLP autowiring, no
-    spawn, ``/phoenix`` 503) does the same.
+    caller that already fails closed on custody (no spawn, ``/phoenix`` 503)
+    does the same.
     """
 
 
@@ -772,11 +830,22 @@ class PhoenixSupervisor:
         # disabled until the operator resolves the migration error.
         _secure_storage_tree(legacy)
 
-        legacy_pid = _read_pid_file(legacy / "phoenix.pid")
-        if legacy_pid and self._pid_alive(legacy_pid):
+        # Read as this store's own record is, so a JSON record (one this
+        # version wrote while an override pointed here) or an unreadable one
+        # defers the migration instead of reading as no writer at all.
+        try:
+            legacy_record = self._read_pid_record(legacy / "phoenix.pid")
+        except PhoenixOwnershipError as exc:
             raise PhoenixStorageError(
-                f"legacy Phoenix store {legacy} belongs to live PID {legacy_pid}; "
-                "stop that Phoenix process, then restart Kestrel to migrate it"
+                f"legacy Phoenix store {legacy} is not migrated while its PID "
+                f"record cannot be read ({exc}); confirm that no Phoenix "
+                "serves it, then restart Kestrel to migrate it"
+            ) from exc
+        if legacy_record is not None and self._pid_alive(legacy_record.pid):
+            raise PhoenixStorageError(
+                f"legacy Phoenix store {legacy} belongs to live PID "
+                f"{legacy_record.pid}; stop that Phoenix process, then restart "
+                "Kestrel to migrate it"
             )
 
         if _path_exists(self.working_dir):
@@ -837,10 +906,10 @@ class PhoenixSupervisor:
         """Whether THIS supervisor's collector answers (#2589).
 
         The mint, ``/health/detailed`` and the startup wait gate on this rather
-        than ``process.poll()``, so they track the process actually serving the
-        port. Ownership is checked first (:meth:`owns_collector`): a port the
-        check finds held by anything but this supervisor's own child is
-        reported unreachable and is not contacted.
+        than on ``process.poll()`` alone: a running child that has not bound
+        yet is not reachable. Ownership is checked first
+        (:meth:`owns_collector`): unless this supervisor's own child holds both
+        of its ports, nothing is contacted and the answer is ``False``.
         """
         if not self.owns_collector():
             return False
@@ -853,13 +922,15 @@ class PhoenixSupervisor:
             return False
 
     # -- PID record: which process this store launched --------------------
-    def _read_pid_record(self) -> Optional[_PidRecord]:
-        """Read this store's PID record without following a link.
+    def _read_pid_record(self, path: Optional[Path] = None) -> Optional[_PidRecord]:
+        """Read this store's PID record, or the one at ``path``, without
+        following a link.
 
-        Returns ``None`` only when no record exists. A record that exists but
-        cannot be read as one is never treated as absent: absence would let a
-        live, unidentified child of this store keep running beside a second
-        Phoenix on the same trace store.
+        ``path`` is for the legacy store's record, which is held to the same
+        reading. Returns ``None`` only when no record exists. A record that
+        exists but cannot be read as one is never treated as absent: absence
+        would let a live, unidentified child of this store keep running beside
+        a second Phoenix on the same trace store.
 
         Raises:
             PhoenixOwnershipError: the record exists but is unreadable,
@@ -868,32 +939,33 @@ class PhoenixSupervisor:
         # O_NONBLOCK so a FIFO planted at the record's path cannot block the
         # open (and with it the lifespan); fstat then refuses it as no regular
         # file. Ignored for the regular file a record should be.
+        record_path = self.pid_file if path is None else path
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(self.pid_file, flags)
+            fd = os.open(record_path, flags)
         except FileNotFoundError:
             return None
         except OSError as exc:
             raise PhoenixOwnershipError(
-                f"cannot read Phoenix PID record {self.pid_file}: {exc}"
+                f"cannot read Phoenix PID record {record_path}: {exc}"
             ) from exc
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 raise PhoenixOwnershipError(
-                    f"Phoenix PID record {self.pid_file} is not a single-link "
+                    f"Phoenix PID record {record_path} is not a single-link "
                     "regular file; ownership cannot be established"
                 )
             raw = os.read(fd, _PID_RECORD_MAX_BYTES + 1)
         except OSError as exc:
             raise PhoenixOwnershipError(
-                f"cannot read Phoenix PID record {self.pid_file}: {exc}"
+                f"cannot read Phoenix PID record {record_path}: {exc}"
             ) from exc
         finally:
             os.close(fd)
-        return self._parse_pid_record(raw)
+        return self._parse_pid_record(raw, record_path)
 
-    def _parse_pid_record(self, raw: bytes) -> _PidRecord:
+    def _parse_pid_record(self, raw: bytes, record_path: Path) -> _PidRecord:
         """Parse the record :meth:`_write_pid_record` writes, or a bare PID.
 
         Field validation is :func:`recorded_pid` / :func:`recorded_start_time`,
@@ -906,7 +978,7 @@ class PhoenixSupervisor:
         )
 
         malformed = (
-            f"Phoenix PID record {self.pid_file} is malformed; confirm that no "
+            f"Phoenix PID record {record_path} is malformed; confirm that no "
             "Phoenix serves this trace store, remove the record, then restart "
             "Kestrel"
         )
@@ -1126,9 +1198,8 @@ class PhoenixSupervisor:
 
         The pre-storage gate. It MUST run before :meth:`prepare_storage` in
         both the host lifespan and :meth:`start`, so a collision stops the boot
-        before the OTLP endpoint is advertised to the host or any spawned
-        agent, and before a legacy store is migrated out from under a live
-        collector (#2690). Never adopts, signals, or writes; a stale record is
+        before a child is spawned beside another collector, and before a
+        legacy store is migrated out from under a live collector (#2690). Never adopts, signals, or writes; a stale record is
         left for :meth:`_clear_way_for_spawn` to remove once custody is
         established.
 
@@ -1859,7 +1930,7 @@ __all__ = [
     "phoenix_working_dir",
     "phoenix_host_data_root",
     "legacy_phoenix_working_dir",
-    "phoenix_otlp_endpoint",
+    "withhold_own_collector_endpoint",
     "autowire_otel_project",
     "mint_embed_token",
     "issue_embed_cookie",

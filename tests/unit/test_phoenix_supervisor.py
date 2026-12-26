@@ -140,8 +140,6 @@ def test_defaults(monkeypatch):
     monkeypatch.delenv("KESTREL_PHOENIX_GRPC_PORT", raising=False)
     assert ps.phoenix_port() == 6006
     assert ps.phoenix_grpc_port() == 4317
-    # OTLP endpoint = the HTTP port (exporters are otlp-proto-http), NOT gRPC.
-    assert ps.phoenix_otlp_endpoint() == "http://127.0.0.1:6006"
 
 
 def test_port_overrides(monkeypatch):
@@ -149,7 +147,14 @@ def test_port_overrides(monkeypatch):
     monkeypatch.setenv("KESTREL_PHOENIX_GRPC_PORT", "5555")
     assert ps.phoenix_port() == 7007
     assert ps.phoenix_grpc_port() == 5555
-    assert ps.phoenix_otlp_endpoint() == "http://127.0.0.1:7007"
+
+
+def test_port_readers_take_a_childs_environment(monkeypatch):
+    monkeypatch.setenv("KESTREL_PHOENIX_PORT", "7007")
+    monkeypatch.setenv("KESTREL_PHOENIX_GRPC_PORT", "5555")
+    child = {"KESTREL_PHOENIX_PORT": "6206", "KESTREL_PHOENIX_GRPC_PORT": "4517"}
+    assert (ps.phoenix_port(child), ps.phoenix_grpc_port(child)) == (6206, 4517)
+    assert (ps.phoenix_port({}), ps.phoenix_grpc_port({})) == (6006, 4317)
 
 
 def test_enabled_requires_installed(monkeypatch):
@@ -749,6 +754,47 @@ def _legacy_home(tmp_path, monkeypatch, *, legacy_pid=None):
     monkeypatch.setenv("KESTREL_HOME", str(home))
     monkeypatch.delenv(ps.PHOENIX_WORKING_DIR_ENV, raising=False)
     return home, legacy
+
+
+@pytest.mark.parametrize(
+    ("record", "refusal"),
+    [
+        ("json-live", "belongs to live PID 24680"),
+        ("malformed", "not migrated while its PID record cannot be read"),
+        ("json-gone", None),
+    ],
+)
+def test_the_legacy_record_is_read_as_this_stores_own_record_is(
+    tmp_path, monkeypatch, phoenix_harness, record, refusal,
+):
+    """A JSON record (one this version wrote while an override pointed at the
+    legacy path) naming a live Phoenix on other ports, or a record that cannot
+    be read, defers the migration and leaves the store in place (rv-4668-1
+    Q3). A JSON record naming a process that is gone lets it migrate."""
+    home, legacy = _legacy_home(tmp_path, monkeypatch)
+    if record == "json-live":
+        phoenix_harness.table.add(24680, started_at=246.0)
+    if record == "malformed":
+        text = "{not a record"
+    else:
+        text = json.dumps(
+            {"pid": 24680, "started_at": 246.0, "root": str(legacy),
+             "port": 6106, "grpc_port": 4417}
+        )
+    (legacy / "phoenix.pid").write_text(text)
+    sup = ps.PhoenixSupervisor()
+
+    if refusal is None:
+        sup.prepare_storage()
+        assert not legacy.exists()
+        assert (sup.working_dir / "phoenix.db").read_text() == "legacy-history"
+    else:
+        with pytest.raises(ps.PhoenixStorageError, match=refusal):
+            sup.prepare_storage()
+        assert (legacy / "phoenix.db").read_text() == "legacy-history"
+        assert (legacy / "phoenix.pid").read_text() == text
+        assert not (home / "host-data" / "phoenix").exists()
+    assert phoenix_harness.table.delivered == []
 
 
 def test_reconcile_refuses_live_legacy_store_phoenix(

@@ -2095,13 +2095,15 @@ async def _start_phoenix_supervision(app) -> None:
     """Set up host-supervised Phoenix (#2570) and start it in the background.
 
     Runs in the host lifespan before agents start. The collision gate and the
-    custody preflight run first. Nothing is pointed at the local collector
-    automatically (#4668, ruling rv-4668-1): an exporter holds a bare loopback
-    URL, so another host that wins the port during this host's startup, or
-    binds it after this host's child exits, would receive its spans, and
-    nothing can recall an endpoint already copied into an agent. Export to
-    this collector happens only when the operator sets
-    ``OTEL_EXPORTER_OTLP_ENDPOINT`` themselves. ``KESTREL_OTEL_PROJECT`` is
+    custody preflight run first. Nothing exports to this host's own collector
+    (#4668, ruling rv-4668-1): an exporter holds a bare loopback URL, so
+    another host that wins the port during this host's startup, or binds it
+    after this host's child exits, would receive its spans, and nothing can
+    recall an endpoint already copied into an agent. So an OTLP endpoint that
+    names this host's Phoenix ports is withheld from this process before any
+    tracer or agent reads it, whoever set it: older hosts set one
+    automatically, and a restart carries it here. An endpoint naming another
+    collector is the operator's and is kept. ``KESTREL_OTEL_PROJECT`` is
     still defaulted, since it names no destination. Fully degrades when
     arize-phoenix is not installed or ``KESTREL_PHOENIX_ENABLED=0``: the host
     is unaffected. A function of its own so this boundary can be tested
@@ -2116,12 +2118,19 @@ async def _start_phoenix_supervision(app) -> None:
     # Reason tracing is off, surfaced on the authenticated /health/detailed so a
     # silent-off boot is visible to operators (#2690). ``None`` == not disabled.
     app.state.phoenix_disabled_reason = None
+    # Before the try: if this cannot run, the host must not start with an
+    # endpoint naming its own collector still in place.
+    from kestrel_sovereign.phoenix_supervisor import withhold_own_collector_endpoint
+
+    # The variables withheld, for /health/detailed; the helper logs them.
+    app.state.phoenix_withheld_endpoint = withhold_own_collector_endpoint(
+        os.environ
+    )
     try:
         from kestrel_sovereign.phoenix_supervisor import (
             PhoenixStorageError,
             PhoenixSupervisor,
             autowire_otel_project,
-            phoenix_otlp_endpoint,
             should_supervise_phoenix,
         )
 
@@ -2133,16 +2142,19 @@ async def _start_phoenix_supervision(app) -> None:
                 # child yet), or a PID record naming a possible orphan,
                 # disables tracing here, and nothing is signalled or migrated
                 # out from under a live collector.
+                stage = "its ports or PID record are not clear"
                 await asyncio.to_thread(supervisor.reconcile_storage_conflict)
                 # Privacy gate (#2609): establish/migrate private trace custody
                 # before spawning the collector. A failure leaves
                 # app.state.phoenix unset, so tracing is clearly disabled
                 # rather than writing insecurely.
+                stage = "private trace-store custody could not be established"
                 await asyncio.to_thread(supervisor.prepare_storage)
             except PhoenixStorageError as exc:
                 # Never a silent-off boot (#2690): log at ERROR once with a
                 # clear operator action and record the reason for /health.
-                reason = f"private trace-store custody could not be established: {exc}"
+                # Labelled by the gate that refused, as start() labels it.
+                reason = f"{stage}: {exc}"
                 logger.error(
                     "Phoenix tracing DISABLED — %s. Operator action: resolve the "
                     "storage or port-ownership conflict reported above (confirm "
@@ -2170,11 +2182,10 @@ async def _start_phoenix_supervision(app) -> None:
                         project,
                     )
                 logger.info(
-                    "Phoenix is supervised, but nothing exports to it unless "
-                    "OTEL_EXPORTER_OTLP_ENDPOINT is set by the operator (for "
-                    "this host's collector, %s); automatic export is off "
-                    "(#4668). See PHOENIX_TRACE_CUSTODY.md before setting it.",
-                    phoenix_otlp_endpoint(),
+                    "Phoenix is supervised, but nothing exports traces to it: "
+                    "no exporter can be held to this host's own collector, so "
+                    "an endpoint naming its ports is withheld (#4668). See "
+                    "PHOENIX_TRACE_CUSTODY.md."
                 )
                 # Non-blocking first boot (#2589): Phoenix's first start (SQLite
                 # schema creation) can exceed the launcher's health window. Bring
@@ -5865,20 +5876,32 @@ async def _phoenix_tracing_status(app) -> dict:
             # the now-stale disabled reason so health reflects live state (#2690).
             app.state.phoenix_disabled_reason = None
             disabled_reason = None
-    from kestrel_sovereign.telemetry import otlp_endpoint_configured
-
     return {
         "enabled": supervisor is not None,
         "reachable": reachable,
         "disabled_reason": disabled_reason,
-        # Nothing exports to the local collector automatically (#4668): only
-        # an operator-set OTLP endpoint does. The URL itself is not shown.
-        "otlp_export": (
-            "operator-configured"
-            if otlp_endpoint_configured()
-            else "off: set OTEL_EXPORTER_OTLP_ENDPOINT to export (#4668)"
-        ),
+        # Nothing exports to this host's own collector (#4668): only an
+        # operator endpoint naming another collector does. The URL itself is
+        # never shown.
+        "otlp_export": _otlp_export_status(app),
     }
+
+
+def _otlp_export_status(app) -> str:
+    """Where this host's traces go, for ``/health/detailed``, without the URL."""
+    from kestrel_sovereign.telemetry import otlp_endpoint_configured
+
+    if otlp_endpoint_configured():
+        return "operator-configured"
+    if getattr(app.state, "phoenix_withheld_endpoint", ()):
+        return (
+            "off: withheld an endpoint naming this host's own Phoenix ports "
+            "(#4668)"
+        )
+    return (
+        "off: set OTEL_EXPORTER_OTLP_ENDPOINT to a collector other than this "
+        "host's Phoenix to export (#4668)"
+    )
 
 
 def _with_host_feature_rejections(app_state, payload: dict) -> dict:
@@ -6465,10 +6488,10 @@ async def phoenix_embed_session(request: Request):
     )
 
     supervisor = _phoenix_supervisor(request)
-    # Health is reachability, not child liveness (#2589): probe the Phoenix port
-    # so the mint tracks whatever is actually serving it, not a possibly-zombie
-    # tracked child. 503 until Phoenix answers (e.g. during first-boot schema
-    # creation).
+    # Mint only while this host's own child holds both of its ports and
+    # answers (#4668): is_reachable checks ownership before it probes, so a
+    # process that took the port is never vouched for. 503 until then (e.g.
+    # during first-boot schema creation).
     if supervisor is None or not await supervisor.is_reachable():
         return _phoenix_not_enabled_json()
 

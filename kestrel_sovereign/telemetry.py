@@ -488,6 +488,8 @@ _DEFAULT_MAX_IO_CHARS = 20000
 # Standard OTLP endpoint env vars — presence of either enables export.
 _OTLP_TRACES_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
 _OTLP_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
+# Every variable an OTLP exporter reads its trace destination from.
+OTLP_ENDPOINT_VARIABLES = (_OTLP_ENDPOINT_ENV, _OTLP_TRACES_ENDPOINT_ENV)
 
 # OpenInference attribute keys used to annotate the span after the call (the
 # served model and response text are only known post-call). Prefer the semconv
