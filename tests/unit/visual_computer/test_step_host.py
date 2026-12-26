@@ -38,17 +38,18 @@ async def test_step_feature_binds_original_host_and_does_not_replan(
         )
         assert stored.intent.prompt == prompt
         calls.append((context, kwargs))
-        return {"action_request": None, "answer": "Finished"}
+        return {"action_request": None, "answer": "Finished", "attribution": {
+            "provider": "synthetic", "model": "synthetic", "locality": "unknown", "correlation_id": "synthetic"}}
 
     monkeypatch.setattr(VisualInference, "plan", plan)
     with caller_context_scope(CallerContext.sovereign(credential=KEY)):
         answer = await feature.visual_computer_step(
             sid, "host-stable", "PRIVATE-HUMAN-TEXT"
         )
-        assert (
-            await feature.visual_computer_step(sid, "host-stable", "PRIVATE-HUMAN-TEXT")
-            == answer
-        )
+        assert answer["attribution_state"] == "first_call"
+        assert answer["attribution"]["provider"] == "synthetic"
+        assert await feature.visual_computer_step(sid, "host-stable", "PRIVATE-HUMAN-TEXT") == {
+            **answer, "attribution": None, "attribution_state": "not_retained"}
     assert len(calls) == 1 and answer["receipt"] is None
     assert calls[0][0].acting_agent_id == "did:test:kite"
     with (

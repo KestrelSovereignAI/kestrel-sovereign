@@ -8,6 +8,9 @@ from tests.unit.visual_computer.test_inference import (
     inference as inference,  # noqa: PLC0414 - explicit pytest fixture reexport
 )
 
+# What a planner reports about the route that saw the observation (#3712).
+ATTRIBUTION = {"provider": "synthetic", "model": "synthetic", "locality": "unknown", "correlation_id": "synthetic"}
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('revoke', [False, True], ids=['live-consumer', 'revoked-consumer'])
@@ -144,12 +147,18 @@ async def test_no_action_host_terminal_is_not_sdk_receipt(inference):
     with h.bind(ctx):
         session = x.session
         result = await step(x, ctx, session.session_id)
+        attribution = result.pop("attribution")
         assert result == {
             "action_id": "stable-step",
             "state": "finished",
             "answer": "Finished",
             "receipt": None,
+            "attribution_state": "first_call",
         }
+        # The route that actually answered, as the service stamped it (#3712).
+        assert {key: attribution[key] for key in ("provider", "model", "locality")} == {
+            "provider": "openai:first", "model": "gpt-4o", "locality": "local"}
+        assert len(attribution["correlation_id"]) == 32
         stored = await h.repository.action(
             h.runtime.scope(ctx), session.session_id, "stable-step"
         )
@@ -157,7 +166,9 @@ async def test_no_action_host_terminal_is_not_sdk_receipt(inference):
         assert not await h.repository.has_pending_actions(
             h.runtime.scope(ctx), session.session_id
         )
-        assert await step(x, ctx, session.session_id) == result
+        # A repeat returns the stored outcome; attribution was not retained.
+        assert await step(x, ctx, session.session_id) == {
+            **result, "attribution": None, "attribution_state": "not_retained"}
         assert len(x.posts) == 1 and h.adapter.effects == 0
 
 
@@ -292,7 +303,7 @@ async def test_copied_step_owner_cannot_close_original_intent(inference):
     async def plan(owner):
         with pytest.raises(ExecutionAuthorityError):
             copy.copy(owner).close()
-        return {"action_request": None, "answer": "Done"}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
 
     with h.bind(ctx):
         assert (
@@ -332,7 +343,7 @@ async def test_copied_current_writer_cannot_release_original_physical_hold(
     monkeypatch.setattr(_CurrentVisualStepMutation, "commit_step", capture)
 
     async def plan(owner):
-        return {"action_request": None, "answer": "Done"}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
 
     with h.bind(ctx):
         assert (
@@ -389,7 +400,7 @@ async def test_failed_original_claim_task_admission_never_arms_model(inference, 
 
     async def plan(owner):
         calls.append(owner)
-        return {"action_request": None, "answer": "Done"}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
 
     with h.bind(ctx):
         try:
@@ -446,7 +457,10 @@ async def test_terminal_step_uses_original_grants_without_unneeded_status(infere
         x.ctx, granted_actions=x.ctx.granted_actions - {VisualAction.STATUS.value}
     )
     with h.bind(ctx):
-        assert await step(x, ctx, x.session.session_id) == first
+        assert first["attribution_state"] == "first_call" and first["attribution"]["locality"] == "local"
+        # The repeat returns the original receipt; attribution was not retained.
+        assert await step(x, ctx, x.session.session_id) == {
+            **first, "attribution": None, "attribution_state": "not_retained"}
     assert len(x.posts) == 1 and h.adapter.effects == 1
 
 
@@ -508,7 +522,7 @@ async def test_no_action_answer_bounds_preserve_original_planning_debt(inference
     h = x.h
 
     async def plan(owner):
-        return {"action_request": None, "answer": "x" * 2001}
+        return {"action_request": None, "answer": "x" * 2001, "attribution": ATTRIBUTION}
 
     with h.bind(x.ctx):
         with pytest.raises(ValidationError):

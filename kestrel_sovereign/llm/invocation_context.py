@@ -10,11 +10,14 @@ explicit context they can pass through the invocation boundary.
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Iterator, Optional
+
+from kestrel_sdk._validation import stable_token
 
 from kestrel_sovereign.logging_config import correlation_id_var, session_id_var
 from kestrel_sovereign.turn_scope import turn_scoped
@@ -38,6 +41,13 @@ class LLMInvocationContext:
     timing, provider, model, error classification). It rides the frozen
     context — never global/ambient state — so a concurrent or background LLM
     call on the same service is unaffected.
+
+    ``record_labels`` are content-free ``(key, identifier)`` pairs that the
+    caller wants on every provider attempt's telemetry row, failed or not, for
+    example the visual session and action an observation belongs to (#3712).
+    They are identifiers only: a key is a short snake_case name and a value an
+    SDK stable token, so no prompt, answer or image can ride in one. Like ``budgeted_plan_model`` they belong to the explicit
+    invocation; ambient state never supplies them.
     """
 
     session_id: Optional[str] = None
@@ -46,6 +56,27 @@ class LLMInvocationContext:
     correlation_id: Optional[str] = None
     redact_content: bool = False
     budgeted_plan_model: Optional[str] = None
+    record_labels: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        labels = self.record_labels
+        if (
+            type(labels) is not tuple
+            or any(
+                type(label) is not tuple
+                or len(label) != 2
+                or type(label[0]) is not str
+                or not _RECORD_LABEL_KEY.fullmatch(label[0])
+                for label in labels
+            )
+            or len({key for key, _ in labels}) != len(labels)
+        ):
+            raise ValueError("record_labels must be unique (snake_case key, value) pairs")
+        for key, value in labels:
+            stable_token(value, f"record label {key}")
+
+
+_RECORD_LABEL_KEY = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
 _EMPTY_INVOCATION_CONTEXT = LLMInvocationContext()
@@ -301,4 +332,7 @@ def resolve_invocation_context(
         # This choice belongs only to the explicitly budgeted turn. Ambient
         # billing identity must never apply a previous turn's model.
         budgeted_plan_model=explicit.budgeted_plan_model,
+        # Labels name the explicit invocation's own subject (#3712); an
+        # ambient context from another call must never relabel this one.
+        record_labels=explicit.record_labels,
     )

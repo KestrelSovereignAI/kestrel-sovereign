@@ -2440,6 +2440,7 @@ class TestInvocationBoundary:
         assert other.get_last_response_identity() == {
             "model": "bare-model",
             "provider": "bare",
+            "locality": "unknown",
         }
 
     @pytest.mark.asyncio
@@ -2524,7 +2525,7 @@ class TestInvocationBoundary:
         )
 
         assert llm_service.get_last_response_identity() == {
-            "model": "gpt-6.2-sol", "provider": "openai:plan",
+            "model": "gpt-6.2-sol", "provider": "openai:plan", "locality": "unknown",
         }
         assert store.log_llm_call.await_args.kwargs["model"] == "gpt-6.2-sol"
 
@@ -2546,6 +2547,7 @@ class TestInvocationBoundary:
         assert llm_service.get_last_response_identity() == {
             "model": "gpt-5-mini",
             "provider": "openai:api",
+            "locality": "remote",
         }
 
         # A route of a vendor in the fixture's chain: the audit never sends a
@@ -2573,6 +2575,7 @@ class TestInvocationBoundary:
         assert llm_service.get_last_response_identity() == {
             "model": "gpt-5-mini",
             "provider": "openai:api",
+            "locality": "remote",
         }
 
         from kestrel_sovereign.kestrel_agent import KestrelAgent
@@ -2894,6 +2897,7 @@ class TestInvocationBoundary:
         )
         assert logged["metadata"] == {
             "path": "generate.remote_gpu",
+            "locality": "remote",
             "force_local_only": False,
             # #3912: lease-route rows name the lease that served them.
             "inference_lease_id": "lease-test",
@@ -3014,6 +3018,7 @@ class TestInvocationBoundary:
         assert logged["metadata"] == {
             "streamed": True,
             "path": "stream_with_tool_detection",
+            "locality": "remote",
             "inference_lease_id": "lease-test",
             "correlation_id": "stream-correlation",
             "stop_reason": "stop",

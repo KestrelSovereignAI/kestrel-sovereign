@@ -422,6 +422,12 @@ def step_intent(runtime, context, session_id, action_id, prompt, configuration):
     )
 
 
+# A repeated step ID returns its stored outcome without planning again. Which
+# route saw the original observation is not stored with it (#3712, rv-3712-1):
+# that is on the first call's result and on the LLM telemetry rows.
+_NOT_RETAINED = {"attribution": None, "attribution_state": "not_retained"}
+
+
 async def run_step(
     runtime,
     context,
@@ -470,6 +476,7 @@ async def run_step(
                                 "state": "finished",
                                 "answer": previous.answer,
                                 "receipt": None,
+                                **_NOT_RETAINED,
                             }
                         raise ResourceOutcomeUnknown(
                             "Original visual step planning requires reconciliation; never replan"
@@ -484,6 +491,7 @@ async def run_step(
                             "action_id": action_id,
                             "state": previous.receipt.outcome,
                             "receipt": previous.receipt.model_dump(mode="json"),
+                            **_NOT_RETAINED,
                         }
                     reconcile = previous.request
                 else:
@@ -515,6 +523,7 @@ async def run_step(
                     "action_id": action_id,
                     "state": receipt.outcome,
                     "receipt": receipt.model_dump(mode="json"),
+                    **_NOT_RETAINED,
                 }
             try:
                 async with asyncio.timeout_at(
@@ -533,18 +542,26 @@ async def run_step(
                     if request is not None:
                         request = ActionRequest.model_validate_json(json.dumps(request))
                     owner.bind_proposal(request)
+                    attributed = {
+                        "attribution": result["attribution"],
+                        "attribution_state": "first_call",
+                    }
                     if request is None:
                         async with runtime._lock(session_id):
                             parent = await runtime.repository.get(
                                 scope, session_id=session_id, guard=act
                             )
-                            return await owner.finish(parent, result["answer"])
+                            return {
+                                **await owner.finish(parent, result["answer"]),
+                                **attributed,
+                            }
                     receipt = await runtime.act(context, request, _step_owner=owner)
                     owner._require_owner()
                     return {
                         "action_id": action_id,
                         "state": receipt.outcome,
                         "receipt": receipt.model_dump(mode="json"),
+                        **attributed,
                     }
             finally:
                 owner.close()

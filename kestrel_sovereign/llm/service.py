@@ -808,6 +808,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         *,
         model: Optional[str],
         provider: Optional[str],
+        locality: Optional[str] = None,
     ) -> None:
         """Attach the resolved route/model to an LLM response object.
 
@@ -815,21 +816,42 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         after fallback, not the user's requested selector. The service is
         the one layer that knows that value for every adapter, so it
         records it here and exposes the same fields to callers that
-        receive a full ``LLMResponse``.
+        receive a full ``LLMResponse``. ``locality`` is where that route
+        runs, from :meth:`_attempt_locality` (#3712).
         """
         model = self._response_model_id(response, model, provider)
-        identity = {"model": model, "provider": provider}
+        if locality is None:
+            locality = self._attempt_locality(provider or "", None)
+        identity = {"model": model, "provider": provider, "locality": locality}
         self._response_identity_state().set(identity)
         if isinstance(response, LLMResponse):
             try:
                 setattr(response, "model", model)
                 setattr(response, "provider", provider)
+                setattr(response, "locality", locality)
             except Exception:
                 logger.debug(
                     "Could not stamp LLMResponse identity provider=%s model=%s",
                     provider, model,
                     exc_info=True,
                 )
+
+    @staticmethod
+    def _attempt_locality(
+        provider_name: str, route: Optional[Mapping[str, Any]]
+    ) -> str:
+        """Where the route that ran an attempt executes: local, remote or unknown.
+
+        A route is local only when it is marked ``is_local``, the same test
+        the local-only routing filter applies. Every other configured route,
+        and the managed inference lease, is remote. An attempt recorded
+        without its route is unknown, never assumed local (#3712).
+        """
+        if provider_name == REMOTE_ROUTE_NAME:
+            return "remote"
+        if route is None:
+            return "unknown"
+        return "local" if route.get("is_local") is True else "remote"
 
     @staticmethod
     def _response_model_id(
@@ -4915,6 +4937,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         usage_available: Optional[bool] = None,
         track_model_usage: Optional[bool] = None,
         meter_usage: Optional[bool] = None,
+        locality: Optional[str] = None,
     ) -> None:
         """Record one provider attempt while isolating every telemetry sink.
 
@@ -4925,11 +4948,16 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         """
 
         model = self._response_model_id(response, model, provider_name)
+        if locality is None:
+            # A path that records attempts without their route still knows a
+            # managed lease is remote; anything else stays unknown (#3712).
+            locality = self._attempt_locality(provider_name, None)
         if publish_identity and success:
             self._stamp_response_identity(
                 response,
                 model=model,
                 provider=provider_name,
+                locality=locality,
             )
 
         input_tokens = output_tokens = total_tokens = None
@@ -4980,6 +5008,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         cost = self._extract_provider_cost(response)
         record_metadata = dict(metadata or {})
         record_metadata.setdefault("path", path)
+        # #3712: every attempt's row says where its route runs and carries
+        # the caller's content-free labels, so a failed attempt that already
+        # sent its input is attributed as well as the one that answered.
+        record_metadata.setdefault("locality", locality)
+        for key, value in invocation_context.record_labels:
+            record_metadata.setdefault(key, value)
         if force_local_only is not None:
             record_metadata.setdefault("force_local_only", force_local_only)
         if provider_name == REMOTE_ROUTE_NAME:
@@ -5068,6 +5102,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         tools_used: Optional[bool] = None,
         publish_identity: bool = True,
         usage_available: Optional[bool] = None,
+        locality: Optional[str] = None,
     ) -> None:
         """Finalize one successful provider attempt exactly once."""
 
@@ -5089,6 +5124,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             publish_identity=publish_identity,
             usage_available=usage_available,
             track_model_usage=None,
+            locality=locality,
         )
 
     async def _finalize_failed_invocation(
@@ -5111,6 +5147,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         usage_available: bool = False,
         track_model_usage: bool = False,
         meter_usage: bool = False,
+        locality: Optional[str] = None,
     ) -> None:
         """Record one failed provider attempt without publishing its identity."""
 
@@ -5134,6 +5171,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             usage_available=usage_available,
             track_model_usage=track_model_usage,
             meter_usage=meter_usage,
+            locality=locality,
         )
 
     async def _run_provider_attempt(
@@ -5189,6 +5227,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             if error_message_override is not None:
                 return LLMServiceError(error_message_override)
             return error
+
+        locality = self._attempt_locality(provider_name, route)
 
         try:
             from ..services.sponsor_dispatch import require_sponsor_adapter
@@ -5246,6 +5286,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     # Preserve main's capped-attempt usage without granting
                     # accounting authority after native custody loss.
                     meter_usage=usage_available,
+                    locality=locality,
                 )
                 raise
 
@@ -5278,6 +5319,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                         # The provider billed the call; only the gate refused
                         # its answer. Original execution custody still applies.
                         meter_usage=True,
+                        locality=locality,
                     )
                     raise
 
@@ -5296,6 +5338,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 metadata=metadata,
                 tools_used=tools_used,
                 publish_identity=publish_identity,
+                locality=locality,
             )
             await require_native_execution_admission(self)
             return response
@@ -5566,7 +5609,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 "stop_reason": record_metadata.get("stop_reason"),
                 "session_id": context.session_id,
                 "correlation_id": context.correlation_id,
+                "locality": record_metadata.get("locality"),
             }
+            # #3712: the caller's content-free labels, so the line alone can
+            # attribute an attempt when no observability store is configured.
+            for key, value in context.record_labels:
+                usage_log.setdefault(key, value)
             if modality != "chat":
                 usage_log["modality"] = modality
                 usage_log["caller"] = caller

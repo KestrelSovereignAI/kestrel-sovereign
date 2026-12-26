@@ -275,6 +275,24 @@ input is submitted automatically when the screen changes.
 
 Visual prompts, images, answers and provider exception chains are withheld from
 LLM telemetry. Content-free model/usage/failure classification remains available.
+
+Which route saw an observation is reported, not inferred (#3712, rulings
+rv-3712-1 and rv-3712-1a). Each plan gets its own correlation ID. Every
+provider attempt that received the screenshot, including one that failed
+before a fallback answered, leaves an `llm_calls` row and an `llm.usage:` line
+carrying that ID, the route's `locality`, and `visual_session_id`.
+`visual_action_id` is added for a step whose ID is an SDK token. A route is
+`local` only when it is marked `is_local`, the same test the local-only routing
+filter applies. Other configured routes and the managed inference lease are
+`remote`. An attempt recorded without its route is `unknown`, never local.
+`visual_plan` and the first `visual_computer_step` call return `attribution`:
+`provider`, `model`, `locality` and `correlation_id`, all taken from the
+response the LLM service stamped. An unstamped response reports `unknown`;
+nothing is filled from the requested model or configuration. A repeated step ID
+returns `attribution: null` with `attribution_state: "not_retained"`, because
+step records do not store it. The rows are the durable account, including after
+a crash before the step record finished. They exist only where an observability
+store is configured; otherwise the `llm.usage:` log line is the only record.
 Private artifact/computer HTTP URLs are excluded before optional OTel span
 construction; access and inner error paths redact private identifiers as well.
 
