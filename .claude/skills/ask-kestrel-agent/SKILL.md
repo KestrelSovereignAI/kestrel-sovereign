@@ -42,19 +42,26 @@ characters of a long text.
 
 ## 2. Send it in the background
 
-Run it from the core checkout, as its own Bash call with `run_in_background`.
-Never put `&` inside a foreground call.
+Run it from the host's own checkout, never from a worktree: from a worktree,
+the CLI finds no agents. Make it its own Bash call with `run_in_background`, and
+never put `&` inside a foreground call.
 
 ```bash
 mkdir -p /Volumes/data2/tmp/asks && cd /Volumes/data2/projects/kestrel-sovereign && \
 .venv/bin/kestrel ask --json --timeout 1800 --session <topic-slug> <Agent> "<question>" \
-  > /Volumes/data2/tmp/asks/<topic-slug>.json 2>&1
+  > /Volumes/data2/tmp/asks/<topic-slug>-$(date +%H%M%S).json 2>&1
 ```
 
 - **`--session` is mandatory.** Without it, the reply can land in another
   caller's conversation with that agent. On 2026-12-26 two sessions' questions
   were answered in one thread. Use a slug that names the topic and the date,
   and reuse it for follow-ups.
+- **One file per ask.** The time in the file name stops a follow-up in the
+  same session from overwriting the earlier reply.
+- **Authority:** the ask goes with the host key, so the agent records it as
+  coming from the Sovereign. Per-agent ask keys exist only on hosts running a
+  release that supports them. Elsewhere, setting `KESTREL_ASK_API_KEY` is
+  silently ignored.
 - **Order of arguments:** options can come first; then the agent name, then
   the message as one quoted argument.
 - **A ruling can take several minutes.** The default timeout is 1,800 s; a
@@ -65,7 +72,7 @@ mkdir -p /Volumes/data2/tmp/asks && cd /Volumes/data2/projects/kestrel-sovereign
 The output file holds HTTP log lines followed by one JSON line:
 
 ```bash
-grep '^{' /Volumes/data2/tmp/asks/<topic-slug>.json | jq -r '.response, "[\(.provider)/\(.model)]"'
+grep '^{' /Volumes/data2/tmp/asks/<topic-slug>-<time>.json | jq -r '.response, "[\(.provider)/\(.model)]"'
 ```
 
 The `provider/model` tells you which model answered. Record it when you quote
@@ -78,10 +85,12 @@ it.
 
 ## 4. When it goes wrong
 
-| Symptom | Meaning and what to do |
+| What the CLI prints | Meaning and what to do |
 |---|---|
-| Connection refused, or HTTP 503 | The host is down or not ready. `kestrel ask` refuses a 503 host. Wait for `/health`; don't fall back to reading the agent's database. |
-| No JSON line after the timeout | The agent is busy: asks queue behind its current turn. Check the host log for its active turn before asking again; a second ask adds to the queue. |
+| `Agent '<name>' not found in multi_agent config` | You ran it from a worktree or another directory. `cd` to the host's checkout. |
+| `No running server hosts agent… start it first` | The host is down or not ready (a 503 from `/health` is skipped silently). **Do not start agents on the production host**: tell the operator session, and wait for `/health`. |
+| `Connection error talking to…` | The read timed out or the connection dropped. The agent may still be working, because asks queue behind its current turn. Check the host log for its active turn before asking again; a second ask adds to the queue. |
+| `HTTP 500` | The turn failed or was cancelled before replying. On 2026-12-26 one audit turn ran 1,114 s and then returned no response. Read the host log for that turn, then ask again in a fresh session with a narrower scope. |
 | The reply answers a different question | You probably reused another caller's session. Ask again with a fresh `--session`. |
 | The reply says a text "came back cut" | Its read tool clipped your file. Split it into parts of about 1,800 characters. |
 
@@ -91,8 +100,11 @@ keys or the contents of `.env`.
 ## 5. Make it findable
 
 The ask is stored in the agent's conversation history under your session id.
-It is encrypted at rest when `KESTREL_DATA_KEY` is set, and nothing is kept in
-the EPHEMERAL privacy mode. Nothing searches across agents yet, and there is
+It is encrypted at rest when `KESTREL_DATA_KEY` is set. Other privacy modes keep less:
+- EPHEMERAL keeps nothing;
+- ISOLATED keeps it only temporarily;
+- DEIDENTIFIED stores no rows until Safe Harbor evidence exists;
+- ANONYMOUS keeps a copy with personal details redacted. Nothing searches across agents yet, and there is
 no shared room (Kestrel Rooms, kestrel-sovereign#4652, is planned). So ask the
 agent to post its answer on the issue or in its ledger, and link it from
 wherever your own work is tracked.
