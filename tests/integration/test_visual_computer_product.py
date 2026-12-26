@@ -2,6 +2,13 @@
 
 Only an explicitly named already installed LOCAL Ollama model is used. This
 test provisions no cloud resource and never downloads model weights.
+
+Run it only against an isolated, disposable Docker daemon that no other client
+changes from the first build snapshot through cleanup, named explicitly by
+``KESTREL_VISUAL_TEST_DOCKER_SOCKET``. There is no default socket. Cleanup
+detects, but cannot prevent, the run's tag being moved to another image
+between its inspection and its removal. Only control of the image store makes
+that removal safe. See ``tests/integration/visual_fixture_custody.py``.
 """
 import asyncio
 from datetime import UTC, datetime, timedelta
@@ -24,9 +31,10 @@ from tests.integration.visual_fixture_custody import BuildWindow, build_argument
 async def test_real_local_visual_product(tmp_path, monkeypatch):
     model = os.environ.get("KESTREL_VISUAL_TEST_LOCAL_MODEL")
     destination = os.environ.get("KESTREL_VISUAL_TEST_EVIDENCE")
-    docker_socket = os.environ.get("KESTREL_VISUAL_TEST_DOCKER_SOCKET", "/var/run/docker.sock")
-    if not model or not destination:
-        pytest.skip("Requires explicit installed local vision model and private evidence directory")
+    docker_socket = os.environ.get("KESTREL_VISUAL_TEST_DOCKER_SOCKET")
+    if not model or not destination or not docker_socket:
+        pytest.skip("Requires an explicit installed local vision model, a private evidence directory "
+                    "and the socket of an isolated, disposable Docker daemon")
     output = Path(destination)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     identity = uuid4().hex
