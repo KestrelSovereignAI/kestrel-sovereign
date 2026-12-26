@@ -298,6 +298,67 @@ both `codex` and `claude` on PATH. Almost nothing here is a capability you lack;
 that has to survive the turn boundary, which is why it is written down here
 rather than remembered.
 
+## Keep going; take questions to the right Kestrel agent
+
+Work until the task is done or a question blocks you. "Waiting on X" is not a
+stopping point while X runs: do the work that doesn't depend on X, and check
+back. When a question does block you, ask the Kestrel agent whose job it is.
+Jason is not the default place for questions. Route to him, through the
+operator session, only what is his.
+
+| The question is about | Ask |
+|---|---|
+| Strategy, product direction, architecture, a design or policy ruling, a choice between options | **Meridian** (architect) |
+| Development management for Kestrel and Frinz: priorities, who owns what, which lane or session takes a job, dispatch | **Emma** |
+| How a Talon job is implemented: its run state, its branch | **Claw** (the only Talon dispatcher) |
+| An independent second opinion: auditing evidence, a ruling that loosens a fence, whether a finding is real | **Nellie** (critic) |
+| Fleet health, restarts, daily operations | **Vigil** |
+| Money, accounts, signatures, consent to share private data, a go/no-go Jason kept for himself | Jason, through the operator session |
+
+Ask one agent, the right one. Don't fan a question out to the whole team.
+
+### How to ask
+
+The full procedure is the `ask-kestrel-agent` skill in
+`.claude/skills/ask-kestrel-agent/SKILL.md`, which is linked into both the
+Claude Code and Codex user skill folders. In short:
+
+```bash
+kestrel ask <Agent> --session <topic-slug> --json --timeout 1800 "<question>"
+```
+
+- **Always pass `--session`.** Without it, the reply can land in another
+  caller's conversation with that agent. On 2026-12-26 two sessions' questions
+  were answered in one thread. Name the topic in the slug, for example
+  `phoenix-port-ruling-20261226`, and reuse it for follow-ups.
+- **Make the question stand alone.** Say who you are, give the context in two
+  or three lines, ask the exact question, and say what form of answer you
+  need: yes or no with conditions, or a ruling posted on issue N.
+- **Point to long material; don't paste it.** Agents' file-reading tools
+  return only about the first 2,000 and the last 500 characters of a long
+  text. Give a file path and ask for it to be read in parts, or split it into
+  files of about 1,800 characters.
+- **Expect a reply to take minutes.** Run long asks in the background instead
+  of blocking your turn.
+- **Use a per-agent ask key where one is provisioned** (README § "Give Claude
+  Code or Codex its own ask key"), not the host key.
+- **Ask for the answer to be recorded** where the next session will find it:
+  on the issue, or in the agent's own ledger. A ruling that exists only in a
+  chat reply is lost at the next turn boundary.
+
+### Where it is kept
+
+Each ask is a turn in that agent's own conversation history, under the
+session id you passed. With `KESTREL_DATA_KEY` set, conversation history is
+encrypted at rest; README § Encryption at Rest gives the limits. The agent can
+recall it later, and an operator can read it through the conversation API. An
+agent in the EPHEMERAL privacy mode keeps nothing.
+
+Two things are missing: search across agents, and a shared room for a
+discussion between several agents or a private one. Kestrel Rooms (#4652) is
+the planned home for both. Until it lands, keep one session per topic and post
+the outcome on the issue.
+
 ## Kestrel Talon (GitHub Issue Processor)
 
 The in-agent control surface is owned by the independently installed
