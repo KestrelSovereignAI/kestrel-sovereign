@@ -539,8 +539,9 @@ async def invoke_agent(request: Request, http_response: Response):
         session_id = data.get("session_id")
         user_passphrase = data.get("user_passphrase")
         kite_evidence_request = data.get("kite_evidence")
+        conformance_requested = "route_conformance" in data
 
-        if user_input is None and not isinstance(kite_evidence_request, dict):
+        if user_input is None and not isinstance(kite_evidence_request, dict) and not conformance_requested:
             raise ApiHTTPException(
                 status_code=400,
                 code="input_required",
@@ -554,6 +555,10 @@ async def invoke_agent(request: Request, http_response: Response):
 
         agent = get_agent(request)
         caller = getattr(request.state, "caller", None)
+        if conformance_requested:
+            from .route_conformance import invoke_conformance, validate_conformance_invoke
+
+            probe = validate_conformance_invoke(request, agent, data)
 
         # A client may repeat the same opaque request id after a transport
         # failure. Tool provenance derives its operation identity from this
@@ -736,52 +741,52 @@ async def invoke_agent(request: Request, http_response: Response):
         # implicit UUID derived inside add_conversation and stays
         # anchored on `null`, causing later auto-load + context-status
         # paths to lose continuity. Reviewer flagged at chat.js:520.
-        try:
-            effective_session_id = await agent.storage.resolve_session_id(session_id)
-        except Exception as error:
-            if is_tool_execution_terminal_error(error):
-                raise
-            effective_session_id = session_id  # fall back; never block the request
+        effective_session_id = session_id
+        if not conformance_requested:
+            try:
+                effective_session_id = await agent.storage.resolve_session_id(session_id)
+            except Exception as error:
+                if is_tool_execution_terminal_error(error):
+                    raise
 
         try:
-            with offer_capture as captured_offer, prepared_approval:
-                response = await agent.process_input(
-                    user_input,
-                    model_override=model_override,
-                    session_id=effective_session_id,
-                    caller=caller,
-                    user_passphrase=user_passphrase,
-                    invocation_id=request_id,
+            if conformance_requested:
+                conformance_result = await invoke_conformance(
+                    agent, probe, request_id=request_id, caller=caller,
                     invocation_provenance=invocation_provenance,
                 )
-            if callable(request_cancelled) and request_cancelled(request_id) is True:
-                if invocation_was_self_fenced(agent, request_id):
-                    raise self_fenced_invocation_http_error(request_id)
-                http_response.headers["X-Request-ID"] = (
-                    invocation_id_response_header(request_id)
-                )
-                return {
-                    "response": "Request stopped during execution.",
-                    "session_id": effective_session_id,
-                    "model": None,
-                    "provider": None,
-                }
+            else:
+                with offer_capture as captured_offer, prepared_approval:
+                    response = await agent.process_input(
+                        user_input,
+                        model_override=model_override,
+                        session_id=effective_session_id,
+                        caller=caller,
+                        user_passphrase=user_passphrase,
+                        invocation_id=request_id,
+                        invocation_provenance=invocation_provenance,
+                    )
         except (asyncio.CancelledError, InvocationCancelledError) as error:
-            if is_tool_execution_terminal_error(error):
+            if is_tool_execution_terminal_error(error) or not (
+                callable(request_cancelled) and request_cancelled(request_id) is True
+            ):
                 raise
-            if callable(request_cancelled) and request_cancelled(request_id) is True:
-                if invocation_was_self_fenced(agent, request_id):
-                    raise self_fenced_invocation_http_error(request_id)
-                http_response.headers["X-Request-ID"] = (
-                    invocation_id_response_header(request_id)
-                )
-                return {
-                    "response": "Request stopped during execution.",
-                    "session_id": effective_session_id,
-                    "model": None,
-                    "provider": None,
-                }
-            raise
+            stopped = True
+        else:
+            stopped = callable(request_cancelled) and request_cancelled(request_id) is True
+        if stopped:
+            if invocation_was_self_fenced(agent, request_id):
+                raise self_fenced_invocation_http_error(request_id)
+            http_response.headers["X-Request-ID"] = invocation_id_response_header(request_id)
+            return {
+                "response": "Request stopped during execution.",
+                "session_id": effective_session_id,
+                "model": None,
+                "provider": None,
+            }
+        if conformance_requested:
+            http_response.headers["X-Request-ID"] = invocation_id_response_header(request_id)
+            return {"route_conformance": conformance_result}
         # Extract model/provider identity for frontend footer rendering (#1373)
         identity = agent._conversation_response_identity(use_last_identity=True)
         http_response.headers["X-Request-ID"] = invocation_id_response_header(request_id)

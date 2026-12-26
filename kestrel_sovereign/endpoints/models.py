@@ -2246,6 +2246,8 @@ async def list_agent_models(
                     "embedding_dim": capabilities.get("embedding_dim"),
                 })
 
+        from kestrel_sovereign.llm.route_conformance import recent_conformance
+
         return {
             "by_vendor": by_vendor,
             "featured": featured,
@@ -2253,6 +2255,7 @@ async def list_agent_models(
             "default": default_model,
             "count": len(models_data),
             "routes": routes,
+            "route_conformance": await recent_conformance(agent),
         }
     except HTTPException:
         raise

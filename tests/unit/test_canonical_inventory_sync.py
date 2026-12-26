@@ -126,6 +126,8 @@ def test_endpoint_helpers_are_not_reported_as_router_files():
     # mounts nothing, so naming it would advertise a surface that does not
     # exist.
     assert "receipt_feed.py" not in router_files
+    # The agent router owns the invoke endpoint used by route conformance.
+    assert "route_conformance.py" not in router_files
 
 
 def test_canonical_inventory_mentions_all_discoverable_feature_modules():

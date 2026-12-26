@@ -126,6 +126,7 @@ ENDPOINT_HELPER_MODULES = frozenset(
         "agent_helpers.py",
         "closing_streaming_response.py",
         "receipt_feed.py",
+        "route_conformance.py",
     }
 )
 

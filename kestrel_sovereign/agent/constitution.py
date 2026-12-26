@@ -20,6 +20,7 @@ from kestrel_sovereign.command_policy import (
     prefixed_command_token,
 )
 from kestrel_sovereign.constitution.grants import OverlayGrantEvidence
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.paths import PROJECT_ROOT_ENV, runtime_path_env
 
 # Import the concrete submodule, not the ``storage`` package aggregator.
@@ -44,6 +45,10 @@ _CONSTITUTION_ADMISSION = contextvars.ContextVar("kestrel_constitution_admission
 
 class ConstitutionIntegrityAttestationError(RuntimeError):
     """The final native integrity proof refused an otherwise positive audit."""
+
+
+class ConstitutionalCognitionAdmissionError(ExecutionAuthorityError):
+    """The read-only constitutional admission check could not authorize cognition."""
 
 
 class _DueAuditOutcome(Enum):
@@ -3903,7 +3908,7 @@ class ConstitutionMixin:
         authorize delayed future work. The caller must retain its original
         execution/privacy span across composition and native dispatch.
         """
-        from kestrel_sovereign.execution_custody import ExecutionAuthorityError, is_execution_control_error
+        from kestrel_sovereign.execution_custody import is_execution_control_error
         from kestrel_sovereign.constitution.genesis_audit import GENESIS_AUDIT_PASSED, validate_completed_genesis_audit
         try:
             async with ConstitutionMixin._constitution_state_guard(self):
@@ -3931,7 +3936,7 @@ class ConstitutionMixin:
         except Exception as error:
             if is_execution_control_error(error):
                 raise
-            raise ExecutionAuthorityError("constitutional cognition admission refused") from error
+            raise ConstitutionalCognitionAdmissionError("constitutional cognition admission refused") from error
 
     async def _locked_turn_governance(self, store):
         """Capture one native runtime/graph snapshot, never mixed revisions.

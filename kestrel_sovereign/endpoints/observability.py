@@ -164,6 +164,8 @@ async def get_observability_summary(
             if samples
         }
 
+        from kestrel_sovereign.llm.route_conformance import recent_conformance
+
         return {
             "time_window_minutes": minutes,
             "total_events": len(events),
@@ -175,6 +177,7 @@ async def get_observability_summary(
             "recent_errors": errors,
             "tool_responses_count": len(durations),
             "avg_tool_duration_ms": round(avg_duration_ms, 2) if durations else None,
+            "route_conformance": await recent_conformance(agent, since=since),
         }
     except Exception as e:
         logger.error(f"Error getting observability summary: {e}", exc_info=True)

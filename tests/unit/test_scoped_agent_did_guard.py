@@ -539,6 +539,7 @@ ROUTED_MODULES = {
     "features/peers/feature.py",  # native outbound sender owner
     "endpoints/hold.py",  # the host Hold door's latch target (#3164)
     "endpoints/observability.py",
+    "llm/route_conformance.py",  # shared catalog and observability observations (#4686)
     "endpoints/restart_events.py",
     "features/audit_anchor/feature.py",
     "features/consent/feature.py",

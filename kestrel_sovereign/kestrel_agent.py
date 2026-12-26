@@ -2643,6 +2643,17 @@ class KestrelAgent(
         """True when this agent was inceptioned with ``is_test_instance=True``."""
         return getattr(self, "_is_test_instance", False)
 
+    async def record_route_conformance(self, result: dict[str, Any]) -> None:
+        """Publish the admitted conformance run in this agent's observability scope."""
+        from kestrel_sovereign.llm.route_conformance import METRIC_NAME
+
+        await self.observability_store.log_metric(
+            agent_name=self.did,
+            metric_name=METRIC_NAME,
+            metric_value=result["budget"]["requests_sent"],
+            metadata={"route_conformance": result},
+        )
+
     def _resolve_payer_policy(self):
         """The PayerPolicy for credential resolution at init.
 
