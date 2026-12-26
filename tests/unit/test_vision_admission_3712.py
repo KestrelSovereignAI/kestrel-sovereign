@@ -269,6 +269,26 @@ async def test_a_lease_route_failure_still_reads_as_the_route_failing(lease_serv
     assert service.get_backend_status()["last_remote_error"] == "RuntimeError"
 
 
+@pytest.mark.asyncio
+async def test_a_prepared_lease_attempt_goes_through_the_same_gate(lease_service, monkeypatch):
+    # rv-3712-2 condition 3: the attempt formatter's branch is held to the
+    # same gate and the same record as the plain fold.
+    from tests.unit.test_lease_stream_images_4583 import _turn_formatter
+
+    prepare_attempt, seen = _turn_formatter(monkeypatch, 1_000_000)
+    service = lease_service.service
+    adapter = await _vision_lease(lease_service)
+    store = _store(service)
+    with pytest.raises(VisionAdmissionRefused) as excinfo:
+        await service.generate_with_messages(
+            messages=copy.deepcopy(QUESTION), images=[PNG], prepare_attempt=prepare_attempt)
+    assert _refusal(excinfo).check == LEASE_MODEL_EVIDENCE
+    assert [options["attempt"].route for options in seen] == [REMOTE_ROUTE_NAME]
+    assert adapter.sent == [] and lease_service.cloud.calls == 0
+    (row,) = _rows(store)
+    assert row["metadata"]["refused_check"] == LEASE_MODEL_EVIDENCE and "attempt_id" not in row["metadata"]
+
+
 # --- the provider walk --------------------------------------------------------
 
 
@@ -330,6 +350,26 @@ async def test_a_refused_route_and_the_route_that_answered_each_leave_their_row(
     assert "refused_check" not in answered["metadata"] and "attempt_id" in answered["metadata"]
     assert (response.image_transport, response.vision_admission) == (OPENAI_IMAGE_URL, checks)
     assert any(part.get("type") == "image_url" for part in answering.sent[0][-1]["content"])
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_raised_inside_an_attempt_is_recorded_once(lease_service):
+    # A refreshed Codex prompt turn re-runs the gate inside its attempt. That
+    # attempt records the refusal with its attempt_id; the walk must not add
+    # a second, dispatch-less row for the same refusal.
+    _seed(("vision-model", "openai"))
+    service = lease_service.service
+
+    class RegatingAdapter(OpenAIAdapter):
+        async def get_response(self, *, messages, **_kwargs):
+            raise VisionAdmissionRefused(MODEL_DISCOVERED, (ROUTE_DECLARED,))
+
+    service.providers = [_route("openai:api", RegatingAdapter())]
+    store = _store(service)
+    with pytest.raises(LLMServiceError):
+        await service.generate_with_messages(messages=copy.deepcopy(QUESTION), images=[PNG])
+    (row,) = _rows(store)
+    assert "attempt_id" in row["metadata"]
 
 
 # --- the Codex attempt --------------------------------------------------------
@@ -432,6 +472,44 @@ async def test_a_codex_turn_that_would_drop_its_image_is_refused_before_turn_sta
                                   "refused_check": PAYLOAD_CARRIES_IMAGE}
     # The thread this turn opened holds none of the session's history.
     assert "vision-3712" not in adapter._session_threads
+
+
+@pytest.mark.asyncio
+async def test_a_retried_codex_turn_reports_only_its_own_findings():
+    # The retry wrapper runs the turn again with the same admission record:
+    # each run starts from nothing sent and replaces the last run's checks.
+    from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
+
+    admission = VisionAdmission()
+    admission.start()
+    admission.passed(ROUTE_DECLARED)
+    for session in ("first-3712", "second-3712"):
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        original_request = app.request
+
+        async def request(method, params=None, *, timeout, app=app, original_request=original_request):
+            if method == "model/list":
+                app.requests.append((method, params))
+                return {"data": [{"model": "live-plan-model", "isDefault": True,
+                                  "inputModalities": ["text", "image"]}]}
+            return await original_request(method, params, timeout=timeout)
+
+        app.request = request
+        await adapter.get_response(
+            None, "auto", [{"role": "user", "content": "describe the image"}], session_id=session,
+            eager_images=[PNG], require_images=True, image_admission=admission,
+        )
+    assert admission.record() == {"image_transport": CODEX_LOCAL_IMAGE,
+                                  "vision_admission": [ROUTE_DECLARED, CODEX_CATALOG, PAYLOAD_CARRIES_IMAGE]}
+
+
+def test_an_attempt_that_never_reached_its_payload_reports_not_sent():
+    admission = VisionAdmission()
+    admission.start()
+    assert admission.record()["image_transport"] == "unknown"  # no adapter took the attempt
+    admission.begin_attempt()
+    assert admission.record()["image_transport"] == NOT_SENT
 
 
 # --- where the refusal is read ----------------------------------------------

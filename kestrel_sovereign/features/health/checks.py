@@ -490,10 +490,7 @@ async def _read_call_evidence(agent, route_names, private_lease_id) -> _CallEvid
                 )
                 by_route[name] = await _read_route_rows(
                     store, agent_did, name, since,
-                    relevant=lambda call: (
-                        (owns(call) or unattributed(call))
-                        and not _refused_before_dispatch(call)
-                    ),
+                    relevant=lambda call: owns(call) or unattributed(call),
                 )
     except Exception as error:
         if is_execution_control_error(error):
