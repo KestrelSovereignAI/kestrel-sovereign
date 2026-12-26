@@ -10,6 +10,11 @@ This module provides reusable fixtures for:
 
 from kestrel_sovereign.testing.native_shutdown_budget import shutdown_fixture_agent
 import pytest
+
+# The visual product run's body lives outside a test module, and the unit tier
+# imports it too. Rewritten here, before anything imports it, so its asserts
+# still explain a failure (custody.json records that reason) and survive -O.
+pytest.register_assert_rewrite("tests.integration.visual_product_run")
 import tempfile
 import shutil
 import os
