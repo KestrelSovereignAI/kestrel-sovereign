@@ -20,14 +20,21 @@ on 2026-12-26:
   ``RepoTags: []`` for a build intermediate. A base image pulled by
   ``name:tag@digest`` during the build keeps ``name:tag@digest`` in its
   ``RepoTags``.
+* ``image rm <tag>`` prunes the image's untagged parents. When the build
+  reused a cached step that predated the run, that older image was deleted
+  too. With ``--no-cache`` the build reused nothing, the older image
+  survived, and only the run's own steps were pruned.
+* ``image inspect`` gives each build image's ``Parent``. ``image rm <tag>``
+  prints ``Untagged: <tag>`` and then one ``Deleted: <id>`` line for the image
+  and for each parent it pruned, stopping at the tagged base image.
 
 Nothing observes when a legacy build ends once its client is gone. A step or
 the tag could land after any snapshot this module takes. A build whose end was
 not observed is therefore never confirmed clean, whatever the snapshots show.
 
-So the fixture does three things:
+So the fixture does these things:
 
-* It builds with ``--force-rm``.
+* It builds with ``--force-rm --no-cache``.
 * It finds its final image and containers by the run's label, listing with
   ``-a``, whether or not the image is still tagged. An image ID would only be
   recorded after the build succeeds.
@@ -39,10 +46,14 @@ So the fixture does three things:
   unconfirmed, so an operator must check it with ``docker image history <id>``
   before removing it.
 
-One removal does reach untagged images: ``image rm <the run's tag>`` lets
-Docker prune the image's untagged parents that nothing else references (no
-tag, digest, child or container). When the build reused cached steps, those
-parents can be older than the run. ``main`` removed the image the same way.
+* Before it removes the image through its tag, it proves that every untagged
+  parent the removal could prune appeared during the run's build. If any
+  parent fails that proof, it removes the image with ``--no-prune`` and leaves
+  cleanup unconfirmed.
+* After the removal, it checks what Docker reports it untagged and deleted
+  against what was proven. This catches the tag moving to another image
+  between the inspection and the removal. Anything outside the proof is
+  recorded and raised.
 """
 
 import json
@@ -52,7 +63,8 @@ from kestrel_sdk.resources import ResourceNotFound
 
 def build_arguments(label, identity, tag, context):
     """The fixture's build command: labelled, uniquely tagged, never leaving a failed step's container."""
-    return ["build", "--force-rm", "--label", f"{label}.proof={identity}", "--tag", tag, str(context)]
+    return ["build", "--force-rm", "--no-cache", "--label", f"{label}.proof={identity}", "--tag", tag,
+            str(context)]
 
 
 async def _ids(boundary, arguments):
@@ -68,6 +80,38 @@ async def _image(boundary, reference):
         return json.loads(await boundary.invoke(["image", "inspect", reference]))[0]
     except ResourceNotFound:
         return None
+
+
+async def _prunable_parents(boundary, image):
+    """The untagged ancestors ``image rm`` may prune: the ``Parent`` chain up to the first tagged image."""
+    chain, parent = [], image.get("Parent")
+    while parent:
+        ancestor = await _image(boundary, parent)
+        if ancestor is None or ancestor.get("RepoTags"):
+            break
+        chain.append(parent)
+        parent = ancestor.get("Parent")
+    return chain
+
+
+async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals):
+    """Remove the run's image through its tag, pruning only parents proven to be the run's."""
+    parents = await _prunable_parents(boundary, image)
+    built = await window.created(boundary) if window is not None else frozenset()
+    unproven = [parent for parent in parents if parent not in built]
+    custody["prunable_parents"] = parents
+    custody["unproven_parents"] = unproven
+    removal = ["image", "rm", tag] if not unproven else ["image", "rm", "--no-prune", tag]
+    lines = (await boundary.invoke(removal)).decode().splitlines()
+    untagged = [line.removeprefix("Untagged: ") for line in lines if line.startswith("Untagged: ")]
+    deleted = [line.removeprefix("Deleted: ") for line in lines if line.startswith("Deleted: ")]
+    custody["image_removal"] = {"command": removal, "untagged": untagged, "deleted": deleted}
+    allowed = {image["Id"], *(() if unproven else parents)}
+    outside = [image_id for image_id in deleted if image_id not in allowed]
+    foreign_tags = [reference for reference in untagged
+                    if reference != tag and reference not in (image.get("RepoDigests") or [])]
+    if outside or foreign_tags:
+        refusals.append(f"the removal reached beyond the run: deleted {outside}, untagged {foreign_tags}")
 
 
 class BuildWindow:
@@ -136,7 +180,8 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
             # A refused container may still be using the image: leave both,
             # recorded below, rather than meet the daemon's conflict.
             if not refusals:
-                await boundary.invoke(["image", "rm", tag])
+                await _remove_through_tag(boundary, tag=tag, image=image, window=window, custody=custody,
+                                          refusals=refusals)
 
     left = set(await _all_images(boundary, "--filter", proof))
     custody["owned_images_left"] = sorted(left)
@@ -157,4 +202,5 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     if refusals:
         raise RuntimeError("refusing cleanup: " + "; ".join(refusals))
     return custody["build_end_observed"] and not (
-        custody["owned_images_left"] or custody["owned_containers_left"] or orphans)
+        custody["owned_images_left"] or custody["owned_containers_left"] or orphans
+        or custody.get("unproven_parents"))
