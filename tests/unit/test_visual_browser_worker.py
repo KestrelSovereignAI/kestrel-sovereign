@@ -86,6 +86,24 @@ async def test_socket_auth_scope_limits_and_no_private_error_echo(ipc_dir):
 
 
 @pytest.mark.asyncio
+async def test_unrepresentable_deadline_gets_a_refusal_reply_not_a_lost_one(ipc_dir):
+    # #3709: the host receives the exact refusal and its receipt. A closed
+    # connection would read as a lost reply to an action of unknown outcome.
+    driver, page, session = controller()
+    endpoint = worker.Endpoint(driver, SECRET)
+    path = ipc_dir / "worker.sock"
+    request = {**await action(driver, session), "not_after": "0001-01-01T00:00:00+01:00"}
+    async with await asyncio.start_unix_server(endpoint.handle, str(path), limit=wire.MAX_REQUEST):
+        refused = await exchange(path, message("act", {"session": session, "request": request}))
+        assert refused == {"schema_version": 1, "id": "rpc", "error": "invalid_deadline"}
+        status = await exchange(path, message("action_status", {"session": session, "action_id": "input"}))
+        assert status["result"]["outcome"] == "denied"
+        assert status["result"]["reason_code"] == "invalid_deadline"
+    assert page.effects == []
+    assert endpoint.connections == 0
+
+
+@pytest.mark.asyncio
 async def test_lost_transport_response_reconciles_without_repeating_effect(ipc_dir):
     driver, page, session = controller()
     endpoint = worker.Endpoint(driver, SECRET)
