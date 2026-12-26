@@ -776,7 +776,6 @@ async def test_lifespan_reaps_phoenix_after_agent_manager_cancellation(
     monkeypatch.setattr(demo_isolation, "classify_server_mode", lambda _agents: False)
     monkeypatch.setattr(phoenix_module, "should_supervise_phoenix", lambda: True)
     monkeypatch.setattr(phoenix_module, "PhoenixSupervisor", lambda: supervisor)
-    monkeypatch.setattr(phoenix_module, "autowire_otlp_endpoint", lambda _env: None)
     monkeypatch.setattr(phoenix_module, "autowire_otel_project", lambda _env: None)
     monkeypatch.setattr(server, "_supervise_phoenix_startup", supervise_forever)
     monkeypatch.setattr(server, "_mount_feature_ui_assets", lambda _app: None)

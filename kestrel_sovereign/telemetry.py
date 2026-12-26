@@ -488,6 +488,8 @@ _DEFAULT_MAX_IO_CHARS = 20000
 # Standard OTLP endpoint env vars — presence of either enables export.
 _OTLP_TRACES_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
 _OTLP_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
+# Every variable an OTLP exporter reads its trace destination from.
+OTLP_ENDPOINT_VARIABLES = (_OTLP_ENDPOINT_ENV, _OTLP_TRACES_ENDPOINT_ENV)
 
 # OpenInference attribute keys used to annotate the span after the call (the
 # served model and response text are only known post-call). Prefer the semconv
@@ -666,6 +668,15 @@ def _resolved_otlp_endpoint() -> Optional[str]:
         or os.environ.get(_OTLP_ENDPOINT_ENV)
         or None
     )
+
+
+def otlp_endpoint_configured() -> bool:
+    """Whether the operator configured an OTLP endpoint for this process.
+
+    Kestrel never sets one itself (#4668), so this is the operator's choice;
+    ``/health/detailed`` reports it without revealing the URL.
+    """
+    return _resolved_otlp_endpoint() is not None
 
 
 class _NullSpan:

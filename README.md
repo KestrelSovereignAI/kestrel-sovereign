@@ -130,8 +130,12 @@ outputs, tool data, and SQLite state are kept in a private host-data directory:
 `$KESTREL_HOME/host-data/phoenix` or `~/.kestrel/host-data/phoenix`. Kestrel
 creates directories as `0700`, supervisor files as `0600`, and launches Phoenix
 with `umask 077` so DB sidecars are private at creation. An insecure or
-ambiguous legacy store disables local tracing before the OTLP endpoint is
-auto-wired. See [Phoenix trace custody](docs/architecture/security/PHOENIX_TRACE_CUSTODY.md).
+ambiguous legacy store disables local tracing before Phoenix starts. Nothing
+exports traces to the local collector (#4668): an exporter holds a bare URL, so
+an endpoint naming this host's Phoenix ports is withheld from the host and its
+agents, and an automatic route back is tracked in #4676. An
+`OTEL_EXPORTER_OTLP_ENDPOINT` naming another collector is kept. See
+[Phoenix trace custody](docs/architecture/security/PHOENIX_TRACE_CUSTODY.md).
 
 Fleet-wide host-feature state lives in `host-data/host-features.db`, rather than
 writing `kestrel_host.db` into whichever source checkout launched the host. It

@@ -18,12 +18,13 @@ port names that one, in process and in every child, which inherits it.
 
 **The signal.** It also sets ``KESTREL_TEST_SESSION_PROCESS`` to this pytest
 process (an xdist worker names itself, not its controller). While it is set,
-``ProcessManager.kill_process`` and the Phoenix supervisor's reap refuse to
-signal any process that does not descend from it, and raise
-``SignalOutsideTestSessionError``: a process this session did not start, the
-pytest process itself included, cannot be signalled from a test whatever port
-or PID led there. Children inherit the variable, so a ``kestrel`` child's own
-reap is held to the same rule.
+``ProcessManager.kill_process`` refuses to signal any process that does not
+descend from it, and raises ``SignalOutsideTestSessionError``: a process this
+session did not start, the pytest process itself included, cannot be signalled
+from a test whatever port or PID led there. Children inherit the variable, so a
+``kestrel`` child's own reap is held to the same rule. The Phoenix supervisor
+needs no such check: it signals only the child it spawned, through its own
+process handle, and never a process found by PID record or port (#4668).
 
 **The child.** :data:`GUARD` is an audit hook (PEP 578) on every way Python
 starts a program. A real ``kestrel`` CLI child, the console script or

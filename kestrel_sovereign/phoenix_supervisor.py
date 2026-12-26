@@ -19,6 +19,23 @@ Three responsibilities live here so ``server.py`` stays thin:
    ``/phoenix/{path}`` request through to the local Phoenix, rewriting the path
    to Phoenix's configured host-root-path.
 
+Handle-only ownership: a supervisor owns exactly one process, the child it
+spawned in this host process, held through its own ``Popen`` handle. It never
+adopts or signals any other process on the strength of a PID record or a
+listener table. At boot, if a configured Phoenix port is held by anything at
+all, or this store's PID record names a process that may still run (a
+possible orphan of an earlier run), supervision fails closed with a message
+on how to verify what holds it; nothing is contacted or signalled. The cost
+is that an orphan left by a hard-killed host is no longer cleaned up
+automatically. Nothing exports traces to this host's collector: an exporter
+holds a bare URL, not an owner, so an OTLP endpoint naming this host's
+Phoenix ports is withheld (:func:`withhold_own_collector_endpoint`). After
+startup the proxy, mint and health check that the child holds both of its
+ports before each use, but a connection made after a successful check is not
+bound to the checked process. Those are limits documented in
+``docs/architecture/security/PHOENIX_TRACE_CUSTODY.md``; this module does not
+claim exclusive ownership of either port.
+
 Graceful degrade is a hard requirement: if ``arize-phoenix`` is not importable,
 :func:`phoenix_available` returns ``False`` and the host is unaffected — one log
 line, ``/phoenix/`` returns a clear 503. Opt out even when installed with
@@ -29,24 +46,34 @@ from __future__ import annotations
 
 import errno
 import importlib.util
+import ipaddress
+import json
 import logging
 import os
+import secrets
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from collections.abc import Mapping, MutableMapping
+from typing import TYPE_CHECKING, Optional
+from urllib.parse import urlsplit
 
 import httpx
 import itsdangerous
+import psutil
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from kestrel_sovereign.paths import PHOENIX_WORKING_DIR_ENV, runtime_path_env
+from kestrel_sovereign.telemetry import OTLP_ENDPOINT_VARIABLES
 from kestrel_sovereign.private_storage import (
     PRIVATE_DIRECTORY_MODE,
     PRIVATE_FILE_MODE,
@@ -57,6 +84,9 @@ from kestrel_sovereign.private_storage import (
     path_exists as _path_exists,
 )
 
+if TYPE_CHECKING:
+    from kestrel_sovereign.multi_agent.process_manager import PidStatus
+
 logger = logging.getLogger(__name__)
 
 # Phoenix is bound to loopback ONLY. It is sovereign infrastructure — the trace
@@ -66,8 +96,8 @@ PHOENIX_BIND_HOST = "127.0.0.1"
 
 #: Default Phoenix HTTP/UI port (also serves HTTP OTLP at ``/v1/traces``).
 DEFAULT_PHOENIX_PORT = 6006
-#: Default Phoenix gRPC OTLP collector port (what ``OTEL_EXPORTER_OTLP_ENDPOINT``
-#: points at — the framework's exporter in ``telemetry.py`` is gRPC).
+#: Default Phoenix gRPC OTLP collector port. Phoenix binds it on the IPv6
+#: wildcard itself (#4681); ownership requires the child to hold it too.
 DEFAULT_PHOENIX_GRPC_PORT = 4317
 
 #: Sub-path the UI is served under for same-origin embedding.
@@ -167,19 +197,28 @@ def should_supervise_phoenix() -> bool:
     return phoenix_enabled()
 
 
-def phoenix_port() -> int:
-    """Phoenix HTTP/UI port (``KESTREL_PHOENIX_PORT``, default 6006)."""
+def phoenix_port(env: Optional[Mapping[str, str]] = None) -> int:
+    """Phoenix HTTP/UI port (``KESTREL_PHOENIX_PORT``, default 6006).
+
+    Read from ``env`` when given (an environment being built for a child),
+    otherwise from this process's environment.
+    """
+    source = os.environ if env is None else env
     try:
-        return int(os.environ.get("KESTREL_PHOENIX_PORT", DEFAULT_PHOENIX_PORT))
+        return int(source.get("KESTREL_PHOENIX_PORT", DEFAULT_PHOENIX_PORT))
     except (TypeError, ValueError):
         return DEFAULT_PHOENIX_PORT
 
 
-def phoenix_grpc_port() -> int:
-    """Phoenix gRPC OTLP port (``KESTREL_PHOENIX_GRPC_PORT``, default 4317)."""
+def phoenix_grpc_port(env: Optional[Mapping[str, str]] = None) -> int:
+    """Phoenix gRPC OTLP port (``KESTREL_PHOENIX_GRPC_PORT``, default 4317).
+
+    Read from ``env`` when given, as :func:`phoenix_port` is.
+    """
+    source = os.environ if env is None else env
     try:
         return int(
-            os.environ.get("KESTREL_PHOENIX_GRPC_PORT", DEFAULT_PHOENIX_GRPC_PORT)
+            source.get("KESTREL_PHOENIX_GRPC_PORT", DEFAULT_PHOENIX_GRPC_PORT)
         )
     except (TypeError, ValueError):
         return DEFAULT_PHOENIX_GRPC_PORT
@@ -219,33 +258,70 @@ def legacy_phoenix_working_dir() -> Path:
     return _absolute_without_following_leaf(project_dir() / "phoenix")
 
 
-def phoenix_otlp_endpoint() -> str:
-    """The OTLP/HTTP endpoint the host + agents export spans to.
+def _names_local_port(endpoint: str, ports: frozenset[int]) -> bool:
+    """Whether ``endpoint`` is a URL on this machine at one of ``ports``.
 
-    Every Kestrel emitter uses ``opentelemetry-exporter-otlp-proto-http``
-    (POST ``{endpoint}/v1/traces``), which Phoenix serves on its main HTTP
-    port — NOT the gRPC collector port (4317). Pointing the HTTP exporter at
-    the gRPC port yields ``BadStatusLine`` errors (HTTP/2 frames in an
-    HTTP/1.1 response) and no spans.
+    This machine means ``localhost``, a loopback address, or an unspecified
+    address (``0.0.0.0``, ``::``), which a connect also sends here. A name
+    that only resolves here is not recognised: nothing is resolved.
     """
-    return f"http://{PHOENIX_BIND_HOST}:{phoenix_port()}"
+    try:
+        parts = urlsplit(endpoint.strip())
+        port = parts.port
+    except ValueError:
+        return False
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parts.scheme.lower())
+    host = (parts.hostname or "").lower()
+    if port not in ports or not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # ``::ffff:127.0.0.1`` is loopback. Recent releases say so themselves,
+    # older ones (3.11.1 checked) do not, so unwrap it here.
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return address.is_loopback or address.is_unspecified
 
 
-def autowire_otlp_endpoint(env: Optional[dict] = None) -> Optional[str]:
-    """Zero-config wiring (INV-SOLO): default ``OTEL_EXPORTER_OTLP_ENDPOINT``.
+def withhold_own_collector_endpoint(env: MutableMapping[str, str]) -> tuple[str, ...]:
+    """Remove every OTLP endpoint in ``env`` that names this host's Phoenix ports.
 
-    Point the OTLP exporter at the local Phoenix collector, but ONLY when the
-    operator has not already set the endpoint. Mutates ``env`` in place (defaults
-    to ``os.environ``, so both the host's own tracing and env inherited by
-    spawned agents pick it up) and returns the endpoint it set, or ``None`` when
-    it left an operator-provided value untouched.
+    No exporter can be held to this host's own child (#4668, ruling
+    rv-4668-1): it sends to whoever holds the port when a span leaves. So an
+    endpoint on this machine at this host's ``KESTREL_PHOENIX_PORT`` or
+    ``KESTREL_PHOENIX_GRPC_PORT`` is never kept, whoever set it. That
+    includes the value older Kestrel hosts set automatically, which a restart
+    carries into the new host's environment, where it would otherwise look
+    like an operator's choice. An endpoint naming any other destination is
+    the operator's and is left alone. The ports are read from ``env`` itself,
+    so an environment built for a child is judged by that child's ports.
+
+    Logs a warning naming each variable removed, never its value, and
+    returns their names.
     """
-    target = env if env is not None else os.environ
-    if target.get("OTEL_EXPORTER_OTLP_ENDPOINT"):
-        return None
-    endpoint = phoenix_otlp_endpoint()
-    target["OTEL_EXPORTER_OTLP_ENDPOINT"] = endpoint
-    return endpoint
+    ports = frozenset({phoenix_port(env), phoenix_grpc_port(env)})
+    removed = []
+    for name in OTLP_ENDPOINT_VARIABLES:
+        value = env.get(name)
+        if value and _names_local_port(value, ports):
+            del env[name]
+            removed.append(name)
+    if removed:
+        logger.warning(
+            "Withheld %s: it names this host's own Phoenix ports (%s), and no "
+            "exporter can be held to this host's own collector (#4668). "
+            "Nothing exports traces unless an endpoint names another "
+            "collector; see PHOENIX_TRACE_CUSTODY.md.",
+            ", ".join(removed),
+            ", ".join(str(port) for port in sorted(ports)),
+        )
+    return tuple(removed)
 
 
 def autowire_otel_project(env: Optional[dict] = None) -> Optional[str]:
@@ -328,13 +404,6 @@ def _secure_storage_tree(root: Path) -> None:
             ) from exc
 
 
-def _read_pid_file(path: Path) -> Optional[int]:
-    try:
-        return int(path.read_text().strip())
-    except (ValueError, OSError):
-        return None
-
-
 def _copy_store_across_filesystems(source: Path, destination: Path) -> None:
     """Copy a stopped, already-hardened store through a private staging dir."""
     try:
@@ -370,6 +439,282 @@ def _copy_store_across_filesystems(source: Path, destination: Path) -> None:
         ) from exc
 
 
+def _unlink_quietly(path: Path) -> None:
+    """Remove a file this module created, logging rather than raising."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Could not remove %s: %s", path, exc)
+
+
+# ---------------------------------------------------------------------------
+# Process identity and port ownership
+# ---------------------------------------------------------------------------
+
+_PID_RECORD_MAX_BYTES = 4096
+#: How long a verdict that this host's own child holds the port is reused by
+#: the proxy, the mint and health before the process table is consulted again.
+_OWNERSHIP_CACHE_SECONDS = 1.0
+#: Interval between polls of the child while waiting for it to exit. Each poll
+#: takes the process lock; the sleep between polls does not.
+_CHILD_POLL_INTERVAL_SECONDS = 0.1
+#: Bounded wait for the child to exit after SIGKILL.
+_KILL_WAIT_SECONDS = 5.0
+
+
+def child_reaping_disabled() -> bool:
+    """Whether the kernel reaps this process's children without ``waitpid``.
+
+    With ``SIGCHLD`` set to ``SIG_IGN`` (POSIX), an exited child is reaped at
+    once, so its PID can be reused while its ``Popen`` handle still reports
+    it unwaited: the handle no longer pins the PID, and every handle-based
+    guarantee in this module is void. ``SA_NOCLDWAIT`` has the same effect
+    but cannot be read from Python, so it remains an assumption (see the
+    custody guide).
+    """
+    sigchld = getattr(signal, "SIGCHLD", None)
+    return sigchld is not None and signal.getsignal(sigchld) == signal.SIG_IGN
+
+
+class PhoenixOwnershipError(PhoenixStorageError):
+    """A configured Phoenix port, or this store's PID record, is not clear.
+
+    Raised when a port is held by anything at all before this host spawns its
+    child, or when the record names a process that may still run (a possible
+    orphan of an earlier run). A subclass of the custody error, so every
+    caller that already fails closed on custody (no spawn, ``/phoenix`` 503)
+    does the same.
+    """
+
+
+class ProcessInspectionError(RuntimeError):
+    """The operating system would not say what a PID currently is."""
+
+
+@dataclass(frozen=True)
+class ProcessIdentity:
+    """A process as its PID-record identity (#2995, #3797).
+
+    ``started_at`` is the wall-clock start instant every Kestrel PID record
+    carries. ``birth_id`` is the kernel's own lifetime identity for the
+    process (Linux boot-relative start ticks, Darwin's unique process ID), as
+    read by :meth:`ProcessManager.process_birth_identity`; ``None`` where the
+    platform cannot provide one.
+    """
+
+    pid: int
+    started_at: Optional[float]
+    birth_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _PidRecord:
+    """What this store's ``phoenix.pid`` says a previous run launched.
+
+    The fields :meth:`ProcessManager.write_pid` records for agents and hosts,
+    plus ``birth_id`` as the serving record keeps it.
+    """
+
+    pid: int
+    #: ``None`` for a pre-ownership bare-PID record, or one without a start.
+    started_at: Optional[float]
+    #: The trace store the child was launched for.
+    root: Optional[str]
+    birth_id: Optional[str] = None
+
+
+def _record_key(
+    entry: ProcessIdentity | _PidRecord,
+) -> tuple[int, Optional[float], Optional[str]]:
+    """The fields that tell one recorded process lifetime from another."""
+    return (entry.pid, entry.started_at, entry.birth_id)
+
+
+class ProcessTable:
+    """Process facts for the supervisor; it never signals anything.
+
+    Two questions only. Is a recorded PID provably *stale* (nothing runs as
+    it, or what does belongs to another process lifetime)? And does the child
+    this host holds a ``Popen`` handle to listen on an address? Staleness is
+    decided by the rule every Kestrel PID record uses,
+    :meth:`ProcessManager.identify_recorded_process`, with the kernel birth
+    identity where the platform provides one. A recorded PID that is not
+    provably stale is never adopted or signalled, whatever its identity:
+    the supervisor refuses and names it as a possible orphan. Injected into
+    :class:`PhoenixSupervisor` so tests never consult real processes.
+    """
+
+    def __init__(self) -> None:
+        self._birth_supported: Optional[bool] = None
+
+    def birth_supported(self) -> bool:
+        """Whether this process can read kernel birth identities at all.
+
+        Probed on this process's own PID. On a platform without the kernel
+        interface (Windows), or in a PID namespace whose ``/proc`` is not its
+        own, the shared reader refuses.
+        """
+        if self._birth_supported is None:
+            from kestrel_sovereign.multi_agent.process_manager import ProcessManager
+
+            try:
+                ProcessManager.process_birth_identity(os.getpid())
+                self._birth_supported = True
+            except (OSError, ValueError):
+                self._birth_supported = False
+        return self._birth_supported
+
+    def start_time(self, pid: int) -> Optional[float]:
+        """When ``pid`` started, or ``None`` when that cannot be established."""
+        from kestrel_sovereign.multi_agent.process_manager import ProcessManager
+
+        return ProcessManager.process_start_time(pid)
+
+    def birth_identity(self, pid: int) -> Optional[str]:
+        """The kernel birth identity of ``pid``; ``None`` where unsupported.
+
+        Raises:
+            ProcessInspectionError: the platform supports birth identities
+                but this PID's cannot be read (it may already have exited).
+        """
+        if not self.birth_supported():
+            return None
+        from kestrel_sovereign.multi_agent.process_manager import ProcessManager
+
+        try:
+            return ProcessManager.process_birth_identity(pid)
+        except (OSError, ValueError) as exc:
+            raise ProcessInspectionError(
+                f"cannot read the kernel birth identity of PID {pid}: {exc}"
+            ) from exc
+
+    def identify(
+        self, identity: ProcessIdentity, source: str
+    ) -> tuple["PidStatus", str]:
+        """STALE, LIVE or UNDECIDABLE for the process ``identity`` names.
+
+        Only STALE matters to the supervisor; LIVE and UNDECIDABLE both mean
+        "not provably gone".
+        """
+        from kestrel_sovereign.multi_agent.process_manager import ProcessManager
+
+        if identity.birth_id is not None and self.birth_supported():
+            return ProcessManager.identify_recorded_process(
+                identity.pid,
+                identity.started_at,
+                source,
+                recorded_birth=identity.birth_id,
+                require_birth=True,
+            )
+        # Never take the birth path where it is unsupported: its absence probe
+        # is ``os.kill(pid, 0)``, which on Windows terminates the process.
+        return ProcessManager.identify_recorded_process(
+            identity.pid, identity.started_at, source
+        )
+
+    def _descendants(self, pid: int) -> list[int]:
+        """PIDs descending from ``pid`` (psutil primitive)."""
+        try:
+            return [child.pid for child in psutil.Process(pid).children(recursive=True)]
+        except psutil.NoSuchProcess:
+            return []
+        except psutil.Error as exc:
+            raise ProcessInspectionError(
+                f"cannot list children of PID {pid}: {exc}"
+            ) from exc
+
+    def _listen_addresses(self, pid: int) -> frozenset[tuple[str, int]]:
+        """``(ip, port)`` of each LISTEN socket ``pid`` holds (psutil primitive)."""
+        try:
+            connections = psutil.Process(pid).net_connections(kind="inet")
+        except psutil.NoSuchProcess:
+            return frozenset()
+        except psutil.Error as exc:
+            raise ProcessInspectionError(
+                f"cannot inspect sockets of PID {pid}: {exc}"
+            ) from exc
+        return frozenset(
+            (conn.laddr.ip, conn.laddr.port)
+            for conn in connections
+            if conn.status == psutil.CONN_LISTEN and conn.laddr
+        )
+
+    def with_descendants(self, pid: int) -> frozenset[int]:
+        """``pid`` and every PID descending from it.
+
+        Only for the child the caller holds through its own unreaped
+        ``Popen`` handle, like :meth:`listen_addresses_with_descendants`.
+
+        Raises:
+            ProcessInspectionError: the descendants cannot be listed.
+        """
+        return frozenset((pid, *self._descendants(pid)))
+
+    def listen_addresses_with_descendants(
+        self, pid: int
+    ) -> frozenset[tuple[str, int]]:
+        """``(ip, port)`` of every LISTEN socket ``pid`` or a descendant holds.
+
+        Only for the child the caller holds through its own unreaped
+        ``Popen`` handle, whose PID the kernel cannot hand to another process.
+        This says which sockets the child holds; it does not say no other
+        process shares those ports (the custody guide's limits).
+
+        Raises:
+            ProcessInspectionError: the sockets or descendants cannot be read.
+        """
+        held = set(self._listen_addresses(pid))
+        for child in self._descendants(pid):
+            held |= self._listen_addresses(child)
+        return frozenset(held)
+
+
+def default_process_table() -> ProcessTable:
+    """The process table a supervisor uses when none is injected."""
+    return ProcessTable()
+
+
+#: The IPv4 wildcard address, probed beside the loopback address.
+_WILDCARD_HOST = "0.0.0.0"
+
+
+def port_in_use(host: str, port: int) -> bool:
+    """Whether ``port`` is held, judged by bind attempts without contacting a holder.
+
+    Two binds, never a connection or ``listen()``, so no byte reaches
+    whatever holds the port and nothing is exposed. ``host`` catches an
+    exact-address holder. The wildcard address catches a holder on all
+    interfaces, which BSD-derived kernels (macOS) let coexist with a
+    loopback bind; it receives loopback traffic whenever no exact socket is
+    bound, for instance after this store's child exits. ``SO_REUSEADDR``
+    (POSIX) keeps TIME_WAIT remnants of this store's own stopped child from
+    reading as a holder; ``SO_EXCLUSIVEADDRUSE`` (Windows) makes any existing
+    binding refuse. Any bind failure counts as in use, so an unexpected error
+    fails closed. IPv6-only holders are not probed: nothing here connects
+    over IPv6.
+    """
+    for address in dict.fromkeys((host, _WILDCARD_HOST)):
+        try:
+            # Creating the socket can fail too (descriptor exhaustion): that
+            # is an unanswered question, so it counts as in use.
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        except OSError as exc:
+            logger.debug("Cannot create a Phoenix port probe: %s", exc)
+            return True
+        try:
+            if sys.platform == "win32":
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((address, port))
+        except OSError as exc:
+            logger.debug("Phoenix port %s:%s is not bindable: %s", address, port, exc)
+            return True
+        finally:
+            probe.close()
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Supervisor
 # ---------------------------------------------------------------------------
@@ -380,9 +725,15 @@ class PhoenixSupervisor:
 
     The subprocess is spawned detached (its own session/process group) with
     stdout+stderr redirected straight to ``phoenix.log`` in the working dir, and
-    its PID written to ``phoenix.pid``. This matches
+    its identity (PID, start time, kernel birth identity) recorded in
+    ``phoenix.pid``. This matches
     :class:`~kestrel_sovereign.multi_agent.process_manager.ProcessManager`'s
     ``_spawn_detached`` pattern.
+
+    The supervisor owns exactly one process: the child it spawned, held
+    through its own ``Popen`` handle. It never adopts or signals anything
+    else. The PID record exists so a later run can tell a stale record (safe
+    to discard) from a possible orphan (refused, for the operator to stop).
     """
 
     def __init__(
@@ -393,6 +744,7 @@ class PhoenixSupervisor:
         grpc_port: Optional[int] = None,
         working_dir: Optional[Path] = None,
         root_path: Optional[str] = None,
+        process_table: Optional[ProcessTable] = None,
     ) -> None:
         self.host = host
         self.port = port if port is not None else phoenix_port()
@@ -410,10 +762,31 @@ class PhoenixSupervisor:
         # imports and configuration side effects inside the supervised child.
         self.root_path = root_path if root_path is not None else PHOENIX_ROOT_PATH
         self.process: Optional[subprocess.Popen] = None
-        # PID of an orphaned Phoenix this supervisor *adopted* rather than spawned
-        # (#2589). When set, ``self.process`` is ``None`` — there is no Popen
-        # handle for a child a previous, hard-killed host leaked.
-        self._adopted_pid: Optional[int] = None
+        self._processes = (
+            process_table if process_table is not None else default_process_table()
+        )
+        # Every poll, signal and reap of ``self.process``, and every change of
+        # ``self.process`` itself, happens under this lock. ``Popen`` polls and
+        # then signals without holding its own lock across both, so a reap by
+        # another thread in between (the startup executor versus the event
+        # loop's ownership checks) would free the PID before the signal. With
+        # all of this class's reaps serialized here, an unreaped handle pins
+        # its PID for as long as the lock is held. Re-entrant because the
+        # ownership check polls inside its own critical section.
+        self._process_lock = threading.RLock()
+        # Identity of the child this supervisor spawned, for ``phoenix.pid``.
+        # Ownership checks use the handle's own ``pid``, never this.
+        self._spawned_identity: Optional[ProcessIdentity] = None
+        # The identity this supervisor last wrote to ``phoenix.pid``. Shutdown
+        # removes the record only while it still names exactly that child.
+        self._written_record: Optional[ProcessIdentity] = None
+        # Why the last :meth:`start` refused, for ``/health/detailed``; ``None``
+        # once a start succeeds.
+        self.last_refusal: Optional[str] = None
+        # (handle, monotonic time, verdict) from the last ownership check.
+        self._ownership_verdict: Optional[
+            tuple[Optional[subprocess.Popen], float, bool]
+        ] = None
         self._client: Optional[httpx.AsyncClient] = None
 
     # -- paths -----------------------------------------------------------
@@ -459,11 +832,22 @@ class PhoenixSupervisor:
         # disabled until the operator resolves the migration error.
         _secure_storage_tree(legacy)
 
-        legacy_pid = _read_pid_file(legacy / "phoenix.pid")
-        if legacy_pid and self._pid_alive(legacy_pid):
+        # Read as this store's own record is, so a JSON record (one this
+        # version wrote while an override pointed here) or an unreadable one
+        # defers the migration instead of reading as no writer at all.
+        try:
+            legacy_record = self._read_pid_record(legacy / "phoenix.pid")
+        except PhoenixOwnershipError as exc:
             raise PhoenixStorageError(
-                f"legacy Phoenix store {legacy} belongs to live PID {legacy_pid}; "
-                "stop that Phoenix process, then restart Kestrel to migrate it"
+                f"legacy Phoenix store {legacy} is not migrated while its PID "
+                f"record cannot be read ({exc}); confirm that no Phoenix "
+                "serves it, then restart Kestrel to migrate it"
+            ) from exc
+        if legacy_record is not None and self._pid_alive(legacy_record.pid):
+            raise PhoenixStorageError(
+                f"legacy Phoenix store {legacy} belongs to live PID "
+                f"{legacy_record.pid}; stop that Phoenix process, then restart "
+                "Kestrel to migrate it"
             )
 
         if _path_exists(self.working_dir):
@@ -496,27 +880,22 @@ class PhoenixSupervisor:
     # -- state -----------------------------------------------------------
     @property
     def running(self) -> bool:
-        """True if the tracked process (spawned or adopted) is alive.
+        """True while the child this supervisor spawned runs.
 
-        Process liveness only. The session-mint / UI health gate uses
-        :meth:`is_reachable` instead — health is *reachability*, not child
-        liveness (#2589): gating on a tracked child's ``poll()`` ties the mint to
-        a possibly-zombie process rather than whatever is actually serving the
-        port.
+        Process liveness only, from the child's own ``Popen`` handle. The
+        session-mint / UI health gate uses :meth:`is_reachable` instead —
+        health is *reachability*, not child liveness (#2589).
         """
-        if self.process is not None:
-            return self.process.poll() is None
-        if self._adopted_pid is not None:
-            return self._pid_alive(self._adopted_pid)
-        return False
+        return self._live_child() is not None
 
-    # -- reachability (health = can the iframe reach Phoenix) ------------
+    # -- reachability (health = can the iframe reach OUR Phoenix) ---------
     def is_healthy(self, timeout: float = 2.0) -> bool:
-        """Synchronous reachability probe of the Phoenix port (#2589).
+        """Raw synchronous HTTP probe of the Phoenix port.
 
-        ``True`` when Phoenix answers an HTTP request on its port, regardless of
-        whether *this* supervisor spawned it. This is what lets a restarted host
-        detect (and adopt) an orphaned child that is still serving the port.
+        It contacts whatever answers the port, so it is only called right
+        after :meth:`owns_collector` found this supervisor's own child
+        listening there (:meth:`wait_for_health`). A change of holder between
+        the two is the custody guide's check-to-connect limit.
         """
         url = f"http://{self.host}:{self.port}{self.root_path}/"
         try:
@@ -526,12 +905,16 @@ class PhoenixSupervisor:
             return False
 
     async def is_reachable(self, timeout: float = 2.0) -> bool:
-        """Async reachability probe — "can the iframe reach Phoenix" (#2589).
+        """Whether THIS supervisor's collector answers (#2589).
 
-        The mint endpoint (and any supervisor health) gates on this rather than
-        ``process.poll()`` so it tracks the process actually serving the port,
-        not the tracked-but-possibly-zombie child.
+        The mint, ``/health/detailed`` and the startup wait gate on this rather
+        than on ``process.poll()`` alone: a running child that has not bound
+        yet is not reachable. Ownership is checked first
+        (:meth:`owns_collector`): unless this supervisor's own child holds both
+        of its ports, nothing is contacted and the answer is ``False``.
         """
+        if not self.owns_collector():
+            return False
         url = f"http://{self.host}:{self.port}{self.root_path}/"
         try:
             client = self._proxy_client()
@@ -540,35 +923,152 @@ class PhoenixSupervisor:
         except httpx.HTTPError:
             return False
 
-    # -- pid helpers (adopt-or-reap orphans across restarts) -------------
-    def _read_pid(self) -> Optional[int]:
-        """Read the tracked PID from the pidfile, or ``None`` if missing/invalid."""
-        try:
-            return int(self.pid_file.read_text().strip())
-        except (ValueError, OSError):
-            return None
+    # -- PID record: which process this store launched --------------------
+    def _read_pid_record(self, path: Optional[Path] = None) -> Optional[_PidRecord]:
+        """Read this store's PID record, or the one at ``path``, without
+        following a link.
 
-    def _write_pid(self, pid: int) -> None:
-        """Persist ``pid`` to the pidfile so a hard-killed host's successor can
-        reap or adopt the leak (mirrors ``ProcessManager`` pid tracking)."""
-        self.prepare_storage()
-        fd = _open_private_file(
-            self.pid_file,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-        )
+        ``path`` is for the legacy store's record, which is held to the same
+        reading. Returns ``None`` only when no record exists. A record that
+        exists but cannot be read as one is never treated as absent: absence
+        would let a live, unidentified child of this store keep running beside
+        a second Phoenix on the same trace store.
+
+        Raises:
+            PhoenixOwnershipError: the record exists but is unreadable,
+                linked, multiply linked, oversized, or malformed.
+        """
+        # O_NONBLOCK so a FIFO planted at the record's path cannot block the
+        # open (and with it the lifespan); fstat then refuses it as no regular
+        # file. Ignored for the regular file a record should be.
+        record_path = self.pid_file if path is None else path
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            os.write(fd, str(pid).encode("ascii"))
-            os.fsync(fd)
+            fd = os.open(record_path, flags)
+        except FileNotFoundError:
+            return None
         except OSError as exc:
-            raise PhoenixStorageError(
-                f"cannot persist private Phoenix PID file {self.pid_file}: {exc}"
+            raise PhoenixOwnershipError(
+                f"cannot read Phoenix PID record {record_path}: {exc}"
+            ) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise PhoenixOwnershipError(
+                    f"Phoenix PID record {record_path} is not a single-link "
+                    "regular file; ownership cannot be established"
+                )
+            raw = os.read(fd, _PID_RECORD_MAX_BYTES + 1)
+        except OSError as exc:
+            raise PhoenixOwnershipError(
+                f"cannot read Phoenix PID record {record_path}: {exc}"
             ) from exc
         finally:
             os.close(fd)
+        return self._parse_pid_record(raw, record_path)
+
+    def _parse_pid_record(self, raw: bytes, record_path: Path) -> _PidRecord:
+        """Parse the record :meth:`_write_pid_record` writes, or a bare PID.
+
+        Field validation is :func:`recorded_pid` / :func:`recorded_start_time`,
+        the validators every Kestrel PID record is read with (#3522).
+        """
+        from kestrel_sovereign.multi_agent.process_manager import (
+            recorded_birth_identity,
+            recorded_pid,
+            recorded_start_time,
+        )
+
+        malformed = (
+            f"Phoenix PID record {record_path} is malformed; confirm that no "
+            "Phoenix serves this trace store, remove the record, then restart "
+            "Kestrel"
+        )
+        if len(raw) > _PID_RECORD_MAX_BYTES:
+            raise PhoenixOwnershipError(malformed)
+        try:
+            text = raw.decode("ascii").strip()
+        except UnicodeDecodeError as exc:
+            raise PhoenixOwnershipError(malformed) from exc
+        if text.isdigit():
+            pid = recorded_pid(int(text))
+            if pid is None:
+                raise PhoenixOwnershipError(malformed)
+            return _PidRecord(pid=pid, started_at=None, root=None)
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise PhoenixOwnershipError(malformed) from exc
+        if not isinstance(data, dict):
+            raise PhoenixOwnershipError(malformed)
+        pid = recorded_pid(data.get("pid"))
+        root = data.get("root")
+        if pid is None or not isinstance(root, str):
+            raise PhoenixOwnershipError(malformed)
+        started_at = None
+        if "started_at" in data:
+            # Present but not a start instant (``null`` included) proves
+            # neither that the process is the recorded one nor that it is not.
+            started_at = recorded_start_time(data["started_at"])
+            if started_at is None:
+                raise PhoenixOwnershipError(malformed)
+        birth_id = None
+        if "birth_id" in data:
+            birth_id = recorded_birth_identity(data["birth_id"])
+            if birth_id is None:
+                raise PhoenixOwnershipError(malformed)
+        return _PidRecord(
+            pid=pid, started_at=started_at, root=root, birth_id=birth_id
+        )
+
+    def _write_pid_record(self, identity: ProcessIdentity) -> None:
+        """Atomically record the identity of the child this store launched.
+
+        The fields :meth:`ProcessManager.write_pid` records (``pid``,
+        ``started_at``, ``root``, ``port``) plus the gRPC port, so a later boot
+        can tell this child from a process that inherited its PID. Written to a
+        private staging file and renamed into place, so a crash never leaves a
+        truncated record that the next boot would have to refuse.
+        """
+        self.prepare_storage()
+        fields: dict = {
+            "pid": identity.pid,
+            "started_at": identity.started_at,
+            "root": str(self.working_dir),
+            "port": self.port,
+            "grpc_port": self.grpc_port,
+        }
+        if identity.birth_id is not None:
+            fields["birth_id"] = identity.birth_id
+        payload = json.dumps(fields, sort_keys=True).encode("ascii")
+        staging = self.pid_file.with_name(
+            f".{self.pid_file.name}.{secrets.token_hex(8)}"
+        )
+        fd = _open_private_file(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        try:
+            try:
+                if os.write(fd, payload) != len(payload):
+                    raise OSError(errno.EIO, "short write")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(staging, self.pid_file)
+        except OSError as exc:
+            _unlink_quietly(staging)
+            raise PhoenixStorageError(
+                f"cannot persist private Phoenix PID record {self.pid_file}: {exc}"
+            ) from exc
+        self._written_record = identity
 
     @staticmethod
     def _pid_alive(pid: Optional[int]) -> bool:
-        """Whether a process with ``pid`` is alive (best-effort, cross-platform)."""
+        """Whether a process with ``pid`` exists (the legacy-migration guard).
+
+        Existence only, so a reused PID reads as alive. The legacy migration
+        uses this to *refuse* moving a store, where that error is safe. It
+        never decides anything is safe to signal: the supervisor signals only
+        its own ``Popen`` child.
+        """
         if not pid:
             return False
         if sys.platform == "win32":
@@ -589,267 +1089,335 @@ class PhoenixSupervisor:
         except OSError:
             return False
 
-    def _legacy_store_pid(self) -> Optional[int]:
-        """PID recorded in the legacy store's pidfile, or ``None``.
+    def _check_recorded_child(self, record: _PidRecord) -> None:
+        """Return if ``record`` is provably stale; refuse a possible orphan.
 
-        Returns a PID only when this supervisor uses the default resolver
-        (the only configuration that migrates) AND a distinct legacy
-        ``phoenix/`` store is actually present with a pidfile. This is the
-        same legacy-store signal :meth:`_migrate_legacy_storage` consults, so
-        adopt-or-reap and the pre-storage reconcile route on it without an
-        ``lsof`` dependency (#2690).
+        Stale means :meth:`ProcessManager.identify_recorded_process` (with the
+        kernel birth identity where available) proves the recorded process is
+        gone: nothing runs as its PID, or what does belongs to another process
+        lifetime. Anything else, a matching live process included, may be an
+        orphaned Phoenix from an earlier run of this host still writing to the
+        store. It is neither adopted nor signalled: this host owns only the
+        child it spawns itself.
+
+        Raises:
+            PhoenixOwnershipError: the recorded PID may still run.
         """
-        if not self._uses_default_working_dir:
-            return None
-        legacy = legacy_phoenix_working_dir()
-        if legacy == self.working_dir or not _path_exists(legacy):
-            return None
-        return _read_pid_file(legacy / "phoenix.pid")
+        from kestrel_sovereign.multi_agent.process_manager import PidStatus
 
-    def _port_listener_pids(self) -> list[int]:
-        """Live PIDs actually listening on the Phoenix port (cross-platform, #2690).
+        candidate = ProcessIdentity(record.pid, record.started_at, record.birth_id)
+        status, detail = self._processes.identify(candidate, self.pid_file.name)
+        if status is PidStatus.STALE:
+            return
+        raise PhoenixOwnershipError(
+            f"Phoenix PID record {self.pid_file} names PID {record.pid}, which "
+            f"may still be running ({detail}). It may be an orphaned Phoenix "
+            "left by an earlier run of this host, or the Phoenix of another "
+            "host using this trace store; this host never adopts or signals a "
+            "process it did not spawn. Verify independently what PID "
+            f"{record.pid} is, which host started it and which store it "
+            "serves, and leave a live peer or an uncertain owner alone. Only "
+            "for a confirmed orphan: stop it through your usual process "
+            "controls, confirm it has exited and that both Phoenix ports are "
+            f"free, then remove {self.pid_file} if it is still present and "
+            "unchanged, and restart Kestrel."
+        )
 
-        Delegates to the shared :meth:`ProcessManager.find_pids_on_port` lookup
-        (``psutil`` first, then ``netstat``/``lsof``), so port ownership is
-        established the SAME way on every platform — Windows and hosts without
-        ``lsof`` included. A pidfile PID is **never** treated as proof of
-        ownership: it can name a zombie that lost the race for the port, a
-        still-live but non-listening child, or a reused PID (all observed on
-        #2589/#2690). When no listener can be identified this returns ``[]``,
-        which callers treat as "ownership unknown" and fail closed rather than
-        trusting the pidfile.
+    # -- port collisions ---------------------------------------------------
+    def _ports(self) -> tuple[int, ...]:
+        """The HTTP and gRPC ports this store's child binds, without repeats."""
+        return tuple(dict.fromkeys((self.port, self.grpc_port)))
+
+    def _port_listener_pids(self, port: int) -> list[int]:
+        """PIDs the OS reports listening on ``port``, for the refusal message.
+
+        Delegates to the shared :meth:`ProcessManager.find_pids_on_port`. The
+        result is never ownership evidence: any listener means the port is
+        taken. ``[]`` proves nothing on its own, so :meth:`_assess_ports` then
+        asks the port itself with a bind attempt.
         """
         from kestrel_sovereign.multi_agent.process_manager import ProcessManager
 
         try:
-            pids = ProcessManager.find_pids_on_port(self.port)
+            return list(ProcessManager.find_pids_on_port(port))
         except Exception:  # noqa: BLE001 - discovery must never raise into custody
             return []
-        return [p for p in pids if self._pid_alive(p)]
 
-    def reconcile_storage_conflict(self) -> None:
-        """Reap a legacy-store (or unidentified) Phoenix holding our port (#2690).
+    def _port_in_use(self, port: int) -> bool:
+        """Whether ``port`` is bound, judged by bind attempts (no contact)."""
+        return port_in_use(self.host, port)
 
-        Custody-aware reconcile that MUST run *before* :meth:`prepare_storage`
-        (in both the host lifespan and :meth:`start`). A leaked pre-migration
-        Phoenix serving the legacy repo-relative store can keep the port across
-        a restart. If it survives into ``prepare_storage``, the legacy
-        migration refuses to move a *live* store (custody stays read-only,
-        #2627) — yet adopt-or-reap would otherwise adopt that same live
-        Phoenix, leaving the whole boot on the divergent legacy store with the
-        OTLP autowiring unset and tracing silently off (#2690).
+    def _assess_ports(self) -> None:
+        """Refuse unless every configured Phoenix port is free.
 
-        So, before storage is prepared, identify what holds the port and, if it
-        is not our private-store child, reap it (SIGTERM → bounded wait →
-        SIGKILL). The legacy migration then sees a *stopped* store and a
-        fresh/adopted child serves the private store.
-
-        Ownership is resolved through the shared cross-platform listener lookup
-        (:meth:`_port_listener_pids` → ``ProcessManager.find_pids_on_port``); a
-        pidfile PID is never treated as proof of ownership. Routing:
-
-        * listener PID matches the PRIVATE pidfile → leave it (adoptable later)
-        * listener PID matches the LEGACY pidfile → reap it (a legacy-store
-          Phoenix is never adoptable)
-        * matches neither → reap conservatively (an unidentifiable Phoenix
-          squatting our port is never trustworthy to adopt — a known
-          private-store child is spawned instead)
-        * port is healthy but NO listener PID can be identified → **fail closed**
-          (:class:`PhoenixStorageError`): migrating now would strand the boot on
-          a divergent store and an unverifiable listener is never safe to adopt,
-          so leave the legacy store untouched for the operator to resolve.
-
-        Scoped to the default resolver with a legacy store actually present —
-        the only configuration that migrates — so an explicit
-        ``KESTREL_PHOENIX_WORKING_DIR`` never triggers a reap. Idempotent:
-        after the reap the port is free, so a repeat boot is a no-op here and
-        converges through adopt-or-reap instead.
+        Before this host spawns its child, nothing should hold either port.
+        Any holder the listener table names, or a port a bind attempt finds
+        taken, is a collision: another host's collector, an orphaned Phoenix
+        of this host, or anything else. None of them is adopted, queried, or
+        signalled.
 
         Raises:
-            PhoenixStorageError: a Phoenix holds the port with an
-                unidentifiable owner while a legacy store is still present;
-                callers must leave tracing disabled (fail closed).
+            PhoenixOwnershipError: a configured port is taken.
         """
+        for port in self._ports():
+            pids = self._port_listener_pids(port)
+            if pids:
+                holders = ", ".join(str(pid) for pid in pids)
+                holder = f"held by PID {holders}"
+            elif self._port_in_use(port):
+                holder = "in use by a process whose PID cannot be identified"
+            else:
+                continue
+            raise PhoenixOwnershipError(
+                f"Phoenix port {self.host}:{port} is {holder}. This host did not "
+                "spawn it and will not adopt, query, export to, or signal it. "
+                "Verify independently what holds it, which host started it and "
+                "which store it serves. Leave a live peer or an uncertain owner "
+                "alone: give this host its own ports with KESTREL_PHOENIX_PORT "
+                "and KESTREL_PHOENIX_GRPC_PORT, or set KESTREL_PHOENIX_ENABLED=0. "
+                "Only for a confirmed orphaned Phoenix from an earlier run of "
+                "this host: stop it through your usual process controls and "
+                "confirm both ports are free. Then restart Kestrel."
+                + self._legacy_hint()
+            )
+
+    def _legacy_hint(self) -> str:
+        """Operator hint when a legacy store may explain a held port."""
         if not self._uses_default_working_dir:
-            return
+            return ""
         legacy = legacy_phoenix_working_dir()
         if legacy == self.working_dir or not _path_exists(legacy):
-            return
-        if not self.is_healthy():
-            return
-
-        private_pid = self._read_pid()
-        legacy_pid = _read_pid_file(legacy / "phoenix.pid")
-        listeners = self._port_listener_pids()
-        if not listeners:
-            # Something is serving the port but its owning PID cannot be
-            # established while a legacy store is still present. Migrating now
-            # would strand the boot on a divergent store, and an unidentifiable
-            # listener is never safe to adopt. Fail custody CLOSED (#2690) —
-            # leave the legacy store untouched and let the operator free the
-            # port rather than treating a pidfile PID as proof of ownership.
-            raise PhoenixStorageError(
-                f"a Phoenix is serving {self.host}:{self.port} but its owning "
-                f"PID cannot be identified while the legacy trace store {legacy} "
-                "is still present; refusing to migrate or adopt. Stop the "
-                "process holding the port, then restart Kestrel."
-            )
-        for pid in listeners:
-            if private_pid and pid == private_pid:
-                # Already serving the PRIVATE store — adoptable by adopt-or-reap.
-                continue
-            descriptor = (
-                "legacy-store" if (legacy_pid and pid == legacy_pid) else "unidentified"
-            )
-            logger.warning(
-                "Reaping %s Phoenix (PID %s) holding %s:%s before migration so "
-                "the legacy trace store can move to private host-data and a "
-                "private-store child can serve (#2690).",
-                descriptor,
-                pid,
-                self.host,
-                self.port,
-            )
-            self._terminate_pid(pid)
-
-    def _terminate_pid(self, pid: int, *, timeout: float = 10.0) -> None:
-        """Reap a leaked/zombie Phoenix child by PID (SIGTERM, then SIGKILL).
-
-        Raises:
-            SignalOutsideTestSessionError: Under a test session, ``pid`` is
-                not a process that session started. Reconcile finds its
-                targets by port, like the host's orphan reap (#4605).
-        """
-        from kestrel_sovereign.multi_agent.process_manager import (
-            refuse_signal_outside_test_session,
+            return ""
+        return (
+            f" A legacy trace store is still present at {legacy}; it is not "
+            "migrated while a Phoenix may still be writing to it. If its "
+            "Phoenix holds the port, confirm that and stop that process; the "
+            "store migrates on the next start."
         )
 
-        refuse_signal_outside_test_session(pid)
-        logger.info("Reaping leaked Phoenix child (PID %s)", pid)
-        try:
-            if sys.platform == "win32":
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(pid)],
-                    capture_output=True,
-                    check=False,
-                )
-                return
-            os.kill(pid, signal.SIGTERM)
-        except (OSError, ProcessLookupError):
-            return
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if not self._pid_alive(pid):
-                return
-            time.sleep(0.25)
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except (OSError, ProcessLookupError):
-            pass
+    def reconcile_storage_conflict(self) -> None:
+        """Refuse a possible orphan or a taken port before custody preparation.
 
-    def _adopt_or_reap(self) -> bool:
-        """Reconcile any Phoenix already bound to our port before spawning (#2589).
+        The pre-storage gate. It MUST run before :meth:`prepare_storage` in
+        both the host lifespan and :meth:`start`, so a collision stops the boot
+        before a child is spawned beside another collector, and before a
+        legacy store is migrated out from under a live collector (#2690). Never adopts, signals, or writes; a stale record is
+        left for :meth:`_clear_way_for_spawn` to remove once custody is
+        established.
 
-        A hard host stop (launcher SIGKILL path) skips lifespan shutdown and
-        leaks the Phoenix child, which keeps serving the port across the restart.
-        Spawning a *second* child into the held port just idles a zombie, while
-        the mint/health gate can end up pointing at the wrong process (the
-        split-brain observed on #2589). So, before spawning, when the port is
-        healthy we route strictly on **verified port ownership** (#2690):
-
-        * Listener PID matches the PRIVATE pidfile → **adopt** it (a child we
-          spawned, still serving our private store). Reap any *other* tracked
-          child (the split-brain zombie that lost the race). Returns ``True`` so
-          the caller does **not** spawn a second child.
-        * Listener PID does NOT match the private pidfile → it is **not**
-          trustworthy to adopt (it could be a legacy-store Phoenix, an external
-          process, or a reused PID — adopting it would strand the whole boot on a
-          divergent/untrusted trace store). Reap it (and any stale private PID),
-          clear the pidfile, and return ``False`` so a fresh private-store child
-          is spawned.
-        * Healthy but NO owning PID can be identified (no ``psutil``/``lsof``, or
-          the listener belongs to another user) → **fail closed**: we cannot
-          verify it is our private child and cannot reap it to spawn our own, so
-          raise :class:`PhoenixStorageError` rather than adopt an unverifiable
-          store. A pidfile PID is never treated as proof of port ownership.
-
-        When nothing healthy holds the port, reap a leaked/hung child the pidfile
-        names (a bound-failed leak) so a fresh child can bind. Returns ``False``.
+        Raises:
+            PhoenixOwnershipError: the record names a possible orphan, or a
+                configured port is taken; callers leave tracing disabled.
         """
-        prior_pid = self._read_pid()
-        if self.is_healthy():
-            listeners = self._port_listener_pids()
-            # Adopt ONLY a listener whose PID matches our PRIVATE pidfile — the
-            # PID a child WE spawned wrote there. Anything else serving the port
-            # is never adoptable as our private-store child (#2690).
-            if prior_pid and prior_pid in listeners:
-                # Reap any OTHER serving child (the split-brain zombie that lost
-                # the race for the port), then adopt the verified private child.
-                for pid in listeners:
-                    if pid != prior_pid and self._pid_alive(pid):
-                        self._terminate_pid(pid)
-                self._adopted_pid = prior_pid
-                self.process = None
-                self._write_pid(prior_pid)
-                logger.info(
-                    "Adopted already-serving private-store Phoenix (PID %s) on "
-                    "%s:%s — not spawning a second child.",
-                    prior_pid,
-                    self.host,
-                    self.port,
-                )
-                return True
+        record = self._read_pid_record()
+        if record is not None:
+            self._check_recorded_child(record)
+        self._assess_ports()
 
-            if listeners:
-                # Healthy, but the listener is NOT our private-store child. Reap
-                # it (and any stale private PID the pidfile still names) and let
-                # the caller spawn a fresh private child rather than adopt an
-                # untrusted/divergent trace store (#2690).
-                legacy_pid = self._legacy_store_pid()
-                for pid in {prior_pid, *listeners}:
-                    if not pid or not self._pid_alive(pid):
-                        continue
-                    descriptor = (
-                        "legacy-store" if (legacy_pid and pid == legacy_pid)
-                        else "untrusted"
-                    )
-                    logger.warning(
-                        "Reaping %s Phoenix (PID %s) holding %s:%s — it is not "
-                        "our private-store child; spawning a fresh private-store "
-                        "child instead of adopting a divergent trace store "
-                        "(#2690).",
-                        descriptor,
-                        pid,
-                        self.host,
-                        self.port,
-                    )
-                    self._terminate_pid(pid)
-                self._clear_pid()
-                return False
+    def _clear_way_for_spawn(self) -> None:
+        """Discard a stale record, then require every configured port free.
 
-            # Healthy but the owning PID cannot be identified. We cannot verify
-            # it is our private child, and cannot reap it to spawn our own — fail
-            # closed rather than adopt an unverifiable trace store (#2690).
-            raise PhoenixStorageError(
-                f"a Phoenix is serving {self.host}:{self.port} but its owning "
-                "PID cannot be identified; refusing to adopt an unverifiable "
-                "trace store. Stop the process holding the port, then restart "
-                "Kestrel."
-            )
+        Replaces adopt-or-reap (#2589, #2690): a process found from a record
+        or the listener table is never adopted or signalled, because neither
+        can bind it to this host the way a ``Popen`` handle does. A possible
+        orphan, or any holder of a configured port, raises with what to stop.
 
-        # Nothing healthy on the port. Reap a leaked/hung child the pidfile names
-        # (it could not bind and will never serve) so our fresh child can, then
-        # drop the stale pidfile.
-        if prior_pid and self._pid_alive(prior_pid):
+        Raises:
+            PhoenixOwnershipError: possible orphan, a record that changed
+                while it was being discarded, or a port collision.
+        """
+        record = self._read_pid_record()
+        if record is not None:
+            self._check_recorded_child(record)
             logger.info(
-                "Reaping stale Phoenix child (PID %s) — not serving %s:%s.",
-                prior_pid,
-                self.host,
-                self.port,
+                "Discarding stale Phoenix PID record for PID %s: that process "
+                "is gone.",
+                record.pid,
             )
-            self._terminate_pid(prior_pid)
-        self._clear_pid()
-        return False
+            if not self._remove_record_naming(record):
+                raise PhoenixOwnershipError(
+                    f"Phoenix PID record {self.pid_file} changed while its "
+                    "stale entry was being discarded; another host may be "
+                    "starting Phoenix on this trace store. Confirm that no "
+                    "Phoenix serves it, then restart Kestrel."
+                )
+        self._assess_ports()
+
+    # -- the child handle: every poll, signal and reap goes through here ----
+    def _live_child(self) -> Optional[subprocess.Popen]:
+        """The spawned child's handle while it runs, else ``None``.
+
+        A caller that acts on the answer (reads the PID's sockets, signals it)
+        must hold ``_process_lock`` across the action, so no other thread can
+        reap the child, freeing its PID, in between.
+        """
+        with self._process_lock:
+            proc = self.process
+            if proc is None or proc.poll() is not None:
+                return None
+            return proc
+
+    def _signal_child(self, proc: subprocess.Popen, *, force: bool) -> None:
+        """Terminate (or, with ``force``, kill) ``proc`` unless it has exited.
+
+        ``Popen.send_signal`` polls and then calls ``os.kill`` outside its own
+        ``_waitpid_lock``; CPython notes that a reap by another thread between
+        the two still lets the signal reach a reused PID (bpo-38630). Every
+        reap of this child happens in this class under ``_process_lock``, so
+        holding it across the poll and the signal closes that window. On
+        Windows the signal goes through the process handle itself.
+        """
+        with self._process_lock:
+            if proc.poll() is not None:
+                return
+            try:
+                if force:
+                    proc.kill()
+                else:
+                    proc.terminate()
+            except OSError as exc:
+                logger.warning(
+                    "Could not signal this host's Phoenix child (PID %s): %s",
+                    proc.pid,
+                    exc,
+                )
+
+    def _await_child_exit(self, proc: subprocess.Popen, timeout: float) -> bool:
+        """Poll ``proc`` until it exits; ``True`` if it did within ``timeout``.
+
+        Each poll takes the lock; the sleep between polls does not, so the
+        event loop's ownership checks are never blocked for the whole wait.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._process_lock:
+                if proc.poll() is not None:
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(_CHILD_POLL_INTERVAL_SECONDS)
+
+    # -- collector ownership after startup ---------------------------------
+    def ports_held_by_another(self) -> dict[int, tuple[int, ...]]:
+        """Each configured port the listener table shows held by a process
+        that is not this host's child, with those PIDs.
+
+        Used once the startup budget is spent, so the disabled reason can name
+        a collision (including a split bind, where another process won only
+        one of the two ports) rather than a slow first boot. It reads the
+        listener table only, never the bind probe: a probe bind could race the
+        child's own bind. A holder the table cannot name is not reported, so
+        an empty answer proves nothing; it only changes the reason's wording.
+
+        The ownership verdict is fresh, never the cached one
+        :meth:`owns_collector` reuses, and the child's own PID and
+        descendants never count as another holder: a child that binds just
+        before this runs is not a collision. Everything happens under
+        ``_process_lock``, so the child cannot be reaped, and its PID reused,
+        between the listener read and the exclusion. If the child's
+        descendants cannot be listed, every listener counts as another's.
+        """
+        with self._process_lock:
+            self._ownership_verdict = None
+            if self.owns_collector():
+                return {}
+            ours: frozenset[int] = frozenset()
+            proc = self._live_child()
+            if proc is not None:
+                try:
+                    ours = self._processes.with_descendants(proc.pid)
+                except ProcessInspectionError as exc:
+                    logger.warning(
+                        "Cannot list the descendants of this host's Phoenix "
+                        "child (PID %s), so every holder of its ports counts as "
+                        "another process: %s",
+                        proc.pid,
+                        exc,
+                    )
+            held: dict[int, tuple[int, ...]] = {}
+            for port in self._ports():
+                others = tuple(
+                    pid for pid in self._port_listener_pids(port) if pid not in ours
+                )
+                if others:
+                    held[port] = others
+            return held
+
+    def owns_collector(self) -> bool:
+        """Whether this supervisor's own child holds both of its listeners.
+
+        The gate for every path that talks to Phoenix after startup: the
+        reverse proxy, the embed-session mint, ``/health/detailed`` and the
+        startup reachability wait. The child is proven by its own ``Popen``
+        handle: while ``poll()`` reports it running it has not been reaped, so
+        the kernel cannot give its PID to another process, and its exit is
+        seen on the next check. It, or one of its descendants, must hold a
+        LISTEN socket on exactly the loopback address the proxy connects to
+        (``host:port``) AND one on the gRPC port. Phoenix binds gRPC on the
+        IPv6 wildcard itself (``[::]`` in 17.7 and 20.23), so any address the
+        child holds there counts. A split bind, where another process won one
+        of the two ports, is not ownership (rv-4668-1).
+
+        This is not exclusive ownership. It does not show that no other
+        process shares the port, and the check and the connection that follows
+        are separate steps, so a change of holder between them is not excluded
+        (the custody guide's check-to-connect limit). A verdict for the same
+        handle is reused for ``_OWNERSHIP_CACHE_SECONDS`` so proxied asset
+        bursts do not rescan the process table per request.
+
+        The poll and the socket read happen under ``_process_lock``, so the
+        child cannot be reaped and its PID reused between them. The PID comes
+        from the live handle itself, never from a stored identity, so a
+        restart can never make the check read a previous child's PID.
+        """
+        with self._process_lock:
+            proc = self._live_child()
+            now = time.monotonic()
+            cached = self._ownership_verdict
+            if (
+                cached is not None
+                and cached[0] is proc
+                and now - cached[1] < _OWNERSHIP_CACHE_SECONDS
+            ):
+                return cached[2]
+            owned = False
+            if proc is not None:
+                try:
+                    held = self._processes.listen_addresses_with_descendants(
+                        proc.pid
+                    )
+                except ProcessInspectionError as exc:
+                    logger.warning(
+                        "Cannot check whether this host's Phoenix child (PID %s) "
+                        "holds its ports: %s",
+                        proc.pid,
+                        exc,
+                    )
+                else:
+                    owned = (self.host, self.port) in held and any(
+                        port == self.grpc_port for _ip, port in held
+                    )
+            self._ownership_verdict = (proc, now, owned)
+            return owned
+
+    def _discard_spawned_child(self) -> None:
+        """Stop the child this supervisor just launched, via its own ``Popen``.
+
+        The handle is detached first, under the lock, so no other thread polls
+        it afterwards; then it is terminated, and killed if it outlives the
+        bounded wait.
+        """
+        with self._process_lock:
+            proc = self.process
+            self.process = None
+            self._spawned_identity = None
+            self._ownership_verdict = None
+        if proc is None:
+            return
+        self._signal_child(proc, force=False)
+        if not self._await_child_exit(proc, _KILL_WAIT_SECONDS):
+            self._signal_child(proc, force=True)
+            self._await_child_exit(proc, _KILL_WAIT_SECONDS)
 
     # -- launch ----------------------------------------------------------
     def build_command(self) -> list[str]:
@@ -886,62 +1454,54 @@ class PhoenixSupervisor:
         return env
 
     def start(self, *, wait_for_health: bool = True, timeout: float = 30.0) -> bool:
-        """Spawn Phoenix. Returns True if the subprocess was launched.
+        """Spawn this host's Phoenix child; True once it is launched.
 
-        Never raises on a Phoenix-side problem: a failure to launch degrades to
-        a logged warning and a ``False`` return so the host keeps booting.
+        Never adopts: a possible orphan named by the PID record, or any holder
+        of a configured port, makes this return ``False``, as do custody and
+        launch failures, so the host keeps booting with tracing disabled. The
+        reason is logged and kept in :attr:`last_refusal`. An unexpected error
+        propagates to the caller, whose supervision task records it as the
+        disabled reason.
         """
+        self.last_refusal = None
         if not phoenix_enabled():
             logger.info(
                 "Phoenix trace backend not enabled "
                 "(arize-phoenix not installed or KESTREL_PHOENIX_ENABLED=0) — "
                 "skipping Phoenix supervision; /phoenix will return 503."
             )
+            self.last_refusal = "the Phoenix trace backend is not enabled"
             return False
 
-        # Custody-aware reconcile BEFORE storage prep (#2690): reap a leaked
-        # legacy-store (or unidentified) Phoenix holding the port so the legacy
-        # migration below sees a *stopped* store.
+        # Collision gate BEFORE storage prep (#2690): a possible orphan or any
+        # holder of a configured port stops here, before a legacy store could
+        # be migrated out from under a live collector.
         try:
             self.reconcile_storage_conflict()
         except PhoenixStorageError as exc:
-            # Custody could not be established safely (e.g. an unidentifiable
-            # Phoenix holds the port while a legacy store is present). Fail
-            # CLOSED rather than migrate/adopt onto a divergent store (#2690).
-            logger.error(
-                "Phoenix tracing disabled because storage-conflict reconcile "
-                "could not establish safe custody: %s",
-                exc,
-            )
-            return False
-        except Exception as exc:  # noqa: BLE001 - other reconcile errors degrade to spawn
-            logger.warning("Phoenix storage-conflict reconcile failed: %s", exc)
+            return self._refuse(f"its ports or PID record are not clear: {exc}")
 
         try:
             self.prepare_storage()
         except PhoenixStorageError as exc:
-            logger.error(
-                "Phoenix tracing disabled because private storage custody could "
-                "not be established: %s",
-                exc,
+            return self._refuse(
+                f"private storage custody could not be established: {exc}"
             )
-            return False
 
-        # Adopt-or-reap: never spawn a second child into a port an orphaned
-        # Phoenix already holds (#2589 split-brain). Adopt a still-serving child,
-        # or reap a non-serving leak so our fresh child can bind. Never blocks
-        # host startup — a reconcile failure degrades to a normal spawn.
+        # Never spawn a second child into a held port (#2589 split-brain), and
+        # never adopt or signal what holds it: discard a provably stale record,
+        # then require every configured port to be free.
         try:
-            if self._adopt_or_reap():
-                return True
+            self._clear_way_for_spawn()
         except PhoenixStorageError as exc:
-            logger.error(
-                "Phoenix tracing disabled because private PID custody failed: %s",
-                exc,
+            return self._refuse(f"its ports or PID record are not clear: {exc}")
+
+        if child_reaping_disabled():
+            return self._refuse(
+                "SIGCHLD is ignored in this process: the kernel would reap the "
+                "child at exit, so its process handle could no longer pin its "
+                "PID against reuse"
             )
-            return False
-        except Exception as exc:  # noqa: BLE001 - reconcile must never block startup
-            logger.warning("Phoenix adopt-or-reap reconcile failed: %s", exc)
 
         try:
             log_fd = _open_private_file(
@@ -963,7 +1523,7 @@ class PhoenixSupervisor:
                     # WAL, SHM, and any future files are private from their first
                     # inode; no post-write repair window exists.
                     kwargs["umask"] = PRIVATE_CHILD_UMASK
-                self.process = subprocess.Popen(self.build_command(), **kwargs)
+                child = subprocess.Popen(self.build_command(), **kwargs)
             finally:
                 os.close(log_fd)
         except (
@@ -972,40 +1532,62 @@ class PhoenixSupervisor:
             PhoenixStorageError,
             subprocess.SubprocessError,
         ) as exc:
-            logger.warning("Failed to launch Phoenix subprocess: %s", exc)
-            self.process = None
-            return False
+            with self._process_lock:
+                self.process = None
+                self._spawned_identity = None
+                self._ownership_verdict = None
+            return self._refuse(f"the Phoenix subprocess could not be launched: {exc}")
 
-        # Freshly spawned: this supervisor owns a real Popen, not an adopted PID.
-        self._adopted_pid = None
-        try:
-            self._write_pid(self.process.pid)
-        except PhoenixStorageError as exc:
-            logger.error(
-                "Phoenix tracing disabled because its PID file could not be "
-                "secured: %s",
-                exc,
-            )
-            proc = self.process
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+        # Freshly spawned: this supervisor owns a real Popen. Publish it under
+        # the lock, so readers see either the previous handle or this one,
+        # never a mix. Record its start time and birth identity too, so a
+        # later run can tell a stale record from a possible orphan. They are
+        # read in the same critical section, after a poll that finds the
+        # child unreaped, so no concurrent ownership check can reap it and
+        # let its PID pass to another process between the poll and the reads.
+        identity_error: Optional[ProcessInspectionError] = None
+        started_at: Optional[float] = None
+        birth_id: Optional[str] = None
+        with self._process_lock:
+            self.process = child
+            self._spawned_identity = None
+            self._ownership_verdict = None
+            if child.poll() is None:
+                started_at = self._processes.start_time(child.pid)
                 try:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            except (OSError, subprocess.SubprocessError):
-                pass
-            self.process = None
-            return False
+                    # ``None`` where the platform has no kernel birth
+                    # identity; a later run then judges staleness by start
+                    # time alone.
+                    birth_id = self._processes.birth_identity(child.pid)
+                except ProcessInspectionError as exc:
+                    identity_error = exc
+        if identity_error is not None:
+            self._discard_spawned_child()
+            return self._refuse(
+                f"its child (PID {child.pid}) could not be identified: "
+                f"{identity_error}"
+            )
+        if started_at is None:
+            # Exited already, or its start instant cannot be read: without
+            # one, no later boot could tell this child from a PID reuse.
+            self._discard_spawned_child()
+            return self._refuse(
+                f"its child (PID {child.pid}) exited or could not be identified "
+                f"immediately after launch; inspect {self.log_file}"
+            )
+        identity = ProcessIdentity(child.pid, started_at, birth_id)
+        self._spawned_identity = identity
+        try:
+            self._write_pid_record(identity)
+        except PhoenixStorageError as exc:
+            self._discard_spawned_child()
+            return self._refuse(f"its PID file could not be secured: {exc}")
 
         logger.info(
             "Phoenix supervised on %s:%s (PID %s, root_path=%r, working_dir=%s)",
             self.host,
             self.port,
-            self.process.pid,
+            child.pid,
             self.root_path or "/",
             self.working_dir,
         )
@@ -1021,76 +1603,113 @@ class PhoenixSupervisor:
                 )
         return True
 
+    def _refuse(self, reason: str) -> bool:
+        """Log why this start leaves tracing off, keep the reason, return ``False``."""
+        self.last_refusal = reason
+        logger.error("Phoenix tracing disabled because %s", reason)
+        return False
+
     def wait_for_health(self, timeout: float = 30.0) -> bool:
-        """Poll Phoenix's UI root until it answers, or the process dies."""
-        url = f"http://{self.host}:{self.port}{self.root_path}/"
+        """Poll until this supervisor's own child answers, or it dies.
+
+        Any HTTP answer (even a redirect/401) means the server is up, but only
+        once :meth:`owns_collector` finds the child listening there: a process
+        that holds the port while the child fails to bind is not reported
+        healthy by this check.
+        """
         deadline = time.time() + timeout
         while time.time() < deadline:
             if not self.running:
                 return False
-            try:
-                resp = httpx.get(url, timeout=2.0, follow_redirects=False)
-                # Any HTTP answer (even a redirect/401) means the server is up.
-                if resp.status_code < 500:
-                    return True
-            except httpx.HTTPError:
-                pass
+            if self.owns_collector() and self.is_healthy(timeout=2.0):
+                return True
             time.sleep(0.5)
         return False
 
     def stop(self, *, timeout: float = 10.0) -> None:
-        """Terminate Phoenix gracefully, escalating to SIGKILL after ``timeout``."""
-        proc = self.process
+        """Stop this supervisor's own child, escalating to SIGKILL after ``timeout``.
+
+        Nothing else is ever signalled: the child is stopped through its own
+        ``Popen`` handle, whose unreaped PID cannot belong to another process.
+        ``phoenix.pid`` is removed only when this supervisor wrote it; a record
+        it never wrote is evidence for the next boot and stays, as does a
+        record another host has written over it since, and the record of a
+        child that could not be confirmed stopped.
+
+        Every poll and signal goes through the ``_process_lock`` helpers, so
+        a concurrent ownership check cannot reap the child between a poll and
+        a signal here. The handle stays published while the child is being
+        stopped, so those checks see it as running until it exits or the kill
+        wait is spent. It is then detached either way; a child that outlived
+        SIGKILL keeps its record, so the next boot refuses to start beside it.
+        """
+        with self._process_lock:
+            proc = self.process
+            self._ownership_verdict = None
         if proc is None:
-            # No Popen handle — but we may have ADOPTED an orphaned child by PID
-            # (#2589). Reap it so a graceful host shutdown leaves no orphan.
-            if self._adopted_pid is not None:
-                self._terminate_pid(self._adopted_pid, timeout=timeout)
-                self._adopted_pid = None
-            self._clear_pid()
+            self._remove_written_record()
             return
-        if proc.poll() is not None:
-            self.process = None
-            self._adopted_pid = None
-            self._clear_pid()
+        if self._live_child() is proc:
+            logger.info("Stopping Phoenix (PID %s)...", proc.pid)
+            self._signal_child(proc, force=False)
+            if not self._await_child_exit(proc, timeout):
+                logger.warning("Phoenix did not stop gracefully — sending SIGKILL")
+                self._signal_child(proc, force=True)
+                self._await_child_exit(proc, _KILL_WAIT_SECONDS)
+        with self._process_lock:
+            exited = proc.poll() is not None
+            if self.process is proc:
+                self.process = None
+                self._spawned_identity = None
+                self._ownership_verdict = None
+        if not exited:
+            logger.error(
+                "Phoenix (PID %s) did not exit after SIGKILL; its PID record stays "
+                "so the next boot refuses to start beside it.",
+                proc.pid,
+            )
             return
-
-        logger.info("Stopping Phoenix (PID %s)...", proc.pid)
-        try:
-            if sys.platform == "win32":
-                proc.terminate()
-            else:
-                proc.send_signal(signal.SIGTERM)
-        except (OSError, ProcessLookupError):
-            pass
-
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                break
-            time.sleep(0.25)
-
-        if proc.poll() is None:
-            logger.warning("Phoenix did not stop gracefully — sending SIGKILL")
-            try:
-                proc.kill()
-            except (OSError, ProcessLookupError):
-                pass
-            try:
-                proc.wait(timeout=5)
-            except (subprocess.TimeoutExpired, Exception):  # noqa: BLE001
-                pass
-
-        self.process = None
-        self._adopted_pid = None
-        self._clear_pid()
+        self._remove_written_record()
         logger.info("Phoenix stopped")
 
-    def _clear_pid(self) -> None:
+    def _remove_written_record(self) -> None:
+        """Remove the record this supervisor wrote, if it still names that child."""
+        written = self._written_record
+        if written is not None:
+            self._remove_record_naming(written)
+
+    def _remove_record_naming(self, expected: ProcessIdentity | _PidRecord) -> bool:
+        """Delete ``phoenix.pid`` only while it still names ``expected``.
+
+        The one way this supervisor removes a record: a stale one being
+        discarded before a spawn, or its own at shutdown. The record is read
+        again first, because another host on this store may have replaced it
+        since it was judged, and that record is evidence for the next boot.
+        A record that can no longer be read as one stays too. Returns whether
+        no record naming another process remains. The read and the unlink
+        are separate steps, so a replacement between them is not excluded;
+        the port gate still refuses a second child beside a live one.
+        """
         try:
-            self.pid_file.unlink(missing_ok=True)
-        except OSError:
-            pass
+            current = self._read_pid_record()
+        except PhoenixOwnershipError as exc:
+            logger.warning("Leaving Phoenix PID record in place: %s", exc)
+            return False
+        if current is not None:
+            if _record_key(current) != _record_key(expected):
+                logger.warning(
+                    "Leaving Phoenix PID record %s: it now names PID %s, not "
+                    "PID %s.",
+                    self.pid_file,
+                    current.pid,
+                    expected.pid,
+                )
+                return False
+            _unlink_quietly(self.pid_file)
+        written = self._written_record
+        if written is not None and _record_key(written) == _record_key(expected):
+            self._written_record = None
+        return True
 
     async def aclose(self) -> None:
         """Close the proxy httpx client, if opened."""
@@ -1202,6 +1821,20 @@ def _phoenix_disabled_response() -> JSONResponse:
     )
 
 
+def _phoenix_not_owned_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": "Phoenix not served by this host",
+            "hint": (
+                "The Phoenix port is not held by this host's supervised "
+                "collector: it may still be starting, may have exited, or may "
+                "belong to another process. See tracing on /health/detailed."
+            ),
+        },
+    )
+
+
 async def proxy_to_phoenix(
     request: Request,
     supervisor: Optional[PhoenixSupervisor],
@@ -1213,14 +1846,20 @@ async def proxy_to_phoenix(
     API key, or the minted embed cookie) — by the time we get here the caller is
     authorized. Returns a clear 503 when Phoenix is not supervised.
 
-    Gating is by *reachability*, not child liveness (#2589): an adopted orphan
-    has no local ``Popen`` handle, and during a non-blocking first boot Phoenix
-    may still be coming up. So we forward to the port and let the connection be
-    the reachability test — an unreachable Phoenix returns 503 ("not ready yet"),
-    not 502.
+    Gating is by *reachability of this host's own collector*, not child
+    liveness (#2589): during a non-blocking first boot Phoenix may still be
+    coming up. Before
+    forwarding, :meth:`PhoenixSupervisor.owns_collector` must confirm that the
+    supervisor's own child holds the port; otherwise nothing is sent and the
+    caller gets 503. A holder change between that check and the connection is
+    not excluded (the custody guide's check-to-use limit). The connection is
+    then the readiness test — an unreachable Phoenix returns 503 ("not ready
+    yet"), not 502.
     """
     if supervisor is None:
         return _phoenix_disabled_response()
+    if not supervisor.owns_collector():
+        return _phoenix_not_owned_response()
 
     client = supervisor._proxy_client()
     target_url = supervisor.upstream_url(path, request.url.query)
@@ -1278,7 +1917,13 @@ __all__ = [
     "EMBED_COOKIE_PATH",
     "EMBED_TTL_SECONDS",
     "PhoenixSupervisor",
+    "PhoenixOwnershipError",
     "PhoenixStorageError",
+    "ProcessIdentity",
+    "ProcessInspectionError",
+    "ProcessTable",
+    "default_process_table",
+    "port_in_use",
     "phoenix_available",
     "phoenix_enabled",
     "should_supervise_phoenix",
@@ -1287,8 +1932,7 @@ __all__ = [
     "phoenix_working_dir",
     "phoenix_host_data_root",
     "legacy_phoenix_working_dir",
-    "phoenix_otlp_endpoint",
-    "autowire_otlp_endpoint",
+    "withhold_own_collector_endpoint",
     "autowire_otel_project",
     "mint_embed_token",
     "issue_embed_cookie",
