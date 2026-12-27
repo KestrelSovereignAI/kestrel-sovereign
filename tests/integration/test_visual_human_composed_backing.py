@@ -9,6 +9,7 @@ from kestrel_sovereign.visual_computer.dispatch import original_human_dispatch
 from tests.integration.test_visual_custody_backends import custody as custody
 from tests.integration.test_visual_custody_backends import SCOPE
 from tests.integration.test_visual_human_original_result_backends import prepared_human
+from tests.integration.test_visual_step_backends import ATTRIBUTION
 from tests.integration.test_visual_step_backends import step_host as step_host
 
 
@@ -123,7 +124,7 @@ async def test_genuine_current_step_native_writer_cannot_borrow_human_late(step_
 
     monkeypatch.setattr(backend, '_commit_current_visual_step', exact_step_writer)
     async def plan(owner):
-        return {'action_request': None, 'answer': 'Done'}
+        return {'action_request': None, 'answer': 'Done', 'attribution': ATTRIBUTION}
     with h.bind():
         result = await invoke(h, plan)
         assert result['state'] == 'finished' and result['receipt'] is None
@@ -149,7 +150,7 @@ async def test_native_step_planning_identity_never_becomes_manual_input(step_hos
 
     h = step_host
     async def plan(owner):
-        return {"action_request": None, "answer": "Done"}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
     with h.bind():
         await invoke(h, plan)
         original = await h.store.db.fetchone("SELECT payload,pending FROM visual_computer_actions")

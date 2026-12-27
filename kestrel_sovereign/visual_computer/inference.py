@@ -19,6 +19,10 @@ from kestrel_sdk.resources import ResourceConflict, ResourceUnsupported
 from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError, bind_native_execution_admission, is_execution_control_error,
 )
+from kestrel_sovereign.llm.image_transport import (
+    ADAPTER_ATTACH, CODEX_CATALOG, IMAGE_TRANSPORTS, LEASE_MODEL_EVIDENCE, MODEL_DISCOVERED,
+    PAYLOAD_CARRIES_IMAGE, ROUTE_DECLARED, TRANSPORT_FORMAT, UNKNOWN, VISION_CHECKS,
+)
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
 from .runtime import VisualAction
 
@@ -46,6 +50,50 @@ class VisualProposal(BaseModel):
                 action = handler.resolve_ref_schema(variant)
                 action["required"] = list(dict.fromkeys([*action.get("required", []), "kind"]))
         return schema
+
+
+_LOCALITIES = frozenset({"local", "remote", "unknown"})
+
+# What the caller is told when the strict visual gate refused the route
+# (#3712, rv-3712-3 condition 3, rv-3712-3a Q2), keyed by the check that
+# failed. Fixed text, never built from the exception: nothing was sent, so
+# there is no provider text to carry, and none may be.
+_VISION_REFUSALS = {
+    ROUTE_DECLARED: "visual inference refused: the selected route does not declare image input; nothing was sent",
+    TRANSPORT_FORMAT: "visual inference refused: the selected route uses no image format this runtime attaches; nothing was sent",
+    ADAPTER_ATTACH: "visual inference refused: the selected route's adapter cannot attach images; nothing was sent",
+    MODEL_DISCOVERED: "visual inference refused: model discovery does not show the selected model accepts images; nothing was sent",
+    LEASE_MODEL_EVIDENCE: (
+        "visual inference refused: the private inference lease has no model-level vision evidence; "
+        "nothing was sent and no cloud fallback was attempted"
+    ),
+    CODEX_CATALOG: "visual inference refused: the Codex catalog does not list the selected model as taking images; nothing was sent",
+    PAYLOAD_CARRIES_IMAGE: "visual inference refused: the request to the selected route would not carry the image; nothing was sent",
+}
+
+
+def _attribution(result, correlation_id):
+    """Which route saw this observation, as the LLM service stamped it (#3712).
+
+    Content-free: provider route, model, where that route runs, the image
+    format the request carried and the vision checks that admitted it
+    (rv-3712-2), and the correlation ID on every attempt's telemetry row.
+    Never derived from the requested model or configuration; an unstamped
+    response is unknown.
+    """
+    provider, model = getattr(result, "provider", None), getattr(result, "model", None)
+    locality = getattr(result, "locality", None)
+    transport = getattr(result, "image_transport", None)
+    admission = getattr(result, "vision_admission", None)
+    if not (isinstance(provider, str) and provider and isinstance(model, str) and model):
+        provider = model = "unknown"
+    if not (isinstance(admission, list) and all(isinstance(c, str) and c in VISION_CHECKS for c in admission)):
+        admission = UNKNOWN
+    return {"provider": provider, "model": model,
+            "locality": locality if locality in _LOCALITIES else "unknown",
+            "image_transport": transport if isinstance(transport, str) and transport in IMAGE_TRANSPORTS else UNKNOWN,
+            "vision_admission": list(admission) if isinstance(admission, list) else admission,
+            "correlation_id": correlation_id}
 
 
 def _bounded_observation(observation):
@@ -106,6 +154,18 @@ class VisualInference:
                     remaining = min(remaining, (_step_owner.action_deadline()-self.runtime._now()).total_seconds())
                 if remaining <= 0:
                     raise ExecutionAuthorityError("visual inference authority expired")
+                # One correlation ID and the visual subject on every attempt's
+                # telemetry row, including routes that failed after receiving
+                # the screenshot. The subject is written as custody-keyed
+                # digests, never the IDs (rv-3712-1d); with no custody key a
+                # label is omitted. Content stays redacted.
+                correlation_id = uuid4().hex
+                subject = [("visual_session_id", session_id)]
+                if _step_owner is not None:
+                    subject.append(("visual_action_id", _step_owner.proposal_action_id()))
+                labels = tuple(
+                    (kind, digest) for kind, identifier in subject
+                    if (digest := self.runtime.repository.attribution_label(kind, identifier)) is not None)
                 with bind_native_execution_admission(admit):
                     async with asyncio.timeout(remaining):
                         result = await self.llm_service.generate_with_messages(
@@ -124,7 +184,8 @@ class VisualInference:
                             )}, {"role":"user", "content":prompt}],
                             images=[pixels], response_format=VisualProposal,
                             model_override=model_override, force_local_only=force_local_only,
-                            invocation_context=LLMInvocationContext(redact_content=True),
+                            invocation_context=LLMInvocationContext(
+                                redact_content=True, correlation_id=correlation_id, record_labels=labels),
                             **({"request_options":self.request_options} if self.request_options is not None else {}),
                         )
                 current()
@@ -164,10 +225,17 @@ class VisualInference:
                 return {"frame":action_frame.model_dump(mode="json"),
                         "model_frame":frame.model_dump(mode="json"),
                         "action_request":request.model_dump(mode="json") if request is not None else None,
-                        "answer":proposal.answer}
+                        "answer":proposal.answer,
+                        "attribution":_attribution(result, correlation_id)}
             except BaseException as error:
                 if isinstance(error, (asyncio.CancelledError, ExecutionAuthorityError)) or is_execution_control_error(error):
                     raise
+                from kestrel_sovereign.llm.service import VisionAdmissionRefused
+
+                if isinstance(error, VisionAdmissionRefused) and error.check in _VISION_REFUSALS:
+                    # The route was refused before anything was sent. Say
+                    # which check refused it, from the fixed table.
+                    raise ResourceUnsupported(_VISION_REFUSALS[error.check]) from None
                 # Provider errors may echo raw pixels/prompts. No contentful
                 # exception chain crosses into tool or operator telemetry.
                 raise ResourceUnsupported("visual inference failed or returned unsupported input") from None

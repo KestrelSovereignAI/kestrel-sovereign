@@ -21,7 +21,8 @@ from kestrel_sovereign._async_ownership import await_owned_task, raise_owned_out
 from kestrel_sovereign.security.access_log import redact_private_capability_tool_calls
 from kestrel_sovereign.llm.retry import state_aggregate_verdicts
 from kestrel_sovereign.kestrel_config.constants import STORAGE_CACHE_TTL_SECONDS
-from typing import AsyncIterator, Awaitable, Callable, List, Dict, Any, Mapping, Optional, Sequence, Union, Type, TYPE_CHECKING
+from typing import AsyncIterator, Awaitable, Callable, List, Dict, Any, Mapping, NamedTuple, Optional, Sequence, Union, Type, TYPE_CHECKING
+from uuid import uuid4
 
 import openai
 import httpx
@@ -82,6 +83,21 @@ from .invocation_context import (
 )
 from .constitutional_awareness import ConstitutionalAwarenessMixin
 from .remote_backend import REMOTE_ROUTE_NAME, BackendType, RemoteBackendMixin
+from .image_transport import (
+    ADAPTER_ATTACH,
+    ATTACHABLE_FORMATS,
+    IMAGE_RECORD_KEYS,
+    LEASE_MODEL_EVIDENCE,
+    MODEL_DISCOVERED,
+    NOT_SENT,
+    PAYLOAD_CARRIES_IMAGE,
+    ROUTE_DECLARED,
+    TRANSPORT_FORMAT,
+    VISION_CHECKS,
+    VISION_REFUSAL_TEXT,
+    VisionAdmission,
+    classify_image_transport,
+)
 from .lifecycle import harvest_llm_close_task, llm_close_observation_control, start_llm_close_task
 from .decision_service import DecisionServiceMixin
 from .modality_recording import ModalityRecordingMixin
@@ -320,6 +336,24 @@ class LLMServiceError(LLMError):
     """Raised when LLM service cannot fulfill a request."""
 
 
+class VisionAdmissionRefused(LLMServiceError):
+    """The strict visual gate refused a route before anything was sent (#3712).
+
+    Content-free (rv-3712-3a): the unchanged caller-facing text, ``check``,
+    the first check that failed, and ``passed``, the checks that ran before
+    it, all from :data:`~kestrel_sovereign.llm.image_transport.VISION_CHECKS`.
+    Only the strict gate (:meth:`LLMService._required_image_messages` and its
+    payload check) raises it; callers re-raise that same object.
+    """
+
+    def __init__(self, check: str, passed: tuple[str, ...]) -> None:
+        if check not in VISION_CHECKS or any(name not in VISION_CHECKS for name in passed):
+            raise ValueError("vision refusals name enumerated checks only")
+        super().__init__(VISION_REFUSAL_TEXT)
+        self.check = check
+        self.passed = passed
+
+
 class PolicyDeniedError(LLMServiceError):
     """Raised when a generation call is attempted on an LLMService whose
     PayerPolicy slot is `PayerKind.NONE`.
@@ -483,6 +517,13 @@ def _warn_no_llm_config_found() -> None:
         )
 
     logger.warning("\n  ".join(hint_lines))
+
+
+class AttemptDispatch(NamedTuple):
+    """One provider attempt as it was dispatched to a route (#3712, rv-3712-1b)."""
+
+    attempt_id: str
+    locality: str
 
 
 class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMixin, ModelMandateMixin, UsageTrackingMixin, StreamingMixin, ConstitutionalAwarenessMixin, RemoteBackendMixin):
@@ -808,6 +849,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         *,
         model: Optional[str],
         provider: Optional[str],
+        locality: Optional[str] = None,
+        image_record: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Attach the resolved route/model to an LLM response object.
 
@@ -815,21 +858,87 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         after fallback, not the user's requested selector. The service is
         the one layer that knows that value for every adapter, so it
         records it here and exposes the same fields to callers that
-        receive a full ``LLMResponse``.
+        receive a full ``LLMResponse``. ``locality`` is where that route
+        runs, from :meth:`_attempt_locality` (#3712). ``image_record`` is a
+        visual attempt's image transport and admission (rv-3712-2).
         """
         model = self._response_model_id(response, model, provider)
-        identity = {"model": model, "provider": provider}
+        if locality is None:
+            locality = self._attempt_locality(provider or "", None)
+        identity = {"model": model, "provider": provider, "locality": locality}
         self._response_identity_state().set(identity)
         if isinstance(response, LLMResponse):
             try:
                 setattr(response, "model", model)
                 setattr(response, "provider", provider)
+                setattr(response, "locality", locality)
+                if image_record is not None:
+                    setattr(response, "image_transport", image_record["image_transport"])
+                    setattr(response, "vision_admission", list(image_record["vision_admission"]))
             except Exception:
                 logger.debug(
                     "Could not stamp LLMResponse identity provider=%s model=%s",
                     provider, model,
                     exc_info=True,
                 )
+
+    @staticmethod
+    def _attempt_locality(
+        provider_name: str, route: Optional[Mapping[str, Any]]
+    ) -> str:
+        """Where the route that ran an attempt executes: local, remote or unknown.
+
+        A route is local only when it is marked ``is_local``, the same test
+        the local-only routing filter applies. Every other configured route,
+        and the managed inference lease, is remote. An attempt recorded
+        without its route is unknown, never assumed local (#3712).
+        """
+        if provider_name == REMOTE_ROUTE_NAME:
+            return "remote"
+        if route is None:
+            return "unknown"
+        return "local" if route.get("is_local") is True else "remote"
+
+    def _log_attempt_dispatch(
+        self,
+        provider_name: str,
+        model: str,
+        *,
+        route: Optional[Mapping[str, Any]],
+        path: str,
+        invocation_context: Optional[LLMInvocationContext],
+    ) -> AttemptDispatch:
+        """Say that an attempt is dispatched to a route, before it is awaited.
+
+        An attempt that passed its guards can end with no row and no
+        ``llm.usage:`` line: cancelled, or its execution authority lost after
+        the provider was called. Its input has still gone to the route
+        (#3712, rv-3712-1b). So every attempt runner writes this line once,
+        synchronously, after its guards and before the adapter call, with no
+        await between the two.
+
+        It means "dispatched to", not "received": it cannot know whether the
+        call reached the wire, so the dispatch lines bound from above which
+        routes saw an input. ``model`` is the model the attempt asked for; the
+        row names the one that answered. ``attempt_id`` joins the line to the
+        attempt's row and usage line, and a dispatch line with neither is an
+        attempt whose outcome was not recorded. The line goes to the logger
+        and level of ``llm.usage:``, so a log configuration keeps or drops
+        both. Its fields are a closed, content-free set. Caller
+        ``record_labels`` are not among them: they are private metadata, and
+        only the privacy-gated row holds them (rv-3712-1c).
+        """
+        dispatch = AttemptDispatch(uuid4().hex, self._attempt_locality(provider_name, route))
+        line = {
+            "attempt_id": dispatch.attempt_id,
+            "provider": provider_name,
+            "model": model,
+            "path": path,
+            "locality": dispatch.locality,
+            "correlation_id": None if invocation_context is None else invocation_context.correlation_id,
+        }
+        logger.info("llm.dispatch: %s", json.dumps(line, default=str))
+        return dispatch
 
     @staticmethod
     def _response_model_id(
@@ -4915,6 +5024,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         usage_available: Optional[bool] = None,
         track_model_usage: Optional[bool] = None,
         meter_usage: Optional[bool] = None,
+        locality: Optional[str] = None,
+        attempt_id: Optional[str] = None,
+        image_record: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Record one provider attempt while isolating every telemetry sink.
 
@@ -4925,11 +5037,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         """
 
         model = self._response_model_id(response, model, provider_name)
+        if locality is None:
+            # A path that records attempts without their route still knows a
+            # managed lease is remote; anything else stays unknown (#3712).
+            locality = self._attempt_locality(provider_name, None)
         if publish_identity and success:
             self._stamp_response_identity(
                 response,
                 model=model,
                 provider=provider_name,
+                locality=locality,
+                image_record=image_record,
             )
 
         input_tokens = output_tokens = total_tokens = None
@@ -4980,6 +5098,25 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         cost = self._extract_provider_cost(response)
         record_metadata = dict(metadata or {})
         record_metadata.setdefault("path", path)
+        # #3712: every attempt's row says where its route runs and carries
+        # the caller's content-free labels, so a failed attempt that already
+        # sent its input is attributed as well as the one that answered. The
+        # service owns both keys: caller metadata cannot replace the actual
+        # locality, and labels sit under their own key so no label can shadow
+        # a field the service writes (correlation_id, stop_reason, ...).
+        record_metadata["locality"] = locality
+        if invocation_context.record_labels:
+            record_metadata["record_labels"] = dict(invocation_context.record_labels)
+        if attempt_id is not None:
+            # rv-3712-1b: joins the row to the attempt's dispatch line.
+            record_metadata["attempt_id"] = attempt_id
+        # rv-3712-2: how the observation reached this attempt and why it was
+        # admitted. Service-owned, like locality: a caller's metadata never
+        # supplies these, so no row claims a refusal the gate did not make.
+        for key in IMAGE_RECORD_KEYS:
+            record_metadata.pop(key, None)
+        if image_record is not None:
+            record_metadata.update(image_record)
         if force_local_only is not None:
             record_metadata.setdefault("force_local_only", force_local_only)
         if provider_name == REMOTE_ROUTE_NAME:
@@ -5068,6 +5205,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         tools_used: Optional[bool] = None,
         publish_identity: bool = True,
         usage_available: Optional[bool] = None,
+        locality: Optional[str] = None,
+        attempt_id: Optional[str] = None,
+        image_record: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Finalize one successful provider attempt exactly once."""
 
@@ -5089,6 +5229,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             publish_identity=publish_identity,
             usage_available=usage_available,
             track_model_usage=None,
+            locality=locality,
+            attempt_id=attempt_id,
+            image_record=image_record,
         )
 
     async def _finalize_failed_invocation(
@@ -5111,6 +5254,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         usage_available: bool = False,
         track_model_usage: bool = False,
         meter_usage: bool = False,
+        locality: Optional[str] = None,
+        attempt_id: Optional[str] = None,
+        image_record: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Record one failed provider attempt without publishing its identity."""
 
@@ -5134,6 +5280,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             usage_available=usage_available,
             track_model_usage=track_model_usage,
             meter_usage=meter_usage,
+            locality=locality,
+            attempt_id=attempt_id,
+            image_record=image_record,
         )
 
     async def _run_provider_attempt(
@@ -5155,6 +5304,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         error_message_override: Optional[str] = None,
         require_completion: bool = False,
         route: Optional[Mapping[str, Any]] = None,
+        image_admission: Optional[VisionAdmission] = None,
     ) -> Any:
         """Await and finalize one provider call, successful or failed.
 
@@ -5181,9 +5331,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         (:func:`~kestrel_sovereign.llm.error_handling.attempt_route`), so a
         size rejection read behind a route walk's own error is learned under
         the route that counted it (#4068). The error raised is the same one.
+
+        ``image_admission`` is the strict image admission of an attempt that
+        carries a visual observation. It is read when the attempt is
+        finalized, after a Codex attempt has recorded its own checks and the
+        transport it sent, and written to the row (#3712, rv-3712-2).
         """
 
         from .completion_protocol import adapter_call
+
+        def image_record():
+            return None if image_admission is None else image_admission.record()
 
         def recorded_error(error: Exception) -> Exception:
             if error_message_override is not None:
@@ -5199,6 +5357,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             await require_native_execution_admission(self)
             self._guard_dispatch(
                 provider_name, model, path=path, force_local_only=force_local_only
+            )
+            # rv-3712-1b: after every guard, with no await before the adapter
+            # call below; inside this block so a failure to write it still
+            # closes the attempt it would have dispatched.
+            dispatch = self._log_attempt_dispatch(
+                provider_name, model, route=route, path=path, invocation_context=invocation_context,
             )
         except BaseException:
             # Refused before the adapter runs: its call is never awaited.
@@ -5246,6 +5410,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     # Preserve main's capped-attempt usage without granting
                     # accounting authority after native custody loss.
                     meter_usage=usage_available,
+                    locality=dispatch.locality,
+                    attempt_id=dispatch.attempt_id,
+                    image_record=image_record(),
                 )
                 raise
 
@@ -5278,6 +5445,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                         # The provider billed the call; only the gate refused
                         # its answer. Original execution custody still applies.
                         meter_usage=True,
+                        locality=dispatch.locality,
+                        attempt_id=dispatch.attempt_id,
+                        image_record=image_record(),
                     )
                     raise
 
@@ -5296,6 +5466,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 metadata=metadata,
                 tools_used=tools_used,
                 publish_identity=publish_identity,
+                locality=dispatch.locality,
+                attempt_id=dispatch.attempt_id,
+                image_record=image_record(),
             )
             await require_native_execution_admission(self)
             return response
@@ -5445,7 +5618,14 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             except Exception as exc:  # noqa: BLE001 - independent best-effort sink
                 if is_execution_control_error(exc):
                     raise
-                logger.warning("Observability store failed for LLM call: %s", exc)
+                # The store's exception text can echo the row it failed to
+                # write. A row with redacted content, or with private caller
+                # labels (#3712, rv-3712-1c), is reported by the class alone.
+                withheld = getattr(context, "redact_content", False) or bool(context.record_labels)
+                logger.warning(
+                    "Observability store failed for LLM call: %s",
+                    type(exc).__name__ if withheld else exc,
+                )
 
         # Prometheus metrics (no-op when prometheus-client not installed)
         try:
@@ -5573,6 +5753,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 "stop_reason": record_metadata.get("stop_reason"),
                 "session_id": context.session_id,
                 "correlation_id": context.correlation_id,
+                "locality": record_metadata.get("locality"),
+                "attempt_id": record_metadata.get("attempt_id"),
             }
             if modality != "chat":
                 usage_log["modality"] = modality
@@ -7064,30 +7246,96 @@ No other text or formatting.
 
     def _required_image_messages(
         self, adapter, messages, images, provider_name, model, capabilities=None, *, message_end=None,
+        admission: Optional[VisionAdmission] = None,
     ):
         """Use existing vision transport with a strict per-attempt image gate.
 
         A visual computer observation cannot become a blind text attempt.
         Route capabilities can narrow the adapter family and concrete model
         metadata still wins. Ordinary text calls retain their existing path.
+
+        The checks run in a fixed order and each is recorded on ``admission``
+        as it passes. The first that fails raises :class:`VisionAdmissionRefused`
+        naming it (#3712, rv-3712-2 and rv-3712-3a). The route check runs only
+        when the route declared capabilities. A managed lease has no
+        model-level vision evidence yet (#4698), so it is refused without
+        consulting the shared model cache (rv-3712-3). The caller confirms the
+        image is in the request it sends (:meth:`_admit_sent_images`).
         """
         if not images:
             return messages
         from .codex_adapter import CodexAdapter
 
+        admission = admission if admission is not None else VisionAdmission()
+        admission.start()
+
+        def refuse(check):
+            admission.refused(check)
+            raise VisionAdmissionRefused(check, tuple(admission.checks))
+
+        if capabilities is not None:
+            if capabilities.get("supports_vision") is not True:
+                refuse(ROUTE_DECLARED)
+            admission.passed(ROUTE_DECLARED)
         adapter_mode = getattr(adapter.provider_capabilities(), "vision_input_mode", "unknown")
         image_mode = (capabilities or {}).get("vision_input_mode", adapter_mode)
-        if (capabilities is not None and capabilities.get("supports_vision") is not True
-                or image_mode not in {"openai_image_url", "anthropic_content_block", "gemini_inline_data", "ollama_images"}
-                or not callable(getattr(adapter, "attach_images_to_last_user_message", None))):
-            raise LLMServiceError("selected route cannot transport this visual observation")
+        if image_mode not in ATTACHABLE_FORMATS:
+            refuse(TRANSPORT_FORMAT)
+        admission.passed(TRANSPORT_FORMAT)
+        if not callable(getattr(adapter, "attach_images_to_last_user_message", None)):
+            refuse(ADAPTER_ATTACH)
+        admission.passed(ADAPTER_ATTACH)
         if isinstance(adapter, CodexAdapter):
-            # Plan validates the resolved model and attaches images inside its attempt.
+            # The Codex attempt validates the model it selects and attaches
+            # the image itself, recording both on ``admission``.
             return messages
+        if provider_name == REMOTE_ROUTE_NAME:
+            refuse(LEASE_MODEL_EVIDENCE)
         if self._discovered_model_supports_vision(provider_name, model) is not True:
-            raise LLMServiceError("selected route cannot transport this visual observation")
+            refuse(MODEL_DISCOVERED)
+        admission.passed(MODEL_DISCOVERED)
         return self._apply_eager_vision(
             adapter, messages, images, provider_name, model, message_end=message_end,
+        )
+
+    @staticmethod
+    def _admit_sent_images(admission: VisionAdmission, messages) -> None:
+        """Hold a strict attempt to the request it will actually send.
+
+        A passed gate is not proof the image went out: the fold returns the
+        messages unchanged when it finds no turn to rebuild, and a prepared
+        turn keeps only its human message. Classify the final request,
+        refuse when it carries no image, and record the format it carries.
+        """
+        transport = classify_image_transport(messages)
+        if transport == NOT_SENT:
+            admission.refused(PAYLOAD_CARRIES_IMAGE)
+            raise VisionAdmissionRefused(PAYLOAD_CARRIES_IMAGE, tuple(admission.checks))
+        admission.passed(PAYLOAD_CARRIES_IMAGE)
+        admission.sent(transport)
+
+    async def _record_refused_attempt(
+        self, refusal: VisionAdmissionRefused, provider_name: str, model: str, *,
+        path: str, invocation_context: LLMInvocationContext, route: Optional[Mapping[str, Any]],
+        tools: Optional[List[Dict[str, Any]]], response_format: Optional[Type[BaseModel]],
+        force_local_only: Optional[bool],
+    ) -> None:
+        """Leave a failed row for a route the strict gate refused (rv-3712-3a).
+
+        Nothing was dispatched, so there is no dispatch line and no
+        ``attempt_id``; the row joins its plan through ``correlation_id`` and
+        the record labels. It names the refused route, bills nothing and
+        reports ``not_sent`` with the checks that passed and the one that
+        failed. Through the one failed-attempt record path, it also counts as
+        a failed call on the ``llm.usage`` line and in Prometheus.
+        """
+        await self._finalize_failed_invocation(
+            provider_name, model, path=path, invocation_context=invocation_context,
+            duration_ms=0, error=refusal, tools=tools, response_format=response_format,
+            force_local_only=force_local_only,
+            locality=self._attempt_locality(provider_name, route),
+            image_record={"image_transport": NOT_SENT, "vision_admission": list(refusal.passed),
+                          "refused_check": refusal.check},
         )
 
     async def generate_with_messages(
@@ -7299,24 +7547,34 @@ No other text or formatting.
             if remote_route is None:
                 remote_response = None
             else:
+                # A refusal raised once the attempt runs is recorded by the
+                # attempt itself; only one raised before it needs a row here.
+                dispatched = False
                 try:
                     model = self._scrub_auto(model_override) or remote_route.model
                     attempt = PromptAttempt(REMOTE_ROUTE_NAME, REMOTE_ROUTE_NAME, model)
                     capabilities = {"supports_vision": "vision" in remote_route.capabilities}
                     provider = {"name": REMOTE_ROUTE_NAME, "adapter": remote_route.adapter,
                                 "capabilities": capabilities}
+                    admission = VisionAdmission() if images and require_images else None
                     prepared = None
                     if prepare_attempt:
                         prepared, _ = await self._prepare_multimodal_attempt(
                             prepare_attempt, attempt, provider, messages, tools, images,
                             force_local_only=force_local_only, require_images=require_images,
+                            admission=admission,
                         )
                     async with prepared or nullcontext():
                         attempt_messages = prepared.messages if prepared else format_images(
                             remote_route.adapter, messages, images, REMOTE_ROUTE_NAME, model,
-                            **({"capabilities": capabilities} if require_images else {}),
+                            **({"capabilities": capabilities, "admission": admission} if require_images else {}),
                             message_end=image_end,
                         )
+                        # The gate refuses every visual call here until a
+                        # lease carries model-level vision evidence (#4698).
+                        # Admitting one must hold the attempt to its payload
+                        # and record it, as the provider walk below does.
+                        dispatched = True
                         remote_response = await self._run_provider_attempt(
                             remote_route.adapter.get_response(
                                 client=remote_route.client,
@@ -7344,6 +7602,16 @@ No other text or formatting.
                             await prepared.accept()
                 except ExecutionAuthorityError:
                     raise
+                except VisionAdmissionRefused as refusal:
+                    # rv-3712-3: refused before anything was sent, recorded,
+                    # and raised as itself; still no cloud fallback.
+                    if not dispatched:
+                        await self._record_refused_attempt(
+                            refusal, REMOTE_ROUTE_NAME, model, path="generate_with_messages.remote_gpu",
+                            invocation_context=invocation_context, route=None, tools=tools,
+                            response_format=response_format, force_local_only=force_local_only,
+                        )
+                    self._raise_managed_remote_failure(refusal)
                 except Exception as exc:
                     if is_execution_control_error(exc):
                         raise
@@ -7400,6 +7668,7 @@ No other text or formatting.
                 )
                 continue
             last_provider_name = provider["name"]
+            dispatched = False
             try:
                 # The same "auto" scrub every other generation path uses
                 # (#1408): a route whose discovery failed or timed out (#3646)
@@ -7410,6 +7679,7 @@ No other text or formatting.
                     budgeted_plan_model=None if prepare_attempt else invocation_context.budgeted_plan_model,
                 )
                 adapter = provider["adapter"]
+                admission = VisionAdmission() if images and require_images else None
                 prepared = None
                 codex_images = images if isinstance(adapter, CodexAdapter) else None
                 codex_prompt_turn = None
@@ -7417,20 +7687,28 @@ No other text or formatting.
                     model, prepared, codex_images, codex_prompt_turn = await self._prepare_route_turn(
                         prepare_attempt, provider, model, messages, tools, images,
                         force_local_only=force_local_only, cancel_token=cancel_token, require_images=require_images,
+                        admission=admission,
                     )
                 async with prepared or nullcontext():
                     image_options = (
                         {"eager_images": codex_images, "require_images": require_images,
-                         "eager_image_message_end": prepared.eager_image_message_end if prepared else image_end}
+                         "eager_image_message_end": prepared.eager_image_message_end if prepared else image_end,
+                         # The Codex attempt records the model check and the
+                         # transport it sends (rv-3712-2 condition 4).
+                         **({"image_admission": admission} if admission is not None else {})}
                         if codex_images else {}
                     )
                     adapter_messages = prepared.messages if prepared else format_images(
                         adapter, messages, None if codex_images and not require_images else images,
                         provider["name"], model,
-                        **({"capabilities": provider.get("capabilities")} if require_images else {}),
+                        **({"capabilities": provider.get("capabilities"), "admission": admission}
+                           if require_images else {}),
                         message_end=image_end,
                     )
+                    if admission is not None and not codex_images:
+                        self._admit_sent_images(admission, adapter_messages)
                     logger.info(f"Attempting provider: {provider['name']} with model: {model}")
+                    dispatched = True
                     response = await self._run_provider_attempt(
                         adapter.get_response(
                             client=provider["client"],
@@ -7456,6 +7734,7 @@ No other text or formatting.
                         force_local_only=force_local_only,
                         require_completion=True,
                         route=provider,
+                        image_admission=admission,
                     )
                     if prepared:
                         await prepared.accept()
@@ -7477,6 +7756,16 @@ No other text or formatting.
             except Exception as e:
                 if is_execution_control_error(e) or is_tool_execution_terminal_error(e):
                     raise
+                if isinstance(e, VisionAdmissionRefused) and not dispatched:
+                    # rv-3712-2 condition 5: a route refused before dispatch
+                    # leaves a row; the walk then treats it as it always has.
+                    # A refusal inside a Codex attempt (a refreshed prompt
+                    # turn re-runs the gate) was recorded by that attempt.
+                    await self._record_refused_attempt(
+                        e, provider["name"], model, path="generate_with_messages",
+                        invocation_context=invocation_context, route=provider, tools=tools,
+                        response_format=response_format, force_local_only=force_local_only,
+                    )
                 diagnostic = type(e).__name__ if _redact else str(e)
                 logger.error(f"Provider {provider['name']} failed: {diagnostic}")
                 if is_harness_owned_failure(provider, e):

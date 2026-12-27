@@ -117,6 +117,7 @@ from .codex_adapter import CodexAdapter, CodexPromptTurn, CodexRetriedPromptTurn
 from .anthropic_adapter import AnthropicAdapter
 from .codex_app_server import CodexAppServerTransportError
 from .error_handling import LLMError
+from .image_transport import CODEX_CATALOG, VisionAdmission
 from .generation_gate import (
     UnfinishedAfterInlineToolsError,
     judge_generation,
@@ -1038,6 +1039,30 @@ class StreamingMixin:
             and implementation is not LLMAdapter.get_streaming_response_with_tools
         )
 
+    def _dispatch_streamed_attempt(
+        self,
+        provider_name: str,
+        model: str,
+        *,
+        route: Optional[Mapping[str, Any]],
+        path: str,
+        invocation_context: Optional["LLMInvocationContext"],
+    ) -> Any:
+        """Report the attempt to its bound and write its dispatch line (rv-3712-1b).
+
+        The line is written where this host writes ``llm.usage:`` lines, by the
+        same owner (``LLMService._log_attempt_dispatch``, beside
+        ``_log_llm_call``), so the two are present or absent together. Returns
+        the dispatch, or ``None`` on a host that writes neither.
+        """
+        report_call_attempt(provider_name, model)
+        log_dispatch = getattr(self, "_log_attempt_dispatch", None)
+        if log_dispatch is None:
+            return None
+        return log_dispatch(
+            provider_name, model, route=route, path=path, invocation_context=invocation_context,
+        )
+
     async def _record_streamed_usage(
         self,
         response: Any,
@@ -1053,6 +1078,7 @@ class StreamingMixin:
         publish_identity: bool = True,
         invocation_context: Optional["LLMInvocationContext"] = None,
         meter_usage: Optional[bool] = None,
+        dispatch: Any = None,
     ) -> None:
         """Finalize one streamed provider attempt from honest usage evidence.
 
@@ -1101,6 +1127,8 @@ class StreamingMixin:
                     usage_available=usage_available,
                     track_model_usage=bool(usage_available),
                     meter_usage=meter_usage,
+                    locality=None if dispatch is None else dispatch.locality,
+                    attempt_id=None if dispatch is None else dispatch.attempt_id,
                 )
             except asyncio.CancelledError:
                 raise
@@ -1297,7 +1325,9 @@ class StreamingMixin:
         ):
             usage_kwargs["usage_sink"] = usage_sink
 
-        report_call_attempt(provider_name, model)
+        dispatch = self._dispatch_streamed_attempt(
+            provider_name, model, route=route, path=path, invocation_context=invocation_context,
+        )
         started = time.monotonic()
         final_response: Optional[LLMResponse] = None
         completed = False
@@ -1347,7 +1377,8 @@ class StreamingMixin:
                         # Identity must be available before a consumer chooses to
                         # stop immediately after the terminal protocol event.
                         self._stamp_response_identity(
-                            item, model=model, provider=provider_name
+                            item, model=model, provider=provider_name,
+                            locality=None if dispatch is None else dispatch.locality,
                         )
                         reject_unfinished(item)
                         terminal_delivered = True
@@ -1443,6 +1474,7 @@ class StreamingMixin:
                             publish_identity=False,
                             invocation_context=invocation_context,
                             meter_usage=True,
+                            dispatch=dispatch,
                         )
                     elif refused_usage is not None:
                         # Main's adapter-side refusal retains token counts,
@@ -1454,6 +1486,7 @@ class StreamingMixin:
                             publish_identity=False,
                             invocation_context=invocation_context,
                             meter_usage=True,
+                            dispatch=dispatch,
                         )
                     elif usage_sink:
                         # Preserve the existing partial-usage billing behavior.  The
@@ -1489,6 +1522,7 @@ class StreamingMixin:
                             publish_identity=False,
                             invocation_context=invocation_context,
                             meter_usage=True,
+                            dispatch=dispatch,
                         )
                     elif completed:
                         await self._record_streamed_usage(
@@ -1500,6 +1534,7 @@ class StreamingMixin:
                             usage_available=False,
                             publish_identity=True,
                             invocation_context=invocation_context,
+                            dispatch=dispatch,
                         )
                     elif failure is not None and not isinstance(
                         failure, (asyncio.CancelledError, GeneratorExit)
@@ -1519,6 +1554,7 @@ class StreamingMixin:
                             usage_available=False,
                             publish_identity=False,
                             invocation_context=invocation_context,
+                            dispatch=dispatch,
                         )
             except BaseException as accounting_error:
                 # Cancellation/close does not prove that accounting control
@@ -1584,7 +1620,9 @@ class StreamingMixin:
                 attempt.close()
             raise
 
-        report_call_attempt(provider_name, model)
+        dispatch = self._dispatch_streamed_attempt(
+            provider_name, model, route=route, path=path, invocation_context=invocation_context,
+        )
         started = time.monotonic()
         response = await adapter_call(bound_attempt_call(route, provider_name, model, attempt))
         rejected: Optional[IncompleteGenerationError] = None
@@ -1607,6 +1645,7 @@ class StreamingMixin:
                 publish_identity=rejected is None,
                 invocation_context=invocation_context,
                 meter_usage=True,
+                dispatch=dispatch,
             )
         if rejected is not None:
             raise rejected
@@ -2252,12 +2291,13 @@ class StreamingMixin:
 
     async def _prepare_route_turn(
         self, prepare_attempt, provider, model, messages, tools, images, *,
-        force_local_only, cancel_token, require_images=False,
+        force_local_only, cancel_token, require_images=False, admission=None,
     ):
         async def render(attempt):
             return await self._prepare_multimodal_attempt(
                 prepare_attempt, attempt, provider, messages, tools, images,
                 force_local_only=force_local_only, require_images=require_images,
+                admission=admission,
             )
 
         attempt = await self._resolve_prompt_attempt(provider, model, force_local_only, cancel_token)
@@ -2291,10 +2331,12 @@ class StreamingMixin:
 
     async def _prepare_multimodal_attempt(
         self, prepare_attempt, attempt, provider, messages, tools, images, *,
-        force_local_only, require_images=False,
+        force_local_only, require_images=False, admission=None,
     ):
         if not images:
             return await prepare_attempt(attempt, provider, messages, tools), None
+        if require_images and admission is None:
+            admission = VisionAdmission()
 
         adapter = provider["adapter"]
         codex_images = None
@@ -2307,12 +2349,19 @@ class StreamingMixin:
             if require_images:
                 self._required_image_messages(
                     adapter, messages, images, attempt.route, attempt.model, provider.get("capabilities"),
+                    admission=admission,
                 )
             assert attempt.codex_prompt_turn is not None
             supports_images = adapter._catalog_supports_eager_images(attempt.codex_prompt_turn.catalog, attempt.model)
             if not supports_images:
                 if require_images:
-                    raise LLMError("selected route cannot transport this visual observation")
+                    # Still before dispatch: the strict gate's Codex model
+                    # check, refused by name (rv-3712-3a). When it passes,
+                    # the attempt records its own check on the model it sends.
+                    from .service import VisionAdmissionRefused
+
+                    admission.refused(CODEX_CATALOG)
+                    raise VisionAdmissionRefused(CODEX_CATALOG, tuple(admission.checks))
                 logger.warning("Eager vision: %s/%s cannot transport the attachments", attempt.route, attempt.model)
                 return await prepare_attempt(attempt, provider, messages, tools), None
             codex_images = images
@@ -2324,7 +2373,7 @@ class StreamingMixin:
             def format_images(payload, end):
                 return self._required_image_messages(
                     adapter, payload, images, attempt.route, attempt.model, provider.get("capabilities"),
-                    message_end=end,
+                    message_end=end, admission=admission,
                 )
         else:
             def format_images(payload, end):

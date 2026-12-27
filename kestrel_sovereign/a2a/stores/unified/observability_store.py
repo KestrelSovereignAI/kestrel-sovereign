@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from kestrel_sovereign.a2a.stores.base import generate_id, json_dumps, json_loads
 from kestrel_sovereign.a2a.stores.unified.base import UnifiedStoreBase
 from kestrel_sovereign.execution_custody import execution_terminal_error
+from kestrel_sovereign.llm.image_transport import VISION_CHECKS
 from kestrel_sovereign.logging_config import exception_log_summary
 from kestrel_sovereign.security.access_log import (
     private_capability_tool_name, redact_private_capability_tool_calls,
@@ -1215,9 +1216,18 @@ class ObservabilityStore(UnifiedStoreBase):
         lease_id = (
             metadata.get("inference_lease_id") if isinstance(metadata, dict) else None
         )
+        # A visual attempt the strict gate refused before sending (#3712,
+        # rv-3712-3a) names the check that failed, one value of a closed set.
+        # Health reads it so a refusal is not judged a route fault, so it is
+        # carried past the gate too; any other value goes with the rest.
+        refused_check = (
+            metadata.get("refused_check") if isinstance(metadata, dict) else None
+        )
         metadata = self._privacy_gate_metadata(metadata)
         if isinstance(lease_id, str) and lease_id:
             metadata["inference_lease_id"] = lease_id
+        if isinstance(refused_check, str) and refused_check in VISION_CHECKS:
+            metadata["refused_check"] = refused_check
         tool_calls_json = (
             self._privacy_gate_args_json(redact_private_capability_tool_calls(tool_calls))
             if tool_calls else None

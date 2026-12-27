@@ -86,6 +86,14 @@ from .completion_protocol import decode_tool_arguments
 from .adapter import LLMAdapter, LLMResponse, OperatorInstruction, RepairInstruction, ThinkingDelta, ToolCall
 from .call_progress import report_call_progress
 from .cancellation import CancelToken, await_or_cancelled, raise_if_cancelled
+from .image_transport import (
+    CODEX_CATALOG,
+    NOT_SENT,
+    PAYLOAD_CARRIES_IMAGE,
+    VISION_REFUSAL_TEXT,
+    VisionAdmission,
+    classify_codex_turn_input,
+)
 from .codex_app_server import (
     _CODEX_INFERENCE_FEATURE_ALLOWLIST,
     CodexAppServerClient,
@@ -3033,6 +3041,16 @@ class CodexAdapter(LLMAdapter):
                 raise rewritten from e
             raise
 
+    def _forget_unsubmitted_thread(self, session_id: Optional[str], thread_id: str, fresh: bool) -> None:
+        """Drop a thread this turn started but never submitted to.
+
+        A rejected first submission never seeded replay, so the session must
+        not resume a thread that holds none of its history.
+        """
+        cached = self._session_threads.get(session_id) if session_id else None
+        if fresh and cached and cached[0] == thread_id:
+            self.reset_thread(session_id)
+
     async def _run_turn(
         self, model: str, messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]], session_id: Optional[str],
@@ -3044,11 +3062,18 @@ class CodexAdapter(LLMAdapter):
         eager_image_message_end: Optional[int] = None,
         codex_prompt_turn: Optional[CodexPromptTurn] = None,
         enforce_prompt_budget: bool = False,
+        image_admission: Optional[VisionAdmission] = None,
     ) -> AsyncIterator[dict]:
         """Drive one turn; yield normalized events:
 
         ``{"text": str}`` | ``{"thinking": str}`` |
         ``{"tool_call": ToolCall}`` | ``{"final": (text, [ToolCall], usage)}``
+
+        ``image_admission`` is a strict visual attempt's admission record
+        (#3712, rv-3712-2 condition 4). This turn selects the model and
+        attaches the image itself, so it records the catalog check on the
+        model it sends and the image format in the ``turn/start`` input it
+        builds, and refuses when that input carries no image.
         """
         if eager_images:
             await require_native_execution_admission(self)
@@ -3086,17 +3111,23 @@ class CodexAdapter(LLMAdapter):
         runtime = catalog.runtime
         raise_if_cancelled(cancel_token)
         if eager_images:
+            if image_admission is not None:
+                image_admission.begin_attempt()
             selected = turn_settings.selected_model
             if not selected:
                 raise CodexAppServerError("No live openai:plan model could be resolved for this image turn.")
             # Send the same model whose catalog entry authorizes the image.
             turn_settings = replace(turn_settings, model=selected)
             if self._catalog_supports_eager_images(catalog, selected):
+                if image_admission is not None:
+                    image_admission.attempt_passed(CODEX_CATALOG)
                 prefix = messages[:eager_image_message_end]
                 suffix = messages[eager_image_message_end:] if eager_image_message_end is not None else []
                 messages = self.attach_images_to_last_user_message(prefix, eager_images) + suffix
             elif require_images:
-                raise CodexAppServerError("selected route cannot transport this visual observation")
+                if image_admission is not None:
+                    image_admission.refused(CODEX_CATALOG)
+                raise CodexAppServerError(VISION_REFUSAL_TEXT)
             else:
                 logger.warning(
                     "Eager vision: openai:plan/%s is not vision-capable; skipped %d image attachment(s)",
@@ -3230,10 +3261,7 @@ class CodexAdapter(LLMAdapter):
                         self._turn_budget_messages(instructions, turn_input, turn_developer_instructions),
                     ) + _count_tool_schema_tokens(counter, dyn)
                     if measured > limit:
-                        cached = self._session_threads.get(session_id) if session_id else None
-                        if fresh and cached and cached[0] == thread_id:
-                            # A rejected first submission never seeded replay.
-                            self.reset_thread(session_id)
+                        self._forget_unsubmitted_thread(session_id, thread_id, fresh)
                         raise CodexAppServerError(
                             f"Turn context for {budget_model} exceeds its payload budget ({measured} > {limit} tokens)"
                         )
@@ -3250,6 +3278,16 @@ class CodexAdapter(LLMAdapter):
                 _turn_input_to_request_input(turn_input),
                 retirement_owner=image_retirement_owner,
             )
+            if image_admission is not None:
+                # Materializing drops a corrupt image and the prompt format
+                # can lose one, so read what this turn will actually send.
+                transport = classify_codex_turn_input(request_input)
+                if transport == NOT_SENT:
+                    image_admission.refused(PAYLOAD_CARRIES_IMAGE)
+                    self._forget_unsubmitted_thread(session_id, thread_id, fresh)
+                    raise CodexAppServerError(VISION_REFUSAL_TEXT)
+                image_admission.attempt_passed(PAYLOAD_CARRIES_IMAGE)
+                image_admission.sent(transport)
             turn_params: Dict[str, Any] = {
                 "threadId": thread_id,
                 "input": request_input,
@@ -3803,6 +3841,7 @@ class CodexAdapter(LLMAdapter):
         require_images: bool = False,
         eager_image_message_end: Optional[int] = None,
         codex_prompt_turn: Optional[CodexPromptTurn] = None,
+        image_admission: Optional[VisionAdmission] = None,
     ) -> AsyncIterator[dict]:
         """Retry a rejected process generation or a narrowly classified idle stall.
 
@@ -3854,6 +3893,8 @@ class CodexAdapter(LLMAdapter):
             )
             if eager_image_message_end is not None:
                 image_options["eager_image_message_end"] = eager_image_message_end
+            if eager_images and image_admission is not None:
+                image_options["image_admission"] = image_admission
             try:
                 async with owned_execution_stream(self, self._run_turn(
                     model, messages, tools or None, session_id, tool_executor if tools else None,
@@ -3959,6 +4000,8 @@ class CodexAdapter(LLMAdapter):
         )
         if kwargs.get("eager_image_message_end") is not None:
             image_options["eager_image_message_end"] = kwargs["eager_image_message_end"]
+        if eager_images and kwargs.get("image_admission") is not None:
+            image_options["image_admission"] = kwargs["image_admission"]
         content: Optional[str] = None
         tool_calls: Optional[List[ToolCall]] = None
         usage: Dict[str, Optional[int]] = {}

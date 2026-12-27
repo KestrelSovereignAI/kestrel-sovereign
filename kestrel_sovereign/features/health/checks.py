@@ -414,6 +414,22 @@ async def _read_route_rows(store, agent_did: str, provider: str, since, *, relev
     )
 
 
+def _refused_before_dispatch(call) -> bool:
+    """Whether ``call`` is a strict visual refusal, which reached no provider.
+
+    The gate refuses a route that cannot take a visual observation before
+    anything is sent (#3712, rv-3712-3a). That row is evidence about the
+    route's declared and discovered vision, not about whether it answers,
+    so it never speaks for the route's health. Its ``refused_check`` is one
+    value of a closed set and the store keeps it in every privacy mode.
+    """
+    from kestrel_sovereign.llm.image_transport import VISION_CHECKS
+
+    metadata = call.metadata if isinstance(call.metadata, dict) else {}
+    check = metadata.get("refused_check")
+    return isinstance(check, str) and check in VISION_CHECKS
+
+
 def _lease_named_by(call) -> Optional[str]:
     metadata = call.metadata if isinstance(call.metadata, dict) else {}
     lease_id = metadata.get("inference_lease_id")
@@ -440,8 +456,9 @@ async def _read_call_evidence(agent, route_names, private_lease_id) -> _CallEvid
 
     Each route is read on its own, so one busy route's rows never crowd
     another's out of a shared limit. Only ``provider``, ``model``,
-    ``success``, ``timestamp`` and ``metadata.inference_lease_id`` are judged
-    off a row; prompt, response and error text never leave this module.
+    ``success``, ``timestamp``, ``metadata.inference_lease_id`` and
+    ``metadata.refused_check`` are judged off a row; prompt, response and
+    error text never leave this module.
     """
     from kestrel_sovereign.a2a.stores.unified.observability_store import (
         ObservabilityStore,
@@ -550,13 +567,18 @@ def _judge_route_rows(read: _RouteRows, private_lease_id: Optional[str]) -> _Rou
     failure: no newer own call can be placed after it. For the lease route,
     an unattributed failure stands unless a newer call names the installed
     lease (ties stand); an unattributed success never sets it aside, nor
-    speaks for the lease.
+    speaks for the lease. A strict visual refusal is not judged at all
+    (:func:`_refused_before_dispatch`).
     """
     owns, unattributed = _row_owner(private_lease_id)
     newest_own: Dict[str, Any] = {}
     newest_unattributed: Dict[str, Any] = {}
     unattributed_failure: Dict[str, Any] = {}
-    for call in (*read.rows, *read.failures, *read.late):
+    judged = tuple(
+        call for call in (*read.rows, *read.failures, *read.late)
+        if not _refused_before_dispatch(call)
+    )
+    for call in judged:
         if owns(call):
             _keep_newest(newest_own, call)
         elif unattributed(call):
@@ -571,7 +593,7 @@ def _judge_route_rows(read: _RouteRows, private_lease_id: Optional[str]) -> _Rou
         failed_at, own_at = _utc(failure.timestamp), _utc(own.timestamp)
         return failed_at is None or own_at is None or failed_at >= own_at
 
-    seen = {row.event_id: row for row in (*read.rows, *read.failures, *read.late)}
+    seen = {row.event_id: row for row in judged}
     own_rows = [row for row in seen.values() if owns(row)]
     unattributed_rows = [row for row in seen.values() if unattributed(row)]
     own_times = [t for t in (_utc(c.timestamp) for c in newest_own.values()) if t]

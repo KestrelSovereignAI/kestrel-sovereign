@@ -345,7 +345,7 @@ class _StreamingOnlyHost(StreamingMixin):
         self._track_model_usage = AsyncMock()
         self._log_llm_call = AsyncMock()
 
-    def _stamp_response_identity(self, response, *, model, provider):
+    def _stamp_response_identity(self, response, *, model, provider, locality=None):
         pass
 
 
