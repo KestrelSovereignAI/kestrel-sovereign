@@ -20,7 +20,8 @@ from dataclasses import dataclass, replace
 from kestrel_sovereign._async_ownership import await_owned_task, raise_owned_outcome
 from kestrel_sovereign.security.access_log import redact_private_capability_tool_calls
 from kestrel_sovereign.llm.retry import (
-    mark_request_rejected, mark_routes_spent, state_aggregate_verdicts,
+    is_provider_bad_request, mark_request_rejected, mark_routes_spent,
+    state_aggregate_verdicts,
 )
 from kestrel_sovereign.kestrel_config.constants import STORAGE_CACHE_TTL_SECONDS
 from typing import AsyncIterator, Awaitable, Callable, List, Dict, Any, Mapping, NamedTuple, Optional, Sequence, Union, Type, TYPE_CHECKING
@@ -7957,22 +7958,22 @@ No other text or formatting.
                 if isinstance(response, LLMResponse):
                     return self._annotate_and_return(span, response.content or "", redact=_redact)
                 return self._annotate_and_return(span, response, redact=_redact)
-            except openai.BadRequestError as e:
-                if is_execution_control_error(e):
-                    raise
-                # 400 = request problem (context too big, bad format, etc.)
-                # Don't fall back — the request itself is broken, not the provider.
-                # Marked: the provider answered the request (#4714, rv-4714-1).
-                diagnostic = type(e).__name__ if _redact else str(e)
-                logger.error(f"Provider {provider['name']} rejected request (400): {diagnostic}")
-                raise mark_request_rejected(
-                    LLMServiceError(f"Request rejected by {provider['name']}: {diagnostic}")
-                ) from e
             except ExecutionAuthorityError:
                 raise
             except Exception as e:
                 if is_execution_control_error(e) or is_tool_execution_terminal_error(e):
                     raise
+                if is_provider_bad_request(e):
+                    # 400 = request problem (context too big, bad format,
+                    # etc.), on every client library (#4722, rv-4722-1).
+                    # Don't fall back: the request itself is broken, not the
+                    # provider. Marked: the provider answered the request
+                    # (#4714, rv-4714-1).
+                    diagnostic = type(e).__name__ if _redact else str(e)
+                    logger.error(f"Provider {provider['name']} rejected request (400): {diagnostic}")
+                    raise mark_request_rejected(
+                        LLMServiceError(f"Request rejected by {provider['name']}: {diagnostic}")
+                    ) from e
                 if isinstance(e, AttributionRecordRefused):
                     # The store every route writes to cannot take this
                     # attempt's row: no other route may take the image.
