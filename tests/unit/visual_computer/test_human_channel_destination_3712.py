@@ -74,6 +74,23 @@ async def in_human_control(s):
     return opened.json()
 
 
+@asynccontextmanager
+async def settled(events, tasks):
+    """On any exit, release every parked step and wait for the tasks, so a
+    failing assertion cannot leave a request parked and hang the host's
+    teardown."""
+    try:
+        yield
+    finally:
+        for event in events:
+            event.set()
+        if tasks:
+            _, late = await asyncio.wait(tasks, timeout=5)
+            for task in late:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def leave_cloud(s):
     s.agent.privacy_config.processing = "local"
 
@@ -290,13 +307,16 @@ async def test_a_refusal_leaves_the_retirement_to_a_stop_that_fenced_first(harne
 
         monkeypatch.setattr(human, "_record", parked_read)
         stop = ControlRequest(request_id="stop", session_id=s.sid, expected_control_epoch=1, operation="pause")
-        async with bound(s.agent.features["VisualComputerFeature"]) as context:
+        tasks = []
+        async with bound(s.agent.features["VisualComputerFeature"]) as context, settled([view_go, stop_go], tasks):
             if entry == "delivery":
                 view = asyncio.create_task(s.client.get(s.human+"/observation", headers=AUTH))
             else:
                 view = asyncio.create_task(human.observe(context, s.sid, "control"))
+            tasks.append(view)
             await asyncio.wait_for(view_parked.wait(), 5)
             stopping = asyncio.create_task(runtime.control(context, s.sid, stop, action=VisualAction.STOP))
+            tasks.append(stopping)
             await asyncio.wait_for(stop_parked.wait(), 5)
             view_go.set()
             if entry == "delivery":
@@ -336,8 +356,10 @@ async def test_a_stop_racing_a_refusal_it_cannot_see_still_ends_stopped(harness,
 
         monkeypatch.setattr(human, "_record", parked_read)
         stop = ControlRequest(request_id="stop", session_id=s.sid, expected_control_epoch=1, operation="pause")
-        async with bound(s.agent.features["VisualComputerFeature"]) as context:
+        tasks = []
+        async with bound(s.agent.features["VisualComputerFeature"]) as context, settled([stop_go], tasks):
             stopping = asyncio.create_task(runtime.control(context, s.sid, stop, action=VisualAction.STOP))
+            tasks.append(stopping)
             await asyncio.wait_for(stop_parked.wait(), 5)
             with pytest.raises(OperatorAuthorizationError, match=PROCESSING_REFUSED):
                 await human.observe(context, s.sid, "control")
