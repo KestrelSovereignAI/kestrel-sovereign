@@ -23,7 +23,7 @@ from kestrel_sdk.resources import ResourceUnsupported as ResourceUnsupportedErro
 from kestrel_sovereign._async_rwlock import AsyncReaderWriterLock
 from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError,
-    ExecutionCommitOutcomeError,
+    execution_commit_outcome,
     is_execution_control_error,
 )
 from kestrel_sovereign.privacy import PrivacyConfig, PrivacyMode
@@ -724,7 +724,10 @@ async def test_a_failed_write_that_misses_its_claim_leaves_the_step_planning(ste
 @pytest.mark.asyncio
 async def test_a_failed_write_whose_ack_is_lost_raises_execution_control(step_host, monkeypatch):
     """rv-4709-1 test 6 on each backend: a lost native ACK is never taken as a
-    written ``failed``; the caller gets the execution-control error. The row
+    written ``failed``; the caller gets execution-control evidence that the
+    COMMIT landed. The carrier differs by backend (SQLite: an
+    ``ExecutionCommitOutcomeError``; Postgres: a group holding the ACK
+    receipt), so the test reads the shared classifiers, not the type. The row
     is what the database committed, so a repeat reports it truthfully."""
     from kestrel_sovereign.storage.current_visual_step import _CurrentVisualStepMutation
 
@@ -742,7 +745,8 @@ async def test_a_failed_write_whose_ack_is_lost_raises_execution_control(step_ho
         with pytest.raises(BaseException) as raised:
             await invoke(h, _refused_planner(calls))
         monkeypatch.setattr(_CurrentVisualStepMutation, "acknowledged", original)
-        assert type(raised.value) is ExecutionCommitOutcomeError and is_execution_control_error(raised.value)
+        assert is_execution_control_error(raised.value)
+        assert execution_commit_outcome(raised.value) == "committed"
         pending, stored = await _stored(h)
         assert pending == [0] and stored.state == "failed"
         assert (await invoke(h, _refused_planner(calls)))["state"] == "failed"
