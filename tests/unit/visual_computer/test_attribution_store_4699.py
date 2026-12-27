@@ -30,6 +30,7 @@ from kestrel_sovereign.llm.image_transport import (
     ATTRIBUTION_STORE_UNAVAILABLE,
 )
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
+from kestrel_sovereign.a2a.stores.unified.observability_store import LoggedLLMCall
 from kestrel_sovereign.llm.service import AttributionRecordRefused
 from kestrel_sovereign.visual_computer.inference import VisualRecordRefused, VisualRecordRefusedAfterSend
 from tests.unit.visual_computer.test_inference import (
@@ -59,6 +60,7 @@ class _Store:
         if self.failing:
             raise RuntimeError(STORE_ERROR)
         self.rows.append(row)
+        return LoggedLLMCall(event_id=f"row-{len(self.rows)}", metadata=dict(row.get("metadata") or {}))
 
 
 def _count_observations(x):
@@ -250,7 +252,7 @@ async def test_an_execution_control_error_from_the_store_is_not_a_store_failure(
             invocation_context=LLMInvocationContext(correlation_id="c"))
 
     assert x.service.llm_call_record_health.failures == 0
-    assert x.service.correlation_recorded("c") is True
+    assert x.service.correlation_record_state("c") == "first_call"
 
 
 @pytest.mark.asyncio
@@ -266,13 +268,13 @@ async def test_a_fresh_store_reports_pass(inference):
 
 def test_unrecorded_correlations_are_bounded_and_forgotten_once_asked(inference):
     service = inference.service
-    kept = service._UNRECORDED_CORRELATIONS_KEPT
+    kept = service._CORRELATION_SHORTFALLS_KEPT
     for n in range(kept + 1):
-        service._note_unrecorded_correlation(f"c{n}")
+        service._note_correlation_shortfall(f"c{n}", "not_recorded")
 
-    assert service.correlation_recorded("c0") is True  # the oldest was dropped
-    assert service.correlation_recorded(f"c{kept}") is False
-    assert service.correlation_recorded(f"c{kept}") is True  # asking forgets it
+    assert service.correlation_record_state("c0") == "first_call"  # the oldest was dropped
+    assert service.correlation_record_state(f"c{kept}") == "not_recorded"
+    assert service.correlation_record_state(f"c{kept}") == "first_call"  # asking forgets it
 
 
 # ------------------------------------------------- per attempt (review fixes)
@@ -462,7 +464,7 @@ async def test_a_call_that_does_not_require_its_row_is_not_marked_attributed(inf
 
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert [r for r in caplog.records if "Observability store failed for LLM call" in r.getMessage()]
-    assert x.service.correlation_recorded("http-request") is True
+    assert x.service.correlation_record_state("http-request") == "first_call"
 
 
 @pytest.mark.asyncio

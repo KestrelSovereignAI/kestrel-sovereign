@@ -25,6 +25,7 @@ from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError,
     require_execution_work,
 )
+from kestrel_sovereign.llm.image_transport import ATTRIBUTION_NOT_RETAINED
 
 
 class StepIntent(BaseModel):
@@ -425,7 +426,7 @@ def step_intent(runtime, context, session_id, action_id, prompt, configuration):
 # A repeated step ID returns its stored outcome without planning again. Which
 # route saw the original observation is not stored with it (#3712, rv-3712-1):
 # that is on the first call's result and on the LLM telemetry rows.
-_NOT_RETAINED = {"attribution": None, "attribution_state": "not_retained"}
+_NOT_RETAINED = {"attribution": None, "attribution_state": ATTRIBUTION_NOT_RETAINED}
 
 
 async def run_step(
@@ -554,8 +555,8 @@ async def run_step(
                     owner.bind_proposal(request)
                     attributed = {
                         "attribution": result["attribution"],
-                        # ``first_call``, or ``not_recorded`` when a row of
-                        # this plan's attempts failed to write (rv-4699-1).
+                        # The plan's state, unchanged: ``first_call``,
+                        # ``not_recorded`` or ``metadata_withheld`` (#4699).
                         "attribution_state": result["attribution_state"],
                     }
                     if request is None:

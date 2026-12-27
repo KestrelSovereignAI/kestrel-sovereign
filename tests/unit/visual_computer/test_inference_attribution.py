@@ -32,7 +32,7 @@ from kestrel_sovereign.llm.invocation_context import (
 from kestrel_sovereign.llm.service import REMOTE_ROUTE_NAME, LLMService
 from kestrel_sovereign.privacy import PRIVACY_PRESETS
 from kestrel_sovereign.visual_computer.inference import VisualInference
-from tests.unit.visual_computer.test_inference import PNG
+from tests.unit.visual_computer.test_inference import PNG, recording_store
 from tests.unit.visual_computer.test_inference import (
     inference as inference,  # noqa: PLC0414 - explicit pytest fixture reexport
 )
@@ -72,12 +72,12 @@ class _RecordingService:
     def attribution_record_refusal(self):
         return None
 
-    def correlation_recorded(self, correlation_id):
-        return True
+    def correlation_record_state(self, correlation_id):
+        return "first_call"
 
 
 def _store(x):
-    store = AsyncMock()
+    store = recording_store()
     x.service.set_observability_store(store)
     return store
 

@@ -197,6 +197,21 @@ ToolCallLogEntry = ToolDispatchEntry
 
 
 @dataclass(frozen=True)
+class LoggedLLMCall:
+    """One ``llm_calls`` row as it was written (#4699, rv-4699-2).
+
+    ``metadata`` is the dict the row persisted, after the privacy gate: in
+    EPHEMERAL, ISOLATED and DEIDENTIFIED modes, or when the policy cannot be
+    read, it is the gated marker; in ANONYMOUS mode its strings have passed
+    through the anonymizer. A caller compares it with what it sent to tell
+    whether the row can still be joined by its identifiers.
+    """
+
+    event_id: str
+    metadata: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class StoreWriteHealth:
     """One process's own writes of one kind of row, for the health surface.
 
@@ -1193,7 +1208,7 @@ class ObservabilityStore(UnifiedStoreBase):
         tool_calls: Optional[list[dict]] = None,
         metadata: Optional[dict[str, Any]] = None,
         agent_did: Optional[str] = None,
-    ) -> str:
+    ) -> LoggedLLMCall:
         """
         Log an LLM call with full details for observability.
 
@@ -1219,7 +1234,8 @@ class ObservabilityStore(UnifiedStoreBase):
             agent_did: Agent DID that owns the LLM call
 
         Returns:
-            event_id for the logged call
+            The row's event_id and the metadata it persisted, after the
+            privacy gate (:class:`LoggedLLMCall`).
         """
         event_id = generate_id()
         now = self.now_utc_param()
@@ -1298,7 +1314,7 @@ class ObservabilityStore(UnifiedStoreBase):
             f"Logged LLM call: {provider}/{model} "
             f"(duration: {duration_ms}ms, success: {success})"
         )
-        return event_id
+        return LoggedLLMCall(event_id=event_id, metadata=metadata)
 
     async def query_llm_calls(
         self,

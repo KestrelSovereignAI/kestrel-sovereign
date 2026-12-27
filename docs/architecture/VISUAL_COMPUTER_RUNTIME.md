@@ -366,8 +366,9 @@ received the screenshot, the refusal is `VisualRecordRefusedAfterSend`, a
 whose adapter ran (provider, model, locality and the plan's `correlation_id`;
 `image_transport` and `vision_admission` are `unknown`), its
 `attribution_state` is `not_recorded` when a row of the plan failed to write
-and `first_call` when that route's row landed and another call's failure set
-the latch, and its message carries the same facts instead of "Nothing was
+and, when that route's row landed and another call's failure set the latch,
+the state a plan reports for its rows (`first_call`, or `metadata_withheld`
+in a mode that withholds row metadata, below), and its message carries the same facts instead of "Nothing was
 sent". Over HTTP the 422 body carries both fields beside the code and the
 reason. The plan
 whose answering row failed still proceeds: its `attribution` is a true account
@@ -390,8 +391,23 @@ whole metadata (locality, attempt ID, correlation ID, labels) is withheld from
 the row, except `inference_lease_id` and `refused_check` (below), and in
 ANONYMOUS mode its strings are anonymized. In those modes, too,
 the log lines are the only record, and they carry no visual IDs. Such a row is
-written, so the plan reports `first_call`, not `not_recorded`; which state
-those modes should report is not yet ruled (#4699 item 5). In a mode that
+written but cannot be joined to the plan, so the plan reports
+`attribution_state: "metadata_withheld"` and keeps its `attribution` (#4699
+item 5, ruling rv-4699-2). The state is decided per row, not by mode: the
+store returns the metadata it persisted (`LoggedLLMCall`), and a row counts
+as kept only when its `correlation_id`, `attempt_id`, `locality` and
+`record_labels` are exactly what was sent. So the elided modes, a privacy
+policy that cannot be read and an anonymizer failure all give
+`metadata_withheld`; ANONYMOUS gives `first_call` only when the anonymizer
+left those four values intact; and a store that does not report what it
+persisted gives `metadata_withheld`. The re-stamped `inference_lease_id` and
+`refused_check` do not make a row count as kept. A withheld row is a
+successful write: it sets no latch, counts no failure in health, and does not
+stop a fallback route. `not_recorded` wins when any row of the plan failed to
+write. The four states a plan, a step or the HTTP plan route returns
+unchanged are `first_call`, `not_recorded`, `metadata_withheld` and, for a
+repeated step ID, `not_retained`. A Kite acceptance run cannot cite a
+`metadata_withheld` row: it must run in a mode that keeps the metadata. In a mode that
 withholds row metadata, the only join from a visual session
 to its log lines is the `attribution.correlation_id` that `plan` returns; after
 a crash before `plan` returns there is none. That gap is accepted (rv-3712-1c).
