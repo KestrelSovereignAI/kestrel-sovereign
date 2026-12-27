@@ -12,7 +12,7 @@ from kestrel_sdk.resources import ResourceNotFound
 from tests.integration.visual_fixture_custody import (
     BuildWindow,
     build_arguments,
-    require_containerd_image_store,
+    image_store,
     retire_fixture_resources,
     retire_keeping_primary_failure,
 )
@@ -38,7 +38,11 @@ class Daemon:
         self.containers = {}
         self.commands = []
         self.before_removal = None
+        self.after_removal = None
+        self.driver = "overlayfs"
         self.driver_status = [["driver-type", "io.containerd.snapshotter.v1"]]
+        # Measured on the classic store: ``image rm`` also prints freed layers as ``Deleted:``.
+        self.reported_layers = []
 
     def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step"):
         image_id = _id(name)
@@ -98,8 +102,8 @@ class Daemon:
             image = self.images[image_id]
             return json.dumps([{"Id": image_id, "RepoTags": image["tags"], "RepoDigests": [],
                                 "Parent": image["parent"] or "", "Config": {"Labels": image["labels"]}}]).encode()
-        if arguments == ["info", "--format", "{{json .DriverStatus}}"]:
-            return json.dumps(self.driver_status).encode()
+        if arguments == ["info", "--format", "{{json .}}"]:
+            return json.dumps({"Driver": self.driver, "DriverStatus": self.driver_status}).encode()
         if arguments[:2] == ["image", "history"]:
             return (self.images[arguments[-1]]["history"] + "\n").encode()
         if arguments[:3] == ["container", "rm", "--force"]:
@@ -114,7 +118,9 @@ class Daemon:
             if any(self._descends(m["image"], image_id) for m in self.containers.values()):
                 raise RuntimeError("conflict: image is being used by a container")
             self.images[image_id]["tags"].remove(reference)
-            deleted = self._remove_untagged_chain(image_id, prune=prune)
+            deleted = self._remove_untagged_chain(image_id, prune=prune) + self.reported_layers
+            if self.after_removal is not None:
+                self.after_removal()
             return "\n".join([f"Untagged: {reference}", *(f"Deleted: {i}" for i in deleted)]).encode() + b"\n"
         raise AssertionError(f"unexpected docker command {arguments}")
 
@@ -157,7 +163,8 @@ async def test_a_completed_run_removes_its_image_and_intermediates():
     assert custody["owned_images_left"] == [] and custody["build_orphan_candidates"] == {}
     assert custody["prunable_parents"] == [step] and custody["unproven_parents"] == []
     assert custody["image_removal"] == {"command": ["image", "rm", TAG], "untagged": [TAG],
-                                        "deleted": [final, step]}
+                                        "reported_deleted": [final, step], "removed": sorted([final, step]),
+                                        "proven": sorted([final, step])}
 
 
 @pytest.mark.asyncio
@@ -352,14 +359,16 @@ async def test_a_tag_moved_to_another_labelled_image_is_refused():
 
 
 @pytest.mark.asyncio
-async def test_an_image_another_tag_still_holds_leaves_cleanup_unconfirmed():
-    """Removing the run's tag is not removing the image."""
+async def test_an_image_another_tag_still_holds_is_refused_not_removed():
+    """Removing the run's tag is not removing the image: a proven image left behind is refused (rv-4674-1)."""
     daemon = Daemon()
     final = daemon.image("final", tags=[TAG, "kept:1"], labels=PROOF)
     custody = _custody(final)
 
-    assert await _retire(daemon, custody, None) is False
+    with pytest.raises(RuntimeError, match="left images proven to be the run's"):
+        await _retire(daemon, custody, None)
     assert custody["owned_images_left"] == [final]
+    assert daemon.images[final]["tags"] == ["kept:1"]
 
 
 @pytest.mark.asyncio
@@ -415,7 +424,7 @@ async def test_a_tag_moved_just_before_removal_is_caught_and_recorded():
     custody = _custody(final)
     with pytest.raises(RuntimeError, match="reached beyond the run"):
         await _retire(daemon, custody, window)
-    assert custody["image_removal"]["deleted"] == [stranger]
+    assert custody["image_removal"]["removed"] == [stranger]
     assert custody["owned_images_left"] == [final]
 
 
@@ -451,23 +460,97 @@ async def test_a_pruned_unproven_parent_is_caught_even_if_no_prune_is_ignored():
 
     with pytest.raises(RuntimeError, match="reached beyond the run"):
         await _retire(daemon, custody, window)
-    assert custody["image_removal"]["deleted"] == [final, cached]
+    assert custody["image_removal"]["removed"] == sorted([final, cached])
+
+
+CLASSIC = {"driver": "overlay2", "driver_status": [["Backing Filesystem", "extfs"], ["Supports d_type", "true"]]}
+
+
+def _classic(daemon):
+    daemon.driver, daemon.driver_status = CLASSIC["driver"], CLASSIC["driver_status"]
+    daemon.reported_layers = [_id("layer-one"), _id("layer-two")]
+    return daemon
 
 
 @pytest.mark.asyncio
-async def test_a_daemon_on_the_containerd_image_store_is_accepted():
-    await require_containerd_image_store(Daemon())
+async def test_the_image_store_is_read_as_docker_info_reports_it():
+    assert await image_store(Daemon()) == {
+        "driver": "overlayfs", "driver_status": [["driver-type", "io.containerd.snapshotter.v1"]]}
+    assert await image_store(_classic(Daemon())) == CLASSIC
 
 
 @pytest.mark.asyncio
-async def test_a_daemon_on_the_classic_image_store_is_refused_before_any_build():
-    """The classic store reports freed layers as ``Deleted:``, which the removal check would refuse."""
+async def test_a_correct_removal_on_the_classic_store_is_confirmed():
+    """Measured 12-27: the classic store prints freed layers as ``Deleted:`` beside the images (rv-4674-1)."""
+    daemon = _classic(Daemon())
+    base = daemon.image("base", tags=["alpine:3.19"])
+    window = await BuildWindow.open(daemon)
+    step = daemon.image("step", parent=base)
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    assert await _retire(daemon, custody, window) is True
+    assert set(daemon.images) == {base}
+    assert custody["cleanup_refusals"] == []
+    assert custody["image_removal"]["reported_deleted"] == [final, step, *daemon.reported_layers]
+    assert custody["image_removal"]["removed"] == sorted([final, step])
+
+
+@pytest.mark.asyncio
+async def test_what_was_removed_is_read_from_the_image_list_not_the_printed_lines():
+    """A removal that printed no ``Deleted:`` line at all is still checked, and confirmed, by the list."""
+    class Silent(Daemon):
+        def _remove_untagged_chain(self, image_id, *, prune):
+            super()._remove_untagged_chain(image_id, prune=prune)
+            return []
+
+    daemon = Silent()
+    window = await BuildWindow.open(daemon)
+    step = daemon.image("step")
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    assert await _retire(daemon, custody, window) is True
+    assert custody["image_removal"]["reported_deleted"] == []
+    assert custody["image_removal"]["removed"] == sorted([final, step])
+
+
+@pytest.mark.asyncio
+async def test_a_proven_parent_the_removal_left_behind_is_refused():
+    """Condition 3 of rv-4674-1: a proven image that did not disappear is a refusal, not a repair."""
+    class KeepsParents(Daemon):
+        def _remove_untagged_chain(self, image_id, *, prune):
+            return super()._remove_untagged_chain(image_id, prune=False)
+
+    daemon = KeepsParents()
+    window = await BuildWindow.open(daemon)
+    step = daemon.image("step")
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    with pytest.raises(RuntimeError, match=r"left images proven to be the run's: \['" + step):
+        await _retire(daemon, custody, window)
+    assert step in daemon.images
+    assert not [command for command in daemon.commands if command[:2] == ["image", "rm"] and step in command]
+
+
+@pytest.mark.asyncio
+async def test_another_clients_deletion_between_the_listings_is_refused():
+    """A known limit of rv-4674-1: it cannot be told from the removal's own, so it refuses."""
     daemon = Daemon()
-    daemon.driver_status = [["Backing Filesystem", "extfs"], ["Supports d_type", "true"]]
+    window = await BuildWindow.open(daemon)
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    await window.close(daemon)
+    bystander = daemon.image("bystander", tags=["other:1"])
+    daemon.after_removal = lambda: daemon.images.pop(bystander)
+    custody = _custody(final)
 
-    with pytest.raises(RuntimeError, match="containerd image store"):
-        await require_containerd_image_store(daemon)
-    assert daemon.commands == [["info", "--format", "{{json .DriverStatus}}"]]
+    with pytest.raises(RuntimeError, match="reached beyond the run"):
+        await _retire(daemon, custody, window)
+    assert custody["image_removal"]["removed"] == sorted([final, bystander])
 
 
 @pytest.mark.asyncio
@@ -638,23 +721,33 @@ async def test_a_clean_run_with_nothing_left_is_confirmed():
 
 
 @pytest.mark.asyncio
-async def test_the_runner_refuses_a_classic_store_daemon_before_building(tmp_path, monkeypatch):
+async def test_the_runner_records_the_image_store_before_it_builds(tmp_path, monkeypatch):
+    """rv-4674-1: a classic-store daemon is not refused, and the evidence names its store."""
     from kestrel_sovereign.visual_computer import docker as docker_module
     from tests.integration.visual_product_run import (
         InferenceUnderTest,
         run_visual_product,
     )
 
-    daemon = Daemon()
-    daemon.driver_status = [["Backing Filesystem", "extfs"]]
+    class StopsAtBuild(Daemon):
+        async def invoke(self, arguments, **options):
+            if arguments[0] == "build":
+                self.commands.append(list(arguments))
+                raise RuntimeError("the test stops the run at its build")
+            return await super().invoke(arguments, **options)
+
+    daemon = _classic(StopsAtBuild())
     monkeypatch.setattr(docker_module, "DockerBoundary", lambda socket: daemon)
     custody = {"image_id": None, "session_id": None}
+    recorded = []
 
-    with pytest.raises(RuntimeError, match="containerd image store"):
+    with pytest.raises(RuntimeError, match="stops the run at its build"):
         await run_visual_product(tmp_path, monkeypatch, inference=InferenceUnderTest(visual_model="m", llm_config={}),
                                  key="k", docker_socket="/unused", output=tmp_path, identity=IDENTITY,
-                                 custody=custody, record=lambda: None)
-    assert custody["primary_failure"]["type"] == "RuntimeError"
-    assert not any(command[0] == "build" for command in daemon.commands)
-    # Nothing was built, so there is nothing to leave behind.
-    assert custody["physical_cleanup_confirmed"] is True
+                                 custody=custody, record=lambda: recorded.append(dict(custody)))
+    assert custody["image_store"] == CLASSIC
+    store_recorded = next(i for i, snapshot in enumerate(recorded) if "image_store" in snapshot)
+    build_started = next(i for i, snapshot in enumerate(recorded) if snapshot.get("build") == "started")
+    assert store_recorded < build_started
+    assert [command[0] for command in daemon.commands].index("info") < \
+        [command[0] for command in daemon.commands].index("build")
