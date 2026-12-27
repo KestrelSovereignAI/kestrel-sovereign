@@ -208,7 +208,7 @@ class _RecordingHost(StreamingMixin):
     def _check_model_tool_support(self, providers, tools, model_override=None):
         return tools
 
-    def _stamp_response_identity(self, response, *, model, provider):
+    def _stamp_response_identity(self, response, *, model, provider, locality=None):
         """Stub for #1370: StreamingMixin now calls this method."""
         pass
 

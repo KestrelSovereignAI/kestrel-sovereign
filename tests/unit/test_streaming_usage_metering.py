@@ -122,7 +122,7 @@ class _FakeService(StreamingMixin):
         self._log_llm_call = AsyncMock()
         self._disabled_routes = {}
 
-    def _stamp_response_identity(self, response, *, model, provider):
+    def _stamp_response_identity(self, response, *, model, provider, locality=None):
         """Stub for #1370 model/provider stamping."""
         pass
 
@@ -237,7 +237,7 @@ class _RoutingService(StreamingMixin):
         assert budgeted_plan_model is None
         return target_model
 
-    def _stamp_response_identity(self, response, *, model, provider):
+    def _stamp_response_identity(self, response, *, model, provider, locality=None):
         """Stub for #1370 model/provider stamping."""
         pass
 

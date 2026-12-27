@@ -48,6 +48,25 @@ class VisualProposal(BaseModel):
         return schema
 
 
+_LOCALITIES = frozenset({"local", "remote", "unknown"})
+
+
+def _attribution(result, correlation_id):
+    """Which route saw this observation, as the LLM service stamped it (#3712).
+
+    Content-free: provider route, model, where that route runs, and the
+    correlation ID on every attempt's telemetry row. Never derived from the
+    requested model or configuration; an unstamped response is unknown.
+    """
+    provider, model = getattr(result, "provider", None), getattr(result, "model", None)
+    locality = getattr(result, "locality", None)
+    if not (isinstance(provider, str) and provider and isinstance(model, str) and model):
+        provider = model = "unknown"
+    return {"provider": provider, "model": model,
+            "locality": locality if locality in _LOCALITIES else "unknown",
+            "correlation_id": correlation_id}
+
+
 def _bounded_observation(observation):
     frame, pixels = observation.frame, observation.image.get_secret_value()
     # Validate the admitted driver's bounded PNG before any adapter decoding.
@@ -106,6 +125,18 @@ class VisualInference:
                     remaining = min(remaining, (_step_owner.action_deadline()-self.runtime._now()).total_seconds())
                 if remaining <= 0:
                     raise ExecutionAuthorityError("visual inference authority expired")
+                # One correlation ID and the visual subject on every attempt's
+                # telemetry row, including routes that failed after receiving
+                # the screenshot. The subject is written as custody-keyed
+                # digests, never the IDs (rv-3712-1d); with no custody key a
+                # label is omitted. Content stays redacted.
+                correlation_id = uuid4().hex
+                subject = [("visual_session_id", session_id)]
+                if _step_owner is not None:
+                    subject.append(("visual_action_id", _step_owner.proposal_action_id()))
+                labels = tuple(
+                    (kind, digest) for kind, identifier in subject
+                    if (digest := self.runtime.repository.attribution_label(kind, identifier)) is not None)
                 with bind_native_execution_admission(admit):
                     async with asyncio.timeout(remaining):
                         result = await self.llm_service.generate_with_messages(
@@ -124,7 +155,8 @@ class VisualInference:
                             )}, {"role":"user", "content":prompt}],
                             images=[pixels], response_format=VisualProposal,
                             model_override=model_override, force_local_only=force_local_only,
-                            invocation_context=LLMInvocationContext(redact_content=True),
+                            invocation_context=LLMInvocationContext(
+                                redact_content=True, correlation_id=correlation_id, record_labels=labels),
                             **({"request_options":self.request_options} if self.request_options is not None else {}),
                         )
                 current()
@@ -164,7 +196,8 @@ class VisualInference:
                 return {"frame":action_frame.model_dump(mode="json"),
                         "model_frame":frame.model_dump(mode="json"),
                         "action_request":request.model_dump(mode="json") if request is not None else None,
-                        "answer":proposal.answer}
+                        "answer":proposal.answer,
+                        "attribution":_attribution(result, correlation_id)}
             except BaseException as error:
                 if isinstance(error, (asyncio.CancelledError, ExecutionAuthorityError)) or is_execution_control_error(error):
                     raise

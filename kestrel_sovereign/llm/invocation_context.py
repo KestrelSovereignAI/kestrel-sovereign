@@ -10,6 +10,7 @@ explicit context they can pass through the invocation boundary.
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -38,6 +39,20 @@ class LLMInvocationContext:
     timing, provider, model, error classification). It rides the frozen
     context — never global/ambient state — so a concurrent or background LLM
     call on the same service is unaffected.
+
+    ``record_labels`` are content-free ``(key, identifier)`` pairs that the
+    caller wants on every provider attempt's telemetry row, failed or not, for
+    example the visual session and action an observation belongs to (#3712).
+    The service writes them only into the attempt's ``llm_calls`` row, under
+    its own ``record_labels`` key, so a label can never replace a field the
+    service sets. They are private metadata (rv-3712-1c): no log line, span
+    or error text carries them, and the row is held to the store's privacy
+    mode. A key is one of ``RECORD_LABEL_KEYS`` and a value is a keyed digest
+    of the identifier (``RECORD_LABEL_DIGEST``, rv-3712-1d), never the
+    identifier itself, so neither a raw ID nor any prompt, answer or image
+    can ride in one. The caller that owns the identifier computes the digest.
+    Like ``budgeted_plan_model`` they belong to the explicit invocation;
+    ambient state never supplies them.
     """
 
     session_id: Optional[str] = None
@@ -46,6 +61,37 @@ class LLMInvocationContext:
     correlation_id: Optional[str] = None
     redact_content: bool = False
     budgeted_plan_model: Optional[str] = None
+    record_labels: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        labels = self.record_labels
+        if (
+            type(labels) is not tuple
+            or any(
+                type(label) is not tuple
+                or len(label) != 2
+                or type(label[0]) is not str
+                or label[0] not in RECORD_LABEL_KEYS
+                for label in labels
+            )
+            or len({key for key, _ in labels}) != len(labels)
+        ):
+            raise ValueError(
+                f"record_labels must be unique (key, value) pairs with keys from {sorted(RECORD_LABEL_KEYS)}"
+            )
+        for key, value in labels:
+            if type(value) is not str or RECORD_LABEL_DIGEST.fullmatch(value) is None:
+                raise ValueError(f"record label {key} must be an {RECORD_LABEL_DIGEST_PREFIX} digest")
+
+
+# The label keys are a closed set (#3712, rv-3712-1b): adding one is a
+# reviewed change here, never something a caller can do.
+RECORD_LABEL_KEYS = frozenset({"visual_session_id", "visual_action_id"})
+# A label value is ``hmac:v1:`` and a hex HMAC-SHA256 (rv-3712-1d): rows are
+# durable history, so they hold digests the identifier's owner can recompute,
+# never the identifier.
+RECORD_LABEL_DIGEST_PREFIX = "hmac:v1:"
+RECORD_LABEL_DIGEST = re.compile(re.escape(RECORD_LABEL_DIGEST_PREFIX) + "[0-9a-f]{64}")
 
 
 _EMPTY_INVOCATION_CONTEXT = LLMInvocationContext()
@@ -301,4 +347,7 @@ def resolve_invocation_context(
         # This choice belongs only to the explicitly budgeted turn. Ambient
         # billing identity must never apply a previous turn's model.
         budgeted_plan_model=explicit.budgeted_plan_model,
+        # Labels name the explicit invocation's own subject (#3712); an
+        # ambient context from another call must never relabel this one.
+        record_labels=explicit.record_labels,
     )
