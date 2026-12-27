@@ -11,13 +11,15 @@ the run. Opt in with both of:
 - ``KESTREL_VISUAL_TEST_EVIDENCE``: a new private directory for the record,
   which names the daemon's image store.
 
-It pulls ``alpine:3.19`` and builds small images from it through
-``DockerBoundary``, so the daemon's legacy builder runs them, as for the
-fixture. Two checks:
+It builds small images ``FROM`` ``alpine:3.19`` pinned by digest, as the
+fixture's base is, through ``DockerBoundary``, so the daemon's legacy builder
+runs them, as for the fixture. Two checks:
 
 - A completed ``--no-cache`` build, retired through
   ``retire_fixture_resources`` as the fixture does, is confirmed: the images
-  that disappeared are exactly the proven ones.
+  that disappeared are exactly the proven ones. The base is pulled during
+  that build, as on the fixture's disposable daemon; it stops the parent
+  walk and is recorded as arrived, not as an orphan, on either store.
 - A removal that prunes a cached step from an earlier build is caught as a
   deletion beyond the run. The helper never issues that removal itself (it
   uses ``--no-prune`` when a parent is unproven), so this check issues it
@@ -38,7 +40,9 @@ from scripts.visual_build_custody import (
     retire_fixture_resources,
 )
 
-BASE = "alpine:3.19"
+# Pinned by digest, as the fixture's own base is: on the classic store such a
+# pull keeps only the digest, no tag (review P1 on #4674).
+BASE = "alpine:3.19@sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1"
 DOCKERFILE = f"FROM {BASE}\nRUN echo one > /one\nRUN echo two > /two\n"
 
 
@@ -66,7 +70,6 @@ async def test_the_removal_check_on_a_real_daemon(tmp_path):
     context = tmp_path / "context"
     context.mkdir()
     (context / "Dockerfile").write_text(DOCKERFILE)
-    await boundary.invoke(["pull", BASE], timeout=300)
 
     # A correct removal, as the fixture retires its run.
     identity = uuid4().hex
@@ -85,6 +88,9 @@ async def test_the_removal_check_on_a_real_daemon(tmp_path):
     assert custody["cleanup_refusals"] == []
     assert custody["image_removal"]["removed"] == custody["image_removal"]["proven"]
     assert custody["image_id"] in custody["image_removal"]["removed"]
+    assert custody["build_orphan_candidates"] == {}
+    [base] = custody["referenced_images_arrived_during_build"]
+    assert base not in custody["prunable_parents"]
 
     # An earlier build leaves its first step behind, untagged, as cache.
     earlier = "kestrel-custody-earlier:" + identity

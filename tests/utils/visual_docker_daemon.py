@@ -38,9 +38,11 @@ class Daemon:
         self.build_steps = ["built-step"]
         self.build_failure = None
 
-    def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step"):
+    def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step", digests=()):
+        """An image. ``digests`` alone, with no tag, is how the classic store keeps a base pulled by digest."""
         image_id = fake_id(name)
-        self.images[image_id] = {"tags": list(tags), "labels": labels, "parent": parent, "history": history}
+        self.images[image_id] = {"tags": list(tags), "labels": labels, "parent": parent, "history": history,
+                                 "digests": list(digests)}
         return image_id
 
     def container(self, name, image, labels):
@@ -61,7 +63,8 @@ class Daemon:
     def _remove_untagged_chain(self, image_id, *, prune):
         """Delete the untagged image, then, when pruning, each untagged parent nothing else references."""
         deleted = []
-        while image_id in self.images and not self.images[image_id]["tags"]:
+        # Measured: the prune stops at any reference, a digest included.
+        while image_id in self.images and not (self.images[image_id]["tags"] or self.images[image_id]["digests"]):
             if any(other["parent"] == image_id for other in self.images.values()):
                 break
             parent = self.images.pop(image_id)["parent"]
@@ -108,7 +111,7 @@ class Daemon:
             if image_id is None:
                 raise ResourceNotFound("docker_resource_absent")
             image = self.images[image_id]
-            return json.dumps([{"Id": image_id, "RepoTags": image["tags"], "RepoDigests": [],
+            return json.dumps([{"Id": image_id, "RepoTags": image["tags"], "RepoDigests": image["digests"],
                                 "Parent": image["parent"] or "", "Config": {"Labels": image["labels"]}}]).encode()
         if arguments == ["info", "--format", "{{json .}}"]:
             return json.dumps({"Driver": self.driver, "DriverStatus": self.driver_status}).encode()
