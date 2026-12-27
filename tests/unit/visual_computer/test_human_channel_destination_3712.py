@@ -172,6 +172,13 @@ async def test_handback_needs_the_location_granted_now(harness, monkeypatch, loc
         request = {"request_id": "handback", "session_id": s.sid, "expected_control_epoch": 1, "operation": "resume",
                    "share_screen": True}
         assert_outcome(await s.client.post(s.base+"/handback", headers=AUTH, json=request), permitted)
+        # The status alone does not show it: a later step of handback refuses
+        # too, after the session would already have gone back to the agent.
+        session = (await s.client.get(s.base, headers=AUTH)).json()["session"]
+        if permitted:
+            assert (session["controller"], session["control_epoch"]) == ("agent", 2)
+        else:
+            assert (session["controller"], session["control_epoch"], session["state"]) == ("human", 1, "paused")
 
 
 def manual_input(s, lease, frame, action_id="manual"):
