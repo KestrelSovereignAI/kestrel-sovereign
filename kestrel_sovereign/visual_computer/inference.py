@@ -76,6 +76,32 @@ _RECORD_REFUSALS = {
 }
 
 
+class VisualRecordRefused(ResourceUnsupported):
+    """A visual plan refused after one of its routes had received the
+    screenshot (#4699, rv-4699-1a).
+
+    The walk stopped before the next route because the model-call store
+    could not take that attempt's row. The screenshot had left the host, so
+    the refusal says so: ``attribution`` names the last route that received
+    it, in the shape a plan returns, and ``attribution_state`` says whether
+    the plan's rows were all written (``first_call``) or one was not
+    (``not_recorded``).
+    """
+
+    def __init__(self, reason, *, attribution, attribution_state):
+        if attribution_state not in ("first_call", "not_recorded"):
+            raise ValueError(f"unknown attribution state: {attribution_state!r}")
+        self.reason = reason
+        self.attribution = attribution
+        self.attribution_state = attribution_state
+        super().__init__(
+            _RECORD_REFUSALS[reason].removesuffix("Nothing was sent")
+            + f"The screenshot had already been sent to route {attribution['provider']} "
+            f"(model {attribution['model']}, {attribution['locality']}); attribution_state "
+            f"{attribution_state}, correlation_id {attribution['correlation_id']}. No other route was tried"
+        )
+
+
 def require_record_writable(llm_service):
     """Refuse a new visual plan while its model-call row cannot be written.
 
@@ -271,8 +297,18 @@ class VisualInference:
                 from kestrel_sovereign.llm.service import AttributionRecordRefused, VisionAdmissionRefused
 
                 if isinstance(error, AttributionRecordRefused):
-                    # Refused before dispatch; nothing more was sent.
-                    raise ResourceUnsupported(_RECORD_REFUSALS[error.reason]) from None
+                    # Refused before dispatch: nothing more was sent. When an
+                    # earlier route had received the screenshot, say which
+                    # (rv-4699-1a).
+                    if error.sent is None:
+                        raise ResourceUnsupported(_RECORD_REFUSALS[error.reason]) from None
+                    raise VisualRecordRefused(
+                        error.reason,
+                        attribution={**error.sent, "image_transport": UNKNOWN,
+                                     "vision_admission": UNKNOWN, "correlation_id": correlation_id},
+                        attribution_state="first_call"
+                            if self.llm_service.correlation_recorded(correlation_id) else "not_recorded",
+                    ) from None
 
                 if isinstance(error, VisionAdmissionRefused) and error.check in _VISION_REFUSALS:
                     # The route was refused before anything was sent. Say

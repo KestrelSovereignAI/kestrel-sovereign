@@ -337,21 +337,38 @@ is filled from the requested model or configuration. A repeated step ID returns
 `attribution: null` with `attribution_state: "not_retained"`, because step
 records do not store it. The rows are the durable account of attempts that
 ended, including after a crash before the step record finished, so no
-screenshot leaves unless its row can be written (#4699, ruling rv-4699-1).
-`plan`, and so the step that calls it, checks before it observes. With no
+screenshot leaves unless its row can be written (#4699, rulings rv-4699-1 and
+rv-4699-1a). `plan` checks before it observes, and `visual_computer_step`
+before it claims its planning record, so a refused step leaves nothing to
+reconcile and the same step ID can run once the store is back. With no
 model-call store attached to the LLM service it raises `ResourceUnsupported`
 naming `visual_attribution_store_unavailable` and how a store is attached. An
 agent attaches its observability store at boot. After a row failed to write,
 and until any model-call row lands again, it names
 `visual_attribution_store_failing`. Ordinary model calls keep writing rows, so
 a store that recovers clears this without a restart. Nothing is observed or
-sent, and the HTTP surface returns 422 `visual_unsupported`. The plan whose own
-row failed still proceeds: its `attribution` is a true account of the call,
-so it is kept, with `attribution_state: "not_recorded"` in place of
-`"first_call"`, and its action is not blocked. The failure is logged at ERROR
-with the plan's correlation ID and the attempt ID, and its `llm.usage:` line is
-still written, which is then the only record of that attempt. Non-visual calls
-are never refused for this. The health check `llm_call_record` says whether a
+sent, and the HTTP surface returns 422 `visual_unsupported`. The plan's model
+call also carries `require_record` on its invocation context, and every
+attempt checks the store again just before dispatch, so a fallback route never
+receives the screenshot once a row has failed to write, and the walk does not
+move past that refusal. When an earlier route of the same plan had already
+received the screenshot, the refusal is `VisualRecordRefused`, a
+`ResourceUnsupported` that says so: its `attribution` names the last route
+whose adapter ran (provider, model, locality and the plan's `correlation_id`;
+`image_transport` and `vision_admission` are `unknown`), its
+`attribution_state` is `not_recorded` when a row of the plan failed to write
+and `first_call` when that route's row landed and another call's failure set
+the latch, and its message carries the same facts instead of "Nothing was
+sent". Over HTTP the 422 body carries both fields beside the code. The plan
+whose answering row failed still proceeds: its `attribution` is a true account
+of the call, so it is kept, with `attribution_state: "not_recorded"` in place
+of `"first_call"`, and its action is not blocked. The failure is logged at
+ERROR with the plan's correlation ID and the attempt ID, and its `llm.usage:`
+line is still written, which is then the only record of that attempt. Only a
+call that requires its row is logged at ERROR and reported `not_recorded`;
+every HTTP request carries a correlation ID, so that alone marks nothing, and
+any other call whose row fails is logged at WARNING as before. Non-visual
+calls are never refused for this. The health check `llm_call_record` says whether a
 visual plan would be refused now (`details.visual_planning`). It warns with no
 store attached, and once any row write failed, with the count since start,
 which does not reset. An execution-control error raised by the store is not a

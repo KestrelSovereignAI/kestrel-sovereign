@@ -13,6 +13,7 @@ from kestrel_sdk.operator import OperatorAuthorizationError
 from kestrel_sdk.resources import ResourceConflict, ResourceNotFound, ResourceOutcomeUnknown, ResourceUnsupported
 
 from kestrel_sovereign.security.private_delivery import AuthorizedCapabilityResponse
+from .inference import VisualRecordRefused
 from .repository import CustodyIntegrityError
 from .runtime import VisualAccessDenied, VisualAction
 
@@ -59,6 +60,11 @@ def _error(error, prepared):
         status, code = 400, "invalid_visual_request"
     else:
         status, code = 500, "visual_service_error"
+    if not prepared and isinstance(error, VisualRecordRefused):
+        # A route had received the screenshot: a bare code would read as
+        # nothing sent (rv-4699-1a).
+        return _json({"error": {"code": code, "attribution": error.attribution,
+                                "attribution_state": error.attribution_state}}, status)
     return _json({"error":{"code":code}}, status)
 
 

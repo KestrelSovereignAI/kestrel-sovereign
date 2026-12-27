@@ -47,6 +47,7 @@ from .error_handling import (
     LLMProviderError,
     LLMProviderUnavailableError,
     LLMAllProvidersFailedError,
+    attempt_route,
     stamp_attempt_route,
 )
 from .openai_adapter import OpenAIAdapter
@@ -345,13 +346,27 @@ class AttributionRecordRefused(LLMServiceError):
     ``reason`` is ``ATTRIBUTION_STORE_UNAVAILABLE`` or
     ``ATTRIBUTION_STORE_FAILING``. Every route shares the one store, so no
     other route may take the request: a route walk re-raises it.
+
+    ``sent`` is ``None`` when no attempt of the call reached its adapter.
+    Otherwise the request already left the host, so the refusal must not
+    read as "nothing was sent" (rv-4699-1a): ``sent`` names the last route
+    whose adapter ran, as ``provider``, ``model`` and ``locality``.
     """
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, sent: Optional[Dict[str, str]] = None) -> None:
         if reason not in (ATTRIBUTION_STORE_UNAVAILABLE, ATTRIBUTION_STORE_FAILING):
             raise ValueError(f"unknown attribution record refusal: {reason!r}")
+        if sent is not None and set(sent) != {"provider", "model", "locality"}:
+            raise ValueError("a sent route is named by provider, model and locality")
         self.reason = reason
-        super().__init__(f"model-call record unavailable: {reason}; nothing was sent")
+        self.sent = sent
+        if sent is None:
+            super().__init__(f"model-call record unavailable: {reason}; nothing was sent")
+        else:
+            super().__init__(
+                f"model-call record unavailable: {reason}; route {sent['provider']} "
+                "had already received the request, and no other route was tried"
+            )
 
 
 class VisionAdmissionRefused(LLMServiceError):
@@ -7738,6 +7753,9 @@ No other text or formatting.
         last_error = None
         route_errors: list[BaseException] = []
         last_provider_name = None
+        # The last route whose adapter ran: the request left the host there,
+        # which a later record refusal must say (rv-4699-1a).
+        sent: Optional[Dict[str, str]] = None
         for provider_index, provider in enumerate(providers):
             if not explicit_selection and self._skip_paid_fallback(
                 provider, providers, provider_index
@@ -7852,7 +7870,14 @@ No other text or formatting.
                 if isinstance(e, AttributionRecordRefused):
                     # The store every route writes to cannot take this
                     # attempt's row: no other route may take the image.
-                    raise
+                    if sent is None:
+                        raise
+                    raise AttributionRecordRefused(e.reason, sent=sent) from None
+                if attempt_route(e) == provider["name"]:
+                    # Stamped only once the adapter ran (#4068), so this
+                    # route received the request.
+                    sent = {"provider": provider["name"], "model": model,
+                            "locality": self._attempt_locality(provider["name"], provider)}
                 if isinstance(e, VisionAdmissionRefused) and not dispatched:
                     # rv-3712-2 condition 5: a route refused before dispatch
                     # leaves a row; the walk then treats it as it always has.

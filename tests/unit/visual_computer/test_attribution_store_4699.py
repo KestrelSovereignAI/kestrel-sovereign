@@ -31,6 +31,7 @@ from kestrel_sovereign.llm.image_transport import (
 )
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
 from kestrel_sovereign.llm.service import AttributionRecordRefused
+from kestrel_sovereign.visual_computer.inference import VisualRecordRefused
 from tests.unit.visual_computer.test_inference import (
     inference as inference,  # noqa: PLC0414 - explicit pytest fixture reexport
 )
@@ -280,18 +281,91 @@ def test_unrecorded_correlations_are_bounded_and_forgotten_once_asked(inference)
 @pytest.mark.asyncio
 async def test_a_fallback_route_never_receives_the_screenshot_once_a_row_failed(inference):
     """The first route receives the screenshot and fails; its row cannot be
-    written. The second route would answer, but must not get the image."""
+    written. The second route would answer, but must not get the image, and
+    the refusal names the route that did (rv-4699-1a)."""
     x = inference
     x.service.set_observability_store(_Store(failing=True))
-
     client = _failing_first_route(x)
     try:
-        with pytest.raises(ResourceUnsupported, match=ATTRIBUTION_STORE_FAILING):
+        with pytest.raises(VisualRecordRefused) as refused:
             await _plan(x)
     finally:
         await client.close()
 
     assert [host for host, _ in x.posts] == ["first.test"]
+    error = refused.value
+    assert error.reason == ATTRIBUTION_STORE_FAILING and error.attribution_state == "not_recorded"
+    assert error.attribution == {"provider": "openai:first", "model": "gpt-4o", "locality": "local",
+                                 "image_transport": "unknown", "vision_admission": "unknown",
+                                 "correlation_id": error.attribution["correlation_id"]}
+    assert len(error.attribution["correlation_id"]) == 32
+    message = str(error)
+    assert ATTRIBUTION_STORE_FAILING in message and "openai:first" in message
+    assert "Nothing was sent" not in message and error.attribution["correlation_id"] in message
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_after_a_recorded_route_reports_its_row_as_written(inference):
+    """The first route's row landed; another call's row then failed, so the
+    second route is refused. The route that saw the screenshot is named, and
+    its row exists."""
+    x = inference
+    store = _Store()
+    x.service.set_observability_store(store)
+    ledger = x.service._llm_call_ledger()
+    landed = ledger.landed
+
+    def landed_then_another_call_failed():
+        landed()
+        ledger.failed(RuntimeError("another call's row"))
+
+    ledger.landed = landed_then_another_call_failed
+    client = _failing_first_route(x)
+    try:
+        with pytest.raises(VisualRecordRefused) as refused:
+            await _plan(x)
+    finally:
+        await client.close()
+
+    assert [host for host, _ in x.posts] == ["first.test"]
+    assert refused.value.attribution_state == "first_call"
+    assert refused.value.attribution["provider"] == "openai:first"
+    [row] = store.rows
+    assert row["metadata"]["correlation_id"] == refused.value.attribution["correlation_id"]
+
+
+@pytest.mark.asyncio
+async def test_the_walk_names_the_route_that_received_the_request(inference):
+    x = inference
+    x.service.set_observability_store(_Store(failing=True))
+    client = _failing_first_route(x)
+    try:
+        with pytest.raises(AttributionRecordRefused) as refused:
+            await x.service.generate_with_messages(
+                messages=[{"role": "user", "content": "hello"}], tools=[],
+                invocation_context=LLMInvocationContext(require_record=True))
+    finally:
+        await client.close()
+
+    assert refused.value.sent == {"provider": "openai:first", "model": "gpt-4o", "locality": "local"}
+    assert "nothing was sent" not in str(refused.value)
+
+
+def test_the_http_surface_carries_the_route_that_received_the_screenshot():
+    from kestrel_sovereign.visual_computer.http import _error
+
+    attribution = {"provider": "openai:first", "model": "gpt-4o", "locality": "local",
+                   "image_transport": "unknown", "vision_admission": "unknown", "correlation_id": "c" * 32}
+    error = VisualRecordRefused(ATTRIBUTION_STORE_FAILING, attribution=attribution,
+                                attribution_state="not_recorded")
+    response = _error(error, False)
+    assert response.status_code == 422
+    assert json.loads(response.body) == {"error": {"code": "visual_unsupported", "attribution": attribution,
+                                                   "attribution_state": "not_recorded"}}
+    # Once input may have been prepared, the outcome is unknown, as for any error.
+    assert json.loads(_error(error, True).body) == {"error": {"code": "visual_outcome_unknown"}}
+    bare = _error(ResourceUnsupported("refused"), False)
+    assert json.loads(bare.body) == {"error": {"code": "visual_unsupported"}}
 
 
 @pytest.mark.asyncio
@@ -354,6 +428,7 @@ async def test_a_text_call_that_requires_its_row_is_refused_on_any_route(inferen
             invocation_context=LLMInvocationContext(require_record=True))
 
     assert refused.value.reason == ATTRIBUTION_STORE_UNAVAILABLE and x.posts == []
+    assert refused.value.sent is None and str(refused.value).endswith("nothing was sent")
 
 
 def test_the_latch_follows_the_last_outcome_not_the_clock(monkeypatch):
