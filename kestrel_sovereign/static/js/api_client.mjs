@@ -356,7 +356,16 @@ export function normalizeSovereigntyExportTier(tier) {
     return normalized;
 }
 
-export function requestApiKeyFromOperator({ documentRef = globalThis.document } = {}) {
+// The error code a security route answers with when the change needs the
+// Sovereign's own key. The console asks for the host key on this code and on
+// no other (rv-security-routes-2).
+export const SOVEREIGN_AUTHORITY_REQUIRED = 'sovereign_authority_required';
+
+export function requestApiKeyFromOperator({
+    documentRef = globalThis.document,
+    purpose = 'unlock',
+} = {}) {
+    const stepUp = purpose === 'sovereign';
     const root = documentRef?.body || documentRef?.documentElement;
     if (!root || typeof documentRef?.createElement !== 'function') {
         return Promise.resolve(null);
@@ -392,14 +401,20 @@ export function requestApiKeyFromOperator({ documentRef = globalThis.document } 
 
         const title = documentRef.createElement('h1');
         title.id = 'kestrel-api-key-entry-title';
-        title.textContent = 'Unlock the Sovereign Console';
+        title.textContent = stepUp ? 'Sovereign approval needed' : 'Unlock the Sovereign Console';
         Object.assign(title.style, { margin: '0 0 0.75rem', fontSize: '1.35rem' });
 
         const explanation = documentRef.createElement('p');
-        explanation.textContent = (
-            'Enter the KESTREL_API_KEY stored in this Kestrel project’s .env file. '
-            + 'The key stays in this browser tab and is never placed in the URL.'
-        );
+        explanation.textContent = stepUp
+            ? (
+                'This change to security policy needs the Sovereign’s host key: the '
+                + 'KESTREL_API_KEY in this Kestrel project’s .env file. The key stays '
+                + 'in this browser tab and is never placed in the URL.'
+            )
+            : (
+                'Enter the KESTREL_API_KEY stored in this Kestrel project’s .env file. '
+                + 'The key stays in this browser tab and is never placed in the URL.'
+            );
         Object.assign(explanation.style, {
             margin: '0 0 1rem',
             color: '#cbd5e1',
@@ -446,7 +461,7 @@ export function requestApiKeyFromOperator({ documentRef = globalThis.document } 
 
         const submit = documentRef.createElement('button');
         submit.type = 'submit';
-        submit.textContent = 'Unlock';
+        submit.textContent = stepUp ? 'Approve with host key' : 'Unlock';
         Object.assign(submit.style, {
             padding: '0.65rem 1rem',
             border: '0',
@@ -457,12 +472,23 @@ export function requestApiKeyFromOperator({ documentRef = globalThis.document } 
             fontWeight: '700',
         });
 
-        const oauth = documentRef.createElement('a');
-        oauth.href = '/auth/login';
-        oauth.textContent = 'Sign in with OAuth instead';
-        Object.assign(oauth.style, { color: '#93c5fd' });
+        let alternative;
+        if (stepUp) {
+            alternative = documentRef.createElement('button');
+            alternative.type = 'button';
+            alternative.textContent = 'Cancel';
+            alternative.addEventListener('click', () => {
+                overlay.remove();
+                resolve(null);
+            });
+        } else {
+            alternative = documentRef.createElement('a');
+            alternative.href = '/auth/login';
+            alternative.textContent = 'Sign in with OAuth instead';
+        }
+        Object.assign(alternative.style, { color: '#93c5fd' });
 
-        actions.append(submit, oauth);
+        actions.append(submit, alternative);
         form.append(label, input, error, actions);
         dialog.append(title, explanation, form);
         overlay.append(dialog);
@@ -629,6 +655,23 @@ export function createKestrelStandaloneAuthProvider({
 
         getApiKey() {
             return apiKey;
+        },
+
+        // Ask the operator, once, for the host key a refused change needs.
+        // The candidate is not kept: a wrong key must not replace the
+        // credential the console already works with.
+        async requestSovereignKey() {
+            if (!requestApiKeyFn) return null;
+            const entered = await requestApiKeyFn({ purpose: 'sovereign' });
+            return typeof entered === 'string' && entered.trim() ? entered : null;
+        },
+
+        // Keep a host key the server has just accepted, as an entered key is
+        // kept: in this tab's sessionStorage, and never in a log line.
+        adoptApiKey(key) {
+            apiKey = key;
+            sessionStore.setItem('kestrel_api_key', apiKey);
+            log.log('Host key accepted for a Sovereign-only change');
         },
     };
 }
@@ -1038,10 +1081,47 @@ export function createApiClient({
             }
 
             if (!response.ok) {
-                throw await parseResponseError(response, { signal: options.signal });
+                const failure = await parseResponseError(response, { signal: options.signal });
+                if (
+                    response.status === 403
+                    && failure.code === SOVEREIGN_AUTHORITY_REQUIRED
+                    && onAuthPrepared === null
+                    && typeof auth.requestSovereignKey === 'function'
+                ) {
+                    return performSovereignStepUp(url, options, failure, readBody);
+                }
+                throw failure;
             }
             return readBody(response);
         }
+    }
+
+    // A security route refused a lasting change for want of the Sovereign's
+    // own key (rv-security-routes-2, item 2). Ask for it once and retry once
+    // with it. Whatever the retry answers is final: a rejected key is never
+    // asked for again, never recovered through the 401 path, and never kept.
+    async function performSovereignStepUp(url, options, refusal, readBody) {
+        const candidate = await auth.requestSovereignKey();
+        throwIfAborted(options.signal);
+        if (!candidate) throw refusal;
+        const headers = { ...(await buildHeaders(options.headers)), 'X-API-Key': candidate };
+        throwIfAborted(options.signal);
+        if (options.body instanceof FormData) {
+            delete headers['Content-Type'];
+        }
+        const retry = await fetchImpl(url, { ...options, headers });
+        if (!retry.ok) {
+            throw await parseResponseError(retry, { signal: options.signal });
+        }
+        if (typeof auth.adoptApiKey === 'function') {
+            // The caller is now someone else: drop what was classified for
+            // the previous credential.
+            state.authIdentityGeneration += 1;
+            state.authIdentity = null;
+            invalidateHostLifecycleAuthority();
+            auth.adoptApiKey(candidate);
+        }
+        return readBody(retry);
     }
 
     async function performHostLifecycleMutation(operation, endpoint, options) {
