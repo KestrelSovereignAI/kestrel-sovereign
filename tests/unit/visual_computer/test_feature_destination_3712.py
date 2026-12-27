@@ -153,6 +153,30 @@ async def test_leaving_cloud_processing_refuses_the_agents_use_of_an_active_remo
 
 
 @pytest.mark.asyncio
+async def test_leaving_cloud_processing_while_an_action_is_prepared_stops_it_before_the_effect(harness, monkeypatch):
+    adapter = RemoteAdapter()
+    async with serve_visual_hosts(harness, monkeypatch, adapter=adapter, permitted_locations=BOTH) as (client, agents, _):
+        agent = agents["kite"]
+        repository = agent.features["VisualComputerFeature"].runtime.repository
+        sid = await admitted_remote_session(client)
+        frame = (await client.get(path()+f"/sessions/{sid}/observation", headers=AUTH)).json()["frame"]
+        save = repository.save
+
+        async def save_then_leave_cloud(*args, **kwargs):
+            # The action has passed its first check and been prepared; its
+            # dispatch has not reached the driver yet.
+            saved = await save(*args, **kwargs)
+            agent.privacy_config.processing = "local"
+            return saved
+
+        monkeypatch.setattr(repository, "save", save_then_leave_cloud)
+        acted = await client.post(path()+f"/sessions/{sid}/actions", headers=AUTH, json=click(sid, frame, "raced"))
+        assert acted.status_code == 403, acted.text
+        assert acted.json() == {"error": {"code": "visual_access_denied"}}
+        assert adapter.effects == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("processing", ["local", "trusted"])
 async def test_leaving_cloud_processing_refuses_workspace_transfer_but_not_stop_or_release(harness, monkeypatch, processing):
     adapter = RemoteAdapter()
