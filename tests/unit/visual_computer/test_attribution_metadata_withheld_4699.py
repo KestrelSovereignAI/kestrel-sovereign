@@ -339,3 +339,16 @@ async def test_the_store_returns_the_metadata_it_persisted(tmp_path, mode):
         # The lease ID is re-stamped past the gate; it does not keep the row.
         assert "correlation_id" not in written.metadata
         assert written.metadata["inference_lease_id"] == "lease-1"
+
+
+def test_not_recorded_is_never_downgraded(inference):
+    # Within one walk a failed row refuses the next attempt, so a withheld
+    # row cannot follow it there; the service holds the rule regardless.
+    service = inference.service
+    service._note_correlation_shortfall("c", "not_recorded")
+    service._note_correlation_shortfall("c", "metadata_withheld")
+    service._note_correlation_shortfall("w", "metadata_withheld")
+    service._note_correlation_shortfall("w", "not_recorded")
+
+    assert service.correlation_record_state("c") == "not_recorded"
+    assert service.correlation_record_state("w") == "not_recorded"
