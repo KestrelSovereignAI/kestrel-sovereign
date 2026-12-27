@@ -336,17 +336,36 @@ response, or a stamp outside the closed sets below, reports `unknown`; nothing
 is filled from the requested model or configuration. A repeated step ID returns
 `attribution: null` with `attribution_state: "not_retained"`, because step
 records do not store it. The rows are the durable account of attempts that
-ended, including after a crash before the step record finished. They exist only
-where an observability store is configured; otherwise the `llm.usage:` line is
-the only record of them. The dispatch and usage lines are written to the same
+ended, including after a crash before the step record finished, so no
+screenshot leaves unless its row can be written (#4699, ruling rv-4699-1).
+`plan`, and so the step that calls it, checks before it observes. With no
+model-call store attached to the LLM service it raises `ResourceUnsupported`
+naming `visual_attribution_store_unavailable` and how a store is attached. An
+agent attaches its observability store at boot. After a row failed to write,
+and until any model-call row lands again, it names
+`visual_attribution_store_failing`. Ordinary model calls keep writing rows, so
+a store that recovers clears this without a restart. Nothing is observed or
+sent, and the HTTP surface returns 422 `visual_unsupported`. The plan whose own
+row failed still proceeds: its `attribution` is a true account of the call,
+so it is kept, with `attribution_state: "not_recorded"` in place of
+`"first_call"`, and its action is not blocked. The failure is logged at ERROR
+with the plan's correlation ID and the attempt ID, and its `llm.usage:` line is
+still written, which is then the only record of that attempt. Non-visual calls
+are never refused for this. The health check `llm_call_record` says whether a
+visual plan would be refused now (`details.visual_planning`). It warns with no
+store attached, and once any row write failed, with the count since start,
+which does not reset. An execution-control error raised by the store is not a
+store failure and is re-raised, as before. The dispatch and usage lines are written to the same
 logger at the same level (INFO), so a log configuration that drops one drops
 both; they are log lines, not store records. The store's privacy mode applies
 to the row's metadata too. In EPHEMERAL, ISOLATED and DEIDENTIFIED modes the
 whole metadata (locality, attempt ID, correlation ID, labels) is withheld from
 the row, except `inference_lease_id` and `refused_check` (below), and in
 ANONYMOUS mode its strings are anonymized. In those modes, too,
-the log lines are the only record, and they carry no visual IDs. With no store,
-or in a mode that withholds row metadata, the only join from a visual session
+the log lines are the only record, and they carry no visual IDs. Such a row is
+written, so the plan reports `first_call`, not `not_recorded`; which state
+those modes should report is not yet ruled (#4699 item 5). In a mode that
+withholds row metadata, the only join from a visual session
 to its log lines is the `attribution.correlation_id` that `plan` returns; after
 a crash before `plan` returns there is none. That gap is accepted (rv-3712-1c).
 Structured decisions (`decide`) and the other modality recorders do not write
