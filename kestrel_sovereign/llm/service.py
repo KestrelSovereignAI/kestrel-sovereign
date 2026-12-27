@@ -6905,7 +6905,7 @@ No other text or formatting.
                     # call rather than answer from another model, as the
                     # streaming loops do (#1429).
                     raise LLMServiceError(
-                        f"Harness-owned route {provider['name']} failed: {diagnostic}"
+                        f"Harness-owned route {provider['name']} failed: {e}"
                     ) from e
 
                 if self._configured_routes_exhausted(
