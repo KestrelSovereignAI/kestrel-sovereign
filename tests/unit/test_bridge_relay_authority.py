@@ -247,6 +247,14 @@ async def test_a_tool_in_a_relayed_turn_cannot_act_as_the_sovereign(tmp_path, mo
             assert caller == CallerContext.bridge_relay()
             assert refusal is not None
 
+        # The streaming door relays the same way.
+        seen.clear()
+        await _stream_text(client, _relay("What is on this page?"))
+        assert seen, "the relayed stream never reached the model"
+        for caller, refusal in seen:
+            assert caller == CallerContext.bridge_relay()
+            assert refusal is not None
+
         # Control: the agent's own door hands its tools the Sovereign.
         seen.clear()
         response = await client.post("/api/agent/invoke", json={"input": "What is on this page?"})
