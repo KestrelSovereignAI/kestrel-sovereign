@@ -58,12 +58,19 @@ test('a session whose location is no longer granted says so, with both ways out'
     const withdrawn = setup({status: {destination_granted: false}});
     await withdrawn.view.refresh();
     assert.ok(withdrawn.body.textContent.includes(message));
+    assert.equal(withdrawn.body.textContent.includes('take over again'), false);
     withdrawn.view.destroy();
-    for (const status of [{destination_granted: true}, {}]) {
-        const granted = setup({status});
-        await granted.view.refresh();
-        assert.equal(granted.body.textContent.includes('no longer granted'), false);
-        granted.view.destroy();
+    // A retired human lease cannot reopen: the way back is a fresh takeover.
+    const human = setup({status: {destination_granted: false, session: {controller: 'human', control_epoch: 1}}});
+    await human.view.refresh();
+    assert.ok(human.body.textContent.includes(message+' and take over again'));
+    human.view.destroy();
+    for (const status of [{destination_granted: true}, {},
+        ...['releasing', 'released', 'retired'].map(phase => ({destination_granted: false, phase}))]) {
+        const quiet = setup({status});
+        await quiet.view.refresh();
+        assert.equal(quiet.body.textContent.includes('no longer granted'), false, JSON.stringify(status));
+        quiet.view.destroy();
     }
 });
 

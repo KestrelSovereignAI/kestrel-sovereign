@@ -429,12 +429,17 @@ each use, not only when the session was admitted (#3712, ruling rv-3712-5).
 Local-only governs where data goes through this host, not who is driving, so
 once a remote session's location stops being granted, lease activation, manual
 view and manual input are refused with the agent path's destination error, and
-a live lease is first retired through the owned fence-and-drain path. Stop,
+the session's live lease is first retired through the owned fence-and-drain
+path. A refusal leaves that retirement to a Stop, takeover, handback, release or
+revocation that fenced the session after the refused request read it. Stop,
 takeover and release do not need the location to be granted: each only reduces
 what the remote machine receives, and refusing one would strand a paid remote
 machine. Handback does need it, so the agent never gets a remote session back
-under local-only. To use the channel again, restore cloud processing; or
-release the session.
+under local-only. The channel's status, and the status of a manual input whose
+outcome was not recorded, still go to the remote machine: they are metadata
+reads, never a frame or input. To use the channel again, restore cloud
+processing and take over again, since a retired lease cannot reopen and a new
+one needs a fresh takeover; or release the session.
 
 The console opens the view only on request, arms manual input independently,
 and offers explicit screen keyboard focus. Each pointer, text or key submission

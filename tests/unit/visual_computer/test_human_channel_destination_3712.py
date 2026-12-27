@@ -135,6 +135,13 @@ async def test_a_live_lease_is_retired_once_the_location_is_no_longer_granted(ha
             s.agent.privacy_config.processing = "cloud"
             assert (await s.client.get(s.human+"/observation", headers=AUTH)).status_code == 409
             assert s.extension.lease.state == "revoked"
+            # The way back the console names: a fresh takeover, then a new channel.
+            request = {"request_id": "again", "session_id": s.sid, "expected_control_epoch": 1, "operation": "takeover"}
+            assert (await s.client.post(s.base+"/takeover", headers=AUTH, json=request)).status_code == 200
+            again = s.human.removesuffix("/control")+"/again"
+            assert (await s.client.post(again, headers=AUTH)).status_code == 200
+            assert (await s.client.get(again+"/observation", headers=AUTH)).status_code == 200
+            assert s.extension.lease.state == "active"
 
 
 @pytest.mark.asyncio
@@ -349,6 +356,38 @@ async def test_a_refusal_naming_another_control_id_retires_the_live_lease(harnes
         other = s.human.removesuffix("/control")+"/other"
         assert_outcome(await s.client.get(other+"/observation", headers=AUTH), False)
         assert s.extension.lease.state == "revoked"
+
+
+@pytest.mark.asyncio
+async def test_status_reads_still_reach_the_machine(harness, monkeypatch):
+    """The boundary the architecture doc states: the channel's status, and the
+    status of a manual input whose outcome was not recorded, are metadata
+    reads, never a frame or input, and they still go to the remote machine
+    after its location stops being granted. Refusing them too would be a
+    change to that doc, not a silent one here."""
+    async with admitted(harness, monkeypatch, "remote") as s:
+        lease = await in_human_control(s)
+        frame = (await s.client.get(s.human+"/observation", headers=AUTH)).json()["frame"]
+        act = s.extension.act
+
+        async def unacknowledged(*args):
+            await act(*args)
+            raise ResourceOutcomeUnknown("input acknowledgement lost")
+
+        s.extension.act = unacknowledged
+        typed = await s.client.post(s.human+"/actions", headers=AUTH, json=manual_input(s, lease, frame))
+        assert typed.status_code != 200 and s.extension.effects == 1, typed.text
+        leave_cloud(s)
+        reached = []
+        for name in ("status", "action_status"):
+            async def counted(*args, _method=getattr(s.extension, name), _name=name):
+                reached.append(_name)
+                return await _method(*args)
+            setattr(s.extension, name, counted)
+        assert (await s.client.get(s.human, headers=AUTH)).status_code == 200
+        settled = await s.client.get(s.human+"/actions/manual", headers=AUTH)
+        assert settled.status_code == 200, settled.text
+        assert reached == ["status", "action_status"]
 
 
 @pytest.mark.asyncio
