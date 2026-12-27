@@ -207,6 +207,9 @@ async def test_each_human_operation_checks_the_location_itself(harness, monkeypa
                 with pytest.raises(OperatorAuthorizationError, match=PROCESSING_REFUSED):
                     await call()
         assert s.extension.effects == (1 if permitted and operation == "act" else 0)
+        if operation != "open":
+            # The live lease is retired at this entry too, not only at delivery's.
+            assert s.extension.lease.state == ("active" if permitted else "revoked")
 
 
 @pytest.mark.asyncio
