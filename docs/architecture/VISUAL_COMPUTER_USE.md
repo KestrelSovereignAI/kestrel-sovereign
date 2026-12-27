@@ -425,22 +425,25 @@ reconcile one fixed consumer lease; their `/observation`, `/actions`,
 native dispatch and private delivery. No human endpoints become model tools.
 
 The human channel needs the session's location to be granted at the time of
-each use, not only when the session was admitted (#3712, ruling rv-3712-5).
-Local-only governs where data goes through this host, not who is driving, so
-once a remote session's location stops being granted, lease activation, manual
-view and manual input are refused with the agent path's destination error, and
-the session's live lease is first retired through the owned fence-and-drain
-path. A refusal leaves that retirement to a Stop, takeover, handback, release or
-revocation that fenced the session after the refused request read it. Stop,
-takeover and release do not need the location to be granted: each only reduces
-what the remote machine receives, and refusing one would strand a paid remote
-machine. (A RunPod release still needs `remote` in the operator's permitted
-locations; see VISUAL_COMPUTER_RUNTIME.md.) Handback does need it, so the agent never gets a remote session back
-under local-only. The channel's status, and the status of a manual input whose
-outcome was not recorded, still go to the remote machine: they are metadata
-reads, never a frame or input. To use the channel again, restore cloud
-processing and take over again, since a retired lease cannot reopen and a new
-one needs a fresh takeover; or release the session.
+each use, not only when the session was admitted (#3712, rulings rv-3712-5 and
+rv-3712-6). Local-only governs where data goes through this host, not who is
+driving, so once a remote session's location stops being granted, either
+because processing no longer permits it or because the operator withdrew
+`remote` from the permitted locations, lease activation, manual view and manual
+input are refused with the agent path's destination error, and the session's
+live lease is first retired through the owned fence-and-drain path. A refusal
+leaves that retirement to a Stop, takeover, handback, release or revocation
+that has fenced the session since the refused request read it. Stop, takeover
+and release do not need the location to be granted: each only reduces what the
+remote machine receives, and refusing one would strand a paid remote machine.
+Release of an admitted session is never refused because its location is no
+longer granted or no longer permitted by processing. Handback does need it, so
+the agent never gets back a session whose location is no longer granted. The
+channel's status, and the status of a manual input whose outcome was not
+recorded, still go to the remote machine: they are metadata reads, never a
+frame or input. To use the channel again, restore cloud processing and the
+location grant, then take over again, since a retired lease cannot reopen and a
+new one needs a fresh takeover; or release the session.
 
 The console opens the view only on request, arms manual input independently,
 and offers explicit screen keyboard focus. Each pointer, text or key submission

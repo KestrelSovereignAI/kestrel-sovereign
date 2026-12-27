@@ -227,14 +227,12 @@ class _LifecycleOperation:
             raise ExecutionAuthorityError("Original lifecycle activation retired")
         self._check()
         require_execution_work(runtime.repository.db.backend)
+        # A release checks no location (rv-3712-5, rv-3712-6): it only reduces
+        # what is at the remote location, and refusing it because processing
+        # or the operator's grant no longer permits that location would leave
+        # a paid Pod running. A grant governs admission, not teardown.
         if type(self) is _OriginalRunpodInspect:
             runtime._request(self._context, self._record.request)
-        else:
-            # rv-3712-5: a release only reduces what the remote machine
-            # receives, so it never asks whether processing still permits a
-            # remote environment; refusing one would leave a paid Pod running.
-            if self._record.request.location not in runtime.policy.permitted_locations:
-                raise ExecutionAuthorityError("Current release destination unavailable")
         if (self._host._provider is None
                 or runtime.providers.get(self._record.request.provider_id) is not self._host._provider):
             raise ExecutionAuthorityError("Original lifecycle provider retired")
