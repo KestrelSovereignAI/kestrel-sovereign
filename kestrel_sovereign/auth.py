@@ -264,6 +264,43 @@ turn_scoped(
 )
 
 
+@dataclass(frozen=True)
+class _TypedCommand:
+    caller: Optional[CallerContext]
+
+
+_typed_command: ContextVar[Optional[_TypedCommand]] = ContextVar(
+    "kestrel_typed_command_caller", default=None,
+)
+
+
+@contextmanager
+def typed_command_scope(caller: Optional[CallerContext]):
+    """Bind the caller who typed the ``!`` command now being executed.
+
+    Only ``CommandHandler.handle`` binds this, around the one command it is
+    executing. It is not the turn's caller: a model tool call inherits the
+    turn's caller, so a decision only a person may make (approving or denying
+    a pending request) reads this instead, together with
+    :func:`~kestrel_sovereign.llm.provider_policy.is_command_authored` for the
+    tool itself (rv-security-routes-3). It is deliberately not turn-scoped, so
+    a task re-presenting a turn's context does not carry it.
+    """
+    if caller is not None and not isinstance(caller, CallerContext):
+        raise TypeError("typed command caller must be a CallerContext")
+    token = _typed_command.set(_TypedCommand(caller))
+    try:
+        yield
+    finally:
+        _typed_command.reset(token)
+
+
+def typed_command_caller() -> Optional[CallerContext]:
+    """The caller :func:`typed_command_scope` bound, or ``None``."""
+    bound = _typed_command.get()
+    return bound.caller if bound is not None else None
+
+
 @contextmanager
 def caller_context_scope(caller: Optional[CallerContext]):
     """Bind one endpoint-owned caller, explicitly clearing absent authority.

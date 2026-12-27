@@ -494,12 +494,9 @@ async def submit_approval(request: Request, data: ApprovalDecisionRequest):
         )
         raise HTTPException(status_code=400, detail=message)
 
-    operator = (
-        {"operator_caller": get_caller(request)}
-        if pending_req is not None and pending_req.sovereign_once else {}
-    )
     decision = await security.approval_queue.submit_decision(
-        data.approval_id, data.approved, data.scope, **operator,
+        data.approval_id, data.approved, data.scope,
+        operator_caller=get_caller(request),
     )
 
     if not decision.in_memory:

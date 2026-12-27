@@ -14,8 +14,17 @@ from kestrel_sovereign.agent.invocation import (
     validate_invocation_id,
 )
 from kestrel_sovereign.api_errors import ApiHTTPException
-from kestrel_sovereign.auth import AuthMethod, CallerRole
 from kestrel_sovereign.features.security.hooks import reserved_session_id
+from kestrel_sovereign.features.security.policy_authority import (
+    SECURITY_OPERATOR_AUTH_METHODS,  # noqa: F401 - re-exported for callers of this module
+    SECURITY_OPERATOR_MESSAGE,
+    SECURITY_OPERATOR_REQUIRED,
+    SOVEREIGN_AUTHORITY_MESSAGE,
+    SOVEREIGN_AUTHORITY_REQUIRED,
+    holds_policy_authority,
+    is_security_operator,
+    log_policy_decision,
+)
 from kestrel_sovereign.tools.effect_journal import logical_operation_key
 
 
@@ -77,17 +86,6 @@ def caller_is_sovereign(request: Request) -> bool:
     return getattr(caller, "has_host_authority", False) is True
 
 
-#: The credentials a console operator presents: the host key itself
-#: (``X-API-Key``, the Sovereign's own or a delegated operator key), a browser
-#: login, or a token ``/auth/token`` minted for an allowlisted email. Named
-#: rather than inferred from the role, because A2A and MCP transport callers
-#: are ``CallerRole.AUTHENTICATED`` too, and a security control must not open
-#: to a peer agent or an MCP client (rv-security-routes-1).
-SECURITY_OPERATOR_AUTH_METHODS: frozenset[AuthMethod] = frozenset(
-    {AuthMethod.API_KEY, AuthMethod.OAUTH_SESSION, AuthMethod.JWT}
-)
-
-
 def require_security_operator(request: Request):
     """Admit a console operator to the security controls that grant nothing.
 
@@ -99,14 +97,16 @@ def require_security_operator(request: Request):
     as well.
     """
     caller = get_caller(request)
-    if (
-        caller is None
-        or caller.role is CallerRole.ANONYMOUS
-        or caller.auth_method not in SECURITY_OPERATOR_AUTH_METHODS
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail="A console operator login or the host key is required.",
+    admitted = is_security_operator(caller)
+    log_policy_decision(
+        caller, gate="operator", action=_security_action(request),
+        outcome="admitted" if admitted else "refused",
+    )
+    if not admitted:
+        raise ApiHTTPException(
+            403,
+            code=SECURITY_OPERATOR_REQUIRED,
+            message=SECURITY_OPERATOR_MESSAGE,
         )
     return caller
 
@@ -125,12 +125,29 @@ def require_security_policy_authority(request: Request):
     :func:`require_security_operator` and calls this first in its handler
     for the lasting variants.
     """
-    if not caller_is_sovereign(request):
-        raise HTTPException(
-            status_code=403,
-            detail="Changing security policy requires Sovereign authority.",
+    caller = get_caller(request)
+    admitted = holds_policy_authority(caller)
+    log_policy_decision(
+        caller, gate="policy", action=_security_action(request),
+        outcome="admitted" if admitted else "refused",
+    )
+    if not admitted:
+        raise ApiHTTPException(
+            403,
+            code=SOVEREIGN_AUTHORITY_REQUIRED,
+            message=SOVEREIGN_AUTHORITY_MESSAGE,
         )
-    return get_caller(request)
+    return caller
+
+
+def _security_action(request: Request) -> str:
+    """Name a security request by its method and route template.
+
+    The template, not the URL, so a request id or rule id in the path does
+    not reach the log line.
+    """
+    route = request.scope.get("route")
+    return f"{request.method} {getattr(route, 'path', None) or request.url.path}"
 
 
 def sovereign_actor_id(request: Request) -> str:

@@ -249,11 +249,21 @@ from kestrel_sdk.tools.base import AgentTool, ToolCategory
 from kestrel_sdk.tools.result import ToolResult
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
+from kestrel_sovereign.auth import CallerContext, current_caller_context, typed_command_caller
 from kestrel_sovereign.features.security.approval_queue import (
+    OWNER_DECISION_REQUIRED,
     ApprovalQueue,
     ApprovalRequest,
+    classify_denial,
 )
 from kestrel_sovereign.features.security.hooks import SecurityHook
+from kestrel_sovereign.features.security.policy_authority import (
+    SOVEREIGN_APPROVAL_SECONDS,
+    log_policy_decision,
+)
+from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence
+from kestrel_sovereign.llm.provider_policy import is_command_authored
 
 logger = logging.getLogger(__name__)
 
@@ -289,6 +299,26 @@ def permission_tool_names(
         names.add(dispatcher)
     return names
 
+
+
+def _typed_decider(skill_id: str) -> Optional[CallerContext]:
+    """Who decides when the ``skill_id`` tool approves or denies a request.
+
+    The caller who typed the command, when this tool is itself the typed
+    command; otherwise nobody, so the queue refuses. The model calling the
+    tool is never a decider, at any scope, in any turn (rv-security-routes-3).
+    """
+    return typed_command_caller() if is_command_authored(skill_id) else None
+
+
+def _decision_error(error: Optional[str]) -> Optional[str]:
+    """Say what to do when a decision needs a person."""
+    if error == OWNER_DECISION_REQUIRED:
+        return (
+            f"{error}. Only a person can approve or deny a pending request: "
+            "use the console, or type the command yourself."
+        )
+    return error
 
 class SecurityFeature(Feature):
     """
@@ -870,6 +900,61 @@ class SecurityFeature(Feature):
             },
         )
 
+    async def _sovereign_approval(self, tool_name: str, change: Dict) -> Optional[ToolResult]:
+        """Ask the Sovereign, once, before a chat-path change to lasting policy.
+
+        A typed command and the model calling this feature's tools both
+        arrive here, so neither global Auto nor a console login's once
+        approval of the tool call can change policy on its own
+        (rv-security-routes-2, item 1). The request is ``sovereign_once``:
+        Auto never promotes it, the auto-approve allowlist never matches it,
+        a private channel cannot answer it, and only a Sovereign caller may
+        approve it. It is asked on every call, including in a turn the
+        Sovereign opened.
+
+        Returns ``None`` when the Sovereign approved this one change, else the
+        refusal to return in place of making it.
+        """
+        caller = current_caller_context()
+        action = f"SecurityFeature.{tool_name}"
+        evidence = ApprovalAuditEvidence()
+        approved, scope = await self.approval_queue.request_approval(
+            "SecurityFeature",
+            tool_name,
+            change,
+            timeout=SOVEREIGN_APPROVAL_SECONDS,
+            # A signal-driven turn holds its conversation lock and has no
+            # Sovereign in its conversation (#3439); do not wait in it.
+            allow_blocking=not current_turn_is_signal_driven(),
+            audit_action="permission_change",
+            audit_evidence=evidence,
+            sovereign_once=True,
+        )
+        if approved and scope == "once" and evidence.row_id is not None:
+            log_policy_decision(
+                caller, gate="sovereign_approval", action=action, outcome="approved",
+            )
+            return None
+        denial = classify_denial(scope) if not approved else None
+        log_policy_decision(
+            caller, gate="sovereign_approval", action=action,
+            outcome=denial.reason if denial is not None else "unrecorded_approval",
+        )
+        if denial is not None and denial.is_user_denial:
+            return ToolResult.failed(
+                "The Sovereign declined this change. Nothing was changed.",
+                data={"change": change, "sovereign_approval": "declined"},
+            )
+        reason = denial.description if denial is not None else (
+            "the approval was not recorded as a one-time Sovereign decision"
+        )
+        return ToolResult.failed(
+            "This change needs the Sovereign's approval: approve it in the "
+            f"console, signed in with the host key. It was not approved ({reason}). "
+            "Nothing was changed.",
+            data={"change": change, "sovereign_approval": denial.reason if denial else "unrecorded"},
+        )
+
     @tool(
         name="set_permission",
         description=(
@@ -919,6 +1004,27 @@ class SecurityFeature(Feature):
         unknown = await self._unknown_target(feature_name, tool_name)
         if unknown is not None:
             return unknown
+
+        change = (
+            {
+                "change": "tool permission",
+                "feature": feature_name,
+                "tool": tool_name,
+                "from": (await self.permission_store.get_permission(
+                    feature_name, tool_name,
+                )).value,
+                "to": perm_level.value,
+            }
+            if tool_name
+            else {
+                "change": "every tool in a feature",
+                "feature": feature_name,
+                "to": perm_level.value,
+            }
+        )
+        refused = await self._sovereign_approval("set_permission", change)
+        if refused is not None:
+            return refused
 
         try:
             if tool_name:
@@ -1038,10 +1144,12 @@ class SecurityFeature(Feature):
         # submit_decision returns a result object: ``in_memory`` means the
         # queue accepted the decision, while ``persisted`` reports whether
         # the durable scope/audit write completed.
-        decision = await self.approval_queue.submit_decision(full_id, True, scope)
+        decision = await self.approval_queue.submit_decision(
+            full_id, True, scope, operator_caller=_typed_decider("approve"),
+        )
         if not decision.in_memory:
             return ToolResult.failed(
-                f"Request '{request_id}' was not approved: {decision.error}",
+                f"Request '{request_id}' was not approved: {_decision_error(decision.error)}",
                 data={"request_id": full_id, "decision_attempted": "approved",
                       "decision_error": decision.error},
             )
@@ -1133,7 +1241,7 @@ class SecurityFeature(Feature):
         # block as one (#1542). The resulting ``request.user_decision`` still
         # audits as ``user_denied`` via ``_persist_decision``.
         decision = await self.approval_queue.submit_decision(
-            full_id, False, "user_denied"
+            full_id, False, "user_denied", operator_caller=_typed_decider("deny"),
         )
         if decision.in_memory and decision.persisted:
             return ToolResult.ok(
@@ -1164,7 +1272,7 @@ class SecurityFeature(Feature):
                 },
             )
         return ToolResult.failed(
-            f"Request '{request_id}' was not denied: {decision.error}",
+            f"Request '{request_id}' was not denied: {_decision_error(decision.error)}",
             data={"request_id": full_id, "decision_attempted": "denied",
                   "decision_error": decision.error},
         )

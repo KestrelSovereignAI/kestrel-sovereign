@@ -229,7 +229,12 @@ class CommandHandler:
 
         # Try A2A TaskManager for feature-based commands
         if self.task_manager:
-            task_result = await self.task_manager.execute_command(user_input)
+            from kestrel_sovereign.auth import typed_command_scope
+
+            # The caller who typed this command, for a decision only a person
+            # may make; the model's tool calls never pass through here.
+            with typed_command_scope(caller):
+                task_result = await self.task_manager.execute_command(user_input)
             if task_result:
                 # ToolResult envelope detection (#1042 layer 4 / #1061).
                 # Migrated @tool methods return a ToolResult; the
