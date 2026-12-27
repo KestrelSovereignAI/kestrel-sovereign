@@ -286,3 +286,28 @@ async def test_the_vertex_adapter_logs_only_the_type(caplog):
             client=client, model="gemini-synthetic", messages=[{"role": "user", "content": "hi"}])
     assert "Vertex AI API error: ValueError" in _logged(caplog)
     assert SENTINEL not in _logged(caplog)
+
+
+def test_no_line_of_the_retry_loop_formats_the_error_itself():
+    """Every log call in ``with_retry`` reads the error only as its type or
+    its status, never as itself. Some of its lines fire only once a budget
+    is spent, so this holds the property for each of them, and for any line
+    added later."""
+    import ast
+    import inspect
+
+    from kestrel_sovereign.llm import retry
+
+    tree = ast.parse(inspect.getsource(retry.with_retry))
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+             and node.func.value.id == "logger"]
+    assert len(calls) >= 4
+    for call in calls:
+        arguments = [*call.args, *(keyword.value for keyword in call.keywords)]
+        allowed = {id(inner.args[0]) for argument in arguments for inner in ast.walk(argument)
+                   if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+                   and inner.func.id in ("type", "getattr") and inner.args}
+        bare = [inner for argument in arguments for inner in ast.walk(argument)
+                if isinstance(inner, ast.Name) and inner.id == "e" and id(inner) not in allowed]
+        assert not bare, f"line {call.lineno} of with_retry formats the error itself"
