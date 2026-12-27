@@ -584,6 +584,9 @@ class PermissionStore:
         # Registration already composes static and SDK defaults. Keep the
         # result for this activation, including None for insert-only tools.
         self._registered_defaults: dict[tuple[str, str], PermissionLevel | None] = {}
+        # Defaults that live in code and are never written as a row, so any
+        # stored row, a DENY included, still wins: see :meth:`declare_code_default`.
+        self._code_defaults: dict[tuple[str, str], PermissionLevel] = {}
         # Tool names that are feature-as-subagent DISPATCH entries — see
         # :meth:`mark_dispatch_entry`. The in-memory set is the union of what
         # this boot's feature registration marked and the durable
@@ -973,6 +976,10 @@ class PermissionStore:
         if rows:
             return self._apply_global_auto_mode(_most_permissive(rows))
 
+        code_default = self._code_default(feature_name, tool_name)
+        if code_default is not None:
+            return self._apply_global_auto_mode(code_default)
+
         # Default for unregistered tools.
         # Demo servers (KESTREL_DEMO_SERVER=1) auto-allow — _register_all_tools
         # only catches sub-tools (web_search), not feature-as-subagent
@@ -1031,6 +1038,30 @@ class PermissionStore:
                 # Stale level value from a removed enum variant — ignore.
                 continue
         return levels
+
+    def declare_code_default(
+        self,
+        feature_name: str,
+        tool_name: str,
+        level: PermissionLevel,
+    ) -> None:
+        """Default ``feature_name.tool_name`` to ``level`` without storing it.
+
+        For a tool whose default is part of its own contract rather than a
+        starting policy: no row is written, so the permission tree does not
+        list it, and any row the Sovereign stores for it, under any casing,
+        overrides it. A stored DENY is how such a tool is contained.
+        """
+        self._code_defaults[feature_name, tool_name] = level
+
+    def _code_default(
+        self, feature_name: str, tool_name: str,
+    ) -> Optional[PermissionLevel]:
+        for name in self.feature_name_variants(feature_name):
+            level = self._code_defaults.get((name, tool_name))
+            if level is not None:
+                return level
+        return None
 
     def feature_name_variants(self, feature_name: str) -> set[str]:
         """Return every feature_name casing/alias variant that resolves to the

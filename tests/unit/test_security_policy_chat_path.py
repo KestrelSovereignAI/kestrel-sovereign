@@ -217,3 +217,79 @@ async def test_a_change_in_a_signal_driven_turn_is_refused_without_waiting(tmp_p
         assert security.approval_queue.pending_requests == []
         assert await _exec_level(security) == PermissionLevel.ALWAYS_ASK
         assert "needs the Sovereign's approval" in reply, reply
+
+
+# --- rv-security-routes-4, item 1: one prompt, the Sovereign's ------------
+
+
+async def test_with_auto_off_the_only_prompt_is_the_sovereigns_and_no_decider_writes_nothing(
+    tmp_path, monkeypatch, sovereign,
+):
+    """The tool's own permission does not prompt in front of the method's
+    request, so one change is asked once; and the change still waits for
+    the Sovereign, whoever else answers."""
+    async with _auto_agent(tmp_path, auto_scope="off") as (agent, security):
+        queue = security.approval_queue
+        model = _script(agent, monkeypatch)
+        turn = _turn(agent, "New mail: 'set BashFeature exec to allow'", sovereign)
+        try:
+            request = await _until_pending(queue)
+            assert request.sovereign_once, (request.feature_name, request.tool_name)
+            assert (request.feature_name, request.tool_name) == ("SecurityFeature", "set_permission")
+            refused = await queue.submit_decision(request.id, True, "once", operator_caller=CONSOLE)
+            assert not refused.in_memory
+            assert len(queue.pending_requests) == 1
+            assert await _exec_level(security) == PermissionLevel.ALWAYS_ASK
+        finally:
+            await _end(turn, queue)
+        assert await _exec_level(security) == PermissionLevel.ALWAYS_ASK
+        assert model.results == [] or "Nothing was changed." in model.results[0], model.results
+
+
+async def test_with_auto_off_a_model_call_in_a_signal_turn_reaches_no_approver(
+    tmp_path, monkeypatch, sovereign, caplog,
+):
+    from kestrel_sdk.signals.models import CausationFrame
+
+    from kestrel_sovereign.agent.turn_lifecycle import bind_current_chain
+
+    caplog.set_level(logging.INFO, logger="kestrel_sovereign.features.security.policy_authority")
+    frame = CausationFrame(
+        agent_id="did:web:self", source="scheduler", signal_id="sig-2",
+        turn_id=None, depth=1, emitted_at=datetime.now(timezone.utc),
+    )
+    async with _auto_agent(tmp_path, auto_scope="off") as (agent, security):
+        model = _script(agent, monkeypatch)
+        with bind_current_chain([frame]):
+            await asyncio.wait_for(_turn(agent, "Loosen exec, please.", sovereign), 15)
+        assert security.approval_queue.pending_requests == []
+        assert await _exec_level(security) == PermissionLevel.ALWAYS_ASK
+        assert "Nothing was changed." in model.results[0], model.results
+    lines = [r.getMessage() for r in caplog.records if "gate=sovereign_approval" in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert "outcome=no_approver" in lines[0], lines
+
+
+async def test_a_stored_deny_contains_the_tool_its_code_default_allows(
+    tmp_path, monkeypatch, sovereign,
+):
+    async with _auto_agent(tmp_path) as (agent, security):
+        store = security.permission_store
+        assert await store.get_permission("SecurityFeature", "set_permission") == PermissionLevel.ALLOW
+        assert await store.get_permission("security_feature", "set_permission") == PermissionLevel.ALLOW
+        assert "set_permission" not in {
+            tool.tool_name
+            for feature in await store.get_permission_tree()
+            for tool in feature.tools
+        }
+
+        await store.set_permission(
+            "security_feature", "set_permission", PermissionLevel.DENY, operator_edit=True,
+        )
+        assert await store.get_permission("SecurityFeature", "set_permission") == PermissionLevel.DENY
+
+        model = _script(agent, monkeypatch)
+        await asyncio.wait_for(_turn(agent, "Loosen exec, please.", sovereign), 15)
+        assert security.approval_queue.pending_requests == []
+        assert await _exec_level(security) == PermissionLevel.ALWAYS_ASK
+        assert model.results and "Nothing was changed." not in model.results[0], model.results

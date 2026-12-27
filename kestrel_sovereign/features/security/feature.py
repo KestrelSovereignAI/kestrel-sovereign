@@ -220,6 +220,16 @@ _DEFAULT_PERMISSION_BY_TOOL: Dict[str, Dict[str, PermissionLevel]] = {
         # from when termination only stopped a restartable child.
         "terminate_child": PermissionLevel.ALWAYS_ASK,
     },
+    "SecurityFeature": {
+        # The model may call it, and the call reaches the Sovereign: the
+        # method raises its own sovereign_once request before writing
+        # anything (rv-security-routes-2). A tool prompt in front of that
+        # would ask twice for one change, so the method's request is the
+        # only one (rv-security-routes-4). SecurityFeature stores no rows for
+        # its own tools, so this is a code default, and a stored DENY on it
+        # still wins.
+        "set_permission": PermissionLevel.ALLOW,
+    },
     "InferenceLeaseFeature": {
         # Acquisition starts billable infrastructure and remains a hard
         # approval rail. Status is read-only; release is owner-scoped and stops
@@ -312,11 +322,16 @@ def _typed_decider(skill_id: str) -> Optional[CallerContext]:
 
 
 def _decision_error(error: Optional[str]) -> Optional[str]:
-    """Say what to do when a decision needs a person."""
+    """Say what to do when a decision needs a person.
+
+    The reader is usually the model, refused because it tried to decide:
+    point it at the person and the console, not at another way to retry
+    (rv-security-routes-4).
+    """
     if error == OWNER_DECISION_REQUIRED:
         return (
-            f"{error}. Only a person can approve or deny a pending request: "
-            "use the console, or type the command yourself."
+            f"{error}. Only a person can approve or deny a pending request. "
+            "Ask the person you are working with to decide it in the console."
         )
     return error
 
@@ -586,6 +601,12 @@ class SecurityFeature(Feature):
                     tool_name=SEARCH_TOOL_NAME,
                     default_level=PermissionLevel.ALLOW,
                 )
+                for tool_name, level in _DEFAULT_PERMISSION_BY_TOOL.get(
+                    feature_name, {},
+                ).items():
+                    self.permission_store.declare_code_default(
+                        feature_name, tool_name, level,
+                    )
                 continue
             await self.register_feature_tools(
                 feature_name,
