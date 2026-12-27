@@ -154,17 +154,15 @@ def _scenario(name, service):
         providers, attempted = _routes(_status_error(anthropic, 400, SENTINEL))
         _configure(service, providers)
         return LLMServiceError, attempted, ["anthropic:api"]
-    if name == "classified-error-passed-through":
-        # An adapter that raises an already-classified provider error: the
-        # decorator passes it through unchanged, text and all, so only the
-        # walk's own lines can keep its text out.
-        original = _status_error(anthropic, 500, SENTINEL)
-        providers, attempted = _routes(LLMProviderError("anthropic:api", SENTINEL, original),
-                                       second_error=LLMProviderError("openai:api", SENTINEL, original))
-        _configure(service, providers)
-        return LLMAllProvidersFailedError, attempted, ["anthropic:api", "openai:api"]
-    providers, attempted = _both_routes_fail()
+    # An adapter that raises an already-classified provider error: the
+    # decorator passes it through unchanged, text and all, so only the walk's
+    # own lines can keep its text out.
+    original = _status_error(anthropic, 500, SENTINEL)
+    providers, attempted = _routes(LLMProviderError("anthropic:api", SENTINEL, original),
+                                   second_error=LLMProviderError("openai:api", SENTINEL, original))
     _configure(service, providers)
+    if name == "classified-error-passed-through":
+        return LLMAllProvidersFailedError, attempted, ["anthropic:api", "openai:api"]
     service._configured_routes_exhausted = Mock(return_value=True)
     return LLMServiceError, attempted, ["anthropic:api"]
 
