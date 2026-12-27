@@ -117,6 +117,7 @@ from .codex_adapter import CodexAdapter, CodexPromptTurn, CodexRetriedPromptTurn
 from .anthropic_adapter import AnthropicAdapter
 from .codex_app_server import CodexAppServerTransportError
 from .error_handling import LLMError
+from .image_transport import CODEX_CATALOG, VisionAdmission
 from .generation_gate import (
     UnfinishedAfterInlineToolsError,
     judge_generation,
@@ -2287,12 +2288,13 @@ class StreamingMixin:
 
     async def _prepare_route_turn(
         self, prepare_attempt, provider, model, messages, tools, images, *,
-        force_local_only, cancel_token, require_images=False,
+        force_local_only, cancel_token, require_images=False, admission=None,
     ):
         async def render(attempt):
             return await self._prepare_multimodal_attempt(
                 prepare_attempt, attempt, provider, messages, tools, images,
                 force_local_only=force_local_only, require_images=require_images,
+                admission=admission,
             )
 
         attempt = await self._resolve_prompt_attempt(provider, model, force_local_only, cancel_token)
@@ -2326,10 +2328,12 @@ class StreamingMixin:
 
     async def _prepare_multimodal_attempt(
         self, prepare_attempt, attempt, provider, messages, tools, images, *,
-        force_local_only, require_images=False,
+        force_local_only, require_images=False, admission=None,
     ):
         if not images:
             return await prepare_attempt(attempt, provider, messages, tools), None
+        if require_images and admission is None:
+            admission = VisionAdmission()
 
         adapter = provider["adapter"]
         codex_images = None
@@ -2342,12 +2346,19 @@ class StreamingMixin:
             if require_images:
                 self._required_image_messages(
                     adapter, messages, images, attempt.route, attempt.model, provider.get("capabilities"),
+                    admission=admission,
                 )
             assert attempt.codex_prompt_turn is not None
             supports_images = adapter._catalog_supports_eager_images(attempt.codex_prompt_turn.catalog, attempt.model)
             if not supports_images:
                 if require_images:
-                    raise LLMError("selected route cannot transport this visual observation")
+                    # Still before dispatch: the strict gate's Codex model
+                    # check, refused by name (rv-3712-3a). When it passes,
+                    # the attempt records its own check on the model it sends.
+                    from .service import VisionAdmissionRefused
+
+                    admission.refused(CODEX_CATALOG)
+                    raise VisionAdmissionRefused(CODEX_CATALOG, tuple(admission.checks))
                 logger.warning("Eager vision: %s/%s cannot transport the attachments", attempt.route, attempt.model)
                 return await prepare_attempt(attempt, provider, messages, tools), None
             codex_images = images
@@ -2359,7 +2370,7 @@ class StreamingMixin:
             def format_images(payload, end):
                 return self._required_image_messages(
                     adapter, payload, images, attempt.route, attempt.model, provider.get("capabilities"),
-                    message_end=end,
+                    message_end=end, admission=admission,
                 )
         else:
             def format_images(payload, end):

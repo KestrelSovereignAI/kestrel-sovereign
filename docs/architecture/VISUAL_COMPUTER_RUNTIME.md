@@ -329,10 +329,11 @@ accepts any truthy flag, so a route with a truthy non-boolean flag is routed as
 local but reported `remote`, which errs on the safe side.) Other configured
 routes and the managed inference lease are `remote`. An attempt recorded
 without its route is `unknown`, never local. `visual_plan` and the first
-`visual_computer_step` call return `attribution`: `provider`, `model` and
-`locality` taken from the response the LLM service stamped, and the plan's own
-`correlation_id`. An unstamped response reports `unknown`; nothing is filled
-from the requested model or configuration. A repeated step ID returns
+`visual_computer_step` call return `attribution`: `provider`, `model`,
+`locality`, `image_transport` and `vision_admission` taken from the response
+the LLM service stamped, and the plan's own `correlation_id`. An unstamped
+response, or a stamp outside the closed sets below, reports `unknown`; nothing
+is filled from the requested model or configuration. A repeated step ID returns
 `attribution: null` with `attribution_state: "not_retained"`, because step
 records do not store it. The rows are the durable account of attempts that
 ended, including after a crash before the step record finished. They exist only
@@ -342,13 +343,52 @@ logger at the same level (INFO), so a log configuration that drops one drops
 both; they are log lines, not store records. The store's privacy mode applies
 to the row's metadata too. In EPHEMERAL, ISOLATED and DEIDENTIFIED modes the
 whole metadata (locality, attempt ID, correlation ID, labels) is withheld from
-the row, and in ANONYMOUS mode its strings are anonymized. In those modes, too,
+the row, except `inference_lease_id` and `refused_check` (below), and in
+ANONYMOUS mode its strings are anonymized. In those modes, too,
 the log lines are the only record, and they carry no visual IDs. With no store,
 or in a mode that withholds row metadata, the only join from a visual session
 to its log lines is the `attribution.correlation_id` that `plan` returns; after
 a crash before `plan` returns there is none. That gap is accepted (rv-3712-1c).
 Structured decisions (`decide`) and the other modality recorders do not write
 dispatch lines; they do not carry screenshots.
+
+Each attempt that carries the observation also says how it carried it (#3712,
+rulings rv-3712-2, rv-3712-3 and rv-3712-3a). `image_transport` is the image
+format in the request the attempt actually sent, read from that request, not
+from what the route declares: `openai_image_url`, `anthropic_content_block`,
+`gemini_inline_data`, `ollama_images`, `codex_local_image` or
+`codex_image_url`; `not_sent` when nothing went out; `unknown` when the request
+mixes formats or uses one no adapter here builds. `vision_admission` lists, in
+order, the strict gate's checks that passed: `route_declared` (only when the
+route declares capabilities at all), `transport_format`, `adapter_attach`,
+`model_discovered`, and last `payload_carries_image`, which holds the attempt to
+the request it sends. A Codex attempt checks `codex_catalog` on the model it
+selected, inside its own attempt, in place of `model_discovered`. Both fields
+are on every attempt's row and on the response, from closed sets, with no
+provider text.
+
+A route the gate refuses before dispatch leaves one failed row: `image_transport:
+not_sent`, the checks that passed, and `refused_check`, the first check that
+failed. It names the route and model that were refused, carries the plan's
+correlation ID and labels, and has no `attempt_id` and no `llm.dispatch:` line,
+because nothing was dispatched. It bills nothing. It is still a failed call on
+its `llm.usage:` line and in `kestrel_llm_calls_total{success="False"}`, so that
+counter is not a pure provider error rate. The health check does not judge a
+route by a refused row, and the store keeps `refused_check` in every privacy
+mode so it can tell; caller metadata cannot supply it. A refusal inside a Codex
+attempt is recorded by that attempt, with its `attempt_id`. A refused route
+falls through to the next route as any failed route does.
+
+A managed inference lease has no model-level vision evidence yet: its `vision`
+capability is the lease request's own word, so the gate refuses every visual
+plan on a lease with `lease_model_evidence`, without consulting the shared
+model cache. Nothing is sent and no other route is tried. `plan` raises
+`ResourceUnsupported` with a fixed message saying so, and the HTTP surface
+returns 422 `visual_unsupported`. The lease records
+`last_remote_error: vision_admission_refused` and keeps serving text calls.
+Issue #4698 tracks the provider statement that would admit a lease, which
+admits but does not prove: proof needs a live run whose answer depends on the
+image.
 Private artifact/computer HTTP URLs are excluded before optional OTel span
 construction; access and inner error paths redact private identifiers as well.
 

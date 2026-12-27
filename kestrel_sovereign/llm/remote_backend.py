@@ -511,10 +511,18 @@ class RemoteBackendMixin:
                         self._remote_route_condition.notify_all()
 
     def _raise_managed_remote_failure(self, exc: BaseException) -> None:
-        """Record a safe category and fail closed without provider fallback."""
+        """Record a safe category and fail closed without provider fallback.
 
-        from .service import LLMServiceError
+        A strict visual refusal is raised as itself, so its caller sees the
+        enumerated reason, not this route's generic failure (#3712,
+        rv-3712-3). Every other error becomes that generic failure.
+        """
 
+        from .service import LLMServiceError, VisionAdmissionRefused
+
+        if isinstance(exc, VisionAdmissionRefused):
+            self._last_remote_error = "vision_admission_refused"
+            raise exc
         self._last_remote_error = type(exc).__name__
         raise LLMServiceError(self._managed_remote_failure_message) from exc
 
