@@ -43,18 +43,21 @@ from kestrel_sovereign.llm.image_transport import (
 
 logger = logging.getLogger(__name__)
 
-# Why a step's plan failed, as its terminal record says (#4709, rv-4709-1).
-# Each is decided from the error's type where the plan failed, never from its
-# message; any other failure leaves the step planning, for reconciliation.
+# Why a step's plan failed, as its terminal record says (#4709, rv-4709-1;
+# ``request_rejected``: #4714, rv-4714-1). Each is decided from the error's
+# type where the plan failed, never from its message; any other failure
+# leaves the step planning, for reconciliation.
 PLAN_REFUSED_BEFORE_DISPATCH = "refused_before_dispatch"
 PLAN_RECORD_STORE_REFUSED = "record_store_refused"
 PLAN_PROVIDER_FAILED = "provider_failed"
+PLAN_REQUEST_REJECTED = "request_rejected"
 PLAN_PROPOSAL_REJECTED = "proposal_rejected"
 PLAN_SCREEN_CHANGED = "screen_changed"
 PLAN_FAILURE_REASONS = (
     PLAN_REFUSED_BEFORE_DISPATCH,
     PLAN_RECORD_STORE_REFUSED,
     PLAN_PROVIDER_FAILED,
+    PLAN_REQUEST_REJECTED,
     PLAN_PROPOSAL_REJECTED,
     PLAN_SCREEN_CHANGED,
 )

@@ -239,7 +239,7 @@ from task completion or inventory absence. The existing 15-second action
 proposal, frame, lease and original operation deadlines remain unchanged.
 
 A step whose plan fails before a proposal is bound ends `failed` (#4709,
-rulings rv-4709-1, rv-4709-1a and rv-4709-1b), but only when the live step
+rulings rv-4709-1, rv-4709-1a and rv-4709-1b; #4714, ruling rv-4714-1), but only when the live step
 owner saw the failure and its type says how the plan ended. The owner writes `failed` under
 the session lock, as a compare-and-swap against the planning record it
 claimed, through its own native write mode, and only while no proposal is
@@ -249,7 +249,7 @@ The first call still raises its original error unchanged, unless writing
 then returns `{"action_id", "state": "failed", "reason", "image_sent",
 "receipt": null}` with `attribution: null` and `attribution_state:
 "not_retained"`, and is never planned again; a new step ID may run. `reason`
-is one of five values:
+is one of six values:
 
 - `refused_before_dispatch`: the managed lease route refused the screenshot
   before sending it. Only this reason carries `refused_check`, which names the
@@ -265,6 +265,20 @@ is one of five values:
   `llm/retry.py`), and only when at least one route was tried. A route
   refused inside the walk counts as tried, whether the vision gate refused it
   or its catalog lacks the model.
+- `request_rejected`: a route on the OpenAI client library answered the
+  request with a 400 (`openai.BadRequestError`, #4714). The service raises
+  that at once without trying another route, whether the route was walked or
+  pinned, and marks exactly that error (`mark_request_rejected` in
+  `llm/retry.py`). Only the non-streaming `generate_with_messages` marks it;
+  the streaming walks do not, and visual planning does not stream. Other
+  client libraries raise their own 400 errors (Anthropic's
+  `anthropic.BadRequestError` is not an `openai.BadRequestError`), and the
+  walk treats those as a route failure: a walked route falls through to the
+  next route, which then receives the screenshot, and a pinned route ends
+  `provider_failed`. The managed lease route turns every failure, a 400
+  included, into one unmarked error raised at once, so its 400 would leave
+  the step planning; visual calls cannot reach that route until #4698, and
+  the change that admits them must decide whether its 400 is marked.
 - `proposal_rejected`: a model answered, but its output was not a valid
   proposal (over 64 KiB, or not the required JSON object), it proposed an
   action the session does not offer or a click outside the screen, or the
@@ -274,19 +288,24 @@ is one of five values:
 `image_sent` says whether the screenshot left this host during the plan, read
 from the plan's own attempt rows: `none` when the plan wrote no row or every
 row says `not_sent`, `some` when any row says otherwise, and `unknown` when a
-row failed to write. `proposal_rejected` and `screen_changed` are always
+row failed to write. `request_rejected` is the exception for a plan with no
+row: the request went out, so with no row to say what it carried, the record
+says `unknown`, never `none`. `proposal_rejected` and `screen_changed` are always
 `some`, since a model answered. So `provider_failed` with `image_sent:
 "none"` means no route took the screenshot, including the case where every
 route was refused.
 
 Everything else leaves the record planning and UNKNOWN, as before: the step
-deadline, cancellation, execution-control and custody errors, a provider's
-400 rejection, a harness-owned route failure, a route-selection failure
-(including a walk that tried no route, because none was configured, every
-route was disabled or none was local in a local-only call), the plan's own
-model-call timeout, a failure of the second observation, any error that is
-not classified, and any failure after the proposal is bound. Whether the 400,
-harness-owned and route-selection cases should end `failed` is #4714. The
+deadline, cancellation, execution-control and custody errors, a harness-owned
+route failure, a route-selection failure (including a walk that tried no
+route, because none was configured, every route was disabled or none was
+local in a local-only call), the plan's own model-call timeout, a failure of
+the second observation, any error that is not classified, and any failure
+after the proposal is bound. rv-4714-1 keeps the harness-owned and
+route-selection cases planning: a transport error does not show that the
+harness turn ended, and the errors raised before any attempt are an open set
+with no closed type to allow. If visual planning ever streams, the change
+that makes it stream must mark the streaming walks under the same rules. The
 write of `failed` is never assumed to have landed. If it fails with an
 ordinary error, that is logged at WARNING by type only and the plan's own
 error is raised. The record stays planning, unless the error came after the

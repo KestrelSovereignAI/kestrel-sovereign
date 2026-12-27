@@ -856,16 +856,8 @@ async def test_an_unclassified_failure_leaves_the_step_planning(inference, error
     await _stays_planning(x)
 
 
-@pytest.mark.asyncio
-async def test_a_provider_rejection_that_is_not_the_walks_aggregate_leaves_the_step_planning(inference):
-    """A 400 is raised at once, not through ``state_aggregate_verdicts``."""
-    x = inference
-    x.state.error = "rejected"
-    with pytest.raises(ResourceUnsupported) as failed:
-        await _step(x)
-    assert type(failed.value) is ResourceUnsupported
-    x.state.error = None
-    await _stays_planning(x)
+# A provider's 400 ends the step ``request_rejected`` since #4714 (rv-4714-1):
+# see test_request_rejected_4714.py.
 
 
 @pytest.mark.asyncio
