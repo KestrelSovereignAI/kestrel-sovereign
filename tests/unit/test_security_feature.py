@@ -79,6 +79,17 @@ from kestrel_sovereign.features.security.hooks import SecurityHook
 from kestrel_sovereign.features.security.feature import SecurityFeature
 from kestrel_sovereign.features.spawn.feature import SpawnFeature
 from kestrel_sdk.hooks.base import HookInput, HookEvent, PermissionDecision
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
+
+
+def _sovereign_approves(security):
+    """Stand in for the Sovereign approving each ``set_permission`` change.
+
+    These tests are about which names and levels the tool accepts. Who may
+    approve a change, and that nothing is written until they do, is tested
+    in ``tests/unit/test_security_policy_chat_path.py``.
+    """
+    security._sovereign_approval = AsyncMock(return_value=None)
 
 
 # === PermissionStore Tests ===
@@ -462,7 +473,7 @@ class TestApprovalQueue:
             # Find the request
             pending = queue.pending_requests
             assert len(pending) == 1
-            await queue.submit_decision(pending[0].id, True, "session")
+            await queue.submit_decision(pending[0].id, True, "session", operator_caller=SOVEREIGN_DECIDER)
 
         asyncio.create_task(approve_later())
 
@@ -481,7 +492,7 @@ class TestApprovalQueue:
             await asyncio.sleep(0.1)
             pending = queue.pending_requests
             assert len(pending) == 1
-            await queue.submit_decision(pending[0].id, False, "denied")
+            await queue.submit_decision(pending[0].id, False, "denied", operator_caller=SOVEREIGN_DECIDER)
 
         asyncio.create_task(deny_later())
 
@@ -513,15 +524,15 @@ class TestApprovalQueue:
             assert len(pending) == 1
             req_id = pending[0].id
             # First decision: approve once. Must succeed.
-            result = await queue.submit_decision(req_id, True, "once")
+            result = await queue.submit_decision(req_id, True, "once", operator_caller=SOVEREIGN_DECIDER)
             assert result.in_memory is True
             assert result.persisted is True
             # Second decision: approve again with a different scope.
             # Must be rejected — same request, already decided.
-            result = await queue.submit_decision(req_id, True, "session")
+            result = await queue.submit_decision(req_id, True, "session", operator_caller=SOVEREIGN_DECIDER)
             assert result.in_memory is False
             # Even an opposite decision must be rejected.
-            result = await queue.submit_decision(req_id, False, "denied")
+            result = await queue.submit_decision(req_id, False, "denied", operator_caller=SOVEREIGN_DECIDER)
             assert result.in_memory is False
 
         asyncio.create_task(respond_twice())
@@ -550,7 +561,7 @@ class TestApprovalQueue:
             await asyncio.sleep(0.05)
             pending = queue.pending_requests
             assert len(pending) == 1
-            await queue.submit_decision(pending[0].id, True, "always")
+            await queue.submit_decision(pending[0].id, True, "always", operator_caller=SOVEREIGN_DECIDER)
 
         asyncio.create_task(approve_later())
 
@@ -632,7 +643,7 @@ class TestApprovalQueue:
             await asyncio.sleep(0.05)
             pending = queue.pending_requests
             assert len(pending) == 1
-            await queue.submit_decision(pending[0].id, True, "once")
+            await queue.submit_decision(pending[0].id, True, "once", operator_caller=SOVEREIGN_DECIDER)
 
         asyncio.create_task(approve_later())
 
@@ -799,7 +810,7 @@ class TestApprovalQueue:
         # the old behavior denied them.
         request_id = next(iter(queue._pending.keys()))
         result = await queue.submit_decision(
-            request_id, approved=True, scope="once",
+            request_id, approved=True, scope="once", operator_caller=SOVEREIGN_DECIDER,
         )
         assert result.in_memory is True
 
@@ -858,7 +869,7 @@ class TestApprovalQueue:
         # Find the queued request and resolve it as if the user clicked.
         request_id = next(iter(queue._pending.keys()))
         result = await queue.submit_decision(
-            request_id, approved=True, scope="once"
+            request_id, approved=True, scope="once", operator_caller=SOVEREIGN_DECIDER
         )
         assert result.in_memory is True
         approved, scope = await request_task
@@ -873,7 +884,7 @@ def _approval_queue_with_reply(permission_store, *, approved, scope):
 
     async def reply(request):
         pending = tuple(queue.pending_requests)
-        result = await queue.submit_decision(request.id, approved, scope)
+        result = await queue.submit_decision(request.id, approved, scope, operator_caller=SOVEREIGN_DECIDER)
         replies.append((request, pending, result))
 
     queue = ApprovalQueue(permission_store=permission_store, on_request_added=reply)
@@ -1100,7 +1111,7 @@ class TestSecurityHook:
         assert not pending.done()
 
         request = approval_queue.pending_requests[0]
-        await approval_queue.submit_decision(request.id, approved=True)
+        await approval_queue.submit_decision(request.id, approved=True, operator_caller=SOVEREIGN_DECIDER)
         output = await asyncio.wait_for(pending, timeout=1.0)
 
         assert output.permission_decision == PermissionDecision.ALLOW
@@ -1614,7 +1625,7 @@ class TestApprovalQueueScopePersistence:
         SESSION-level permission so the next call doesn't re-prompt."""
         async def approve_session(request):
             assert queue_with_store.pending_requests == [request]
-            await queue_with_store.submit_decision(request.id, True, "session")
+            await queue_with_store.submit_decision(request.id, True, "session", operator_caller=SOVEREIGN_DECIDER)
 
         queue_with_store.set_callback(approve_session)
         approved, scope = await queue_with_store.request_approval(
@@ -1633,7 +1644,7 @@ class TestApprovalQueueScopePersistence:
     @pytest.mark.asyncio
     async def test_always_scope_persists_via_direct_caller(self, queue_with_store, store):
         async def approve_always(request):
-            await queue_with_store.submit_decision(request.id, True, "always")
+            await queue_with_store.submit_decision(request.id, True, "always", operator_caller=SOVEREIGN_DECIDER)
 
         queue_with_store.set_callback(approve_always)
         approved, scope = await queue_with_store.request_approval(
@@ -1662,7 +1673,7 @@ class TestApprovalQueueScopePersistence:
         """``scope='once'`` should grant the current call but NOT persist —
         the user explicitly asked for one-time approval."""
         async def approve_once(request):
-            await queue_with_store.submit_decision(request.id, True, "once")
+            await queue_with_store.submit_decision(request.id, True, "once", operator_caller=SOVEREIGN_DECIDER)
 
         queue_with_store.set_callback(approve_once)
         approved, _ = await queue_with_store.request_approval(
@@ -1682,7 +1693,7 @@ class TestApprovalQueueScopePersistence:
         or which caller fired the request — the empty audit log on real
         agents was the most visible symptom of #785."""
         async def approve_session(request):
-            await queue_with_store.submit_decision(request.id, True, "session")
+            await queue_with_store.submit_decision(request.id, True, "session", operator_caller=SOVEREIGN_DECIDER)
 
         queue_with_store.set_callback(approve_session)
         await queue_with_store.request_approval(
@@ -1720,7 +1731,7 @@ class TestApprovalQueueScopePersistence:
         pending = queue_with_store.pending_requests
 
         result = await queue_with_store.submit_decision(
-            pending[0].id, True, "session"
+            pending[0].id, True, "session", operator_caller=SOVEREIGN_DECIDER
         )
         approved, scope = await request_task
 
@@ -1735,7 +1746,7 @@ class TestApprovalQueueScopePersistence:
         async def deny():
             await asyncio.sleep(0.05)
             pending = queue_with_store.pending_requests
-            await queue_with_store.submit_decision(pending[0].id, False, "denied")
+            await queue_with_store.submit_decision(pending[0].id, False, "denied", operator_caller=SOVEREIGN_DECIDER)
 
         asyncio.create_task(deny())
         approved, _ = await queue_with_store.request_approval(
@@ -1773,7 +1784,7 @@ class TestApprovalQueueScopePersistence:
         async def approve():
             await asyncio.sleep(0.05)
             pending = queue_without_store.pending_requests
-            await queue_without_store.submit_decision(pending[0].id, True, "session")
+            await queue_without_store.submit_decision(pending[0].id, True, "session", operator_caller=SOVEREIGN_DECIDER)
 
         asyncio.create_task(approve())
         approved, scope = await queue_without_store.request_approval(
@@ -1799,6 +1810,7 @@ class TestSecurityFeature:
     async def test_security_set_replaces_alias_grants_and_refuses_retired_groups(self, tmp_path):
         security = SecurityFeature(SimpleNamespace(storage_path=str(tmp_path / "security.db")))
         await security.initialize()
+        _sovereign_approves(security)
         store = security.permission_store
         await store.register_tool("ProxyFeature", "read", PermissionLevel.DENY)
         await store.register_tool("ProbeFeature", "read", PermissionLevel.ALLOW)
@@ -2289,6 +2301,7 @@ class TestSetPermissionUnknownTarget:
         feat = SecurityFeature(agent)
         feat.permission_store = PermissionStore(str(tmp_path / "security.db"))
         await feat.permission_store.initialize()
+        _sovereign_approves(feat)
         # Seed a real registered feature/tool, mirroring _register_all_tools.
         await feat.permission_store.register_tool(
             "WalletAgent", "get_balance", PermissionLevel.ASK

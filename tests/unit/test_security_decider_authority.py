@@ -72,11 +72,18 @@ def _security(agent):
     )
 
 
-async def _until_pending(queue, count: int = 1):
-    for _ in range(1000):
+async def _until_pending(queue, count: int = 1, *, within: float = 20.0):
+    """The newest pending request, once ``count`` are queued.
+
+    A real turn reaches its tool call after many awaits (context, storage),
+    so wait on the clock rather than a number of loop ticks.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + within
+    while loop.time() < deadline:
         if len(queue.pending_requests) >= count:
             return queue.pending_requests[-1]
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
     raise AssertionError("the approval request never reached the queue")
 
 
@@ -397,3 +404,24 @@ def test_every_call_to_submit_decision_in_the_package_names_its_decider():
         if decider is None or (isinstance(decider, ast.Constant) and decider.value is None)
     ]
     assert missing == [], f"submit_decision called without a decider at {missing}"
+
+
+async def test_a_model_call_inside_another_typed_command_is_not_that_command(tmp_path):
+    """A typed command whose work runs a model (a feature subagent) binds its
+    caller for the whole command. A decision tool the model calls there is
+    not the typed command, so it does not borrow the typer's authority."""
+    from kestrel_sovereign.auth import typed_command_scope
+    from kestrel_sovereign.llm.provider_policy import command_authored_scope
+
+    async with _auto_agent(tmp_path) as (agent, security):
+        queue = security.approval_queue
+        waiter = asyncio.create_task(queue.request_approval(*RISKY, timeout=60))
+        request = await _until_pending(queue)
+        try:
+            with command_authored_scope("cli"), typed_command_scope(SOVEREIGN):
+                result = await security.approve_request(request.id, scope="once")
+            assert "Owner decision required" in (result.error or ""), result
+            assert [r.id for r in queue.pending_requests] == [request.id]
+        finally:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)

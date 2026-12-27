@@ -15,6 +15,7 @@ from kestrel_sovereign.features.security.approval_queue import (
 )
 from kestrel_sovereign.features.security.permissions import PermissionStore
 from kestrel_sovereign.security.auto_approve import AutoApprovePolicy
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 pytestmark = pytest.mark.asyncio
 
@@ -173,7 +174,7 @@ async def test_public_decision_failure_settles_the_original_waiter_without_appro
             await queued.wait()
         request = queue.pending_requests[0]
         with pytest.raises(type(error)) as observer:
-            await queue.submit_decision(request.id, approved=True, scope="once")
+            await queue.submit_decision(request.id, approved=True, scope="once", operator_caller=SOVEREIGN_DECIDER)
         assert observer.value is error
         try:
             async with asyncio.timeout(1):
@@ -240,7 +241,7 @@ async def test_cancelled_public_decision_settles_its_original_waiter(
     try:
         async with asyncio.timeout(5):
             await queued.wait()
-            deciding = asyncio.create_task(queue.submit_decision(queue.pending_requests[0].id, True))
+            deciding = asyncio.create_task(queue.submit_decision(queue.pending_requests[0].id, True, operator_caller=SOVEREIGN_DECIDER))
             await entered.wait()
         deciding.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -286,7 +287,7 @@ async def test_handled_foreign_control_does_not_replace_a_successful_approval(na
     agent = await native_tool_effect_agent(did="did:test:ambient-approval-control")
     foreign = original_control(agent, "direct")
     async def approve(request):
-        await queue.submit_decision(request.id, approved=True, scope="once")
+        await queue.submit_decision(request.id, approved=True, scope="once", operator_caller=SOVEREIGN_DECIDER)
     queue = ApprovalQueue(on_request_added=approve)
     try:
         raise foreign
@@ -315,7 +316,7 @@ async def test_native_decision_failure_during_withdrawal_reaches_the_original_wa
     monkeypatch.setattr(store, "log_decision", original_audit_then_wait)
     submissions = []
     async def notify(request):
-        submissions.append(asyncio.create_task(queue.submit_decision(request.id, True)))
+        submissions.append(asyncio.create_task(queue.submit_decision(request.id, True, operator_caller=SOVEREIGN_DECIDER)))
         await entered.wait()
     async def withdraw(*args):
         withdrawing.set()
@@ -389,7 +390,7 @@ async def test_disconnected_waiter_leaves_claimed_ui_decision_with_its_original_
     try:
         async with asyncio.timeout(5):
             await queued.wait()
-            deciding = asyncio.create_task(queue.submit_decision(queue.pending_requests[0].id, True))
+            deciding = asyncio.create_task(queue.submit_decision(queue.pending_requests[0].id, True, operator_caller=SOVEREIGN_DECIDER))
             await entered.wait()
         waiter.cancel()
         disconnected = False
@@ -436,7 +437,7 @@ async def test_completed_decision_is_delivered_before_submitter_cancellation(tmp
         async with asyncio.timeout(5):
             await queued.wait()
             request = queue.pending_requests[0]
-            deciding = asyncio.create_task(queue.submit_decision(request.id, True))
+            deciding = asyncio.create_task(queue.submit_decision(request.id, True, operator_caller=SOVEREIGN_DECIDER))
             await entered.wait()
         operation = request.decision_operation
         # Canonical observation's completion callback is already registered.
@@ -486,13 +487,13 @@ async def test_disconnected_waiter_cannot_reopen_an_already_claimed_decision(tmp
         async with asyncio.timeout(5):
             await queued.wait()
             request = queue.pending_requests[0]
-            deciding = asyncio.create_task(queue.submit_decision(request.id, True))
+            deciding = asyncio.create_task(queue.submit_decision(request.id, True, operator_caller=SOVEREIGN_DECIDER))
             await entered.wait()
         operation = request.decision_operation
         waiter.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiter
-        second = await queue.submit_decision(request.id, False)
+        second = await queue.submit_decision(request.id, False, operator_caller=SOVEREIGN_DECIDER)
         release.set()
         first = await deciding
         assert not second.in_memory, "Disconnected waiter reopened an already claimed decision"

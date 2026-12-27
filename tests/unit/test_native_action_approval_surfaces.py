@@ -18,6 +18,7 @@ from tests.unit.test_governed_native_actions import ActionTool, context_for
 from tests.shared.agent_http import authenticated_agent_app
 from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.security.input_guardrails import MAX_TOOL_ARG_LENGTH
+from tests.shared.approval_deciders import typed_command
 
 
 @pytest.mark.asyncio
@@ -75,11 +76,13 @@ async def test_actual_native_approval_bus_and_http_refuse_remembered_scopes(
             session_id='owned-session', operation_id=uuid4().hex))
         second = await events.get()
         if native_consumer == 'approve-scope':
-            refused = await feature.approve_request(second['id'], scope='session')
+            with typed_command('approve'):
+                refused = await feature.approve_request(second['id'], scope='session')
             assert refused.status is ToolResultStatus.ERROR
             assert 'only once' in refused.error
             assert queue.pending_count == 1 and not call.done()
-        denied = await feature.deny_request(second['id'])
+        with typed_command('deny'):
+            denied = await feature.deny_request(second['id'])
         assert denied.status is ToolResultStatus.OK
         assert (await call)['success'] is False and len(tool.action_calls) == 1
         assert queue.pending_count == 0

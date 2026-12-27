@@ -37,6 +37,7 @@ from kestrel_sovereign.tools.effect_journal import (
 )
 from tests.unit.test_computer_use_feature import _audit_rows, _f137_config
 from tests.utils.native_tool_effects import drive_native
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 
 pytestmark = pytest.mark.timeout(60)
@@ -348,7 +349,7 @@ async def test_approving_an_orphaned_request_runs_nothing(
     expected = "RuntimeError: approval wait failed" if escapes else "approval:error"
     assert seen["result"]["error"] == expected, seen["result"]
 
-    decision = await queue.submit_decision(request.id, True, scope)
+    decision = await queue.submit_decision(request.id, True, scope, operator_caller=SOVEREIGN_DECIDER)
     for _ in range(5):
         await asyncio.sleep(0)
 

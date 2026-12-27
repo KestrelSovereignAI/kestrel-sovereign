@@ -17,6 +17,7 @@ from kestrel_sovereign.features.security.hooks import SecurityHook, MCP_TASK_SER
 from kestrel_sovereign.features.security.permissions import PermissionLevel, PermissionStore
 from kestrel_sovereign.features.security.args_summary import summarize_args
 from kestrel_sovereign.security.input_guardrails import MAX_TOOL_ARG_LENGTH, validate_tool_arguments
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 
 def context_for(binding, **changes):
@@ -163,12 +164,12 @@ async def test_native_approval_is_once_only_and_cannot_widen_ordinary_tool(host,
     try:
         request = await requests.get()
         assert request.native_action == context and request.to_dict()['native_action'] == context.to_dict()
-        refused, = await asyncio.gather(queue.submit_decision(request.id, True, scope), return_exceptions=True)
+        refused, = await asyncio.gather(queue.submit_decision(request.id, True, scope, operator_caller=SOVEREIGN_DECIDER), return_exceptions=True)
         assert isinstance(refused, DecisionResult)
         assert not refused.in_memory and not refused.persisted and 'only once' in refused.error
         assert not call.done() and queue.pending_count == 1
         assert await permissions.get_permission(binding.owner, binding.name) is PermissionLevel.ASK
-        accepted = await queue.submit_decision(request.id, True, 'once')
+        accepted = await queue.submit_decision(request.id, True, 'once', operator_caller=SOVEREIGN_DECIDER)
         assert accepted.in_memory and accepted.persisted and (await call)['success'] is True
         assert len(tool.action_calls) == 1 and tool.calls == []
         assert await permissions.get_permission(binding.owner, binding.name) is PermissionLevel.ASK
@@ -177,7 +178,7 @@ async def test_native_approval_is_once_only_and_cannot_widen_ordinary_tool(host,
                                                   operation_id=uuid4().hex))
         ordinary = await requests.get()
         assert ordinary.native_action is None and 'native_action' not in ordinary.to_dict()
-        await queue.submit_decision(ordinary.id, False, 'once')
+        await queue.submit_decision(ordinary.id, False, 'once', operator_caller=SOVEREIGN_DECIDER)
         assert (await call)['success'] is False and tool.calls == []
     finally:
         queue.cancel_all()
@@ -275,7 +276,7 @@ async def test_retained_prior_hook_cannot_change_native_params_while_approval_wa
         if rewritten:
             outputs[0].updated_input['inputResponses']['key'] = 'changed-retained-output'
         assert request.tool_args == {'inputResponses': {'key': 'approved'}}
-        await queue.submit_decision(request.id, True, 'once')
+        await queue.submit_decision(request.id, True, 'once', operator_caller=SOVEREIGN_DECIDER)
         assert (await call)['success'] is True
         assert tool.action_calls == [(context.to_dict(), {'inputResponses': {'key': 'approved'}})]
     finally:

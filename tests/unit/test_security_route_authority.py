@@ -12,6 +12,7 @@ caller each credential becomes is the one production builds.
 """
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -210,9 +211,13 @@ def test_security_mutation_authority_through_the_real_app(
     assert response.status_code == expected, response.text
     if expected == REFUSED:
         assert after == before
-        assert response.json()["detail"] == (
+        refusal = response.json()
+        assert refusal["detail"] == (
             "Changing security policy requires Sovereign authority."
         )
+        # The code the console prompts for the host key on, and on no other
+        # (rv-security-routes-2, item 2).
+        assert refusal["error"]["code"] == "sovereign_authority_required"
 
 
 @pytest.mark.parametrize("caller, expected", [
@@ -236,6 +241,49 @@ def test_a_request_without_credentials_never_reaches_a_mutation(host):
             response = client.request(method, path, json=body)
             assert response.status_code == 401, (method, path, response.text)
     assert host.store.get_global_auto_mode_scope() == "off"
+
+
+def _policy_lines(caplog):
+    return [
+        record.getMessage() for record in caplog.records
+        if record.getMessage().startswith("security_policy_decision ")
+    ]
+
+
+def test_each_gate_leaves_one_policy_line_naming_the_caller_by_digest(host, caplog):
+    """rv-security-routes-2, item 3: who changed what, without raw identity."""
+    from kestrel_sovereign.auth import caller_identity_digest
+
+    caplog.set_level(logging.INFO, logger="kestrel_sovereign.features.security.policy_authority")
+    with _client(host, JWT) as client:
+        response = client.post("/api/security/auto-mode", json={"scope": "always"})
+    assert response.status_code == REFUSED
+    request_id = response.headers.get("x-request-id") or response.json().get("correlation_id")
+
+    lines = _policy_lines(caplog)
+    member = CallerContext.authenticated(MEMBER, AuthMethod.JWT)
+    expected = [
+        f"gate=operator action=POST /api/security/auto-mode outcome=admitted auth_method=jwt "
+        f"caller_digest={caller_identity_digest(member)}",
+        f"gate=policy action=POST /api/security/auto-mode outcome=refused auth_method=jwt "
+        f"caller_digest={caller_identity_digest(member)}",
+    ]
+    assert [line.split(" request_id=")[0].removeprefix("security_policy_decision ")
+            for line in lines] == expected, lines
+    assert all(" request_id=" in line and not line.endswith("request_id=-") for line in lines), lines
+    if request_id:
+        assert all(line.endswith(f"request_id={request_id}") for line in lines), (lines, request_id)
+    assert MEMBER not in "\n".join(lines)
+
+
+def test_a_route_path_id_does_not_reach_the_policy_line(host, caplog):
+    caplog.set_level(logging.INFO, logger="kestrel_sovereign.features.security.policy_authority")
+    with _client(host, OAUTH) as client:
+        assert client.post("/api/security/cancel/req-secret-1").status_code == ALLOWED
+    lines = _policy_lines(caplog)
+    assert len(lines) == 1, lines
+    assert "action=POST /api/security/cancel/{request_id}" in lines[0]
+    assert "req-secret-1" not in lines[0]
 
 
 def _request_from(caller):
@@ -274,6 +322,9 @@ def test_operator_gate_refuses_transports_and_anonymous_callers(caller):
     with pytest.raises(HTTPException) as refused:
         require_security_operator(_request_from(caller))
     assert refused.value.status_code == 403
+    # No host key would make a transport an operator: the console must not
+    # prompt for one on this code.
+    assert refused.value.code == "security_operator_required"
 
 
 @pytest.mark.parametrize(
@@ -287,6 +338,7 @@ def test_only_the_sovereign_holds_policy_authority(caller):
     with pytest.raises(HTTPException) as refused:
         require_security_policy_authority(_request_from(caller))
     assert refused.value.status_code == 403
+    assert refused.value.code == "sovereign_authority_required"
 
 
 def test_the_sovereign_key_holds_policy_authority():
