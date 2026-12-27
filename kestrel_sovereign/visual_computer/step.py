@@ -8,6 +8,7 @@ claim ACK must serialize against every original writer before planning.
 import asyncio
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -19,13 +20,73 @@ from kestrel_sdk.resources import (
     ResourceOutcomeUnknown,
     ResourceScope,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_serializer,
+    model_validator,
+)
 
 from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError,
+    is_execution_control_error,
     require_execution_work,
 )
-from kestrel_sovereign.llm.image_transport import ATTRIBUTION_NOT_RETAINED
+from kestrel_sovereign.llm.image_transport import (
+    ATTRIBUTION_NOT_RETAINED,
+    IMAGE_SENT_SOME,
+    IMAGE_SENT_STATES,
+    VISION_CHECKS,
+)
+
+logger = logging.getLogger(__name__)
+
+# Why a step's plan failed, as its terminal record says (#4709, rv-4709-1).
+# Each is decided from the error's type where the plan failed, never from its
+# message; any other failure leaves the step planning, for reconciliation.
+PLAN_REFUSED_BEFORE_DISPATCH = "refused_before_dispatch"
+PLAN_RECORD_STORE_REFUSED = "record_store_refused"
+PLAN_PROVIDER_FAILED = "provider_failed"
+PLAN_PROPOSAL_REJECTED = "proposal_rejected"
+PLAN_SCREEN_CHANGED = "screen_changed"
+PLAN_FAILURE_REASONS = (
+    PLAN_REFUSED_BEFORE_DISPATCH,
+    PLAN_RECORD_STORE_REFUSED,
+    PLAN_PROVIDER_FAILED,
+    PLAN_PROPOSAL_REJECTED,
+    PLAN_SCREEN_CHANGED,
+)
+# A route answered before these, so the screenshot left (rv-4709-1a).
+_ANSWERED = (PLAN_PROPOSAL_REJECTED, PLAN_SCREEN_CHANGED)
+_FAILURE_FIELDS = ("reason", "refused_check", "image_sent")
+
+
+def _require_failure(reason, image_sent, refused_check):
+    """The closed facts a failed step records, and nothing else (rv-4709-1)."""
+    if reason not in PLAN_FAILURE_REASONS or image_sent not in IMAGE_SENT_STATES:
+        raise ValueError("unknown visual plan failure")
+    if (refused_check is not None) != (reason == PLAN_REFUSED_BEFORE_DISPATCH) or (
+        refused_check is not None and refused_check not in VISION_CHECKS
+    ):
+        raise ValueError("only a strict vision refusal names its check")
+    if reason in _ANSWERED and image_sent != IMAGE_SENT_SOME:
+        raise ValueError("a route answered, so the screenshot left")
+
+
+@dataclass(frozen=True)
+class PlanFailure:
+    """Why a visual plan failed and whether its screenshot left the host
+    (#4709, rv-4709-1). The planner attaches one to each error it raises for
+    an observed failure; the step records it."""
+
+    reason: str
+    image_sent: str
+    refused_check: str | None = None
+
+    def __post_init__(self):
+        _require_failure(self.reason, self.image_sent, self.refused_check)
 
 
 class StepIntent(BaseModel):
@@ -44,8 +105,34 @@ class PlanningRecord(BaseModel):
     kind: Literal["visual-step-v1"] = "visual-step-v1"
     intent: StepIntent
     session_sha256: str
-    state: Literal["planning", "finished"] = "planning"
+    state: Literal["planning", "finished", "failed"] = "planning"
     answer: str | None = Field(default=None, max_length=2000)
+    # Only a failed step carries these (#4709, rv-4709-1).
+    reason: str | None = None
+    refused_check: str | None = None
+    image_sent: str | None = None
+
+    @model_validator(mode="after")
+    def _require_phase(self):
+        if self.state == "failed":
+            if self.answer is not None:
+                raise ValueError("a failed step has no answer")
+            _require_failure(self.reason, self.image_sent, self.refused_check)
+        elif any(getattr(self, key) is not None for key in _FAILURE_FIELDS):
+            raise ValueError("only a failed step names a failure")
+        elif self.state == "planning" and self.answer is not None:
+            raise ValueError("a planning step has no answer")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_failure(self, handler):
+        # A planning or finished record serializes exactly as before #4709,
+        # so code that predates the failed state still opens it.
+        data = handler(self)
+        if self.state != "failed":
+            for key in _FAILURE_FIELDS:
+                data.pop(key, None)
+        return data
 
     def pending(self):
         return self.state == "planning"
@@ -118,6 +205,7 @@ class _OriginalVisualStep:
         self._active, self._phase = True, "issued"
         self._mutation = None
         self._claim = self._planning = self._proposal = None
+        self._bound = False
         runtime.repository._original_results[self] = self._admission
         try:
             self._check_original()
@@ -183,7 +271,13 @@ class _OriginalVisualStep:
         ):
             raise ExecutionAuthorityError("Original step mutation differs")
         record = json.loads(mutation._plain)
-        pending = int(record.get("state") != "finished")
+        step = record.get("kind") == "visual-step-v1"
+        failed = step and record.get("state") == "failed"
+        if failed != (mutation._mode == "fail"):
+            # The one transition into ``failed`` is its own mode (rv-4709-1).
+            raise ExecutionAuthorityError("Original step failure transition differs")
+        # Only a planning step, or a promoted action, awaits reconciliation.
+        pending = int(not step or record.get("state") == "planning")
         return mutation._plain, pending
 
     async def _write(self, record, parent, *, mode, expected=b""):
@@ -301,8 +395,9 @@ class _OriginalVisualStep:
 
     def bind_proposal(self, proposal):
         self._require_owner()
-        if self._phase != "planning" or self._proposal is not None:
+        if self._phase != "planning" or self._bound:
             raise ExecutionAuthorityError("Original visual step proposal differs")
+        self._bound = True
         if proposal is not None:
             if (
                 proposal.action_id != self.proposal_action_id()
@@ -375,6 +470,34 @@ class _OriginalVisualStep:
             "receipt": None,
         }
 
+    async def fail(self, parent, failure):
+        """End a plan that failed before any proposal was bound (rv-4709-1).
+
+        Only this live original owner writes ``failed``, under the session
+        lock, as a compare-and-swap against its own claim bytes. The phase
+        moves only once the native write is acknowledged; nothing assumes a
+        write whose acknowledgment was lost landed.
+        """
+        self._require_owner()
+        if (
+            self._phase != "planning"
+            or self._bound
+            or type(failure) is not PlanFailure
+            or parent.session != self._admission.session
+        ):
+            raise ExecutionAuthorityError("Original failed step differs")
+        terminal = PlanningRecord.model_validate(
+            {
+                **self._planning.model_dump(mode="python"),
+                "state": "failed",
+                "reason": failure.reason,
+                "refused_check": failure.refused_check,
+                "image_sent": failure.image_sent,
+            }
+        )
+        await self._write(terminal, parent, mode="fail", expected=self._claim)
+        self._phase = "failed"
+
     def close(self):
         if (
             self._admission.issuer is not self
@@ -423,6 +546,52 @@ def step_intent(runtime, context, session_id, action_id, prompt, configuration):
     )
 
 
+def _plan_failure(error):
+    """The observed failure a planner error carries, or ``None``.
+
+    An allowlist by type (rv-4709-1): only an error the planner raised for a
+    failure it classified carries one. Cancellation, the step deadline,
+    execution-control and custody errors and anything else carry none, so the
+    step stays planning.
+    """
+    from .inference import VisualPlanError
+
+    if isinstance(error, VisualPlanError) and type(error.plan_failure) is PlanFailure:
+        return error.plan_failure
+    return None
+
+
+async def _end_failed_plan(runtime, owner, scope, session_id, act, failure):
+    """Record an observed plan failure; the caller re-raises the original error.
+
+    A write that fails with an ordinary error is logged by type only. The
+    record then stays planning, for reconciliation as before (rv-4709-1),
+    unless the error came after the write committed, when it is failed. A native
+    refusal or a lost acknowledgment is execution-control evidence and is
+    raised in place of the plan's error; the record is then what the database
+    committed, which a repeat of the same ID reports.
+    """
+    if failure is None:
+        return
+    try:
+        async with runtime._lock(session_id):
+            parent = await runtime.repository.get(scope, session_id=session_id, guard=act)
+            await owner.fail(parent, failure)
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:  # noqa: BLE001 - the plan's own error is re-raised
+        if is_execution_control_error(error):
+            raise
+        # The error may come after the write committed (the owner's check
+        # refused in that instant), so the record may already be failed.
+        logger.warning(
+            "Visual step failure (%s) is unconfirmed (%s): the step record is "
+            "planning, or failed if the write committed; a repeat of the step ID says which",
+            failure.reason,
+            type(error).__name__,
+        )
+
+
 # A repeated step ID returns its stored outcome without planning again. Which
 # route saw the original observation is not stored with it (#3712, rv-3712-1):
 # that is on the first call's result and on the LLM telemetry rows.
@@ -445,9 +614,14 @@ async def run_step(
 
     ``admit_plan`` runs before a new step claims its planning record. It
     raises to refuse a step that may not plan now, which leaves no record to
-    reconcile; a planner that fails after the claim leaves its record for
-    reconciliation (#4699). It never runs for a repeated action ID, which
-    plans nothing.
+    reconcile (#4699). It never runs for a repeated action ID, which plans
+    nothing.
+
+    A plan that fails after the claim, before any proposal is bound, for a
+    reason the planner observed, ends the record as ``failed`` with that
+    reason and whether the screenshot left (#4709, rv-4709-1): the same ID
+    replays it and is never planned again, and a new ID may proceed. Any
+    other failure leaves the record planning, for reconciliation.
     """
     from .repository import ActionRecord
     from .runtime import VisualAction
@@ -485,6 +659,16 @@ async def run_step(
                                 "action_id": action_id,
                                 "state": "finished",
                                 "answer": previous.answer,
+                                "receipt": None,
+                                **_NOT_RETAINED,
+                            }
+                        if previous.state == "failed":
+                            # The ID is spent: never planned again (rv-4709-1).
+                            return {
+                                "action_id": action_id,
+                                "state": "failed",
+                                "reason": previous.reason,
+                                "image_sent": previous.image_sent,
                                 "receipt": None,
                                 **_NOT_RETAINED,
                             }
@@ -545,13 +729,26 @@ async def run_step(
                     )
                 ):
                     owner.proposal_action_id()  # ACK and original owner before any model/observation work.
-                    result = await planner(owner)
+                    try:
+                        result = await planner(owner)
+                    except BaseException as error:
+                        await _end_failed_plan(
+                            runtime, owner, scope, session_id, act, _plan_failure(error)
+                        )
+                        raise
                     owner._require_owner()
                     from kestrel_sdk.computer_use import ActionRequest
 
                     request = result["action_request"]
                     if request is not None:
-                        request = ActionRequest.model_validate_json(json.dumps(request))
+                        try:
+                            request = ActionRequest.model_validate_json(json.dumps(request))
+                        except ValidationError:
+                            await _end_failed_plan(
+                                runtime, owner, scope, session_id, act,
+                                PlanFailure(PLAN_PROPOSAL_REJECTED, IMAGE_SENT_SOME),
+                            )
+                            raise
                     owner.bind_proposal(request)
                     attributed = {
                         "attribution": result["attribution"],

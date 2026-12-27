@@ -16,10 +16,10 @@ import inspect
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from kestrel_sovereign._async_ownership import await_owned_task, raise_owned_outcome
 from kestrel_sovereign.security.access_log import redact_private_capability_tool_calls
-from kestrel_sovereign.llm.retry import state_aggregate_verdicts
+from kestrel_sovereign.llm.retry import mark_routes_spent, state_aggregate_verdicts
 from kestrel_sovereign.kestrel_config.constants import STORAGE_CACHE_TTL_SECONDS
 from typing import AsyncIterator, Awaitable, Callable, List, Dict, Any, Mapping, NamedTuple, Optional, Sequence, Union, Type, TYPE_CHECKING
 from uuid import uuid4
@@ -93,6 +93,9 @@ from .image_transport import (
     ATTRIBUTION_STORE_UNAVAILABLE,
     ATTACHABLE_FORMATS,
     IMAGE_RECORD_KEYS,
+    IMAGE_SENT_NONE,
+    IMAGE_SENT_SOME,
+    IMAGE_SENT_UNKNOWN,
     LEASE_MODEL_EVIDENCE,
     MODEL_DISCOVERED,
     NOT_SENT,
@@ -370,6 +373,26 @@ class AttributionRecordRefused(LLMServiceError):
                 f"model-call record unavailable: {reason}; route {sent['provider']} "
                 "had already received the request, and no other route was tried"
             )
+
+
+@dataclass(frozen=True)
+class CorrelationRecord:
+    """What the attempt rows of one record-requiring call hold (#4699, #4709).
+
+    ``attribution_state`` is ``first_call``, ``not_recorded`` (a row failed
+    to write, rv-4699-1) or ``metadata_withheld`` (a row was written without
+    its identifiers, rv-4699-2). ``image_sent`` is ``none``, ``some`` or
+    ``unknown`` (rv-4709-1).
+    """
+
+    attribution_state: str
+    image_sent: str
+
+
+@dataclass
+class _CorrelationNote:
+    state: str = ATTRIBUTION_FIRST_CALL
+    image_left: bool = False
 
 
 class VisionAdmissionRefused(LLMServiceError):
@@ -4830,10 +4853,10 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self._observability_store = store
         logger.info("LLM observability enabled")
 
-    #: How many correlation IDs of record-requiring calls whose rows fell
-    #: short are remembered until their caller asks. A caller asks right
-    #: after its own call, so this bounds only callers that never ask.
-    _CORRELATION_SHORTFALLS_KEPT = 1024
+    #: How many correlation IDs of record-requiring calls are remembered
+    #: until their caller asks. A caller asks right after its own call, so
+    #: this bounds only callers that never ask.
+    _CORRELATION_RECORDS_KEPT = 1024
 
     #: The identifiers a record-requiring call's row is joined by (#4699,
     #: rv-4699-2). The row counts as kept only when the store persisted each
@@ -4858,31 +4881,47 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         failure."""
         return self._llm_call_ledger().health
 
-    def _note_correlation_shortfall(self, correlation_id: str, state: str) -> None:
-        """Remember that a row of this correlation fell short: ``not_recorded``
-        when it failed to write, ``metadata_withheld`` when it was written
-        without its identifiers. ``not_recorded`` is never downgraded."""
-        shortfalls = getattr(self, "_correlation_shortfalls", None)
-        if shortfalls is None:
-            shortfalls = self._correlation_shortfalls = OrderedDict()
-        if shortfalls.get(correlation_id) != ATTRIBUTION_NOT_RECORDED:
-            shortfalls[correlation_id] = state
-        shortfalls.move_to_end(correlation_id)
-        while len(shortfalls) > self._CORRELATION_SHORTFALLS_KEPT:
-            shortfalls.popitem(last=False)
+    def _note_correlation(self, correlation_id: str, *, state: Optional[str] = None,
+                          image_left: bool = False) -> None:
+        """Remember what a row of this correlation says.
 
-    def correlation_record_state(self, correlation_id: str) -> str:
-        """What the rows of this correlation's attempts hold (#4699).
-
-        ``first_call`` when every row was written with its identifiers as
-        sent; ``not_recorded`` once any failed to write (rv-4699-1), which
-        wins; otherwise ``metadata_withheld`` once any was written without
-        them (rv-4699-2). Asking forgets the ID.
+        ``state`` is ``not_recorded`` when the row failed to write and
+        ``metadata_withheld`` when it was written without its identifiers;
+        ``not_recorded`` is never downgraded. ``image_left`` is set by a
+        written row that says the image was sent (rv-4709-1).
         """
-        shortfalls = getattr(self, "_correlation_shortfalls", None)
-        if shortfalls is None or correlation_id not in shortfalls:
-            return ATTRIBUTION_FIRST_CALL
-        return shortfalls.pop(correlation_id)
+        notes = getattr(self, "_correlation_records", None)
+        if notes is None:
+            notes = self._correlation_records = OrderedDict()
+        note = notes.get(correlation_id) or _CorrelationNote()
+        if state is not None and note.state != ATTRIBUTION_NOT_RECORDED:
+            note.state = state
+        note.image_left = note.image_left or image_left
+        notes[correlation_id] = note
+        notes.move_to_end(correlation_id)
+        while len(notes) > self._CORRELATION_RECORDS_KEPT:
+            notes.popitem(last=False)
+
+    def correlation_record(self, correlation_id: str) -> CorrelationRecord:
+        """What the rows of this correlation's attempts hold (#4699, #4709).
+
+        ``attribution_state`` is ``first_call`` when every row was written
+        with its identifiers as sent; ``not_recorded`` once any failed to
+        write (rv-4699-1), which wins; otherwise ``metadata_withheld`` once
+        any was written without them (rv-4699-2). ``image_sent`` is
+        ``unknown`` once any row failed to write, ``some`` once a written row
+        says the image was sent, and ``none`` otherwise (rv-4709-1). Asking
+        forgets the ID.
+        """
+        notes = getattr(self, "_correlation_records", None)
+        note = notes.pop(correlation_id, None) if notes is not None else None
+        if note is None:
+            return CorrelationRecord(ATTRIBUTION_FIRST_CALL, IMAGE_SENT_NONE)
+        if note.state == ATTRIBUTION_NOT_RECORDED:
+            image_sent = IMAGE_SENT_UNKNOWN
+        else:
+            image_sent = IMAGE_SENT_SOME if note.image_left else IMAGE_SENT_NONE
+        return CorrelationRecord(note.state, image_sent)
 
     def _row_kept_identity(self, sent: Mapping[str, Any], written: Any) -> bool:
         """Whether the store persisted each identifier as it was sent.
@@ -4902,12 +4941,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         The latch is shared by every call, so another call's row can clear it
         between two attempts of this one. A row of this call's own that failed
         still refuses the next attempt (rv-4699-1a): the ID stays noted until
-        the caller asks :meth:`correlation_record_state`.
+        the caller asks :meth:`correlation_record`.
         """
         if getattr(context, "require_record", False):
             reason = self.attribution_record_refusal()
-            shortfalls = getattr(self, "_correlation_shortfalls", None) or {}
-            if reason is None and shortfalls.get(context.correlation_id) == ATTRIBUTION_NOT_RECORDED:
+            note = (getattr(self, "_correlation_records", None) or {}).get(context.correlation_id)
+            if reason is None and note is not None and note.state == ATTRIBUTION_NOT_RECORDED:
                 # A row written without its identifiers is a successful
                 # write and refuses nothing (rv-4699-2).
                 reason = ATTRIBUTION_STORE_FAILING
@@ -5763,7 +5802,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     # the failure is an ERROR, joined to the dispatch and
                     # usage lines. Every HTTP request carries a correlation
                     # ID, so that alone does not mark such a call.
-                    self._note_correlation_shortfall(context.correlation_id, ATTRIBUTION_NOT_RECORDED)
+                    self._note_correlation(context.correlation_id, state=ATTRIBUTION_NOT_RECORDED)
                     logger.error(
                         "Observability store failed for attributed LLM call "
                         "correlation_id=%s attempt_id=%s: %s",
@@ -5780,9 +5819,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 # A row written without its identifiers still landed: it
                 # neither sets the latch nor counts as a failure (rv-4699-2).
                 self._llm_call_ledger().landed()
-                if (context.require_record and context.correlation_id
-                        and not self._row_kept_identity(record_metadata, written)):
-                    self._note_correlation_shortfall(context.correlation_id, ATTRIBUTION_METADATA_WITHHELD)
+                if context.require_record and context.correlation_id:
+                    identity_withheld = not self._row_kept_identity(record_metadata, written)
+                    # Any value but ``not_sent``, or none at all, may have
+                    # carried the image (rv-4709-1).
+                    image_left = record_metadata.get("image_transport") != NOT_SENT
+                    if identity_withheld or image_left:
+                        self._note_correlation(
+                            context.correlation_id,
+                            state=ATTRIBUTION_METADATA_WITHHELD if identity_withheld else None,
+                            image_left=image_left,
+                        )
 
         # Prometheus metrics (no-op when prometheus-client not installed)
         try:
@@ -7950,9 +7997,12 @@ No other text or formatting.
                 last_error = e
                 route_errors.append(e)
                 if explicit_selection:
-                    raise LLMServiceError(
+                    # Its one route is spent. Marked, not stamped: its cause
+                    # is that route's error and carries the verdicts (#4709,
+                    # rv-4709-1b).
+                    raise mark_routes_spent(LLMServiceError(
                         f"Selected route {provider['name']} failed: {diagnostic}"
-                    ) from e
+                    ), [e]) from e
                 if self._configured_routes_exhausted(
                     providers, provider_index, configured_vendors
                 ):
@@ -7976,7 +8026,7 @@ No other text or formatting.
                     # This too is an aggregate of every attempted route: its
                     # verdicts describe them all, not this route's error.
                     state_aggregate_verdicts(exhausted, route_errors)
-                    raise exhausted from e
+                    raise mark_routes_spent(exhausted, route_errors) from e
                 logger.warning(
                     "Falling through from %s in generate_with_messages: %s",
                     provider["name"], diagnostic,
@@ -7988,7 +8038,7 @@ No other text or formatting.
             f"(last: {last_provider_name}): {type(last_error).__name__ if _redact else last_error}"
         )
         state_aggregate_verdicts(aggregate, route_errors)
-        raise aggregate from last_error
+        raise mark_routes_spent(aggregate, route_errors) from last_error
 
     # generate_stream, stream_with_messages, and stream_with_tool_detection
     # are provided by StreamingMixin

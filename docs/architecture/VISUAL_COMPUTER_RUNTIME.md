@@ -224,7 +224,9 @@ is introduced, and the current claim writer has no late-result privilege.
 The claim binds the original owner/session, prompt and host model/configuration
 facts. A repeat checks the same row before inference: a terminal SDK receipt or
 host no-action result is returned, while planning and uncertain dispatch remain
-UNKNOWN and are never planned or typed again. Changed prompt, configuration or
+UNKNOWN and are never planned or typed again. The one exception is a plan that
+the step's own owner saw fail before any proposal was bound: that step ends
+`failed` (below). Changed prompt, configuration or
 source facts conflict with that original ID. Real input reconciliation also
 requires STATUS; returning an already terminal result does not. A host no-action
 result is a separate terminal fact with `receipt=null`, not an SDK input receipt.
@@ -235,6 +237,73 @@ charged across restart, Stop and physical release. Terminal payload reclamation
 follows the existing verified-release rules; unresolved ownership is not freed
 from task completion or inventory absence. The existing 15-second action
 proposal, frame, lease and original operation deadlines remain unchanged.
+
+A step whose plan fails before a proposal is bound ends `failed` (#4709,
+rulings rv-4709-1, rv-4709-1a and rv-4709-1b), but only when the live step
+owner saw the failure and its type says how the plan ended. The owner writes `failed` under
+the session lock, as a compare-and-swap against the planning record it
+claimed, through its own native write mode, and only while no proposal is
+bound. A failed record is not pending, so the session can take a new step.
+The first call still raises its original error unchanged, unless writing
+`failed` produced execution-control evidence (below). The same step ID
+then returns `{"action_id", "state": "failed", "reason", "image_sent",
+"receipt": null}` with `attribution: null` and `attribution_state:
+"not_retained"`, and is never planned again; a new step ID may run. `reason`
+is one of five values:
+
+- `refused_before_dispatch`: the managed lease route refused the screenshot
+  before sending it. Only this reason carries `refused_check`, which names the
+  check that refused. A route-qualified pin never takes the lease route, so a
+  pinned call reaches it only with a bare model name.
+- `record_store_refused`: the model-call store refused the plan after the
+  claim (see the model-call rows below).
+- `provider_failed`: the routes the call tried are spent. Either every route
+  the walk tried failed or was refused, or the preferred vendor's routes ran
+  out and only unconfigured vendors were left, or the route the call pinned
+  (a route-qualified model such as `openai:first`) failed or was refused. The
+  LLM service marks exactly these three errors (`mark_routes_spent` in
+  `llm/retry.py`), and only when at least one route was tried. A route
+  refused inside the walk counts as tried, whether the vision gate refused it
+  or its catalog lacks the model.
+- `proposal_rejected`: a model answered, but its output was not a valid
+  proposal (over 64 KiB, or not the required JSON object), it proposed an
+  action the session does not offer or a click outside the screen, or the
+  action request built from it was invalid.
+- `screen_changed`: the screen changed while the model was planning.
+
+`image_sent` says whether the screenshot left this host during the plan, read
+from the plan's own attempt rows: `none` when the plan wrote no row or every
+row says `not_sent`, `some` when any row says otherwise, and `unknown` when a
+row failed to write. `proposal_rejected` and `screen_changed` are always
+`some`, since a model answered. So `provider_failed` with `image_sent:
+"none"` means no route took the screenshot, including the case where every
+route was refused.
+
+Everything else leaves the record planning and UNKNOWN, as before: the step
+deadline, cancellation, execution-control and custody errors, a provider's
+400 rejection, a harness-owned route failure, a route-selection failure
+(including a walk that tried no route, because none was configured, every
+route was disabled or none was local in a local-only call), the plan's own
+model-call timeout, a failure of the second observation, any error that is
+not classified, and any failure after the proposal is bound. Whether the 400,
+harness-owned and route-selection cases should end `failed` is #4714. The
+write of `failed` is never assumed to have landed. If it fails with an
+ordinary error, that is logged at WARNING by type only and the plan's own
+error is raised. The record stays planning, unless the error came after the
+write committed (the step's authority was withdrawn in that instant), when it
+is `failed`; a repeat of the same step ID says which. If the native writer
+refuses it (the compare-and-swap found other bytes) or its acknowledgment is
+lost, that is execution-control evidence and reaches the caller in place of
+the plan's error. The record is then what the database committed: planning
+after a refusal, and `failed` when the write committed before its
+acknowledgment was lost, which a repeat of the same ID reports. A planning
+record that an earlier release left behind stays UNKNOWN; nothing sweeps it.
+The record keeps its kind, `visual-step-v1`. `reason`, `refused_check` and
+`image_sent` appear only on a failed record, so planning and finished records
+are written exactly as before. Downgrading is
+fail-closed: code from before #4709 cannot read a failed record and raises
+`CustodyIntegrityError` for it. What that code then does with the session has
+not been established.
 
 Each proposal starts with a fresh driver screenshot and retains the original
 session/grant/privacy operation through model delivery. PNG identity, dimensions,
@@ -342,9 +411,9 @@ rv-4699-1a). `plan` checks before it observes, and `visual_computer_step`
 before it claims its planning record, so a step refused there leaves nothing
 to reconcile and the same step ID can run once the store is back. If the
 latch is set after that check, while the step is planning, the refusal comes
-after the claim: like any plan that fails after its claim, it leaves the
-planning record UNKNOWN, and the session takes no new step until it is
-released (#4709). With no model-call store attached to the LLM service it
+after the claim, and the step ends `failed` with `reason:
+"record_store_refused"` (#4709, above). With no model-call store attached to
+the LLM service it
 raises `VisualRecordRefused`, a `ResourceUnsupported` whose `reason` is
 `visual_attribution_store_unavailable`, with a message that says how a store
 is attached. An

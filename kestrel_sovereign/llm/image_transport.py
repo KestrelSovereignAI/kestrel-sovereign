@@ -49,6 +49,15 @@ ATTRIBUTION_NOT_RECORDED = "not_recorded"
 ATTRIBUTION_METADATA_WITHHELD = "metadata_withheld"
 ATTRIBUTION_NOT_RETAINED = "not_retained"
 
+# Whether a visual plan's screenshot reached any provider, from its attempt
+# rows (#4709, rv-4709-1): ``none`` only when every attempt row says
+# ``not_sent``; ``unknown`` once any row failed to write, which never reads as
+# ``none``; ``some`` otherwise.
+IMAGE_SENT_NONE = "none"
+IMAGE_SENT_SOME = "some"
+IMAGE_SENT_UNKNOWN = "unknown"
+IMAGE_SENT_STATES = (IMAGE_SENT_NONE, IMAGE_SENT_SOME, IMAGE_SENT_UNKNOWN)
+
 # The formats an adapter's ``attach_images_to_last_user_message`` builds.
 ATTACHABLE_FORMATS = frozenset({
     OPENAI_IMAGE_URL, ANTHROPIC_CONTENT_BLOCK, GEMINI_INLINE_DATA, OLLAMA_IMAGES,

@@ -9,7 +9,7 @@ import logging
 import math
 import random
 from datetime import UTC, datetime, timedelta
-from typing import Any, Callable, Iterable, Optional, TypeVar
+from typing import Any, Callable, Iterable, Optional, Sequence, TypeVar
 
 import httpx
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError, await_execution_work, is_execution_control_error
@@ -308,6 +308,44 @@ def state_aggregate_verdicts(
         first_unfinished_attempt(route_errors),
     )
     return aggregate
+
+
+#: Presence marks an error as the end of a call whose routes are spent. Its
+#: value carries no meaning, and no verdict reader reads it (#4709, rv-4709-1b).
+ROUTES_SPENT_ATTR = "routes_spent"
+
+
+def mark_routes_spent(
+    error: BaseException,
+    route_errors: Sequence[BaseException],
+) -> BaseException:
+    """Mark ``error`` as raised because every route it tried failed (#4709).
+
+    Called at exactly three raises of the non-streaming
+    ``generate_with_messages``, on the error each one builds: the walk's
+    aggregate, a preferred vendor exhausted, and an explicit selection whose
+    route failed. A walk that tried no route spent nothing, so its aggregate
+    is not marked: when none was configured, every one was skipped or none
+    was available, that is a route-selection failure (rv-4709-1a A4). Returns
+    ``error``.
+    """
+    if route_errors:
+        setattr(error, ROUTES_SPENT_ATTR, True)
+    return error
+
+
+def routes_spent(error: BaseException) -> bool:
+    """Whether ``error`` is the service's own report that the routes it tried
+    are spent (#4709, rulings rv-4709-1a and rv-4709-1b).
+
+    True only for an exact ``LLMServiceError`` that :func:`mark_routes_spent`
+    marked. The marker's presence counts, not its value. A subclass, a
+    wrapper of a marked error, an error raised at once (a provider 400, a
+    harness-owned failure) and a route-selection error are not.
+    """
+    from kestrel_sovereign.llm.service import LLMServiceError
+
+    return type(error) is LLMServiceError and ROUTES_SPENT_ATTR in vars(error)
 
 
 def retry_after_seconds(error: Exception) -> Optional[float]:

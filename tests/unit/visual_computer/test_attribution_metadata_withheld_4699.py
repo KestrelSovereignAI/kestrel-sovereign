@@ -345,10 +345,10 @@ def test_not_recorded_is_never_downgraded(inference):
     # Within one walk a failed row refuses the next attempt, so a withheld
     # row cannot follow it there; the service holds the rule regardless.
     service = inference.service
-    service._note_correlation_shortfall("c", "not_recorded")
-    service._note_correlation_shortfall("c", "metadata_withheld")
-    service._note_correlation_shortfall("w", "metadata_withheld")
-    service._note_correlation_shortfall("w", "not_recorded")
+    service._note_correlation("c", state="not_recorded")
+    service._note_correlation("c", state="metadata_withheld")
+    service._note_correlation("w", state="metadata_withheld")
+    service._note_correlation("w", state="not_recorded")
 
-    assert service.correlation_record_state("c") == "not_recorded"
-    assert service.correlation_record_state("w") == "not_recorded"
+    assert service.correlation_record("c").attribution_state == "not_recorded"
+    assert service.correlation_record("w").attribution_state == "not_recorded"
