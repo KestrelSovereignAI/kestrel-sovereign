@@ -2222,9 +2222,12 @@ class StreamingMixin:
         for info in models:
             if getattr(info, "id", None) != model:
                 continue
-            prov = getattr(info, "provider", None)
-            # Guard against id collisions across providers.
-            if prov in (None, provider_name, vendor):
+            # Only this route's own vendor speaks for the model. Model IDs
+            # collide across vendors, and an entry that names no provider
+            # (``ModelInfo.provider`` is required, so only a malformed record
+            # lacks one) is evidence about no vendor in particular: it must
+            # not admit images for this route (#4699 item 4).
+            if getattr(info, "provider", None) in (provider_name, vendor):
                 return bool(getattr(info, "supports_vision", False))
         return None
 
