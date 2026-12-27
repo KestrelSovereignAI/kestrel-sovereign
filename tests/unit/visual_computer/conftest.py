@@ -25,7 +25,8 @@ from kestrel_sovereign.visual_computer.runtime import VisualAction, VisualComput
 class Adapter:
     driver_id = "test-driver"
 
-    def __init__(self):
+    def __init__(self, location="local"):
+        self.location = location
         self.effects = 0
         self.acquires = 0
         self.sessions = {}
@@ -37,11 +38,11 @@ class Adapter:
         self.last_connection = None
 
     async def capabilities(self):
-        return EnvironmentCapabilities(provider_id="test-provider", location="local", surfaces=frozenset({"browser"}), operations=frozenset({"screenshot", "click", "type", "takeover"}))
+        return EnvironmentCapabilities(provider_id="test-provider", location=self.location, surfaces=frozenset({"browser"}), operations=frozenset({"screenshot", "click", "type", "takeover"}))
 
     async def quote(self, request):
         return EnvironmentQuote(quote_id="quote", request_id=request.request_id, request_sha256=request.digest(), scope=request.scope,
-            provider_id=request.provider_id, location="local", expires_at=request.expires_at, hourly_cost_usd=Decimal("0"), estimated_total_cost_usd=Decimal("0"), capabilities=await self.capabilities())
+            provider_id=request.provider_id, location=self.location, expires_at=request.expires_at, hourly_cost_usd=Decimal("0"), estimated_total_cost_usd=Decimal("0"), capabilities=await self.capabilities())
 
     async def acquire(self, request, quote):
         self.acquires += 1
@@ -49,7 +50,7 @@ class Adapter:
             self.unknown_acquire = False
             raise ResourceOutcomeUnknown("acquisition acknowledgement lost")
         return EnvironmentLease(lease_id="lease", request_id=request.request_id, quote_id=quote.quote_id, scope=request.scope,
-            provider_id=request.provider_id, location="local", expires_at=request.expires_at, state="ready", provider_resource_id="physical-worker")
+            provider_id=request.provider_id, location=self.location, expires_at=request.expires_at, state="ready", provider_resource_id="physical-worker")
 
     async def inspect(self, scope, lease):
         return lease
