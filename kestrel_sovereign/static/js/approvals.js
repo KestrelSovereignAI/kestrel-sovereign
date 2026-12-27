@@ -51,6 +51,7 @@ async function decide(approvalId, approved, scope, remember) {
     try {
         const res = await API.request('/api/security/approve', {
             method: 'POST',
+            sovereignStepUp: true,
             body: JSON.stringify({
                 approval_id: approvalId,
                 approved,

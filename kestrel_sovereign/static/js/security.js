@@ -389,6 +389,7 @@ export const Security = {
         try {
             const response = await API.request('/api/security/approve', {
                 method: 'POST',
+                sovereignStepUp: true,
                 body: JSON.stringify({
                     approval_id: approvalId,
                     approved,
@@ -623,6 +624,7 @@ export const Security = {
                 : {};
             const response = await API.request('/api/security/permissions', {
                 method: 'POST',
+                sovereignStepUp: true,
                 headers,
                 body: JSON.stringify({
                     feature: featureName,
@@ -662,6 +664,7 @@ export const Security = {
                 : {};
             const response = await API.request('/api/security/permissions/feature', {
                 method: 'POST',
+                sovereignStepUp: true,
                 headers,
                 body: JSON.stringify({
                     feature: featureName,
@@ -899,6 +902,7 @@ export const Security = {
     async setGlobalAutoScope(scope) {
         const response = await API.request('/api/security/auto-mode', {
             method: 'POST',
+            sovereignStepUp: true,
             body: JSON.stringify({ scope })
         });
         this._applyAutoModeResponse(response);

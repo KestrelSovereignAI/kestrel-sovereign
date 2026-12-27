@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
     createApiClient,
@@ -1285,6 +1286,7 @@ test('a Sovereign-only refusal asks for the host key once and retries with it', 
 
     const result = await client.request('/api/security/auto-mode', {
         method: 'POST',
+        sovereignStepUp: true,
         body: JSON.stringify({ scope: 'always' }),
     });
 
@@ -1311,7 +1313,7 @@ test('a rejected host key is not asked for again, recovered, or kept', async () 
     const { client, sessionStorage, prompts } = createStepUpClient(fetchFn, 'wrong-key');
 
     await assert.rejects(
-        client.request('/api/security/permissions', { method: 'POST', body: '{}' }),
+        client.request('/api/security/permissions', { method: 'POST', sovereignStepUp: true, body: '{}' }),
         (error) => error.status === 401,
     );
 
@@ -1333,7 +1335,7 @@ test('a key that is still not the Sovereign\'s ends the request without a second
     const { client, sessionStorage, prompts } = createStepUpClient(fetchFn, 'delegated-operator-key');
 
     await assert.rejects(
-        client.request('/api/security/permissions', { method: 'POST', body: '{}' }),
+        client.request('/api/security/permissions', { method: 'POST', sovereignStepUp: true, body: '{}' }),
         (error) => error.status === 403 && error.code === 'sovereign_authority_required',
     );
     assert.equal(prompts.length, 1);
@@ -1346,7 +1348,7 @@ test('cancelling the host-key prompt surfaces the refusal and sends nothing more
     const { client, prompts } = createStepUpClient(fetchFn, null);
 
     await assert.rejects(
-        client.request('/api/security/permissions', { method: 'POST', body: '{}' }),
+        client.request('/api/security/permissions', { method: 'POST', sovereignStepUp: true, body: '{}' }),
         (error) => error.status === 403 && error.code === 'sovereign_authority_required',
     );
     assert.equal(prompts.length, 1);
@@ -1362,11 +1364,54 @@ test('only the Sovereign-authority code asks for the host key', async () => {
         const fetchFn = createFetchQueue(jsonResponse(403, refusal));
         const { client, prompts } = createStepUpClient(fetchFn, 'host-key-entered');
         await assert.rejects(
-            client.request('/api/security/approve', { method: 'POST', body: '{}' }),
+            client.request('/api/security/approve', { method: 'POST', sovereignStepUp: true, body: '{}' }),
             (error) => error.status === 403,
         );
         assert.equal(prompts.length, 0, JSON.stringify(refusal));
         assert.equal(fetchFn.calls.length, 1);
+    }
+});
+
+test('a refusal on a request that did not ask to step up never opens the key prompt', async () => {
+    // Host Stop, Hold and release send the same code from routes the console
+    // reads in the background; a poll must not open a modal (review P2-1).
+    for (const call of [
+        (client) => client.requestHost('/api/host/stop/circuit'),
+        (client) => client.request('/api/security/pending'),
+        (client) => client.request('/api/security/permissions', { method: 'POST', body: '{}' }),
+    ]) {
+        const fetchFn = createFetchQueue(jsonResponse(403, SOVEREIGN_REFUSAL));
+        const { client, prompts } = createStepUpClient(fetchFn, 'host-key-entered');
+        await assert.rejects(call(client), (error) => error.status === 403);
+        assert.equal(prompts.length, 0, String(call));
+        assert.equal(fetchFn.calls.length, 1);
+    }
+});
+
+test('each console change to security policy asks to step up', () => {
+    const root = new URL('../../kestrel_sovereign/static/js/', import.meta.url);
+    const sites = {
+        'security.js': [
+            '/api/security/approve',
+            '/api/security/permissions',
+            '/api/security/permissions/feature',
+            '/api/security/auto-mode',
+        ],
+        'approvals.js': ['/api/security/approve'],
+    };
+    for (const [file, routes] of Object.entries(sites)) {
+        const source = readFileSync(new URL(file, root), 'utf8');
+        for (const route of routes) {
+            const pattern = new RegExp(
+                `API\\.request\\('${route.replace(/\//g, '\\/')}', \\{([^}]*)`,
+                'g',
+            );
+            const calls = [...source.matchAll(pattern)].filter((m) => /method: 'POST'/.test(m[1]));
+            assert.ok(calls.length > 0, `${file} posts to ${route}`);
+            for (const call of calls) {
+                assert.match(call[1], /sovereignStepUp: true/, `${file} ${route}`);
+            }
+        }
     }
 });
 
