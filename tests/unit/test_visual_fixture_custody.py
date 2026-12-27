@@ -738,3 +738,25 @@ async def test_a_removal_custody_cannot_name_is_not_made(refused):
     assert {final, step} <= set(daemon.images)
     assert not any(command[:2] == ["image", "rm"] for command in daemon.commands)
     assert bool(daemon.containers) is (refused == "container")
+
+
+@pytest.mark.asyncio
+async def test_the_fixture_writes_custody_before_each_removal():
+    """``finish_run`` hands the helper its ``record``, so custody names each removal before it is made."""
+    from tests.integration.visual_product_run import finish_run
+
+    daemon, window, step, final = _built_with_a_worker()
+    custody = _custody()
+    writes = []
+
+    def record():
+        removals = [command for command in daemon.commands
+                    if command[:2] in (["container", "rm"], ["image", "rm"])]
+        writes.append((list(custody["forced_cleanup_containers"]), custody["image_id"], len(removals)))
+
+    with pytest.raises(AssertionError, match="forced cleanup"):
+        await finish_run(daemon, stop_host=_host_stops, custody=custody, record=record,
+                         label=LABEL, identity=IDENTITY, tag=TAG, window=window)
+    worker = "worker".ljust(64, "c")
+    assert writes[:2] == [([worker], None, 0), ([worker], final, 1)]
+    assert not daemon.containers and set(daemon.images) == {fake_id("base")}
