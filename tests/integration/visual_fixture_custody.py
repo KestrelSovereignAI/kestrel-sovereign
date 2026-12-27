@@ -19,7 +19,9 @@ on 2026-12-26:
 * The daemon uses the containerd image store. ``image inspect`` reports
   ``RepoTags: []`` for a build intermediate. A base image pulled by
   ``name:tag@digest`` during the build keeps ``name:tag@digest`` in its
-  ``RepoTags``.
+  ``RepoTags``. On the classic store (measured 2026-12-27) the same pull
+  leaves ``RepoTags: []`` and only ``RepoDigests``, and ``image rm`` stops
+  pruning at it all the same: a digest is a reference too.
 * ``image rm <tag>`` prunes the image's untagged parents. When the build
   reused a cached step that predated the run, that older image was deleted
   too. With ``--no-cache`` the build reused nothing, the older image
@@ -53,15 +55,16 @@ So the fixture does these things:
   here, because its behaviour with shared references and retags is unproven.
   Any such image leaves cleanup unconfirmed, so an operator must check it
   with ``docker image history <id>`` before removing it.
-* It records, but does not remove, tagged images that arrived during the build.
-  These are the base image it pulled, or another client's images. Confirmed
-  cleanup means nothing this run *built* remains. A pulled base is an input,
-  and on the required disposable daemon it goes with the daemon.
+* It records, but does not remove, images that arrived during the build
+  with a tag or a digest. These are the base image it pulled, or another
+  client's images. Confirmed cleanup means nothing this run *built* remains.
+  A pulled base is an input, and on the required disposable daemon it goes
+  with the daemon.
 
-* Before it removes the image through its tag, it proves that every untagged
-  parent the removal could prune appeared during the run's build. If any
-  parent fails that proof, it removes the image with ``--no-prune`` and leaves
-  cleanup unconfirmed.
+* Before it removes the image through its tag, it proves that every
+  unreferenced parent the removal could prune appeared during the run's
+  build. If any parent fails that proof, it removes the image with
+  ``--no-prune`` and leaves cleanup unconfirmed.
 * It lists every image immediately before and immediately after the
   removal, and checks that the images that disappeared are exactly the ones
   proven to be the run's (ruling rv-4674-1). It does not read the
@@ -70,7 +73,9 @@ So the fixture does these things:
   and raised, and nothing is repaired. This catches the tag moving, between
   the inspection and the removal, to an image whose last tag it was: Docker
   then deletes that image. A tag moved to an image that keeps another tag
-  deletes nothing and is not caught (#4670).
+  deletes nothing; the run's own image then stays and is refused as left
+  behind, but the other image's lost tag is neither named nor repaired
+  (#4670).
 
   The check has two known limits. Another client deleting its own image
   between the two listings looks like a deletion beyond the run, a false
@@ -121,12 +126,17 @@ async def _image(boundary, reference):
         return None
 
 
+def _referenced(image):
+    """Whether a tag or a digest refers to ``image``: either stops ``image rm`` from pruning it."""
+    return bool(image.get("RepoTags") or image.get("RepoDigests"))
+
+
 async def _prunable_parents(boundary, image):
-    """The untagged ancestors ``image rm`` may prune: the ``Parent`` chain up to the first tagged image."""
+    """The unreferenced ancestors ``image rm`` may prune: the ``Parent`` chain up to the first referenced image."""
     chain, parent = [], image.get("Parent")
     while parent:
         ancestor = await _image(boundary, parent)
-        if ancestor is None or ancestor.get("RepoTags"):
+        if ancestor is None or _referenced(ancestor):
             break
         chain.append(parent)
         parent = ancestor.get("Parent")
@@ -256,14 +266,14 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
             inspected = await _image(boundary, candidate)
             if inspected is None:
                 continue
-            if inspected.get("RepoTags"):
-                arrived[candidate] = inspected["RepoTags"]
+            if _referenced(inspected):
+                arrived[candidate] = [*(inspected.get("RepoTags") or ()), *(inspected.get("RepoDigests") or ())]
                 continue
             history = (await boundary.invoke(["image", "history", "--no-trunc", "--format", "{{.CreatedBy}}",
                                               candidate])).decode().splitlines()
             orphans[candidate] = history[0] if history else ""
     custody["build_orphan_candidates"] = orphans
-    custody["tagged_images_arrived_during_build"] = arrived
+    custody["referenced_images_arrived_during_build"] = arrived
     custody["build_end_observed"] = window is None or window.after is not None
     if refusals:
         raise RuntimeError("refusing cleanup: " + "; ".join(refusals))

@@ -44,9 +44,11 @@ class Daemon:
         # Measured on the classic store: ``image rm`` also prints freed layers as ``Deleted:``.
         self.reported_layers = []
 
-    def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step"):
+    def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step", digests=()):
+        """An image. ``digests`` alone, with no tag, is how the classic store keeps a base pulled by digest."""
         image_id = _id(name)
-        self.images[image_id] = {"tags": list(tags), "labels": labels, "parent": parent, "history": history}
+        self.images[image_id] = {"tags": list(tags), "labels": labels, "parent": parent, "history": history,
+                                 "digests": list(digests)}
         return image_id
 
     def container(self, name, image, labels):
@@ -67,7 +69,8 @@ class Daemon:
     def _remove_untagged_chain(self, image_id, *, prune):
         """Delete the untagged image, then, when pruning, each untagged parent nothing else references."""
         deleted = []
-        while image_id in self.images and not self.images[image_id]["tags"]:
+        # Measured: the prune stops at any reference, a digest included.
+        while image_id in self.images and not (self.images[image_id]["tags"] or self.images[image_id]["digests"]):
             if any(other["parent"] == image_id for other in self.images.values()):
                 break
             parent = self.images.pop(image_id)["parent"]
@@ -100,7 +103,7 @@ class Daemon:
             if image_id is None:
                 raise ResourceNotFound("docker_resource_absent")
             image = self.images[image_id]
-            return json.dumps([{"Id": image_id, "RepoTags": image["tags"], "RepoDigests": [],
+            return json.dumps([{"Id": image_id, "RepoTags": image["tags"], "RepoDigests": image["digests"],
                                 "Parent": image["parent"] or "", "Config": {"Labels": image["labels"]}}]).encode()
         if arguments == ["info", "--format", "{{json .}}"]:
             return json.dumps({"Driver": self.driver, "DriverStatus": self.driver_status}).encode()
@@ -235,7 +238,7 @@ async def test_a_tagged_image_that_arrives_during_the_build_is_recorded_not_an_o
 
     assert await _retire(daemon, custody, window) is True
     assert custody["build_orphan_candidates"] == {}
-    assert custody["tagged_images_arrived_during_build"] == {base: daemon.images[base]["tags"]}
+    assert custody["referenced_images_arrived_during_build"] == {base: daemon.images[base]["tags"]}
     assert base in daemon.images
 
 
@@ -751,3 +754,43 @@ async def test_the_runner_records_the_image_store_before_it_builds(tmp_path, mon
     assert store_recorded < build_started
     assert [command[0] for command in daemon.commands].index("info") < \
         [command[0] for command in daemon.commands].index("build")
+
+
+BASE_DIGEST = "mcr.microsoft.com/playwright/python@sha256:" + "7" * 64
+
+
+@pytest.mark.asyncio
+async def test_a_base_pulled_by_digest_during_the_build_is_kept_out_of_the_runs_images():
+    """Review P1: the classic store keeps a base pulled by digest with no tag, only a digest.
+
+    Docker's prune stops at it, so it must stop the parent walk too, and it is
+    an input that arrived, not an orphan of the build.
+    """
+    daemon = Daemon()
+    window = await BuildWindow.open(daemon)
+    base = daemon.image("base", digests=[BASE_DIGEST])
+    step = daemon.image("step", parent=base)
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    assert await _retire(daemon, custody, window) is True
+    assert set(daemon.images) == {base}
+    assert custody["prunable_parents"] == [step] and custody["unproven_parents"] == []
+    assert custody["build_orphan_candidates"] == {}
+    assert custody["referenced_images_arrived_during_build"] == {base: [BASE_DIGEST]}
+
+
+@pytest.mark.asyncio
+async def test_a_base_pulled_by_digest_before_the_build_ends_the_parent_walk():
+    daemon = Daemon()
+    base = daemon.image("base", digests=[BASE_DIGEST])
+    window = await BuildWindow.open(daemon)
+    step = daemon.image("step", parent=base)
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    assert await _retire(daemon, custody, window) is True
+    assert set(daemon.images) == {base}
+    assert custody["prunable_parents"] == [step]
