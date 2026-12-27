@@ -474,8 +474,9 @@ class _OriginalVisualStep:
         """End a plan that failed before any proposal was bound (rv-4709-1).
 
         Only this live original owner writes ``failed``, under the session
-        lock, as a compare-and-swap against its own claim bytes. Until that
-        write is acknowledged the record stays planning.
+        lock, as a compare-and-swap against its own claim bytes. The phase
+        moves only once the native write is acknowledged; nothing assumes a
+        write whose acknowledgment was lost landed.
         """
         self._require_owner()
         if (
@@ -563,8 +564,11 @@ def _plan_failure(error):
 async def _end_failed_plan(runtime, owner, scope, session_id, act, failure):
     """Record an observed plan failure; the caller re-raises the original error.
 
-    When the write fails, or its outcome is unknown, the record stays
-    planning and the step needs reconciliation, as before (rv-4709-1).
+    A write that fails with an ordinary error leaves the record planning, for
+    reconciliation as before (rv-4709-1), and is logged by type only. A native
+    refusal or a lost acknowledgment is execution-control evidence and is
+    raised in place of the plan's error; the record is then what the database
+    committed, which a repeat of the same ID reports.
     """
     if failure is None:
         return
