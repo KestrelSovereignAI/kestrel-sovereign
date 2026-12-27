@@ -745,7 +745,7 @@ async def test_the_fixture_writes_custody_before_each_removal():
     """``finish_run`` hands the helper its ``record``, so custody names each removal before it is made."""
     from tests.integration.visual_product_run import finish_run
 
-    daemon, window, step, final = _built_with_a_worker()
+    daemon, window, _step, final = _built_with_a_worker()
     custody = _custody()
     writes = []
 
