@@ -134,7 +134,7 @@ async def invoke(
         h.session.session_id,
         identifier,
         prompt,
-        planner=planner,
+        admit_plan=lambda: None, planner=planner,
         configuration={"model": "native-test-fixture"},
         configuration_current=lambda: None,
     )
@@ -539,7 +539,7 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
                     h.session.session_id,
                     "stable-native",
                     "private original task",
-                    planner=new_plan,
+                    admit_plan=lambda: None, planner=new_plan,
                     configuration={"model": "native-test-fixture"},
                     configuration_current=lambda: None,
                 )
@@ -620,7 +620,7 @@ async def test_native_owner_lock_one_last_action_slot_across_sessions(step_host)
                     other.session_id,
                     "last-slot",
                     "private original task",
-                    planner=plan,
+                    admit_plan=lambda: None, planner=plan,
                     configuration={},
                     configuration_current=lambda: None,
                 )

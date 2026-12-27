@@ -321,7 +321,7 @@ class VisualComputerFeature(Feature):
 
     @tool(name="visual_computer_step", description="Plan and perform one visual step using a stable caller action ID; repeat that ID to inspect its original outcome")
     async def visual_computer_step(self, session_id: str, action_id: str, prompt: str) -> dict:
-        from kestrel_sovereign.visual_computer.inference import VisualInference
+        from kestrel_sovereign.visual_computer.inference import VisualInference, require_record_writable
         from kestrel_sovereign.visual_computer.step import run_step
         # Bind the original caller once. Configuration facts restrict this same
         # operation; they do not resolve or replace any permission.
@@ -353,4 +353,5 @@ class VisualComputerFeature(Feature):
                 return await VisualInference(self.runtime, service, **options).plan(context, session_id, prompt,
                     model_override=model, force_local_only=config["force_local_only"], _step_owner=owner)
             return await run_step(self.runtime, context, session_id, action_id, prompt,
+                admit_plan=lambda: require_record_writable(service),
                 planner=plan, configuration=config, configuration_current=current_configuration)

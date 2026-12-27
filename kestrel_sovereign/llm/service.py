@@ -338,6 +338,22 @@ class LLMServiceError(LLMError):
     """Raised when LLM service cannot fulfill a request."""
 
 
+class AttributionRecordRefused(LLMServiceError):
+    """An attempt that requires its ``llm_calls`` row was refused before
+    dispatch, because that row cannot be written now (#4699, rv-4699-1).
+
+    ``reason`` is ``ATTRIBUTION_STORE_UNAVAILABLE`` or
+    ``ATTRIBUTION_STORE_FAILING``. Every route shares the one store, so no
+    other route may take the request: a route walk re-raises it.
+    """
+
+    def __init__(self, reason: str) -> None:
+        if reason not in (ATTRIBUTION_STORE_UNAVAILABLE, ATTRIBUTION_STORE_FAILING):
+            raise ValueError(f"unknown attribution record refusal: {reason!r}")
+        self.reason = reason
+        super().__init__(f"model-call record unavailable: {reason}; nothing was sent")
+
+
 class VisionAdmissionRefused(LLMServiceError):
     """The strict visual gate refused a route before anything was sent (#3712).
 
@@ -4839,6 +4855,13 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         del unrecorded[correlation_id]
         return False
 
+    def _require_record_writable(self, context: LLMInvocationContext) -> None:
+        """Refuse an attempt that requires its row while it cannot be written."""
+        if getattr(context, "require_record", False):
+            reason = self.attribution_record_refusal()
+            if reason is not None:
+                raise AttributionRecordRefused(reason)
+
     def attribution_record_refusal(self) -> Optional[str]:
         """Why attributed visual inference must not dispatch now, or ``None``.
 
@@ -5416,6 +5439,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             self._guard_dispatch(
                 provider_name, model, path=path, force_local_only=force_local_only
             )
+            self._require_record_writable(invocation_context)
             # rv-3712-1b: after every guard, with no await before the adapter
             # call below; inside this block so a failure to write it still
             # closes the attempt it would have dispatched.
@@ -5674,10 +5698,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 # write. A row with redacted content, or with private caller
                 # labels (#3712, rv-3712-1c), is reported by the class alone.
                 withheld = getattr(context, "redact_content", False) or bool(context.record_labels)
-                if context.correlation_id:
-                    # An attributed call (#4699, rv-4699-1): its caller returns
-                    # an attribution with no row behind it, so the failure is
-                    # an ERROR, joined to the dispatch and usage lines.
+                if context.require_record and context.correlation_id:
+                    # A call that requires its row (#4699, rv-4699-1): its
+                    # caller returns an attribution with no row behind it, so
+                    # the failure is an ERROR, joined to the dispatch and
+                    # usage lines. Every HTTP request carries a correlation
+                    # ID, so that alone does not mark such a call.
                     self._note_unrecorded_correlation(context.correlation_id)
                     logger.error(
                         "Observability store failed for attributed LLM call "
@@ -7822,6 +7848,10 @@ No other text or formatting.
                 raise
             except Exception as e:
                 if is_execution_control_error(e) or is_tool_execution_terminal_error(e):
+                    raise
+                if isinstance(e, AttributionRecordRefused):
+                    # The store every route writes to cannot take this
+                    # attempt's row: no other route may take the image.
                     raise
                 if isinstance(e, VisionAdmissionRefused) and not dispatched:
                     # rv-3712-2 condition 5: a route refused before dispatch

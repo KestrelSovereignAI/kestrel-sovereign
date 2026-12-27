@@ -75,6 +75,17 @@ _RECORD_REFUSALS = {
     ),
 }
 
+def require_record_writable(llm_service):
+    """Refuse a new visual plan while its model-call row cannot be written.
+
+    Called before anything is observed, and by a step before it claims its
+    planning record, so a refusal leaves no record to reconcile (#4699).
+    """
+    refusal = llm_service.attribution_record_refusal()
+    if refusal is not None:
+        raise ResourceUnsupported(_RECORD_REFUSALS[refusal])
+
+
 _VISION_REFUSALS = {
     ROUTE_DECLARED: "visual inference refused: the selected route does not declare image input; nothing was sent",
     TRANSPORT_FORMAT: "visual inference refused: the selected route uses no image format this runtime attaches; nothing was sent",
@@ -139,9 +150,7 @@ class VisualInference:
             if type(_step_owner) is not _OriginalVisualStep:
                 raise ExecutionAuthorityError("Exact original visual step owner required")
             _step_owner.require_plan(self.runtime, context, session_id, prompt)
-        refusal = self.llm_service.attribution_record_refusal()
-        if refusal is not None:
-            raise ResourceUnsupported(_RECORD_REFUSALS[refusal])
+        require_record_writable(self.llm_service)
         observation = await self.runtime.observe(context, session_id)
         frame, pixels = _bounded_observation(observation)
         async with self.runtime.session_operation(context, session_id, VisualAction.OBSERVE) as (session, _, check):
@@ -205,7 +214,11 @@ class VisualInference:
                             images=[pixels], response_format=VisualProposal,
                             model_override=model_override, force_local_only=force_local_only,
                             invocation_context=LLMInvocationContext(
-                                redact_content=True, correlation_id=correlation_id, record_labels=labels),
+                                redact_content=True, correlation_id=correlation_id, record_labels=labels,
+                                # Every attempt re-checks the record store just
+                                # before dispatch: no fallback route takes the
+                                # screenshot once a row failed (rv-4699-1).
+                                require_record=True),
                             **({"request_options":self.request_options} if self.request_options is not None else {}),
                         )
                 current()
@@ -254,7 +267,11 @@ class VisualInference:
             except BaseException as error:
                 if isinstance(error, (asyncio.CancelledError, ExecutionAuthorityError)) or is_execution_control_error(error):
                     raise
-                from kestrel_sovereign.llm.service import VisionAdmissionRefused
+                from kestrel_sovereign.llm.service import AttributionRecordRefused, VisionAdmissionRefused
+
+                if isinstance(error, AttributionRecordRefused):
+                    # Refused before dispatch; nothing more was sent.
+                    raise ResourceUnsupported(_RECORD_REFUSALS[error.reason]) from None
 
                 if isinstance(error, VisionAdmissionRefused) and error.check in _VISION_REFUSALS:
                     # The route was refused before anything was sent. Say

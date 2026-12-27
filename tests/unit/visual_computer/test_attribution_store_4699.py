@@ -15,7 +15,9 @@ server of ``test_inference``; only the store is a stand-in, so it can fail.
 
 import json
 import logging
+from datetime import UTC, datetime
 from types import SimpleNamespace
+
 
 import pytest
 from kestrel_sdk.computer_use import ActionRequest
@@ -28,10 +30,17 @@ from kestrel_sovereign.llm.image_transport import (
     ATTRIBUTION_STORE_UNAVAILABLE,
 )
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
+from kestrel_sovereign.llm.service import AttributionRecordRefused
 from tests.unit.visual_computer.test_inference import (
     inference as inference,  # noqa: PLC0414 - explicit pytest fixture reexport
 )
+from tests.unit.visual_computer.test_host import AUTH, KEY, intent, path
+from tests.unit.visual_computer.test_host import (
+    visual_host as visual_host,  # noqa: PLC0414 - pytest fixture reexport
+)
+from tests.unit.visual_computer.test_inference_attribution import _failing_first_route
 from tests.unit.visual_computer.test_step import step
+from tests.unit.visual_computer.test_step_host import RecordingService
 
 CLICK = {"action": {"kind": "click", "x": 0, "y": 0}, "answer": ""}
 DONE = {"action": None, "answer": "Finished"}
@@ -94,16 +103,24 @@ async def test_no_store_refuses_a_plan_by_name_before_it_observes(inference):
 
 
 @pytest.mark.asyncio
-async def test_no_store_refuses_a_step_by_name_before_it_observes(inference):
+async def test_no_store_refuses_a_step_before_it_claims_so_the_session_recovers(inference):
     x = inference
     x.service.set_observability_store(None)
     seen = _count_observations(x)
+    x.state.answer = DONE
 
     with pytest.raises(ResourceUnsupported, match=ATTRIBUTION_STORE_UNAVAILABLE):
         with x.h.bind(x.ctx):
             await step(x, x.ctx, x.session.session_id)
-
     assert x.posts == [] and seen["observations"] == 0
+
+    # No planning record was claimed, so nothing waits on reconciliation: once
+    # a store is attached, the same action ID and a new one both run.
+    x.service.set_observability_store(_Store())
+    with x.h.bind(x.ctx):
+        same = await step(x, x.ctx, x.session.session_id)
+        other = await step(x, x.ctx, x.session.session_id, identifier="next-step")
+    assert same["attribution_state"] == other["attribution_state"] == "first_call"
 
 
 @pytest.mark.asyncio
@@ -255,3 +272,105 @@ def test_unrecorded_correlations_are_bounded_and_forgotten_once_asked(inference)
     assert service.correlation_recorded("c0") is True  # the oldest was dropped
     assert service.correlation_recorded(f"c{kept}") is False
     assert service.correlation_recorded(f"c{kept}") is True  # asking forgets it
+
+
+# ------------------------------------------------- per attempt (review fixes)
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_route_never_receives_the_screenshot_once_a_row_failed(inference):
+    """The first route receives the screenshot and fails; its row cannot be
+    written. The second route would answer, but must not get the image."""
+    x = inference
+    x.service.set_observability_store(_Store(failing=True))
+
+    client = _failing_first_route(x)
+    try:
+        with pytest.raises(ResourceUnsupported, match=ATTRIBUTION_STORE_FAILING):
+            await _plan(x)
+    finally:
+        await client.close()
+
+    assert [host for host, _ in x.posts] == ["first.test"]
+
+
+@pytest.mark.asyncio
+async def test_the_feature_step_refuses_before_it_claims(visual_host, monkeypatch):
+    """The tool surface wires the admission into ``run_step``: a refused step
+    claims no planning record, so the same ID plans once the store is back."""
+    from kestrel_sovereign.auth import CallerContext, caller_context_scope
+    from kestrel_sovereign.visual_computer.inference import VisualInference
+
+    client, agents, _ = visual_host
+    response = await client.post(path() + "/requests", headers=AUTH, json=intent())
+    sid = response.json()["session_id"]
+    feature = agents["kite"].features["VisualComputerFeature"]
+    service = agents["kite"].llm_service = RecordingService()
+    service.refusal = ATTRIBUTION_STORE_UNAVAILABLE
+    planned = []
+
+    async def plan(self, context, session_id, prompt, **kwargs):
+        planned.append(kwargs["_step_owner"].proposal_action_id())
+        return {"action_request": None, "answer": "Finished",
+                "attribution": {"provider": "synthetic", "model": "synthetic",
+                                "locality": "unknown", "correlation_id": "synthetic"},
+                "attribution_state": "first_call"}
+
+    monkeypatch.setattr(VisualInference, "plan", plan)
+    with caller_context_scope(CallerContext.sovereign(credential=KEY)):
+        with pytest.raises(ResourceUnsupported, match=ATTRIBUTION_STORE_UNAVAILABLE):
+            await feature.visual_computer_step(sid, "tool-step", "Click once")
+        assert planned == []
+        # Had the refusal claimed a planning record, this would be refused as
+        # needing reconciliation and never replanned.
+        service.refusal = None
+        answer = await feature.visual_computer_step(sid, "tool-step", "Click once")
+    assert planned == ["tool-step"] and answer["state"] == "finished"
+@pytest.mark.asyncio
+async def test_a_call_that_does_not_require_its_row_is_not_marked_attributed(inference, caplog):
+    """Every HTTP request carries a correlation ID; that alone does not make a
+    chat call's failed row an attributed one."""
+    x = inference
+    x.service.set_observability_store(_Store(failing=True))
+    caplog.set_level(logging.INFO, logger="kestrel_sovereign.llm.service")
+
+    await x.service.generate_with_messages(
+        messages=[{"role": "user", "content": "hello"}], tools=[],
+        invocation_context=LLMInvocationContext(correlation_id="http-request"))
+
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert [r for r in caplog.records if "Observability store failed for LLM call" in r.getMessage()]
+    assert x.service.correlation_recorded("http-request") is True
+
+
+@pytest.mark.asyncio
+async def test_a_text_call_that_requires_its_row_is_refused_on_any_route(inference):
+    x = inference
+    x.service.set_observability_store(None)
+
+    with pytest.raises(AttributionRecordRefused) as refused:
+        await x.service.generate_with_messages(
+            messages=[{"role": "user", "content": "hello"}], tools=[],
+            invocation_context=LLMInvocationContext(require_record=True))
+
+    assert refused.value.reason == ATTRIBUTION_STORE_UNAVAILABLE and x.posts == []
+
+
+def test_the_latch_follows_the_last_outcome_not_the_clock(monkeypatch):
+    from kestrel_sovereign.a2a.stores.unified import observability_store
+
+    times = iter([datetime(2026, 12, 26, 12, tzinfo=UTC), datetime(2026, 12, 26, 11, tzinfo=UTC),
+                  datetime(2026, 12, 26, 10, tzinfo=UTC)])
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(times)
+
+    monkeypatch.setattr(observability_store, "datetime", _Clock)
+    ledger = observability_store.StoreWriteLedger()
+    ledger.failed(RuntimeError("down"))
+    ledger.landed()  # the clock stepped back an hour
+    assert ledger.health.failing is False
+    ledger.failed(RuntimeError("down again"))  # and back again
+    assert ledger.health.failing is True and ledger.health.failures == 2

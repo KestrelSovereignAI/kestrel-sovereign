@@ -207,21 +207,16 @@ class StoreWriteHealth:
     caller's transaction counts only once that transaction commits, and never
     if it rolls back. ``failures`` counts every write that raised since the
     ledger was built and never resets: a row lost earlier is still lost when a
-    later one lands.
+    later one lands. ``failing`` says the most recent outcome was a failure:
+    none has landed since. It is ordered by the ledger's own count of
+    outcomes, not by the timestamps, which a clock step can reorder.
     """
 
     last_success_at: Optional[datetime]
     failures: int
     last_failure_at: Optional[datetime]
     last_error: Optional[str]
-
-    @property
-    def failing(self) -> bool:
-        """Whether the most recent write raised: none has landed since."""
-        return self.failures > 0 and (
-            self.last_success_at is None
-            or self.last_failure_at >= self.last_success_at
-        )
+    failing: bool = False
 
 
 class StoreWriteLedger:
@@ -232,16 +227,19 @@ class StoreWriteLedger:
         self._failures = 0
         self._last_failure_at: Optional[datetime] = None
         self._last_error: Optional[str] = None
+        self._failing = False
 
     def failed(self, error: BaseException) -> str:
         """Count a write that raised; return its content-free summary."""
         self._failures += 1
         self._last_failure_at = datetime.now(timezone.utc)
         self._last_error = exception_log_summary(error)
+        self._failing = True
         return self._last_error
 
     def landed(self) -> None:
         self._last_success_at = datetime.now(timezone.utc)
+        self._failing = False
 
     @property
     def health(self) -> StoreWriteHealth:
@@ -250,6 +248,7 @@ class StoreWriteLedger:
             failures=self._failures,
             last_failure_at=self._last_failure_at,
             last_error=self._last_error,
+            failing=self._failing,
         )
 
 

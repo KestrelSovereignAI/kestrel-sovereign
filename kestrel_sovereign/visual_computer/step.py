@@ -435,10 +435,19 @@ async def run_step(
     action_id,
     prompt,
     *,
+    admit_plan,
     planner,
     configuration,
     configuration_current,
 ):
+    """Plan and perform one visual step under a stable caller action ID.
+
+    ``admit_plan`` runs before a new step claims its planning record. It
+    raises to refuse a step that may not plan now, which leaves no record to
+    reconcile; a planner that fails after the claim leaves its record for
+    reconciliation (#4699). It never runs for a repeated action ID, which
+    plans nothing.
+    """
     from .repository import ActionRecord
     from .runtime import VisualAction
 
@@ -502,6 +511,7 @@ async def run_step(
                         raise ResourceOutcomeUnknown(
                             "Reconcile original session input before a new step"
                         )
+                    admit_plan()
                     owner = _OriginalVisualStep(
                         runtime,
                         context,
