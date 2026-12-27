@@ -52,9 +52,11 @@ So the fixture does these things:
   parent the removal could prune appeared during the run's build. If any
   parent fails that proof, it removes the image with ``--no-prune`` and leaves
   cleanup unconfirmed.
-* After the removal, it checks what Docker reports it untagged and deleted
-  against what was proven. This catches the tag moving to another image
-  between the inspection and the removal. Anything outside the proof is
+* After the removal, it checks what Docker reports it deleted against what
+  was proven, and records what it untagged. This catches the tag moving,
+  between the inspection and the removal, to an image whose last tag it was:
+  Docker then deletes that image. A tag moved to an image that keeps another
+  tag deletes nothing and is not caught. Anything outside the proof is
   recorded and raised.
 
 Labels prove less than they appear to. Docker copies an image's labels into

@@ -527,3 +527,107 @@ async def test_a_cleanup_refusal_is_raised_when_nothing_else_failed():
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire_after(daemon, custody, primary_failed=False)
     assert "cleanup_failure" not in custody
+
+
+async def _finish(daemon, custody, *, stop_host, window=None):
+    from tests.integration.visual_product_run import finish_run
+
+    records = []
+    await finish_run(daemon, stop_host=stop_host, custody=custody, record=lambda: records.append(dict(custody)),
+                     label=LABEL, identity=IDENTITY, tag=TAG, window=window)
+    return records
+
+
+async def _host_stops():
+    return None
+
+
+async def _host_interrupted():
+    raise KeyboardInterrupt
+
+
+def _refusing_daemon():
+    daemon = Daemon()
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    foreign = daemon.image("foreign", tags=["other:1"])
+    daemon.container("impostor", foreign, PROOF)
+    return daemon, _custody(final)
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_while_the_host_stops_is_not_replaced_by_a_cleanup_refusal():
+    """The run's body succeeded; Ctrl-C arrives while the host shuts down."""
+    daemon, custody = _refusing_daemon()
+
+    with pytest.raises(KeyboardInterrupt):
+        await _finish(daemon, custody, stop_host=_host_interrupted)
+    assert custody["primary_failure"] == {"type": "KeyboardInterrupt", "reason": "", "during": "host shutdown"}
+    assert custody["cleanup_failure"]["type"] == "RuntimeError"
+    assert custody["physical_cleanup_confirmed"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_host_shutdown_failure_after_a_failed_run_is_recorded_beside_it():
+    daemon, custody = _refusing_daemon()
+    custody["primary_failure"] = {"type": "AssertionError", "reason": "plan refused"}
+
+    with pytest.raises(KeyboardInterrupt):
+        await _finish(daemon, custody, stop_host=_host_interrupted)
+    assert custody["primary_failure"] == {"type": "AssertionError", "reason": "plan refused"}
+    assert custody["host_shutdown_failure"]["type"] == "KeyboardInterrupt"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_run_keeps_its_failure_when_cleanup_refuses():
+    daemon, custody = _refusing_daemon()
+    custody["primary_failure"] = {"type": "AssertionError", "reason": "plan refused"}
+
+    records = await _finish(daemon, custody, stop_host=_host_stops)
+    assert custody["cleanup_failure"]["type"] == "RuntimeError"
+    assert custody["physical_cleanup_confirmed"] is False
+    assert records[-1]["cleanup_failure"] == custody["cleanup_failure"]
+
+
+@pytest.mark.asyncio
+async def test_a_clean_run_raises_a_cleanup_refusal():
+    daemon, custody = _refusing_daemon()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _finish(daemon, custody, stop_host=_host_stops)
+    assert "cleanup_failure" not in custody
+
+
+@pytest.mark.asyncio
+async def test_a_clean_run_with_nothing_left_is_confirmed():
+    daemon = Daemon()
+    window = await BuildWindow.open(daemon)
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    await _finish(daemon, custody, stop_host=_host_stops, window=window)
+    assert custody["physical_cleanup_confirmed"] is True
+    assert daemon.images == {}
+
+
+@pytest.mark.asyncio
+async def test_the_runner_refuses_a_classic_store_daemon_before_building(tmp_path, monkeypatch):
+    from kestrel_sovereign.visual_computer import docker as docker_module
+    from tests.integration.visual_product_run import (
+        InferenceUnderTest,
+        run_visual_product,
+    )
+
+    daemon = Daemon()
+    daemon.driver_status = [["Backing Filesystem", "extfs"]]
+    monkeypatch.setattr(docker_module, "DockerBoundary", lambda socket: daemon)
+    custody = {"image_id": None, "session_id": None}
+
+    with pytest.raises(RuntimeError, match="containerd image store"):
+        await run_visual_product(tmp_path, monkeypatch, inference=InferenceUnderTest(visual_model="m", llm_config={}),
+                                 key="k", docker_socket="/unused", output=tmp_path, identity=IDENTITY,
+                                 custody=custody, record=lambda: None)
+    assert custody["primary_failure"]["type"] == "RuntimeError"
+    assert not any(command[0] == "build" for command in daemon.commands)
+    # Nothing was built, so there is nothing to leave behind.
+    assert custody["physical_cleanup_confirmed"] is True
