@@ -24,7 +24,7 @@ import pytest
 from kestrel_sdk.computer_use import ControlRequest
 from kestrel_sdk.computer_use.human_control import HumanActionRequest
 from kestrel_sdk.operator import OperatorAuthorizationError
-from kestrel_sdk.resources import ResourceOutcomeUnknown
+from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown
 
 from kestrel_sovereign.visual_computer.human import HumanComputerRuntime
 from kestrel_sovereign.visual_computer.runtime import VisualAction
@@ -312,6 +312,46 @@ async def test_a_refusal_leaves_the_retirement_to_a_stop_that_fenced_first(harne
             session = await asyncio.wait_for(stopping, 5)
         assert (session.state, session.controller) == ("paused", "none")
         assert s.extension.lease.state == "revoked"
+
+
+@pytest.mark.asyncio
+async def test_a_stop_racing_a_refusal_it_cannot_see_still_ends_stopped(harness, monkeypatch):
+    """The window the guard cannot see: the view reads the control serial
+    after a Stop has fenced, but before the Stop has recorded itself, so both
+    retire the lease. The Stop may then fail as superseded, but the session is
+    never left half stopped: one retry of the same Stop completes it."""
+    async with admitted(harness, monkeypatch, "remote") as s:
+        await in_human_control(s)
+        leave_cloud(s)
+        runtime = s.agent.features["VisualComputerFeature"].runtime
+        human = runtime.human
+        stop_parked, stop_go = asyncio.Event(), asyncio.Event()
+        read_record = human._record
+        park_next_read = True
+
+        async def parked_read(*args, **kwargs):
+            nonlocal park_next_read
+            if park_next_read:
+                park_next_read = False
+                stop_parked.set()
+                await stop_go.wait()
+            return await read_record(*args, **kwargs)
+
+        monkeypatch.setattr(human, "_record", parked_read)
+        stop = ControlRequest(request_id="stop", session_id=s.sid, expected_control_epoch=1, operation="pause")
+        async with bound(s.agent.features["VisualComputerFeature"]) as context:
+            stopping = asyncio.create_task(runtime.control(context, s.sid, stop, action=VisualAction.STOP))
+            await asyncio.wait_for(stop_parked.wait(), 5)
+            with pytest.raises(OperatorAuthorizationError, match=PROCESSING_REFUSED):
+                await human.observe(context, s.sid, "control")
+            assert s.extension.lease.state == "revoked"
+            stop_go.set()
+            try:
+                session = await asyncio.wait_for(stopping, 5)
+            except ResourceConflict as superseded:
+                assert "superseded" in str(superseded)
+                session = await runtime.control(context, s.sid, stop, action=VisualAction.STOP)
+        assert (session.state, session.controller) == ("paused", "none")
 
 
 @pytest.mark.asyncio
