@@ -1,0 +1,175 @@
+"""The human channel needs the session's location to be granted now (#3712, rv-3712-5).
+
+Local-only is a policy on where data goes through this host, not on who is
+driving. After an admitted remote session's location stops being granted
+(here, processing leaves ``cloud``), manual view, manual input and lease
+activation are refused, and a live lease is retired through the owned
+fence-and-drain path before anything else reaches the remote machine.
+
+Stop, takeover and release stay unconditioned by the destination: each only
+reduces what the remote machine receives, and refusing one would strand a paid
+remote machine. Handback keeps its check, so the agent does not get a remote
+session back. Each of those is its own named test, so a "symmetry" change to
+any one of them turns that test red.
+
+Every case also runs on a local session, where nothing changes.
+"""
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from kestrel_sovereign.visual_computer.human import HumanComputerRuntime
+from tests.unit.visual_computer.conftest import Adapter
+from tests.unit.visual_computer.test_feature_destination_3712 import BOTH, RemoteAdapter
+from tests.unit.visual_computer.test_host import AUTH, intent, path, serve_visual_hosts
+from tests.unit.visual_computer.test_human import Extension
+
+# (location, whether the human channel may still be used after leaving cloud)
+LOCATIONS = [pytest.param("remote", False, id="remote"), pytest.param("local", True, id="local")]
+REFUSED = {"error": {"code": "visual_access_denied"}}
+
+
+@asynccontextmanager
+async def admitted(harness, monkeypatch, location):
+    """An admitted session at ``location``, under cloud processing, with the human channel enabled."""
+    adapter = RemoteAdapter() if location == "remote" else Adapter()
+    async with serve_visual_hosts(harness, monkeypatch, adapter=adapter, permitted_locations=BOTH) as (client, agents, _):
+        agent = agents["kite"]
+        runtime = agent.features["VisualComputerFeature"].runtime
+        runtime.human = HumanComputerRuntime(runtime)
+        extension = Extension(runtime)
+        adapter.human_control = lambda: extension
+        assert agent.privacy_config.processing == "cloud"
+        response = await client.post(path()+"/requests", headers=AUTH, json=intent() | {"location": location})
+        assert response.status_code == 200, response.text
+        sid = response.json()["session_id"]
+        yield SimpleNamespace(client=client, agent=agent, extension=extension, sid=sid,
+                              base=path()+f"/sessions/{sid}", human=path()+f"/sessions/{sid}/human/control")
+
+
+async def take_over(s):
+    request = {"request_id": "takeover", "session_id": s.sid, "expected_control_epoch": 0, "operation": "takeover"}
+    return await s.client.post(s.base+"/takeover", headers=AUTH, json=request)
+
+
+async def open_channel(s):
+    return await s.client.post(s.human, headers=AUTH)
+
+
+async def in_human_control(s):
+    """Take over and open the human channel while processing is cloud; return the lease."""
+    assert (await take_over(s)).status_code == 200
+    opened = await open_channel(s)
+    assert opened.status_code == 200, opened.text
+    assert s.extension.lease.state == "active"
+    return opened.json()
+
+
+def leave_cloud(s):
+    s.agent.privacy_config.processing = "local"
+
+
+def assert_outcome(response, permitted):
+    if permitted:
+        assert response.status_code == 200, response.text
+    else:
+        assert response.status_code == 403, response.text
+        assert response.json() == REFUSED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+async def test_manual_view_needs_the_location_granted_now(harness, monkeypatch, location, permitted):
+    async with admitted(harness, monkeypatch, location) as s:
+        await in_human_control(s)
+        assert (await s.client.get(s.human+"/observation", headers=AUTH)).status_code == 200
+        seen = s.extension.frame
+        leave_cloud(s)
+        viewed = await s.client.get(s.human+"/observation", headers=AUTH)
+        assert_outcome(viewed, permitted)
+        assert (s.extension.frame is not seen) is permitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+async def test_manual_input_needs_the_location_granted_now(harness, monkeypatch, location, permitted):
+    async with admitted(harness, monkeypatch, location) as s:
+        lease = await in_human_control(s)
+        frame = (await s.client.get(s.human+"/observation", headers=AUTH)).json()["frame"]
+        leave_cloud(s)
+        payload = {"control_id": "control", "consumer_id": lease["request"]["consumer_id"], "action": {
+            "action_id": "manual", "session_id": s.sid, "observation_id": frame["observation_id"], "control_epoch": 1,
+            "not_after": (datetime.now(UTC)+timedelta(seconds=5)).isoformat(),
+            "action": {"kind": "type", "text": "typed-after-leaving-cloud"}}}
+        typed = await s.client.post(s.human+"/actions", headers=AUTH, json=payload)
+        assert_outcome(typed, permitted)
+        assert "typed-after-leaving-cloud" not in typed.text
+        assert s.extension.effects == (1 if permitted else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+async def test_lease_activation_needs_the_location_granted_now(harness, monkeypatch, location, permitted):
+    async with admitted(harness, monkeypatch, location) as s:
+        assert (await take_over(s)).status_code == 200
+        leave_cloud(s)
+        assert_outcome(await open_channel(s), permitted)
+        assert (s.extension.lease is not None) is permitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+async def test_a_live_lease_is_retired_once_the_location_is_no_longer_granted(harness, monkeypatch, location, permitted):
+    async with admitted(harness, monkeypatch, location) as s:
+        await in_human_control(s)
+        leave_cloud(s)
+        assert_outcome(await s.client.get(s.human+"/observation", headers=AUTH), permitted)
+        assert s.extension.lease.state == ("active" if permitted else "revoked")
+        if not permitted:
+            # Retired, not merely refused: restoring cloud does not revive it.
+            s.agent.privacy_config.processing = "cloud"
+            assert (await s.client.get(s.human+"/observation", headers=AUTH)).status_code == 409
+            assert s.extension.lease.state == "revoked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+async def test_stop_never_checks_the_destination(harness, monkeypatch, location, permitted):
+    async with admitted(harness, monkeypatch, location) as s:
+        leave_cloud(s)
+        stop = {"request_id": "stop", "session_id": s.sid, "expected_control_epoch": 0, "operation": "pause"}
+        stopped = await s.client.post(s.base+"/stop", headers=AUTH, json=stop)
+        assert stopped.json() == {"session_id": s.sid, "stopped": True}, stopped.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+async def test_takeover_never_checks_the_destination(harness, monkeypatch, location, permitted):
+    async with admitted(harness, monkeypatch, location) as s:
+        leave_cloud(s)
+        taken = await take_over(s)
+        assert taken.status_code == 200, taken.text
+        assert taken.json()["controller"] == "human" and taken.json()["control_epoch"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+async def test_release_never_checks_the_destination(harness, monkeypatch, location, permitted):
+    async with admitted(harness, monkeypatch, location) as s:
+        await in_human_control(s)
+        leave_cloud(s)
+        released = await s.client.post(s.base+"/release", headers=AUTH)
+        assert released.json()["released"] is True, released.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+async def test_handback_needs_the_location_granted_now(harness, monkeypatch, location, permitted):
+    async with admitted(harness, monkeypatch, location) as s:
+        await in_human_control(s)
+        leave_cloud(s)
+        request = {"request_id": "handback", "session_id": s.sid, "expected_control_epoch": 1, "operation": "resume",
+                   "share_screen": True}
+        assert_outcome(await s.client.post(s.base+"/handback", headers=AUTH, json=request), permitted)

@@ -12,6 +12,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
+from kestrel_sdk.operator import OperatorAuthorizationError
 from kestrel_sdk.resources import ResourceConflict, ResourceNotFound, ResourceOutcomeUnknown, ResourceUnsupported
 from kestrel_sdk.computer_use.human_control import (
     HumanActionReceipt, HumanActionRequest, HumanControlLease, HumanControlRequest,
@@ -70,12 +71,37 @@ class HumanComputerRuntime:
         self.runtime = runtime
         self.repository = runtime.repository
 
+    async def _require_ready(self, context, record, stored, check):
+        """Refuse an operation on a channel that is not ready, at its entry.
+
+        Both entries call this: ``delivery``, which every human route passes
+        through first, and ``_operation``. When the refusal is the
+        destination's (rv-3712-5), a live lease on the channel is first
+        retired through the owned fence-and-drain path, the one Stop and
+        handback use, so no further frame or input reaches a location that is
+        no longer granted.
+        """
+        try:
+            self._ready(record)
+        except OperatorAuthorizationError:
+            if stored is not None and stored.lease is not None:
+                await self.retire_owned(context, record, check)
+            raise
+
     async def _record(self, scope, sid, cid, *, check, accept=None, update=None):
         return await self.repository.private_record(scope, sid, "human", cid, HumanRecord,
             accept=accept, update=update, guard=check)
 
     def _ready(self, record):
         r, s = self.runtime, record.session
+        # rv-3712-5: manual view and input need the session's location to be
+        # granted now, not only when it was admitted. Local-only is a policy on
+        # where data goes through this host, not on who is driving. This is the
+        # one check: activation, every manual observe and act (again at
+        # dispatch) and private delivery all pass through here. Stop, takeover
+        # and release never do, so tightening privacy cannot strand a paid
+        # remote machine. Its only authorization refusal is the destination's.
+        r._destination(record.request.location)
         if (s is None or s.state != "paused" or s.controller != "human" or record.phase != "fenced"
                 or record.pending_control is not None or r._key(record.request.scope, record.session_id) not in r._verified_sessions
                 or r._now() >= min(s.expires_at, record.lease.expires_at)):
@@ -120,6 +146,8 @@ class HumanComputerRuntime:
                         if original.lease is None:
                             raise ResourceOutcomeUnknown("reconcile original human open")
                         original.lease.require_active(record.session, at=r._now())
+            if not metadata and not revoke and (original is None or original.revocation is None):
+                await self._require_ready(context, record, original, check)
             current()
             yield current
             current()
@@ -178,6 +206,8 @@ class HumanComputerRuntime:
                     if stored.lease is None:
                         raise ResourceOutcomeUnknown("reconcile original human open")
                     stored.lease.require_active(record.session, at=r._now())
+            if not metadata and stored.revocation is None:
+                await self._require_ready(context, record, stored, check)
             current()
             yield record, stored, current
             current()
