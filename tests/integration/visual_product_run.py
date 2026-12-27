@@ -277,8 +277,10 @@ async def finish_run(boundary, *, stop_host: Callable[[], Awaitable[None]], cust
         finally:
             # Retire only this fixture, even after another cleanup failure,
             # and found by its label even when the build never returned.
+            # Custody names each removal's target before it is removed.
             retired=await retire_keeping_primary_failure(boundary,primary_failed="primary_failure" in custody,
-                                                         custody=custody,**retire_arguments)
+                                                         custody=custody,before_removal=lambda resource:record(),
+                                                         **retire_arguments)
         custody["physical_cleanup_confirmed"]=bool(retired) and not custody["forced_cleanup_containers"]
         if "primary_failure" not in custody:
             assert not custody["forced_cleanup_containers"], "host left fixture containers requiring forced cleanup"

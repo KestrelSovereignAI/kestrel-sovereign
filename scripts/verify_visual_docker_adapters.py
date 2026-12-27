@@ -38,6 +38,12 @@ from kestrel_sovereign.visual_computer.docker import (
     PROVIDER,
 )
 from scripts.verify_visual_browser_sandbox import CONTEXT, source_identity
+from scripts.visual_build_custody import (
+    BuildWindow,
+    build_arguments,
+    image_store,
+    retire_fixture_resources,
+)
 from scripts.visual_conformance_capture import (
     ConformanceCapture,
     proves_owned_container,
@@ -277,6 +283,7 @@ async def run(output, socket, *, scenario=None, capture=False):
         "image_tag": tag,
         "image_id": None,
         "lease": None,
+        "forced_cleanup_containers": [],
         "cleanup_confirmed": False,
         "source": source_identity(),
         "scope": "local SDK Docker adapter",
@@ -287,7 +294,7 @@ async def run(output, socket, *, scenario=None, capture=False):
 
     record()
     provider, lease, request, recorder = None, None, None, None
-    holding, peers, primary = None, None, None
+    holding, peers, primary, window = None, None, None, None
     uncertain = False
     # Custody and diagnostics writes that failed where raising would hide or
     # replace another failure; _finalize reports them and fails the run.
@@ -323,22 +330,27 @@ async def run(output, socket, *, scenario=None, capture=False):
             raise RuntimeError("owned container cleanup unconfirmed")
 
     async def remove_image():
-        try:
-            image = json.loads(await boundary.invoke(["image", "inspect", tag]))[0]
-        except ResourceNotFound:
-            return
-        if (
-            custody["image_id"] is not None and image["Id"] != custody["image_id"]
-        ) or image["Config"].get("Labels", {}).get(LABEL + ".proof") != identity:
-            raise RuntimeError("refusing cleanup of replaced image")
-        custody["image_id"] = image["Id"]
-        _record_before_removal(record, "image")
-        await boundary.invoke(["image", "rm", tag])
-        try:
-            await boundary.invoke(["image", "inspect", image["Id"]])
-        except ResourceNotFound:
-            return
-        raise RuntimeError("owned image cleanup unconfirmed")
+        """Retire the run's image, its build's leftovers and any container still using them.
+
+        ``scripts/visual_build_custody.py`` decides what is provably this run's,
+        removes only that, and records the rest. Custody is written before each
+        removal, once it names what that removal will remove.
+        """
+        confirmed = await retire_fixture_resources(
+            boundary,
+            label=LABEL,
+            identity=identity,
+            tag=tag,
+            custody=custody,
+            window=window,
+            before_removal=lambda resource: _record_before_removal(record, resource),
+        )
+        if custody["forced_cleanup_containers"]:
+            raise RuntimeError(
+                "owned containers outlived their release and needed forced cleanup"
+            )
+        if not confirmed:
+            raise RuntimeError("owned image cleanup unconfirmed; see custody.json")
 
     async def cleanup(errors):
         await _clean_up(
@@ -357,23 +369,25 @@ async def run(output, socket, *, scenario=None, capture=False):
             )
             await recorder.capture_daemon(boundary.invoke, "start")
             recorder.attach(boundary, "verifier")
+        # Each result names the image store it was measured on (rv-4674-1).
+        custody["image_store"] = await image_store(boundary)
+        record()
+        window = await BuildWindow.open(boundary)
+        # Written ahead, so a hard kill, whose cleanup never runs, still leaves
+        # what tells this build's images apart from those before it.
+        (output / "images-before-build.txt").write_text(
+            "".join(image_id + "\n" for image_id in sorted(window.before))
+        )
         try:
             build = await boundary.invoke(
-                [
-                    "build",
-                    "--label",
-                    f"{LABEL}.proof={identity}",
-                    "--tag",
-                    tag,
-                    str(CONTEXT),
-                ],
-                timeout=600,
+                build_arguments(LABEL, identity, tag, CONTEXT), timeout=600
             )
         except DockerCommandError as error:
             # A failed diagnostics write must not replace the unknown outcome.
             with _kept(persistence_errors):
                 (output / "build.log").write_bytes(error.diagnostics.get_secret_value())
             raise
+        await window.close(boundary)
         (output / "build.log").write_bytes(build)
         image = json.loads(await boundary.invoke(["image", "inspect", tag]))[0]
         custody["image_id"] = image["Id"]

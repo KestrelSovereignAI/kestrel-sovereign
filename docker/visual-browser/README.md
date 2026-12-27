@@ -266,6 +266,34 @@ primary one and cleanup closes them. A failure in cleanup's own attempt leaves
 cleanup unconfirmed. A run refused before any Docker operation (no Docker CLI,
 or a socket path that is not absolute) writes no custody at all.
 
+The worker image is built and retired by `scripts/visual_build_custody.py`,
+which the visual product fixture also uses:
+
+- It records the daemon's storage driver and its status in `custody.json`
+  (`image_store`), so each result names the image store it was measured on.
+- It builds with `--force-rm --no-cache`.
+- It finds the run's image and containers by the run's label, tagged or not.
+- It removes the image through its tag. Untagged parents are pruned only when
+  each is proven to have appeared during the build.
+- It then checks the images that disappeared from `docker image ls -aq`
+  against the ones proven to be the run's. An image removed beyond those, or
+  a proven one left behind, fails cleanup and is not repaired. This works the
+  same on the classic and containerd image stores (ruling rv-4674-1).
+- Images that an unfinished build committed are recorded, never removed:
+  removal by image ID is not done (#4670). A build whose end was not observed,
+  such as one with an unknown outcome, never confirms cleanup.
+- A container still on the run's image, such as one a failed release left,
+  carries the run's label, which Docker copies from the image. It is removed
+  by force, and cleanup is not confirmed. One that fails that proof is
+  refused: it and the image are both left, and cleanup fails.
+- `custody.json` is written before each removal, naming what it removes; a
+  removal it cannot name is not made.
+
+Run it only on an isolated, disposable daemon. If the run's tag is moved to an
+image that keeps another tag, the run's image is left and cleanup fails, but
+the moved tag is neither named nor repaired (#4670). Another client deleting
+its own image during the removal also fails cleanup.
+
 An interruption during finalization is not survived. The interrupted Docker
 call is reaped, but the remaining cleanup steps and the final snapshot do not
 run, owned resources can remain (they carry this run's owner label), and

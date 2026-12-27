@@ -25,9 +25,13 @@ def _custody(image_id=None):
     return {"image_id": image_id, "forced_cleanup_containers": []}
 
 
-async def _retire(daemon, custody, window):
+def _no_record(resource):
+    """Tests of what is removed need no custody file."""
+
+
+async def _retire(daemon, custody, window, *, before_removal=_no_record):
     return await retire_fixture_resources(daemon, label=LABEL, identity=IDENTITY, tag=TAG,
-                                          custody=custody, window=window)
+                                          custody=custody, window=window, before_removal=before_removal)
 
 
 def test_the_build_removes_a_failed_steps_container_and_reuses_no_older_image():
@@ -460,7 +464,8 @@ async def test_a_parent_deleted_during_cleanup_ends_the_parent_walk():
 
 async def _retire_after(daemon, custody, *, primary_failed):
     return await retire_keeping_primary_failure(daemon, primary_failed=primary_failed, label=LABEL,
-                                                identity=IDENTITY, tag=TAG, custody=custody, window=None)
+                                                identity=IDENTITY, tag=TAG, custody=custody, window=None,
+                                                before_removal=_no_record)
 
 
 @pytest.mark.asyncio
@@ -681,3 +686,55 @@ async def test_a_base_pulled_by_digest_before_the_build_ends_the_parent_walk():
     assert await _retire(daemon, custody, window) is True
     assert set(daemon.images) == {base}
     assert custody["prunable_parents"] == [step]
+
+
+def _built_with_a_worker():
+    """A completed build whose image a container of the run still uses."""
+    daemon = Daemon()
+    base = daemon.image("base", tags=["alpine:3.19"])
+    window = BuildWindow(frozenset(daemon.images))
+    step = daemon.image("step", parent=base)
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
+    window.after = frozenset(daemon.images)
+    daemon.container("worker", final, {**PROOF, LABEL: "lease"})
+    return daemon, window, step, final
+
+
+@pytest.mark.asyncio
+async def test_custody_names_each_removal_before_it_happens():
+    """A removal cannot be undone: the caller writes custody down before each one."""
+    daemon, window, step, final = _built_with_a_worker()
+    custody = _custody()
+    seen = []
+
+    def before_removal(resource):
+        removals = [command for command in daemon.commands
+                    if command[:2] in (["container", "rm"], ["image", "rm"])]
+        seen.append((resource, dict(custody), removals))
+
+    assert await _retire(daemon, custody, window, before_removal=before_removal) is True
+    (container, at_container, done_then), (image, at_image, done_after) = seen
+    assert (container, image) == ("container", "image")
+    assert at_container["forced_cleanup_containers"] == ["worker".ljust(64, "c")] and done_then == []
+    assert at_image["image_id"] == final and at_image["prunable_parents"] == [step]
+    assert at_image["unproven_parents"] == []
+    assert done_after == [["container", "rm", "--force", "worker".ljust(64, "c")]]
+
+
+@pytest.mark.parametrize("refused", ["container", "image"])
+@pytest.mark.asyncio
+async def test_a_removal_custody_cannot_name_is_not_made(refused):
+    daemon, window, step, final = _built_with_a_worker()
+    custody = _custody()
+    refusal = OSError("custody write refused")
+
+    def before_removal(resource):
+        if resource == refused:
+            raise refusal
+
+    with pytest.raises(OSError) as raised:
+        await _retire(daemon, custody, window, before_removal=before_removal)
+    assert raised.value is refusal
+    assert {final, step} <= set(daemon.images)
+    assert not any(command[:2] == ["image", "rm"] for command in daemon.commands)
+    assert bool(daemon.containers) is (refused == "container")

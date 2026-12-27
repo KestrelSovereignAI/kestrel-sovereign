@@ -84,6 +84,9 @@ So a run that uses this module does these things:
   between the two listings looks like a deletion beyond the run, a false
   refusal. An image deleted and recreated with the same ID between them is
   not seen.
+* Before each removal, once custody names what it will remove, it calls the
+  run's ``before_removal``, which writes custody down. A removal cannot be
+  undone, so one that custody could not name is not made.
 
 Labels prove less than they appear to. Docker copies an image's labels into
 every container run from it, and into every image built ``FROM`` it. So a
@@ -146,7 +149,7 @@ async def _prunable_parents(boundary, image):
     return chain
 
 
-async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals):
+async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals, before_removal):
     """Remove the run's image through its tag, pruning only parents proven to be the run's."""
     parents = await _prunable_parents(boundary, image)
     built = await window.created(boundary) if window is not None else frozenset()
@@ -155,6 +158,7 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     custody["unproven_parents"] = unproven
     removal = ["image", "rm", tag] if not unproven else ["image", "rm", "--no-prune", tag]
     proven = {image["Id"], *(() if unproven else parents)}
+    before_removal("image")
     custody["image_removal"] = await remove_and_compare(boundary, removal, proven, refusals)
 
 
@@ -214,7 +218,7 @@ class BuildWindow:
         return end - self.before
 
 
-async def retire_fixture_resources(boundary, *, label, identity, tag, custody, window):
+async def retire_fixture_resources(boundary, *, label, identity, tag, custody, window, before_removal):
     """Remove this run's containers and image, and record anything left that cannot be removed.
 
     ``window`` is ``None`` when the build never started. The return value is
@@ -222,6 +226,11 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     remains. A container or an image that carries the run's tag or label but
     fails the ownership checks is refused, not removed. Refusals are raised
     only after everything left has been recorded.
+
+    ``before_removal`` is called with ``"container"`` or ``"image"`` before
+    each removal, once ``custody`` names what it will remove: a removal cannot
+    be undone, so a caller can write custody down first. If it raises, nothing
+    more is removed and its error propagates.
     """
     proof_key = f"{label}.proof"
     proof = f"label={proof_key}={identity}"
@@ -243,6 +252,7 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
             refusals.append(f"container {container[:12]}: not proven this run's")
             continue
         custody["forced_cleanup_containers"].append(record["Id"])
+        before_removal("container")
         await boundary.invoke(["container", "rm", "--force", record["Id"]])
 
     image = await _image(boundary, tag)
@@ -257,7 +267,7 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
             # recorded below, rather than meet the daemon's conflict.
             if not refusals:
                 await _remove_through_tag(boundary, tag=tag, image=image, window=window, custody=custody,
-                                          refusals=refusals)
+                                          refusals=refusals, before_removal=before_removal)
 
     left = set(await _all_images(boundary, "--filter", proof))
     custody["owned_images_left"] = sorted(left)
