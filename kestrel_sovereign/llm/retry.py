@@ -390,11 +390,12 @@ def is_provider_bad_request(error: BaseException) -> bool:
 def mark_request_rejected(error: BaseException) -> BaseException:
     """Mark ``error`` as a provider's rejection of the request itself (#4714).
 
-    Called at the one raise of the non-streaming ``generate_with_messages``
-    that reports a provider's 400 at once, without trying another route: an
-    error :func:`is_provider_bad_request` recognises (#4722). The request was
-    sent and the provider answered it, so the plan observed its own end.
-    Returns ``error``.
+    Called at the two non-streaming raises that report a provider's 400 at
+    once, without trying another route: in ``generate_with_messages`` and in
+    ``get_response``'s walk (#4726), each for an error
+    :func:`is_provider_bad_request` recognises (#4722). At both, the mark
+    means the same thing: the request was sent and the provider answered it,
+    so the caller observed its own end. Returns ``error``.
     """
     setattr(error, REQUEST_REJECTED_ATTR, True)
     return error
@@ -405,10 +406,10 @@ def request_rejected(error: BaseException) -> bool:
     the request (#4714, ruling rv-4714-1).
 
     True only for an exact ``LLMServiceError`` that
-    :func:`mark_request_rejected` marked. The marker's presence counts, not
-    its value. A subclass, a wrapper of a marked error, and an error whose
-    text merely names a rejection are not; nothing is read from the message
-    or the cause.
+    :func:`mark_request_rejected` marked, at either of its raises. The
+    marker's presence counts, not its value. A subclass, a wrapper of a
+    marked error, and an error whose text merely names a rejection are not;
+    nothing is read from the message or the cause.
     """
     from kestrel_sovereign.llm.service import LLMServiceError
 

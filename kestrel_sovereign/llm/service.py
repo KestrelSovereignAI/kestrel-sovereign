@@ -6880,12 +6880,24 @@ No other text or formatting.
                 # enforcing-audit turn records only the exception class, never the
                 # raw provider error text (which can embed the withheld prompt /
                 # response body). Bound to THIS context, never global state.
+                redact = getattr(invocation_context, "redact_content", False)
                 telemetry.record_llm_attempt_failure(
-                    provider["name"], e,
-                    redact_content=getattr(
-                        invocation_context, "redact_content", False
-                    ),
+                    provider["name"], e, redact_content=redact,
                 )
+                rejected = e.original_error
+                if is_provider_bad_request(rejected):
+                    # The provider answered that the request itself is broken
+                    # (400), so no other route receives it, as in
+                    # generate_with_messages (#4726, rv-4726-1). Read from the
+                    # wrapper's own field, one level, never a cause chain; the
+                    # route is the loop's, since the wrapper names 'unknown'.
+                    diagnostic = type(rejected).__name__ if redact else str(rejected)
+                    logger.error(
+                        f"Provider {provider['name']} rejected request (400): {diagnostic}"
+                    )
+                    raise mark_request_rejected(LLMServiceError(
+                        f"Request rejected by {provider['name']}: {diagnostic}"
+                    )) from e
                 if is_harness_owned_stall(provider, e):
                     # The harness owns this route's transport and its stall
                     # was abandoned on the route's bound (#1968): fail the
