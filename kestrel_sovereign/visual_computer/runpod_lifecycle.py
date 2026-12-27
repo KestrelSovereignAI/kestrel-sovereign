@@ -230,7 +230,9 @@ class _LifecycleOperation:
         if type(self) is _OriginalRunpodInspect:
             runtime._request(self._context, self._record.request)
         else:
-            runtime._destination(self._record.request.location)
+            # rv-3712-5: a release only reduces what the remote machine
+            # receives, so it never asks whether processing still permits a
+            # remote environment; refusing one would leave a paid Pod running.
             if self._record.request.location not in runtime.policy.permitted_locations:
                 raise ExecutionAuthorityError("Current release destination unavailable")
         if (self._host._provider is None

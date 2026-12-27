@@ -434,7 +434,8 @@ path. A refusal leaves that retirement to a Stop, takeover, handback, release or
 revocation that fenced the session after the refused request read it. Stop,
 takeover and release do not need the location to be granted: each only reduces
 what the remote machine receives, and refusing one would strand a paid remote
-machine. Handback does need it, so the agent never gets a remote session back
+machine. (A RunPod release still needs `remote` in the operator's permitted
+locations; see VISUAL_COMPUTER_RUNTIME.md.) Handback does need it, so the agent never gets a remote session back
 under local-only. The channel's status, and the status of a manual input whose
 outcome was not recorded, still go to the remote machine: they are metadata
 reads, never a frame or input. To use the channel again, restore cloud
