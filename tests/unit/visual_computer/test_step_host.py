@@ -39,7 +39,8 @@ async def test_step_feature_binds_original_host_and_does_not_replan(
         assert stored.intent.prompt == prompt
         calls.append((context, kwargs))
         return {"action_request": None, "answer": "Finished", "attribution": {
-            "provider": "synthetic", "model": "synthetic", "locality": "unknown", "correlation_id": "synthetic"}}
+            "provider": "synthetic", "model": "synthetic", "locality": "unknown", "correlation_id": "synthetic"},
+            "attribution_state": "first_call"}
 
     monkeypatch.setattr(VisualInference, "plan", plan)
     with caller_context_scope(CallerContext.sovereign(credential=KEY)):

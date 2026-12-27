@@ -150,7 +150,7 @@ async def test_native_step_planning_identity_never_becomes_manual_input(step_hos
 
     h = step_host
     async def plan(owner):
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
     with h.bind():
         await invoke(h, plan)
         original = await h.store.db.fetchone("SELECT payload,pending FROM visual_computer_actions")

@@ -544,7 +544,9 @@ async def run_step(
                     owner.bind_proposal(request)
                     attributed = {
                         "attribution": result["attribution"],
-                        "attribution_state": "first_call",
+                        # ``first_call``, or ``not_recorded`` when a row of
+                        # this plan's attempts failed to write (rv-4699-1).
+                        "attribution_state": result["attribution_state"],
                     }
                     if request is None:
                         async with runtime._lock(session_id):

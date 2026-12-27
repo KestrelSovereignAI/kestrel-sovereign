@@ -66,6 +66,16 @@ def _digest(x, kind, identifier):
     return digest
 
 
+class _RecordingService:
+    """A stand-in LLM service whose model-call rows are written."""
+
+    def attribution_record_refusal(self):
+        return None
+
+    def correlation_recorded(self, correlation_id):
+        return True
+
+
 def _store(x):
     store = AsyncMock()
     x.service.set_observability_store(store)
@@ -256,7 +266,7 @@ async def test_unstamped_response_is_unknown_never_the_requested_model(inference
     # rv-3712-1 condition 1: never filled from model_override or configuration.
     x = inference
 
-    class Unstamped:
+    class Unstamped(_RecordingService):
         async def generate_with_messages(self, **kwargs):
             return SimpleNamespace(content=json.dumps({"action": None, "answer": "done"}))
 
@@ -280,7 +290,7 @@ async def test_an_image_stamp_outside_the_closed_sets_is_unknown(inference, stam
     # rv-3712-2 condition 6: enumerated values only, never passed through.
     x = inference
 
-    class Stamped:
+    class Stamped(_RecordingService):
         async def generate_with_messages(self, **kwargs):
             return SimpleNamespace(content=json.dumps({"action": None, "answer": "done"}),
                                    provider="openai:first", model="gpt-4o", locality="local", **stamp)

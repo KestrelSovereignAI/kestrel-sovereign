@@ -13,7 +13,7 @@ import json
 import time
 import asyncio
 import inspect
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
@@ -85,6 +85,8 @@ from .constitutional_awareness import ConstitutionalAwarenessMixin
 from .remote_backend import REMOTE_ROUTE_NAME, BackendType, RemoteBackendMixin
 from .image_transport import (
     ADAPTER_ATTACH,
+    ATTRIBUTION_STORE_FAILING,
+    ATTRIBUTION_STORE_UNAVAILABLE,
     ATTACHABLE_FORMATS,
     IMAGE_RECORD_KEYS,
     LEASE_MODEL_EVIDENCE,
@@ -4794,6 +4796,62 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self._observability_store = store
         logger.info("LLM observability enabled")
 
+    #: How many attributed correlation IDs whose row failed are remembered
+    #: until their caller asks. A caller asks right after its own call, so
+    #: this bounds only callers that never ask.
+    _UNRECORDED_CORRELATIONS_KEPT = 1024
+
+    def _llm_call_ledger(self):
+        # Built on first use: tests build services with ``__new__``.
+        ledger = getattr(self, "_llm_call_write_ledger", None)
+        if ledger is None:
+            from kestrel_sovereign.a2a.stores.unified.observability_store import (
+                StoreWriteLedger,
+            )
+
+            ledger = self._llm_call_write_ledger = StoreWriteLedger()
+        return ledger
+
+    @property
+    def llm_call_record_health(self):
+        """This service's ``llm_calls`` writes: when one last landed, and how
+        many raised (#4699). ``failing`` while none has landed since the last
+        failure."""
+        return self._llm_call_ledger().health
+
+    def _note_unrecorded_correlation(self, correlation_id: str) -> None:
+        unrecorded = getattr(self, "_unrecorded_correlations", None)
+        if unrecorded is None:
+            unrecorded = self._unrecorded_correlations = OrderedDict()
+        unrecorded[correlation_id] = None
+        unrecorded.move_to_end(correlation_id)
+        while len(unrecorded) > self._UNRECORDED_CORRELATIONS_KEPT:
+            unrecorded.popitem(last=False)
+
+    def correlation_recorded(self, correlation_id: str) -> bool:
+        """Whether every row of this correlation's attempts was written.
+
+        ``False`` once any of them failed to write; asking forgets the ID.
+        """
+        unrecorded = getattr(self, "_unrecorded_correlations", None)
+        if unrecorded is None or correlation_id not in unrecorded:
+            return True
+        del unrecorded[correlation_id]
+        return False
+
+    def attribution_record_refusal(self) -> Optional[str]:
+        """Why attributed visual inference must not dispatch now, or ``None``.
+
+        The model-call row is the only durable record of which provider saw a
+        screenshot (rv-4699-1). With no store attached it would never be
+        written; after a write failed, none is known to land until one does.
+        """
+        if getattr(self, "_observability_store", None) is None:
+            return ATTRIBUTION_STORE_UNAVAILABLE
+        if self.llm_call_record_health.failing:
+            return ATTRIBUTION_STORE_FAILING
+        return None
+
     def set_metering_callback(self, callback) -> None:
         """Set the metering callback for usage billing (Vending Machine).
 
@@ -5611,14 +5669,30 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             except Exception as exc:  # noqa: BLE001 - independent best-effort sink
                 if is_execution_control_error(exc):
                     raise
+                self._llm_call_ledger().failed(exc)
                 # The store's exception text can echo the row it failed to
                 # write. A row with redacted content, or with private caller
                 # labels (#3712, rv-3712-1c), is reported by the class alone.
                 withheld = getattr(context, "redact_content", False) or bool(context.record_labels)
-                logger.warning(
-                    "Observability store failed for LLM call: %s",
-                    type(exc).__name__ if withheld else exc,
-                )
+                if context.correlation_id:
+                    # An attributed call (#4699, rv-4699-1): its caller returns
+                    # an attribution with no row behind it, so the failure is
+                    # an ERROR, joined to the dispatch and usage lines.
+                    self._note_unrecorded_correlation(context.correlation_id)
+                    logger.error(
+                        "Observability store failed for attributed LLM call "
+                        "correlation_id=%s attempt_id=%s: %s",
+                        context.correlation_id,
+                        record_metadata.get("attempt_id"),
+                        type(exc).__name__ if withheld else exc,
+                    )
+                else:
+                    logger.warning(
+                        "Observability store failed for LLM call: %s",
+                        type(exc).__name__ if withheld else exc,
+                    )
+            else:
+                self._llm_call_ledger().landed()
 
         # Prometheus metrics (no-op when prometheus-client not installed)
         try:

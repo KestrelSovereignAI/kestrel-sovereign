@@ -303,7 +303,7 @@ async def test_copied_step_owner_cannot_close_original_intent(inference):
     async def plan(owner):
         with pytest.raises(ExecutionAuthorityError):
             copy.copy(owner).close()
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind(ctx):
         assert (
@@ -343,7 +343,7 @@ async def test_copied_current_writer_cannot_release_original_physical_hold(
     monkeypatch.setattr(_CurrentVisualStepMutation, "commit_step", capture)
 
     async def plan(owner):
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind(ctx):
         assert (
@@ -400,7 +400,7 @@ async def test_failed_original_claim_task_admission_never_arms_model(inference, 
 
     async def plan(owner):
         calls.append(owner)
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind(ctx):
         try:
@@ -522,7 +522,7 @@ async def test_no_action_answer_bounds_preserve_original_planning_debt(inference
     h = x.h
 
     async def plan(owner):
-        return {"action_request": None, "answer": "x" * 2001, "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "x" * 2001, "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind(x.ctx):
         with pytest.raises(ValidationError):

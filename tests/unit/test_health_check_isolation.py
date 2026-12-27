@@ -41,6 +41,7 @@ CHECK_FUNCTIONS = {
     "bootstrap_state": "check_bootstrap_state",
     "signal_audit_log": "check_signal_audit_log",
     "tool_dispatch_audit": "check_tool_dispatch_audit",
+    "llm_call_record": "check_llm_call_record",
     "conversation_embeddings": "check_conversation_embeddings",
     "birth_record": "check_birth_record",
     "model_discovery": "check_model_discovery",

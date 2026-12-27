@@ -164,7 +164,7 @@ async def test_native_claim_ack_precedes_planner_and_reopen(step_host):
             assert type(stored) is PlanningRecord and stored.state == "planning"
         finally:
             await db.close()
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         result = await invoke(h, plan)
@@ -196,7 +196,7 @@ async def test_unknown_native_claim_ack_never_starts_planning(step_host, monkeyp
 
     async def plan(owner):
         calls.append(owner)
-        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         with pytest.raises((RuntimeError, BaseExceptionGroup, ExecutionAuthorityError)):
@@ -252,7 +252,7 @@ async def test_current_host_retirement_at_actual_commit_keeps_zero_model(
 
     async def plan(owner):
         calls.append(owner)
-        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with (
         h.bind(),
@@ -286,7 +286,7 @@ async def test_same_id_concurrency_never_second_planning(step_host):
         calls.append(owner)
         entered.set()
         await resume.wait()
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         original = asyncio.create_task(invoke(h, plan))
@@ -309,7 +309,7 @@ async def test_stop_during_planning_keeps_unknown_host_intent_without_input(step
     async def plan(owner):
         entered.set()
         await resume.wait()
-        return {"action_request": None, "answer": "must not deliver", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "must not deliver", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         task = asyncio.create_task(invoke(h, plan))
@@ -373,7 +373,7 @@ async def test_current_step_cannot_enter_any_original_late_writer(
     monkeypatch.setattr(backend, "_commit_current_visual_step", denied_late)
 
     async def plan(owner):
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         assert (await invoke(h, plan))["state"] == "finished"
@@ -396,7 +396,7 @@ async def test_native_step_promotion_uses_same_dispatch_and_receipt(step_host):
             not_after=datetime.now(UTC) + timedelta(seconds=10),
             action={"kind": "click", "x": 1, "y": 1},
         )
-        return {"action_request": request.model_dump(mode="json"), "answer": "", "attribution": ATTRIBUTION}
+        return {"action_request": request.model_dump(mode="json"), "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         result = await invoke(h, plan)
@@ -422,7 +422,7 @@ async def test_auxiliary_owner_trigger_refuses_before_planning(step_host):
 
     async def plan(owner):
         calls.append(owner)
-        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind(), pytest.raises(ExecutionAuthorityError):
         await invoke(h, plan)
@@ -507,11 +507,11 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
 
     async def old_plan(owner):
         calls.append("old")
-        return {"action_request": None, "answer": "old", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "old", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     async def new_plan(owner):
         calls.append("new")
-        return {"action_request": None, "answer": "new", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "new", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     lookup = other_store.action
 
@@ -596,7 +596,7 @@ async def test_native_owner_lock_one_last_action_slot_across_sessions(step_host)
         calls.append(owner)
         entered.set()
         await resume.wait()
-        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         other = await h.runtime.admit(
