@@ -258,12 +258,14 @@ async def test_leaving_cloud_during_a_manual_operation_stops_it_before_the_machi
 
 
 @pytest.mark.asyncio
-async def test_a_refusal_leaves_the_retirement_to_a_stop_that_fenced_first(harness, monkeypatch):
+@pytest.mark.parametrize("entry", ["delivery", "operation"])
+async def test_a_refusal_leaves_the_retirement_to_a_stop_that_fenced_first(harness, monkeypatch, entry):
     """A refused view retires the lease only if nothing fenced the session
     after the view read it. Here a Stop fences while the view is between its
     read and its refusal, and is part-way through retiring the lease itself
     when the view is refused. Retiring it again would fence the session again,
-    and the Stop would fail as superseded."""
+    and the Stop would fail as superseded. Each entry passes the serial it
+    read: ``delivery`` over HTTP, ``_operation`` by a direct call."""
     async with admitted(harness, monkeypatch, "remote") as s:
         await in_human_control(s)
         leave_cloud(s)
@@ -291,14 +293,20 @@ async def test_a_refusal_leaves_the_retirement_to_a_stop_that_fenced_first(harne
         monkeypatch.setattr(human, "_record", parked_read)
         stop = ControlRequest(request_id="stop", session_id=s.sid, expected_control_epoch=1, operation="pause")
         async with bound(s.agent.features["VisualComputerFeature"]) as context:
-            view = asyncio.create_task(human.observe(context, s.sid, "control"))
+            if entry == "delivery":
+                view = asyncio.create_task(s.client.get(s.human+"/observation", headers=AUTH))
+            else:
+                view = asyncio.create_task(human.observe(context, s.sid, "control"))
             await asyncio.wait_for(view_parked.wait(), 5)
             park_next_read = True
             stopping = asyncio.create_task(runtime.control(context, s.sid, stop, action=VisualAction.STOP))
             await asyncio.wait_for(stop_parked.wait(), 5)
             view_go.set()
-            with pytest.raises(OperatorAuthorizationError, match=PROCESSING_REFUSED):
-                await asyncio.wait_for(view, 5)
+            if entry == "delivery":
+                assert_outcome(await asyncio.wait_for(view, 5), False)
+            else:
+                with pytest.raises(OperatorAuthorizationError, match=PROCESSING_REFUSED):
+                    await asyncio.wait_for(view, 5)
             assert s.extension.lease.state == "active", "the refusal retired the lease the Stop is retiring"
             stop_go.set()
             session = await asyncio.wait_for(stopping, 5)
