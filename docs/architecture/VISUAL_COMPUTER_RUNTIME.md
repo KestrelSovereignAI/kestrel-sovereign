@@ -270,11 +270,12 @@ is one of six values:
   `openai.BadRequestError` or an `anthropic.BadRequestError` whose own status
   code is exactly 400 (#4714, #4722). The service raises that at once
   without trying another route, whether the route was walked or pinned, and
-  marks exactly that error (`mark_request_rejected`). Only the non-streaming
-  `generate_with_messages` marks it; the streaming walks do not, and visual
-  planning does not stream. Two kinds of 400 are not recognised and stay a
-  route failure: a walked route falls through to the next route, which then
-  receives the screenshot, and a pinned route ends `provider_failed`.
+  marks exactly that error (`mark_request_rejected`). Visual planning calls
+  the non-streaming `generate_with_messages`, which marks it, as
+  `get_response` also does (#4726); the streaming walks do not. Two kinds
+  of 400 are not recognised and stay a route failure: a walked route falls
+  through to the next route, which then receives the screenshot, and a
+  pinned route ends `provider_failed`.
   - A subscription's plan-limit window, which wears a 400 though the request
     was fine. `is_plan_limit_error` recognises it, and it keeps its retry
     budget first (rv-4722-2).
