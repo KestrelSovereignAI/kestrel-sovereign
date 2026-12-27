@@ -889,8 +889,10 @@ class VisualCustodyRepository:
             raise CustodyIntegrityError("visual action custody verification failed") from None
         if raw.get("kind") == "visual-step-v1":
             try:
+                # The model checks each phase's fields: planning, finished,
+                # or failed with its closed reason (#4709, rv-4709-1).
                 record = PlanningRecord.model_validate(raw)
-                if record.kind != "visual-step-v1" or record.state not in {"planning", "finished"} or (record.state == "planning" and record.answer is not None):
+                if record.kind != "visual-step-v1" or record.state not in {"planning", "finished", "failed"}:
                     raise ValueError("invalid step phase")
                 return record
             except (ValueError, TypeError):

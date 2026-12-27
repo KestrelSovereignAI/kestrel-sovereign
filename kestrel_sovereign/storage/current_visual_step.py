@@ -161,7 +161,7 @@ class _CurrentVisualStepMutation(_OriginalResultCustody):
             or self._writer_admission is not r.writer
             or self._entry is not r.entry
             or self._mode != r.mode
-            or self._mode not in {"claim", "update"}
+            or self._mode not in {"claim", "update", "fail"}
             or self._observer_depth
             or self._ack is not r.ack
             or self._join is not r.join

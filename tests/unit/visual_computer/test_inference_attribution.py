@@ -72,8 +72,10 @@ class _RecordingService:
     def attribution_record_refusal(self):
         return None
 
-    def correlation_record_state(self, correlation_id):
-        return "first_call"
+    def correlation_record(self, correlation_id):
+        from kestrel_sovereign.llm.service import CorrelationRecord
+
+        return CorrelationRecord("first_call", "some")
 
 
 def _store(x):

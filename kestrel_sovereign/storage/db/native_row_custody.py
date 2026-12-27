@@ -109,7 +109,10 @@ def _step_row_queries(owner):
             "AND payload = ? AND ? > 0 AND owner = ? AND session_key = ? AND ? >= 0 AND owner = ? AND pending = 1"
         )
         return query, match
-    if owner._mode != "update":
+    # ``fail`` (#4709, rv-4709-1) is the same compare-and-swap as ``update``:
+    # from the claim bytes, only while the row is pending. A failed row is not
+    # pending, so nothing moves it again.
+    if owner._mode not in {"update", "fail"}:
         raise ExecutionAuthorityError("Unknown current step program")
     cast = "?" if sqlite else "CAST(? AS BYTEA)"
     return (

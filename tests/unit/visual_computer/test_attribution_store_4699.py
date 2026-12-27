@@ -252,7 +252,7 @@ async def test_an_execution_control_error_from_the_store_is_not_a_store_failure(
             invocation_context=LLMInvocationContext(correlation_id="c"))
 
     assert x.service.llm_call_record_health.failures == 0
-    assert x.service.correlation_record_state("c") == "first_call"
+    assert x.service.correlation_record("c").attribution_state == "first_call"
 
 
 @pytest.mark.asyncio
@@ -268,13 +268,13 @@ async def test_a_fresh_store_reports_pass(inference):
 
 def test_unrecorded_correlations_are_bounded_and_forgotten_once_asked(inference):
     service = inference.service
-    kept = service._CORRELATION_SHORTFALLS_KEPT
+    kept = service._CORRELATION_RECORDS_KEPT
     for n in range(kept + 1):
-        service._note_correlation_shortfall(f"c{n}", "not_recorded")
+        service._note_correlation(f"c{n}", state="not_recorded")
 
-    assert service.correlation_record_state("c0") == "first_call"  # the oldest was dropped
-    assert service.correlation_record_state(f"c{kept}") == "not_recorded"
-    assert service.correlation_record_state(f"c{kept}") == "first_call"  # asking forgets it
+    assert service.correlation_record("c0").attribution_state == "first_call"  # the oldest was dropped
+    assert service.correlation_record(f"c{kept}").attribution_state == "not_recorded"
+    assert service.correlation_record(f"c{kept}").attribution_state == "first_call"  # asking forgets it
 
 
 # ------------------------------------------------- per attempt (review fixes)
@@ -359,7 +359,7 @@ def test_the_http_surface_carries_the_route_that_received_the_screenshot():
     attribution = {"provider": "openai:first", "model": "gpt-4o", "locality": "local",
                    "image_transport": "unknown", "vision_admission": "unknown", "correlation_id": "c" * 32}
     error = VisualRecordRefusedAfterSend(ATTRIBUTION_STORE_FAILING, attribution=attribution,
-                                         attribution_state="not_recorded")
+                                         attribution_state="not_recorded", image_sent="unknown")
     response = _error(error, False)
     assert response.status_code == 422
     assert json.loads(response.body) == {"error": {
@@ -464,7 +464,7 @@ async def test_a_call_that_does_not_require_its_row_is_not_marked_attributed(inf
 
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert [r for r in caplog.records if "Observability store failed for LLM call" in r.getMessage()]
-    assert x.service.correlation_record_state("http-request") == "first_call"
+    assert x.service.correlation_record("http-request").attribution_state == "first_call"
 
 
 @pytest.mark.asyncio
