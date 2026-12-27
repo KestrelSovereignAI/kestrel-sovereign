@@ -272,24 +272,22 @@ async def test_a_refusal_leaves_the_retirement_to_a_stop_that_fenced_first(harne
         runtime = s.agent.features["VisualComputerFeature"].runtime
         human = runtime.human
         view_parked, view_go, stop_parked, stop_go = (asyncio.Event() for _ in range(4))
-        require_ready, read_record = human._require_ready, human._record
-        park_next_read = False
-
-        async def parked_view(*args):
-            view_parked.set()
-            await view_go.wait()
-            return await require_ready(*args)
+        read_record, reads = human._record, 0
 
         async def parked_read(*args, **kwargs):
-            nonlocal park_next_read
-            if park_next_read:
-                # The Stop's own retirement, after it read the control serial.
-                park_next_read = False
+            # The first read is the view's, after it read the session and its
+            # serial and before it is refused; the second is the Stop's own
+            # retirement, after the Stop fenced and read the serial again.
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                view_parked.set()
+                await view_go.wait()
+            elif reads == 2:
                 stop_parked.set()
                 await stop_go.wait()
             return await read_record(*args, **kwargs)
 
-        monkeypatch.setattr(human, "_require_ready", parked_view)
         monkeypatch.setattr(human, "_record", parked_read)
         stop = ControlRequest(request_id="stop", session_id=s.sid, expected_control_epoch=1, operation="pause")
         async with bound(s.agent.features["VisualComputerFeature"]) as context:
@@ -298,7 +296,6 @@ async def test_a_refusal_leaves_the_retirement_to_a_stop_that_fenced_first(harne
             else:
                 view = asyncio.create_task(human.observe(context, s.sid, "control"))
             await asyncio.wait_for(view_parked.wait(), 5)
-            park_next_read = True
             stopping = asyncio.create_task(runtime.control(context, s.sid, stop, action=VisualAction.STOP))
             await asyncio.wait_for(stop_parked.wait(), 5)
             view_go.set()
