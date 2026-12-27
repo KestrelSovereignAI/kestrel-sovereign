@@ -340,12 +340,45 @@ def routes_spent(error: BaseException) -> bool:
 
     True only for an exact ``LLMServiceError`` that :func:`mark_routes_spent`
     marked. The marker's presence counts, not its value. A subclass, a
-    wrapper of a marked error, an error raised at once (a provider 400, a
-    harness-owned failure) and a route-selection error are not.
+    wrapper of a marked error, an error raised at once (a provider 400,
+    which :func:`request_rejected` reports, or a harness-owned failure) and a
+    route-selection error are not.
     """
     from kestrel_sovereign.llm.service import LLMServiceError
 
     return type(error) is LLMServiceError and ROUTES_SPENT_ATTR in vars(error)
+
+
+#: Presence marks an error as the provider's own rejection of the request
+#: (HTTP 400). Its value carries no meaning (#4714, rv-4714-1).
+REQUEST_REJECTED_ATTR = "request_rejected"
+
+
+def mark_request_rejected(error: BaseException) -> BaseException:
+    """Mark ``error`` as a provider's rejection of the request itself (#4714).
+
+    Called at the one raise of the non-streaming ``generate_with_messages``
+    that reports a provider's 400 at once, without trying another route: the
+    request was sent and the provider answered it, so the plan observed its
+    own end. Returns ``error``.
+    """
+    setattr(error, REQUEST_REJECTED_ATTR, True)
+    return error
+
+
+def request_rejected(error: BaseException) -> bool:
+    """Whether ``error`` is the service's own report that a provider rejected
+    the request (#4714, ruling rv-4714-1).
+
+    True only for an exact ``LLMServiceError`` that
+    :func:`mark_request_rejected` marked. The marker's presence counts, not
+    its value. A subclass, a wrapper of a marked error, and an error whose
+    text merely names a rejection are not; nothing is read from the message
+    or the cause.
+    """
+    from kestrel_sovereign.llm.service import LLMServiceError
+
+    return type(error) is LLMServiceError and REQUEST_REJECTED_ATTR in vars(error)
 
 
 def retry_after_seconds(error: Exception) -> Optional[float]:

@@ -22,15 +22,16 @@ from kestrel_sovereign.execution_custody import (
 from kestrel_sovereign.llm.image_transport import (
     ADAPTER_ATTACH, ATTRIBUTION_FIRST_CALL, ATTRIBUTION_METADATA_WITHHELD, ATTRIBUTION_NOT_RECORDED,
     ATTRIBUTION_STORE_FAILING, ATTRIBUTION_STORE_UNAVAILABLE, CODEX_CATALOG, IMAGE_SENT_NONE, IMAGE_SENT_SOME,
+    IMAGE_SENT_UNKNOWN,
     IMAGE_TRANSPORTS, LEASE_MODEL_EVIDENCE, MODEL_DISCOVERED,
     PAYLOAD_CARRIES_IMAGE, ROUTE_DECLARED, TRANSPORT_FORMAT, UNKNOWN, VISION_CHECKS,
 )
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
-from kestrel_sovereign.llm.retry import routes_spent
+from kestrel_sovereign.llm.retry import request_rejected, routes_spent
 from .runtime import VisualAction
 from .step import (
     PLAN_PROPOSAL_REJECTED, PLAN_PROVIDER_FAILED, PLAN_RECORD_STORE_REFUSED, PLAN_REFUSED_BEFORE_DISPATCH,
-    PLAN_SCREEN_CHANGED, PlanFailure,
+    PLAN_REQUEST_REJECTED, PLAN_SCREEN_CHANGED, PlanFailure,
 )
 
 
@@ -393,6 +394,14 @@ class VisualInference:
                     # whether any took the screenshot (rv-4709-1a, -1b).
                     raise VisualPlanError(failed, plan_failure=PlanFailure(
                         PLAN_PROVIDER_FAILED, image_sent)) from None
+                if request_rejected(error):
+                    # A provider answered the request with a 400, so the plan
+                    # saw its own end. ``image_sent`` comes from the rows and
+                    # is ``unknown`` when the plan has none; a 400 means the
+                    # request went out, so nothing is assumed (rv-4714-1).
+                    raise VisualPlanError(failed, plan_failure=PlanFailure(
+                        PLAN_REQUEST_REJECTED,
+                        image_sent if rows is not None and rows.has_rows else IMAGE_SENT_UNKNOWN)) from None
                 raise ResourceUnsupported(failed) from None
             finally:
                 active = False

@@ -19,7 +19,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from kestrel_sovereign._async_ownership import await_owned_task, raise_owned_outcome
 from kestrel_sovereign.security.access_log import redact_private_capability_tool_calls
-from kestrel_sovereign.llm.retry import mark_routes_spent, state_aggregate_verdicts
+from kestrel_sovereign.llm.retry import (
+    mark_request_rejected, mark_routes_spent, state_aggregate_verdicts,
+)
 from kestrel_sovereign.kestrel_config.constants import STORAGE_CACHE_TTL_SECONDS
 from typing import AsyncIterator, Awaitable, Callable, List, Dict, Any, Mapping, NamedTuple, Optional, Sequence, Union, Type, TYPE_CHECKING
 from uuid import uuid4
@@ -382,11 +384,14 @@ class CorrelationRecord:
     ``attribution_state`` is ``first_call``, ``not_recorded`` (a row failed
     to write, rv-4699-1) or ``metadata_withheld`` (a row was written without
     its identifiers, rv-4699-2). ``image_sent`` is ``none``, ``some`` or
-    ``unknown`` (rv-4709-1).
+    ``unknown`` (rv-4709-1). ``has_rows`` says whether any attempt of the call
+    wrote a row or failed to write one; without one, ``image_sent`` reads
+    ``none`` only because nothing says otherwise (#4714, rv-4714-1).
     """
 
     attribution_state: str
     image_sent: str
+    has_rows: bool = False
 
 
 @dataclass
@@ -4910,8 +4915,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         write (rv-4699-1), which wins; otherwise ``metadata_withheld`` once
         any was written without them (rv-4699-2). ``image_sent`` is
         ``unknown`` once any row failed to write, ``some`` once a written row
-        says the image was sent, and ``none`` otherwise (rv-4709-1). Asking
-        forgets the ID.
+        says the image was sent, and ``none`` otherwise (rv-4709-1).
+        ``has_rows`` is true once any row was written or failed to write
+        (rv-4714-1). Asking forgets the ID.
         """
         notes = getattr(self, "_correlation_records", None)
         note = notes.pop(correlation_id, None) if notes is not None else None
@@ -4921,7 +4927,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             image_sent = IMAGE_SENT_UNKNOWN
         else:
             image_sent = IMAGE_SENT_SOME if note.image_left else IMAGE_SENT_NONE
-        return CorrelationRecord(note.state, image_sent)
+        return CorrelationRecord(note.state, image_sent, has_rows=True)
 
     def _row_kept_identity(self, sent: Mapping[str, Any], written: Any) -> bool:
         """Whether the store persisted each identifier as it was sent.
@@ -5822,14 +5828,15 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 if context.require_record and context.correlation_id:
                     identity_withheld = not self._row_kept_identity(record_metadata, written)
                     # Any value but ``not_sent``, or none at all, may have
-                    # carried the image (rv-4709-1).
+                    # carried the image (rv-4709-1). Every written row is
+                    # noted, so the caller can tell a call with no row
+                    # (rv-4714-1).
                     image_left = record_metadata.get("image_transport") != NOT_SENT
-                    if identity_withheld or image_left:
-                        self._note_correlation(
-                            context.correlation_id,
-                            state=ATTRIBUTION_METADATA_WITHHELD if identity_withheld else None,
-                            image_left=image_left,
-                        )
+                    self._note_correlation(
+                        context.correlation_id,
+                        state=ATTRIBUTION_METADATA_WITHHELD if identity_withheld else None,
+                        image_left=image_left,
+                    )
 
         # Prometheus metrics (no-op when prometheus-client not installed)
         try:
@@ -7955,9 +7962,12 @@ No other text or formatting.
                     raise
                 # 400 = request problem (context too big, bad format, etc.)
                 # Don't fall back — the request itself is broken, not the provider.
+                # Marked: the provider answered the request (#4714, rv-4714-1).
                 diagnostic = type(e).__name__ if _redact else str(e)
                 logger.error(f"Provider {provider['name']} rejected request (400): {diagnostic}")
-                raise LLMServiceError(f"Request rejected by {provider['name']}: {diagnostic}") from e
+                raise mark_request_rejected(
+                    LLMServiceError(f"Request rejected by {provider['name']}: {diagnostic}")
+                ) from e
             except ExecutionAuthorityError:
                 raise
             except Exception as e:
