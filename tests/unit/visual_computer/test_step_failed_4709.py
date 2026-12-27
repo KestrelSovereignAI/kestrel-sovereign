@@ -355,6 +355,21 @@ async def test_a_record_store_refusal_after_a_failed_row_says_the_image_may_have
     await _replays(x, PlanFailure("record_store_refused", "unknown"))
 
 
+@pytest.mark.asyncio
+async def test_a_record_store_refusal_after_a_refused_routes_row_failed_says_unknown(inference):
+    """No route took the screenshot, but the refused route's own row failed to
+    write, so the plan cannot say ``none`` (rv-4709-1a: a failed row is
+    ``unknown``)."""
+    x = inference
+    x.service.set_observability_store(_Store(failing=True))
+    x.service.providers[0]["capabilities"]["supports_vision"] = False
+    with pytest.raises(VisualRecordRefused) as refused:
+        await _step(x)
+    assert type(refused.value) is VisualRecordRefused and x.posts == []
+    record = await _record(x)
+    assert (record.state, record.reason, record.image_sent) == ("failed", "record_store_refused", "unknown")
+
+
 # ---------------------------------------------- 3. every route failed
 
 
@@ -893,6 +908,23 @@ async def test_a_failed_write_that_raises_leaves_the_step_planning(inference, mo
     monkeypatch.setattr(_OriginalVisualStep, "fail", fail)
     assert "STEP-STORE-SENTINEL" not in caplog.text
     assert any("stays for reconciliation" in record.getMessage() for record in caplog.records)
+    await _stays_planning(x)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_failed_write_reaches_the_caller(inference, monkeypatch):
+    """Cancellation during the write is never swallowed into the plan's error."""
+    x = inference
+    x.state.answer = {"action": {"kind": "key", "key": "Enter"}, "answer": ""}
+
+    async def cancelled(self, parent, failure):
+        raise asyncio.CancelledError
+
+    fail = _OriginalVisualStep.fail
+    monkeypatch.setattr(_OriginalVisualStep, "fail", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await _step(x)
+    monkeypatch.setattr(_OriginalVisualStep, "fail", fail)
     await _stays_planning(x)
 
 
