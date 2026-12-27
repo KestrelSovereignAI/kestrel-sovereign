@@ -175,7 +175,7 @@ export function mountVisualComputer(body, api = API) {
         }
         const session = value.session;
         const lease = value.lease;
-        state.textContent = `${value.phase}; controller: ${session?.controller || 'none'}; epoch: ${session?.control_epoch ?? 'unavailable'}; physical resource: ${lease?.state || 'acquisition unknown'}${value.requires_reconciliation ? '; reconciliation required' : ''}`;
+        state.textContent = `${value.phase}; controller: ${session?.controller || 'none'}; epoch: ${session?.control_epoch ?? 'unavailable'}; physical resource: ${lease?.state || 'acquisition unknown'}${value.requires_reconciliation ? '; reconciliation required' : ''}${value.destination_granted === false ? '; location no longer granted: release the session, or restore cloud processing' : ''}`;
         if ([...pendingControls.values()].some(entry => entry.history && entry.owner === agent && entry.request.session_id === id))
             state.textContent += '; earlier control outcome unresolved';
         if (session?.controller !== 'agent' || value.phase !== 'active') clearPixels();

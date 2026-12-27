@@ -188,6 +188,14 @@ class VisualComputerRuntime:
             raise ResourceError("visual computer driver is unavailable or ambiguous")
         return matches[0]
 
+    def _destination_granted(self, location):
+        """Whether ``_destination`` would admit ``location`` now; a status fact, never a grant."""
+        try:
+            self._destination(location)
+        except OperatorAuthorizationError:
+            return False
+        return True
+
     def _destination(self, location):
         if location not in self.policy.permitted_locations:
             raise OperatorAuthorizationError("visual destination is not granted")
@@ -549,6 +557,10 @@ class VisualComputerRuntime:
                     "phase": record.phase, "session": record.session.model_dump(mode="json") if record.session else None,
                     "pending_control": record.pending_control.model_dump(mode="json") if record.pending_control else None,
                     "lease": record.lease.model_dump(mode="json") if record.lease else None,
+                    # rv-3712-5: a session whose location stops being granted
+                    # stays visible, and says so, rather than looking like a
+                    # working takeover that refuses every use.
+                    "destination_granted": self._destination_granted(record.request.location),
                     "requires_reconciliation": record.phase == "releasing" or (record.phase not in {"retired", "released"} and (self._key(record.request.scope, record.session_id) not in self._verified_sessions or record.pending_control is not None))}
 
     async def observe(self, context, session_id):

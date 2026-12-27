@@ -12,7 +12,7 @@ source = source.replace("import API from '/js/api.js';", 'const API = {};')
 const { mountVisualComputer } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
-function setup() {
+function setup({status = {}} = {}) {
     const dom = new JSDOM('<main></main>');
     globalThis.document = dom.window.document;
     const calls = [];
@@ -29,7 +29,7 @@ function setup() {
             if (path.endsWith('/takeover')) { controller = 'human'; epoch++; return {}; }
             if (path.endsWith('/handback')) { controller = 'agent'; epoch++; return {}; }
             if (path.endsWith('/stop')) { controller = 'none'; epoch++; return {}; }
-            return {phase:controller==='agent'?'active':'fenced', session:{controller,control_epoch:epoch}, lease:{state:'ready'}};
+            return {phase:controller==='agent'?'active':'fenced', session:{controller,control_epoch:epoch}, lease:{state:'ready'}, ...status};
         } };
     const body = document.querySelector('main');
     const view = mountVisualComputer(body, api);
@@ -51,6 +51,20 @@ test('Stop stays independently usable while a screen request is blocked', async 
     assert.equal(h.body.querySelector('img').hidden, true);
     assert.ok(h.calls.every(call => call.owner === 'original'));
     h.view.destroy();
+});
+
+test('a session whose location is no longer granted says so, with both ways out', async () => {
+    const message = 'location no longer granted: release the session, or restore cloud processing';
+    const withdrawn = setup({status: {destination_granted: false}});
+    await withdrawn.view.refresh();
+    assert.ok(withdrawn.body.textContent.includes(message));
+    withdrawn.view.destroy();
+    for (const status of [{destination_granted: true}, {}]) {
+        const granted = setup({status});
+        await granted.view.refresh();
+        assert.equal(granted.body.textContent.includes('no longer granted'), false);
+        granted.view.destroy();
+    }
 });
 
 test('takeover and agent changes discard late pixels and keep exact control request', async () => {

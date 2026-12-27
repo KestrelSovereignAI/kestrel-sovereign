@@ -244,3 +244,20 @@ async def test_leaving_cloud_during_a_manual_operation_stops_it_before_the_machi
         assert "typed-after-leaving-cloud" not in response.text
         assert (s.extension.frame is not seen) is (permitted and operation == "observe")
         assert s.extension.effects == (1 if permitted and operation == "act" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+async def test_the_session_stays_visible_and_says_its_location_is_not_granted(harness, monkeypatch, location, permitted):
+    """rv-3712-5 condition 5: not a state that looks like a working takeover
+    and refuses every use. The console turns this fact into the two ways out."""
+    async with admitted(harness, monkeypatch, location) as s:
+        await in_human_control(s)
+        assert (await s.client.get(s.base, headers=AUTH)).json()["destination_granted"] is True
+        leave_cloud(s)
+        assert (await s.client.get(s.human+"/observation", headers=AUTH)).status_code == (200 if permitted else 403)
+        status = await s.client.get(s.base, headers=AUTH)
+        assert status.status_code == 200, status.text
+        assert status.json()["destination_granted"] is permitted
+        session = status.json()["session"]
+        assert (session["controller"], session["state"]) == ("human", "paused")
