@@ -274,6 +274,10 @@ from kestrel_sovereign.features.security.policy_authority import (
 )
 from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence
 from kestrel_sovereign.llm.provider_policy import is_command_authored
+from kestrel_sovereign.verified_senders.standing import (
+    current_turn_sender,
+    describe_turn_sender,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -942,7 +946,9 @@ class SecurityFeature(Feature):
         approved, scope = await self.approval_queue.request_approval(
             "SecurityFeature",
             tool_name,
-            change,
+            # The Sovereign decides without seeing the turn, so say whose it
+            # was: a relayed stranger's ask must not read as the Sovereign's.
+            {**change, "requested_in": describe_turn_sender(current_turn_sender())},
             timeout=SOVEREIGN_APPROVAL_SECONDS,
             # A signal-driven turn holds its conversation lock and has no
             # Sovereign in its conversation (#3439); do not wait in it.

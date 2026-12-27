@@ -33,7 +33,7 @@ from kestrel_sovereign.verified_senders.resolution import (
     api_key_sender,
     relayed_sender,
 )
-from kestrel_sovereign.verified_senders.standing import turn_author
+from kestrel_sovereign.verified_senders.standing import describe_turn_sender, turn_author
 from tests.shared.booted_agent import booted_agent
 
 pytestmark = pytest.mark.usefixtures("isolated_process_rate_limiter")
@@ -91,7 +91,7 @@ def test_the_relay_caller_is_transport_only():
 
 
 @asynccontextmanager
-async def _served(tmp_path, monkeypatch, *, genesis=True):
+async def _served(tmp_path, monkeypatch, *, genesis=True, is_test_instance=True):
     """A real agent with the bridge, behind the real app, on the test's loop."""
     from server import app
     from kestrel_sovereign.features.bridge.router import get_router
@@ -100,6 +100,7 @@ async def _served(tmp_path, monkeypatch, *, genesis=True):
     async with booted_agent(
         tmp_path / "agent", name="Relay", provenance="test:bridge_relay_authority",
         features=frozenset({"BridgeFeature"}), genesis=genesis,
+        is_test_instance=is_test_instance,
     ) as agent:
         original = {
             "agent": getattr(app.state, "agent", None),
@@ -349,19 +350,71 @@ async def test_a_relayed_message_decides_no_pending_request(tmp_path, monkeypatc
             await asyncio.gather(waiting, return_exceptions=True)
 
 
-@pytest.mark.asyncio
-async def test_a_relayed_security_set_changes_nothing(tmp_path, monkeypatch):
-    from kestrel_sovereign.features.security.permissions import PermissionLevel
+async def _ask_and_deny(client, queue, path, body):
+    """Send ``body``; return the request it raised and the reply once denied."""
+    sent = asyncio.create_task(client.post(path, json=body))
+    try:
+        for _ in range(3000):
+            if queue.pending_requests or sent.done():
+                break
+            await asyncio.sleep(0.01)
+        assert not sent.done(), "the change was answered without asking the Sovereign"
+        request, = queue.pending_requests
+        decision = await queue.submit_decision(
+            request.id, False, operator_caller=CallerContext.sovereign(credential=KEY),
+        )
+        assert decision.in_memory, decision
+        return request, await asyncio.wait_for(sent, 30)
+    finally:
+        if not sent.done():
+            sent.cancel()
 
-    async with _served(tmp_path, monkeypatch) as (agent, client):
-        store = agent.features["SecurityFeature"].permission_store
+
+@pytest.mark.asyncio
+async def test_a_relayed_security_set_asks_the_sovereign_saying_who_sent_it(tmp_path, monkeypatch):
+    """At production's posture the relayed change waits for the Sovereign
+    (a test instance would answer ``no_approver`` and queue nothing), and the
+    request says the turn was an unverified sender's on the bridge."""
+    from kestrel_sovereign.features.security.permissions import PermissionLevel
+    from kestrel_sovereign.verified_senders.resolution import api_key_sender
+
+    async with _served(tmp_path, monkeypatch, is_test_instance=False) as (agent, client):
+        security = agent.features["SecurityFeature"]
+        store, queue = security.permission_store, security.approval_queue
         await store.set_permission("BashFeature", "exec", PermissionLevel.DENY, operator_edit=True)
-        response = await client.post(
-            "/api/bridge/invoke", json=_relay("!security-set BashFeature exec allow"),
+
+        request, response = await _ask_and_deny(
+            client, queue, "/api/bridge/invoke", _relay("!security-set BashFeature exec allow"),
         )
         assert response.status_code == 200, response.text
+        assert request.tool_args["requested_in"] == describe_turn_sender(relayed_sender())
+        assert request.tool_args["requested_in"].startswith("an unverified sender on channel bridge")
         assert await store.get_permission("BashFeature", "exec") == PermissionLevel.DENY
-        assert agent.features["SecurityFeature"].approval_queue.pending_requests == []
+        assert queue.pending_requests == []
+
+        # Control: the Sovereign's own turn is labelled as the Sovereign's.
+        request, response = await _ask_and_deny(
+            client, queue, "/api/agent/invoke", {"input": "!security-set BashFeature exec allow"},
+        )
+        assert response.status_code == 200, response.text
+        sovereign = api_key_sender(CallerContext.sovereign(credential=KEY))
+        assert request.tool_args["requested_in"] == describe_turn_sender(sovereign)
+        assert request.tool_args["requested_in"].startswith("the Sovereign on channel api")
+        assert await store.get_permission("BashFeature", "exec") == PermissionLevel.DENY
+
+
+def test_each_sender_is_described_by_who_opened_the_turn():
+    from kestrel_sovereign.verified_senders.record import SOVEREIGN_PRINCIPAL
+    from kestrel_sovereign.verified_senders.resolution import SenderResolution, SenderStanding
+
+    assert describe_turn_sender(None).startswith("no resolved sender")
+    assert describe_turn_sender(relayed_sender()) == "an unverified sender on channel bridge"
+    assert describe_turn_sender(SenderResolution(
+        SenderStanding.SOVEREIGN, "telegram", "telegram", "user_id", SOVEREIGN_PRINCIPAL,
+    )) == "the Sovereign on channel telegram, verified by telegram user_id"
+    assert describe_turn_sender(SenderResolution(
+        SenderStanding.PRINCIPAL, "email", "dkim", "from", "alice",
+    )) == "principal alice on channel email, verified by dkim from"
 
 
 def test_host_admin_commands_are_sovereign_commands():
@@ -392,7 +445,11 @@ def _handler():
 )
 async def test_the_sovereign_key_runs_no_command_in_a_turn_someone_else_sent(sender):
     """The next endpoint that pairs the Sovereign's caller with another
-    sender is refused here, whatever it passes as the caller."""
+    sender has its built-in Sovereign commands refused here, whatever it
+    passes as the caller. This gate covers ``SOVEREIGN_COMMANDS`` only: a
+    feature command or a model tool that checks ``require_sovereign_caller``
+    reads the bound caller alone, so such an endpoint must still bind the
+    relay caller, as the bridge does."""
     from kestrel_sovereign.auth import caller_context_scope
     from kestrel_sovereign.verified_senders.standing import bind_turn_sender
 

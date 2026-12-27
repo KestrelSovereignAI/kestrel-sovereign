@@ -20,7 +20,7 @@ from typing import Iterator, Optional
 from kestrel_sovereign.auth import CallerContext, current_caller_context
 from kestrel_sovereign.turn_scope import turn_scoped
 
-from .resolution import SenderResolution, api_key_sender
+from .resolution import SenderResolution, SenderStanding, api_key_sender
 
 _TURN_SENDER: contextvars.ContextVar[Optional[SenderResolution]] = contextvars.ContextVar(
     "kestrel_turn_sender", default=None
@@ -46,6 +46,26 @@ def turn_author(
     """
 
     return caller if sender == api_key_sender(caller) else None
+
+
+def describe_turn_sender(sender: Optional[SenderResolution]) -> str:
+    """Who opened a turn, in words a person deciding a request can read.
+
+    A request raised in a turn travels to the Sovereign without the turn
+    itself, so it must say whose turn it was: a change asked for in a relayed
+    or unverified turn reads as the Sovereign's own otherwise.
+    """
+
+    if sender is None:
+        return "no resolved sender (a console login, or a scheduled, signal or internal turn)"
+    if sender.standing is SenderStanding.SOVEREIGN:
+        who = "the Sovereign"
+    elif sender.standing is SenderStanding.PRINCIPAL:
+        who = f"principal {sender.principal}"
+    else:
+        who = "an unverified sender"
+    proof = f", verified by {sender.scheme} {sender.method}" if sender.verified else ""
+    return f"{who} on channel {sender.channel}{proof}"
 
 
 @contextmanager
@@ -94,6 +114,7 @@ turn_scoped(
 __all__ = [
     "bind_turn_sender",
     "current_turn_sender",
+    "describe_turn_sender",
     "open_turn_sender",
     "turn_author",
 ]
