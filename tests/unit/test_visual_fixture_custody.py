@@ -1,0 +1,449 @@
+"""Cleanup of the visual product fixture's own Docker resources, against a scripted daemon.
+
+The daemon models what Docker 29.10.2's legacy builder was measured to leave
+behind (see ``tests/integration/visual_fixture_custody.py``).
+"""
+
+import json
+
+import pytest
+from kestrel_sdk.resources import ResourceNotFound
+
+from tests.integration.visual_fixture_custody import (
+    BuildWindow,
+    build_arguments,
+    retire_fixture_resources,
+)
+
+LABEL = "io.kestrel.visual-computer"
+IDENTITY = "a" * 32
+TAG = "kestrel-visual-host-proof:" + IDENTITY
+PROOF = {LABEL + ".proof": IDENTITY}
+
+
+def _id(name):
+    return "sha256:" + name.ljust(64, "0")
+
+
+class Daemon:
+    """Images with tags, labels and parents; containers with an image and labels.
+
+    As measured on 29.10.2, listing without ``-a`` hides untagged images.
+    """
+
+    def __init__(self):
+        self.images = {}
+        self.containers = {}
+        self.commands = []
+        self.before_removal = None
+
+    def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step"):
+        image_id = _id(name)
+        self.images[image_id] = {"tags": list(tags), "labels": labels, "parent": parent, "history": history}
+        return image_id
+
+    def container(self, name, image, labels):
+        self.containers[name.ljust(64, "c")] = {"image": image, "labels": labels}
+
+    def _resolve(self, reference):
+        if reference in self.images:
+            return reference
+        return next((image_id for image_id, image in self.images.items() if reference in image["tags"]), None)
+
+    def _descends(self, image_id, ancestor):
+        while image_id is not None:
+            if image_id == ancestor:
+                return True
+            image_id = self.images.get(image_id, {}).get("parent")
+        return False
+
+    def _remove_untagged_chain(self, image_id, *, prune):
+        """Delete the untagged image, then, when pruning, each untagged parent nothing else references."""
+        deleted = []
+        while image_id is not None and not self.images[image_id]["tags"]:
+            if any(other["parent"] == image_id for other in self.images.values()):
+                break
+            parent = self.images.pop(image_id)["parent"]
+            deleted.append(image_id)
+            if not prune:
+                break
+            image_id = parent
+        return deleted
+
+    async def invoke(self, arguments, **_options):
+        self.commands.append(list(arguments))
+        if arguments[:2] == ["image", "ls"]:
+            listed = arguments[2] == "-aq"
+            assert arguments[2:4] in (["-aq", "--no-trunc"], ["-q", "--no-trunc"]), arguments
+            selected = {i: m for i, m in self.images.items() if listed or m["tags"]}
+            if arguments[4:6] and arguments[4] == "--filter":
+                key, value = arguments[5].removeprefix("label=").split("=", 1)
+                selected = {i: m for i, m in selected.items() if (m["labels"] or {}).get(key) == value}
+            return "\n".join(selected).encode()
+        if arguments[:4] == ["ps", "-aq", "--no-trunc", "--filter"]:
+            kind, value = arguments[4].split("=", 1)
+            if kind == "label":
+                key, wanted = value.split("=", 1)
+                found = [c for c, m in self.containers.items() if (m["labels"] or {}).get(key) == wanted]
+            else:
+                found = [c for c, m in self.containers.items() if self._descends(m["image"], value)]
+            return "\n".join(found).encode()
+        if arguments[:2] == ["image", "inspect"]:
+            image_id = self._resolve(arguments[2])
+            if image_id is None:
+                raise ResourceNotFound("docker_resource_absent")
+            image = self.images[image_id]
+            return json.dumps([{"Id": image_id, "RepoTags": image["tags"], "RepoDigests": [],
+                                "Parent": image["parent"] or "", "Config": {"Labels": image["labels"]}}]).encode()
+        if arguments[:2] == ["image", "history"]:
+            return (self.images[arguments[-1]]["history"] + "\n").encode()
+        if arguments[:3] == ["container", "rm", "--force"]:
+            del self.containers[arguments[3]]
+            return b""
+        if arguments[:2] == ["image", "rm"]:
+            if self.before_removal is not None:
+                self.before_removal()
+            prune = arguments[2] != "--no-prune"
+            reference = arguments[-1]
+            image_id = self._resolve(reference)
+            if any(self._descends(m["image"], image_id) for m in self.containers.values()):
+                raise RuntimeError("conflict: image is being used by a container")
+            self.images[image_id]["tags"].remove(reference)
+            deleted = self._remove_untagged_chain(image_id, prune=prune)
+            return "\n".join([f"Untagged: {reference}", *(f"Deleted: {i}" for i in deleted)]).encode() + b"\n"
+        raise AssertionError(f"unexpected docker command {arguments}")
+
+    async def inspect(self, container):
+        if container not in self.containers:
+            raise ResourceNotFound("docker_resource_absent")
+        record = self.containers[container]
+        return {"Id": container, "Image": record["image"], "Config": {"Labels": record["labels"]}}
+
+
+def _custody(image_id=None):
+    return {"image_id": image_id, "forced_cleanup_containers": []}
+
+
+async def _retire(daemon, custody, window):
+    return await retire_fixture_resources(daemon, label=LABEL, identity=IDENTITY, tag=TAG,
+                                          custody=custody, window=window)
+
+
+def test_the_build_removes_a_failed_steps_container_and_reuses_no_older_image():
+    """Measured: without --force-rm a failing RUN leaves its container, and a
+    cached step reused from before the run is pruned with the run's image."""
+    arguments = build_arguments(LABEL, IDENTITY, TAG, "/context")
+    assert arguments[:3] == ["build", "--force-rm", "--no-cache"]
+    assert arguments[3:] == ["--label", f"{LABEL}.proof={IDENTITY}", "--tag", TAG, "/context"]
+
+
+@pytest.mark.asyncio
+async def test_a_completed_run_removes_its_image_and_intermediates():
+    daemon = Daemon()
+    base = daemon.image("base", tags=["alpine:3.19"])
+    window = await BuildWindow.open(daemon)
+    step = daemon.image("step", parent=base)
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    assert await _retire(daemon, custody, window) is True
+    assert set(daemon.images) == {base}
+    assert custody["owned_images_left"] == [] and custody["build_orphan_candidates"] == {}
+    assert custody["prunable_parents"] == [step] and custody["unproven_parents"] == []
+    assert custody["image_removal"] == {"command": ["image", "rm", TAG], "untagged": [TAG],
+                                        "deleted": [final, step]}
+
+
+@pytest.mark.asyncio
+async def test_an_image_tagged_after_the_build_timed_out_is_still_found_and_removed():
+    """The ID was never recorded; the run's label finds it.
+
+    Still unconfirmed: the build's end was never observed.
+    """
+    daemon = Daemon()
+    window = await BuildWindow.open(daemon)
+    final = daemon.image("late", tags=[TAG], labels=PROOF)
+    daemon.container("worker", final, {**PROOF, LABEL: "lease"})
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is False
+    assert custody["build_end_observed"] is False
+    assert custody["image_id"] == final
+    assert final not in daemon.images and not daemon.containers
+    assert custody["forced_cleanup_containers"] == ["worker".ljust(64, "c")]
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_builds_committed_step_is_recorded_not_removed():
+    daemon = Daemon()
+    window = await BuildWindow.open(daemon)
+    orphan = daemon.image("orphan", history="/bin/sh -c pip install --require-hashes -r requirements.txt")
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is False
+    assert custody["build_orphan_candidates"] == {orphan: "/bin/sh -c pip install --require-hashes -r requirements.txt"}
+    assert orphan in daemon.images
+    assert not any(command[:2] == ["image", "rm"] for command in daemon.commands)
+
+
+@pytest.mark.asyncio
+async def test_an_image_that_appears_after_a_completed_build_is_not_the_builds():
+    daemon = Daemon()
+    window = await BuildWindow.open(daemon)
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    await window.close(daemon)
+    daemon.image("someone-else")
+
+    assert await _retire(daemon, _custody(final), window) is True
+
+
+@pytest.mark.asyncio
+async def test_images_that_existed_before_the_build_are_never_candidates():
+    daemon = Daemon()
+    daemon.image("dangling-before")
+    window = await BuildWindow.open(daemon)
+    await window.close(daemon)
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is True
+    assert custody["build_orphan_candidates"] == {}
+
+
+@pytest.mark.asyncio
+async def test_a_tagged_image_that_arrives_during_the_build_is_recorded_not_an_orphan():
+    """A base pulled by the build (or another client's image) is an input: recorded, kept,
+    and no bar to confirmation, which covers what the run built."""
+    daemon = Daemon()
+    window = await BuildWindow.open(daemon)
+    base = daemon.image("pulled-base", tags=["mcr.microsoft.com/playwright/python:v1.63.0-noble@sha256:72bd"])
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=base)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    assert await _retire(daemon, custody, window) is True
+    assert custody["build_orphan_candidates"] == {}
+    assert custody["tagged_images_arrived_during_build"] == {base: daemon.images[base]["tags"]}
+    assert base in daemon.images
+
+
+class FailsAfterRefusal(Daemon):
+    """The label listing after cleanup times out, once a container has been refused."""
+
+    refused = False
+
+    async def inspect(self, container):
+        record = await super().inspect(container)
+        self.refused = True
+        return record
+
+    async def invoke(self, arguments, **options):
+        if self.refused and arguments[:2] == ["ps", "-aq"] and arguments[-1].startswith("label="):
+            raise TimeoutError("boundary timeout")
+        return await super().invoke(arguments, **options)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_survives_a_later_docker_failure():
+    daemon = FailsAfterRefusal()
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    foreign = daemon.image("foreign", tags=["other:1"])
+    daemon.container("impostor", foreign, PROOF)
+    custody = _custody(final)
+
+    with pytest.raises(TimeoutError):
+        await _retire(daemon, custody, None)
+    assert custody["cleanup_refusals"] == ["container " + "impostor".ljust(64, "c")[:12] + ": not proven this run's"]
+
+
+class LateCommit(Daemon):
+    """A step commits just after the cleanup's own scan of the build window."""
+
+    armed = False
+
+    async def invoke(self, arguments, **options):
+        reply = await super().invoke(arguments, **options)
+        if self.armed and arguments == ["image", "ls", "-aq", "--no-trunc"]:
+            self.armed = False
+            self.image("late-step")
+        return reply
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_build_is_never_confirmed_even_when_nothing_is_seen():
+    """Review P1: a commit after the last scan is invisible to it."""
+    daemon = LateCommit()
+    window = await BuildWindow.open(daemon)
+    daemon.armed = True
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is False
+    assert custody["build_orphan_candidates"] == {} and _id("late-step") in daemon.images
+    assert custody["build_end_observed"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_build_that_never_started_has_nothing_to_scan():
+    daemon = Daemon()
+    daemon.image("dangling")
+    custody = _custody()
+
+    assert await _retire(daemon, custody, None) is True
+    assert custody["build_orphan_candidates"] == {}
+
+
+@pytest.mark.asyncio
+async def test_a_container_with_the_label_on_a_foreign_image_is_refused():
+    daemon = Daemon()
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    foreign = daemon.image("foreign", tags=["other:1"])
+    daemon.container("impostor", foreign, PROOF)
+
+    custody = _custody(final)
+    with pytest.raises(RuntimeError, match="not proven this run's"):
+        await _retire(daemon, custody, None)
+    assert "impostor".ljust(64, "c") in daemon.containers
+    # Recorded before the refusal is raised; the run's image stays with it.
+    assert custody["owned_images_left"] == [final] and final in daemon.images
+    assert custody["cleanup_refusals"] == ["container " + "impostor".ljust(64, "c")[:12] + ": not proven this run's"]
+
+
+@pytest.mark.asyncio
+async def test_a_container_of_the_image_without_the_label_is_refused():
+    """Docker copies image labels into containers, so this takes an explicit
+    label override. The guard is a backstop; isolation is the protection."""
+    daemon = Daemon()
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    daemon.container("unlabelled", final, {})
+
+    custody = _custody(final)
+    with pytest.raises(RuntimeError, match="not proven this run's"):
+        await _retire(daemon, custody, None)
+    assert "unlabelled".ljust(64, "c") in daemon.containers
+    assert custody["owned_images_left"] == [final]
+
+
+@pytest.mark.asyncio
+async def test_a_tag_moved_to_an_unlabelled_image_is_refused():
+    daemon = Daemon()
+    daemon.image("moved", tags=[TAG])
+
+    custody = _custody()
+    with pytest.raises(RuntimeError, match="without the run's label"):
+        await _retire(daemon, custody, None)
+    assert _id("moved") in daemon.images
+    assert custody["owned_images_left"] == [] and "build_orphan_candidates" in custody
+
+
+@pytest.mark.asyncio
+async def test_a_tag_moved_to_another_labelled_image_is_refused():
+    daemon = Daemon()
+    recorded = daemon.image("recorded", labels=PROOF)
+    daemon.image("other", tags=[TAG], labels=PROOF)
+
+    with pytest.raises(RuntimeError, match="names a different image"):
+        await _retire(daemon, _custody(recorded), None)
+    assert _id("other") in daemon.images
+
+
+@pytest.mark.asyncio
+async def test_an_image_another_tag_still_holds_leaves_cleanup_unconfirmed():
+    """Removing the run's tag is not removing the image."""
+    daemon = Daemon()
+    final = daemon.image("final", tags=[TAG, "kept:1"], labels=PROOF)
+    custody = _custody(final)
+
+    assert await _retire(daemon, custody, None) is False
+    assert custody["owned_images_left"] == [final]
+
+
+@pytest.mark.asyncio
+async def test_an_image_that_lost_its_tag_is_still_found_and_kept_unconfirmed():
+    """Someone else removed the run's tag; the labelled image still exists, untagged.
+
+    It is found by its label, and is not removed: removal by ID is not adopted.
+    """
+    daemon = Daemon()
+    final = daemon.image("final", labels=PROOF)
+    custody = _custody(final)
+
+    assert await _retire(daemon, custody, None) is False
+    assert custody["owned_images_left"] == [final]
+    assert final in daemon.images
+
+
+@pytest.mark.asyncio
+async def test_a_parent_older_than_the_run_is_never_pruned():
+    """Nellie's blocker: a reused cached step predates the run.
+
+    The removal keeps parents, the older image survives, and cleanup stays
+    unconfirmed because the build reused an image it should not have.
+    """
+    daemon = Daemon()
+    base = daemon.image("base", tags=["alpine:3.19"])
+    cached = daemon.image("cached-step", parent=base)
+    window = await BuildWindow.open(daemon)
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=cached)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    assert await _retire(daemon, custody, window) is False
+    assert cached in daemon.images and final not in daemon.images
+    assert custody["unproven_parents"] == [cached]
+    assert custody["image_removal"]["command"] == ["image", "rm", "--no-prune", TAG]
+
+
+@pytest.mark.asyncio
+async def test_a_tag_moved_just_before_removal_is_caught_and_recorded():
+    """The tag names another image between the inspection and the removal."""
+    daemon = Daemon()
+    window = await BuildWindow.open(daemon)
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    await window.close(daemon)
+    stranger = daemon.image("stranger")
+
+    def move_tag():
+        daemon.images[final]["tags"].remove(TAG)
+        daemon.images[stranger]["tags"].append(TAG)
+
+    daemon.before_removal = move_tag
+    custody = _custody(final)
+    with pytest.raises(RuntimeError, match="reached beyond the run"):
+        await _retire(daemon, custody, window)
+    assert custody["image_removal"]["deleted"] == [stranger]
+    assert custody["owned_images_left"] == [final]
+
+
+@pytest.mark.asyncio
+async def test_a_build_that_never_started_prunes_nothing():
+    """No build window proves no parent; a labelled image found by tag keeps its parents."""
+    daemon = Daemon()
+    parent = daemon.image("parent")
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=parent)
+    custody = _custody()
+
+    assert await _retire(daemon, custody, None) is False
+    assert parent in daemon.images and final not in daemon.images
+    assert custody["unproven_parents"] == [parent]
+
+
+class IgnoresNoPrune(Daemon):
+    """A daemon that prunes parents even when told --no-prune."""
+
+    def _remove_untagged_chain(self, image_id, *, prune):
+        return super()._remove_untagged_chain(image_id, prune=True)
+
+
+@pytest.mark.asyncio
+async def test_a_pruned_unproven_parent_is_caught_even_if_no_prune_is_ignored():
+    """Measured: --no-prune keeps parents. The removal check does not rely on it."""
+    daemon = IgnoresNoPrune()
+    cached = daemon.image("cached-step")
+    window = await BuildWindow.open(daemon)
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=cached)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    with pytest.raises(RuntimeError, match="reached beyond the run"):
+        await _retire(daemon, custody, window)
+    assert custody["image_removal"]["deleted"] == [final, cached]

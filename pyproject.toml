@@ -355,10 +355,10 @@ observability = [
     "opentelemetry-exporter-otlp-proto-grpc>=1.20.0",
     "kestrel-sovereign-sdk[metrics]",
 ]
-# Host-supervised Arize Phoenix trace backend (OTel pivot, #2570). Installing
-# this extra is the ONLY step needed to get traces flowing: on host start the
-# server supervises a local Phoenix subprocess (loopback-only, SQLite storage)
-# and auto-wires OTEL_EXPORTER_OTLP_ENDPOINT to it.
+# Host-supervised Arize Phoenix trace backend (OTel pivot, #2570). On host
+# start the server supervises a local Phoenix subprocess (loopback HTTP, SQLite
+# storage). Nothing exports traces to it yet: an endpoint naming its ports is
+# withheld (#4668, #4676; see PHOENIX_TRACE_CUSTODY.md).
 # Phoenix 22.3 uses its own log handler with current OpenTelemetry.
 # Phoenix 23 requires Google Gen AI 3, which the Gemini adapter
 # does not yet declare.

@@ -94,7 +94,7 @@ from kestrel_sovereign._subprocess_helpers import (
     stop_process,
     wait_for_health,
 )
-from kestrel_sovereign.paths import SKIP_DOTENV_ENV
+from kestrel_sovereign.paths import MODEL_DISCOVERY_CACHE_FILE_ENV, SKIP_DOTENV_ENV
 
 
 # Ports the runner refuses to use. ``8888`` is the live server in the
@@ -360,6 +360,8 @@ def _build_smoke_env(
     ``KESTREL_DATA_KEY`` is a throwaway key minted for this run, and the
     born-hybrid identity's did:web domain is ``localhost``, the same default
     ``kestrel setup --quickstart`` uses.
+    The model discovery cache is kept in the home: by default it sits beside
+    the package, in the checkout the smoke runs from.
     ``KESTREL_SKIP_REACHABILITY_PROBE`` lets the local-only agent boot with no
     Ollama daemon, as the clean-install job does, and Phoenix is disabled so
     the instance neither starts a trace store nor binds its ports.
@@ -373,6 +375,7 @@ def _build_smoke_env(
     }
     _pin_demo_database_env(env, data_dir)
     env["KESTREL_HOME"] = str(home)
+    env[MODEL_DISCOVERY_CACHE_FILE_ENV] = str(home / "model_discovery_cache.json")
     env[SKIP_DOTENV_ENV] = "1"
     env["KESTREL_DATA_KEY"] = data_key
     env["KESTREL_DID_WEB_DOMAIN"] = "localhost"

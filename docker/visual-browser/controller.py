@@ -43,8 +43,10 @@ def instant(value):
         result = datetime.fromisoformat(value)
         if result.tzinfo is None or result.utcoffset() is None:
             raise ValueError
+        # A valid local time can still fall outside UTC's range once its
+        # offset is applied; astimezone then raises OverflowError (#3709).
         return result.astimezone(UTC)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         raise Refused("invalid_deadline") from None
 
 

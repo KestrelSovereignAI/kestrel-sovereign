@@ -10,6 +10,11 @@ This module provides reusable fixtures for:
 
 from kestrel_sovereign.testing.native_shutdown_budget import shutdown_fixture_agent
 import pytest
+
+# The visual product run's body lives outside a test module, and the unit tier
+# imports it too. Rewritten here, before anything imports it, so its asserts
+# still explain a failure (custody.json records that reason) and survive -O.
+pytest.register_assert_rewrite("tests.integration.visual_product_run")
 import tempfile
 import shutil
 import os
@@ -503,9 +508,10 @@ def _update_continuation_in_process(monkeypatch):
 def _isolate_otel_export_env(monkeypatch):
     """Strip live OTLP export env from every test and reset the tracer cache.
 
-    ``OTEL_EXPORTER_OTLP_ENDPOINT`` is now a machine default (autowired via the
-    talon launcher's ``~/.config/kestrel-talon/config.env``) and is inherited by
-    the worktree ``pytest`` a talon run spawns for its verification gates.
+    An ``OTEL_EXPORTER_OTLP_ENDPOINT`` can reach ``pytest`` from whatever
+    launched it: a shell, a ``.env``, a launcher's config, or a host whose
+    environment a Talon run inherits for its verification gates. Kestrel no
+    longer sets one itself (#4668), but an inherited one is still live.
     Without this fixture, any test that drives the LLM span chokepoint —
     directly via ``telemetry.llm_span`` or indirectly through
     ``LLMService.get_response`` — would lazily build a real ``OTLPSpanExporter``

@@ -39,11 +39,12 @@ class Page:
         self.closed = True
 
 
-def controller(**options):
+def controller(*, expires_at=None, **options):
     now = datetime.now(UTC)
     scope = {"schema_version": 1, "tenant_id": "tenant", "principal_id": "owner", "agent_id": "agent"}
     request = {"schema_version": 1, "session_id": "session", "lease_id": "lease", "scope": scope,
-               "surface": "browser", "required_capabilities": ["screenshot"], "expires_at": (now + timedelta(minutes=5)).isoformat()}
+               "surface": "browser", "required_capabilities": ["screenshot"],
+               "expires_at": expires_at or (now + timedelta(minutes=5)).isoformat()}
     page = Page()
     driver = BrowserController(page, request, **options)
     return driver, page, driver.status(scope, "session")
@@ -163,6 +164,31 @@ async def test_stale_expired_or_unsupported_input_has_no_effect(change, reason):
         assert receipt["outcome"] == "denied" and receipt["reason_code"] == reason
         assert receipt["control_epoch"] == change.get("control_epoch", request["control_epoch"])
         assert receipt["observation_id"] == change.get("observation_id", request["observation_id"])
+
+
+# Valid local times whose offset moves them outside the range of a UTC datetime.
+UNREPRESENTABLE_DEADLINES = ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("not_after", ["not-a-deadline", *UNREPRESENTABLE_DEADLINES])
+async def test_unrepresentable_action_deadline_is_refused_with_a_receipt(not_after):
+    # #3709: such a deadline is refused like a malformed one, with an exact
+    # negative receipt. It must not escape as OverflowError, which closes the
+    # request with no reply and leaves the host an outcome it cannot know.
+    driver, page, session = controller()
+    request = await action(driver, session)
+    with pytest.raises(Refused, match="invalid_deadline"):
+        await driver.act(session, {**request, "not_after": not_after})
+    assert page.effects == []
+    receipt = driver.action_status(session, "input")
+    assert receipt["outcome"] == "denied" and receipt["reason_code"] == "invalid_deadline"
+
+
+@pytest.mark.parametrize("expires_at", UNREPRESENTABLE_DEADLINES)
+def test_unrepresentable_session_expiry_is_refused(expires_at):
+    with pytest.raises(Refused, match="invalid_deadline"):
+        controller(expires_at=expires_at)
 
 
 @pytest.mark.asyncio
