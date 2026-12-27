@@ -10,11 +10,14 @@ can see it.
 """
 
 import logging
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import anthropic
+import httpx2
 import openai
 import pytest
+
+from kestrel_sovereign.llm.anthropic_adapter import AnthropicAdapter
 
 from kestrel_sovereign.llm.error_handling import (
     LLMAllProvidersFailedError,
@@ -207,3 +210,79 @@ def test_provider_error_text_names_the_wrapped_type_only_when_redacted():
     assert provider_error_text(wrapper, redact=True) == "InternalServerError"
     assert provider_error_text(original, redact=True) == "InternalServerError"
     assert provider_error_text(wrapper, redact=False) == str(wrapper)
+
+
+# ------------------------------------------- inside the route: the real adapter
+
+
+def _real_anthropic_route(status, message):
+    """A route served by the real ``AnthropicAdapter`` and ``anthropic``
+    client over a mock transport, so the error passes through the adapter's
+    own retry loop before the walk sees it."""
+    async def respond(request):
+        return httpx2.Response(status, json={
+            "type": "error", "error": {"type": "api_error", "message": message}})
+
+    client = anthropic.AsyncAnthropic(
+        api_key="synthetic", base_url="http://anthropic.test", max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)))
+    return {"name": "anthropic:api", "vendor": "anthropic", "route": "api", "client": client,
+            "adapter": AnthropicAdapter(), "model": "m", "is_cloud": True, "is_local": False,
+            "base_url": None}
+
+
+@pytest.mark.parametrize("redact", [True, False], ids=["redacted", "unredacted"])
+@pytest.mark.asyncio
+async def test_the_adapters_retry_lines_carry_no_provider_text(llm_service, caplog, redact):
+    """The adapter's retry loop has no view of the turn's redaction, so its
+    lines say what failed (type and status) and never the provider's text.
+    The walk, which has the flag, logs that text on an unredacted turn."""
+    caplog.set_level(logging.DEBUG)
+    _configure(llm_service, [_real_anthropic_route(500, SENTINEL)])
+    with patch("kestrel_sovereign.llm.retry.asyncio.sleep", AsyncMock()):
+        with pytest.raises(LLMAllProvidersFailedError):
+            await _ask(llm_service, redact=redact)
+    retries = [r for r in caplog.records if r.name == "kestrel_sovereign.llm.retry"]
+    assert retries and all("InternalServerError" in r.getMessage() and "status=500" in r.getMessage()
+                           for r in retries if "LLM retry " in r.getMessage())
+    assert not any(SENTINEL in r.getMessage() for r in retries)
+    assert (SENTINEL in _logged(caplog)) is not redact
+
+
+def test_the_aggregate_keeps_kestrels_own_reasons_and_redacts_only_provider_errors():
+    """A skipped route's reason is Kestrel's own text and stays readable on a
+    redacted walk; an attempted route's error is reduced to its type."""
+    skipped = LLMServiceError("Route openai:api skipped: vendor openai not in authorized vendor set")
+    failed = LLMProviderError("anthropic:api", SENTINEL, _status_error(anthropic, 500, SENTINEL))
+    message = str(LLMAllProvidersFailedError({"openai:api": skipped, "anthropic:api": failed}, redact=True))
+    assert "not in authorized vendor set" in message
+    assert "anthropic:api: InternalServerError" in message
+    assert SENTINEL not in message
+
+
+@pytest.mark.asyncio
+async def test_a_redacted_reraise_carries_only_the_type():
+    @handle_llm_errors(reraise_as=RuntimeError)
+    async def attempt(provider, *, invocation_context=None):
+        raise LLMProviderError("anthropic:api", SENTINEL, _status_error(anthropic, 500, SENTINEL))
+
+    with pytest.raises(RuntimeError) as raised:
+        await attempt({"name": "anthropic:api"}, invocation_context=LLMInvocationContext(redact_content=True))
+    assert SENTINEL not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_the_vertex_adapter_logs_only_the_type(caplog):
+    """The one adapter that logged its error's text itself (#4729)."""
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.llm.vertex_adapter import VertexAIAdapter
+
+    caplog.set_level(logging.DEBUG)
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(
+        generate_content=AsyncMock(side_effect=ValueError(SENTINEL)))))
+    with pytest.raises(ValueError):
+        await VertexAIAdapter().get_response(
+            client=client, model="gemini-synthetic", messages=[{"role": "user", "content": "hi"}])
+    assert "Vertex AI API error: ValueError" in _logged(caplog)
+    assert SENTINEL not in _logged(caplog)

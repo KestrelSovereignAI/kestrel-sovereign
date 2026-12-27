@@ -744,8 +744,8 @@ async def with_retry(
                     # "Retry now" with nothing left to wait is the hot loop
                     # the advice-less branch below refuses; end here too.
                     logger.warning(
-                        "LLM retry budget spent after %.0fs of waits (status=%s): %s: %s",
-                        waited, getattr(e, "status_code", None), type(e).__name__, e,
+                        "LLM retry budget spent after %.0fs of waits (status=%s): %s",
+                        waited, getattr(e, "status_code", None), type(e).__name__,
                     )
                     raise
                 if not _is_throttle_error(e):
@@ -780,9 +780,9 @@ async def with_retry(
                     )
                     logger.warning(
                         "LLM retry declined: advised wait %.0fs exceeds the %.0fs "
-                        "this call could still wait (status=%s, retry_at=%s): %s: %s",
+                        "this call could still wait (status=%s, retry_at=%s): %s",
                         advised, remaining_budget, getattr(e, "status_code", None),
-                        retry_at.isoformat(timespec="seconds"), type(e).__name__, e,
+                        retry_at.isoformat(timespec="seconds"), type(e).__name__,
                     )
                     raise AdvisedWaitExceedsRetryBudget(
                         e,
@@ -800,8 +800,8 @@ async def with_retry(
                 # budget is declined above, with its reset time.)
                 if remaining_budget <= 0:
                     logger.warning(
-                        "LLM retry budget spent after %.0fs of waits (status=%s): %s: %s",
-                        waited, getattr(e, "status_code", None), type(e).__name__, e,
+                        "LLM retry budget spent after %.0fs of waits (status=%s): %s",
+                        waited, getattr(e, "status_code", None), type(e).__name__,
                     )
                     raise
                 delay = min(
@@ -812,12 +812,16 @@ async def with_retry(
 
             # Log the *actual* error — type, status code, and advised wait —
             # so a throttle that's being ridden out (rather than billed via
-            # fallback) is visible, not silent.
+            # fallback) is visible, not silent. Never the provider's text,
+            # here or in the other lines of this loop: the loop cannot see the
+            # turn's ``redact_content``, and that text can echo a withheld
+            # prompt (#4729). The route walk, which has the flag, logs the
+            # final error's text on an unredacted turn.
             status_code = getattr(e, "status_code", None)
             logger.warning(
-                "LLM retry %d/%d after %.1fs (status=%s, budget=%s, retry_after=%s): %s: %s",
+                "LLM retry %d/%d after %.1fs (status=%s, budget=%s, retry_after=%s): %s",
                 attempt + 1, eff_max_retries, delay, status_code, budget_kind,
-                advised, type(e).__name__, e,
+                advised, type(e).__name__,
             )
             await asyncio.sleep(delay)
             waited += delay

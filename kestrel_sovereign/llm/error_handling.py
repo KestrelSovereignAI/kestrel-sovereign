@@ -70,13 +70,15 @@ class LLMAllProvidersFailedError(LLMError):
     """All configured providers have failed.
 
     ``redact`` is the walk's ``redact_content``: the message then names each
-    route's error by type only (:func:`provider_error_text`). ``errors`` keeps
+    attempted route's provider error by type only (:func:`provider_error_text`).
+    A skipped route's reason is Kestrel's own text and stays. ``errors`` keeps
     the errors themselves either way.
     """
     def __init__(self, errors: Dict[str, Exception], *, redact: bool = False):
         self.errors = errors
         error_summary = "; ".join(
-            f"{provider}: {provider_error_text(error, redact=redact)}"
+            f"{provider}: "
+            f"{provider_error_text(error, redact=redact and isinstance(error, LLMProviderError))}"
             for provider, error in errors.items()
         )
         super().__init__(f"All providers failed: {error_summary}")
@@ -239,7 +241,7 @@ def handle_llm_errors(
                 if log_errors:
                     logger.debug(f"LLM error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}")
                 if reraise_as:
-                    raise reraise_as(str(e)) from e
+                    raise reraise_as(provider_error_text(e, redact=redact)) from e
                 raise
             except Exception as e:
                 if is_execution_control_error(e):
@@ -313,7 +315,7 @@ def handle_llm_errors(
                 if log_errors:
                     logger.debug(f"LLM error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}")
                 if reraise_as:
-                    raise reraise_as(str(e)) from e
+                    raise reraise_as(provider_error_text(e, redact=redact)) from e
                 raise
             except Exception as e:
                 if is_execution_control_error(e):
