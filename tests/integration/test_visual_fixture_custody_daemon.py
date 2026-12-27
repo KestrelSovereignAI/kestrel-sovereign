@@ -30,7 +30,7 @@ from uuid import uuid4
 
 import pytest
 
-from tests.integration.visual_fixture_custody import (
+from scripts.visual_build_custody import (
     BuildWindow,
     build_arguments,
     image_store,

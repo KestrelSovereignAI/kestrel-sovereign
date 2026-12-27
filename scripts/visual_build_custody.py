@@ -1,6 +1,9 @@
-"""Custody of the Docker resources the visual product fixture builds and runs.
+"""Custody of the Docker resources a real-Docker visual run builds and runs.
 
-The fixture builds through ``DockerBoundary``. That boundary runs the docker CLI
+Two runs use it: the visual product fixture
+(``tests/integration/visual_product_run.py``) and the adapters verifier
+(``scripts/verify_visual_docker_adapters.py``). Each builds through
+``DockerBoundary``. That boundary runs the docker CLI
 with an empty ``--config``, so buildx is not found and the daemon's legacy
 builder runs the build. Measured on Docker Desktop 29.10.2 (Engine API 1.57)
 on 2026-12-26:
@@ -42,7 +45,7 @@ Nothing observes when a legacy build ends once its client is gone. A step or
 the tag could land after any snapshot this module takes. A build whose end was
 not observed is therefore never confirmed clean, whatever the snapshots show.
 
-So the fixture does these things:
+So a run that uses this module does these things:
 
 * It builds with ``--force-rm --no-cache``.
 * It finds its final image and containers by the run's label, listing with
@@ -80,8 +83,8 @@ So the fixture does these things:
 Labels prove less than they appear to. Docker copies an image's labels into
 every container run from it, and into every image built ``FROM`` it. So a
 container, or a derived image, that another client creates from the run's
-image passes the label checks. That, and the tag race above, are why the
-fixture requires an isolated, disposable daemon that no other client changes
+image passes the label checks. That, and the tag race above, are why both
+runs require an isolated, disposable daemon that no other client changes
 during the run.
 """
 
@@ -101,7 +104,7 @@ async def image_store(boundary):
 
 
 def build_arguments(label, identity, tag, context):
-    """The fixture's build command: labelled, uniquely tagged, never leaving a failed step's container."""
+    """The run's build command: labelled, uniquely tagged, never leaving a failed step's container."""
     return ["build", "--force-rm", "--no-cache", "--label", f"{label}.proof={identity}", "--tag", tag,
             str(context)]
 

@@ -9,7 +9,7 @@ local-only: it is the witness that local-only refuses remote models.
 
 Run it only against an isolated, disposable Docker daemon that no other client
 changes from the first build snapshot through cleanup. See
-``tests/integration/visual_fixture_custody.py``.
+``scripts/visual_build_custody.py``.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from uuid import uuid4
 import httpx
 from cryptography.fernet import Fernet
 
-from tests.integration.visual_fixture_custody import (
+from scripts.visual_build_custody import (
     BuildWindow,
     build_arguments,
     image_store,

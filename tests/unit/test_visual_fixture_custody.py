@@ -1,7 +1,7 @@
 """Cleanup of the visual product fixture's own Docker resources, against a scripted daemon.
 
 The daemon models what Docker 29.10.2's legacy builder was measured to leave
-behind (see ``tests/integration/visual_fixture_custody.py``).
+behind (see ``scripts/visual_build_custody.py``).
 """
 
 import json
@@ -9,7 +9,7 @@ import json
 import pytest
 from kestrel_sdk.resources import ResourceNotFound
 
-from tests.integration.visual_fixture_custody import (
+from scripts.visual_build_custody import (
     BuildWindow,
     build_arguments,
     image_store,
