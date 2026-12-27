@@ -253,10 +253,11 @@ async def finish_run(boundary, *, stop_host: Callable[[], Awaitable[None]], cust
     """Stop the host, then retire the run's Docker resources, without replacing a failure in flight.
 
     A failure is in flight when the run's body recorded one, or when stopping
-    the host raised, an interrupt included. Retiring then records its own
-    error instead of raising it. The cleanup assertions run only when nothing
-    failed: custody carries the cleanup result either way. Forced test cleanup
-    cannot prove host cleanup.
+    the host raised. While one is, an ordinary error from either step is
+    recorded in custody instead of raised. An interrupt or a cancellation
+    while the host stops is always raised: it must still stop the session.
+    The cleanup assertions run only when nothing failed: custody carries the
+    cleanup result either way. Forced test cleanup cannot prove host cleanup.
     """
     custody["physical_cleanup_confirmed"]=False
     custody["forced_cleanup_containers"]=[]
@@ -265,8 +266,14 @@ async def finish_run(boundary, *, stop_host: Callable[[], Awaitable[None]], cust
             await stop_host()
         except BaseException as error:
             failure={"type":type(error).__qualname__,"reason":str(error)[:300],"during":"host shutdown"}
-            custody["host_shutdown_failure" if "primary_failure" in custody else "primary_failure"]=failure
-            raise
+            if "primary_failure" not in custody:
+                custody["primary_failure"]=failure
+                raise
+            custody["host_shutdown_failure"]=failure
+            # The run's own failure is propagating: an ordinary error here
+            # would replace it. An interrupt still goes up.
+            if not isinstance(error, Exception):
+                raise
         finally:
             # Retire only this fixture, even after another cleanup failure,
             # and found by its label even when the build never returned.

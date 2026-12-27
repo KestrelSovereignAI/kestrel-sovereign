@@ -577,6 +577,33 @@ async def test_a_host_shutdown_failure_after_a_failed_run_is_recorded_beside_it(
     assert custody["host_shutdown_failure"]["type"] == "KeyboardInterrupt"
 
 
+async def _host_times_out():
+    raise TimeoutError("serving did not stop")
+
+
+@pytest.mark.asyncio
+async def test_a_host_shutdown_error_after_a_failed_run_is_recorded_not_raised():
+    """Raising it would replace the run's own failure, which is propagating."""
+    daemon, custody = _refusing_daemon()
+    custody["primary_failure"] = {"type": "AssertionError", "reason": "plan refused"}
+
+    await _finish(daemon, custody, stop_host=_host_times_out)
+    assert custody["primary_failure"] == {"type": "AssertionError", "reason": "plan refused"}
+    assert custody["host_shutdown_failure"] == {"type": "TimeoutError", "reason": "serving did not stop",
+                                                "during": "host shutdown"}
+    assert custody["cleanup_failure"]["type"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_a_host_shutdown_error_after_a_clean_run_is_raised():
+    daemon = Daemon()
+    custody = _custody(daemon.image("final", tags=[TAG], labels=PROOF))
+
+    with pytest.raises(TimeoutError):
+        await _finish(daemon, custody, stop_host=_host_times_out)
+    assert custody["primary_failure"]["type"] == "TimeoutError"
+
+
 @pytest.mark.asyncio
 async def test_a_failed_run_keeps_its_failure_when_cleanup_refuses():
     daemon, custody = _refusing_daemon()
