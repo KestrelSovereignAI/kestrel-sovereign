@@ -34,6 +34,8 @@ from tests.unit.test_llm_service import (
 )
 from tests.unit.test_provider_bad_request_4722 import MALFORMED, PLAN_LIMIT, _configure, _routes
 
+TOO_LONG = "prompt is too long: 1200000 tokens > 1000000 maximum"
+
 _KINDS = {
     400: "BadRequestError",
     404: "NotFoundError",
@@ -75,6 +77,23 @@ async def test_a_provider_400_ends_get_responses_walk(llm_service, library):
     _ends_the_walk(raised.value, attempted)
     assert MALFORMED in str(raised.value)
     assert isinstance(raised.value.__cause__, LLMProviderError)
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_too_long_400_ends_the_walk_with_its_count_under_its_route(llm_service):
+    """rv-4726-2 condition 4: Anthropic rejects a prompt for size with a plain
+    400, so it ends the walk too. The next route, which may have the larger
+    window, is never called (the gap is #4731). The count stays readable
+    under the route that rejected it, which the subagent's token ratchet
+    learns from (#4068)."""
+    from kestrel_sovereign.agent.token_counter import rejected_prompt_samples
+
+    providers, attempted = _routes(_error(anthropic, 400, TOO_LONG))
+    _configure(llm_service, providers)
+    with pytest.raises(LLMServiceError) as raised:
+        await _ask(llm_service)
+    _ends_the_walk(raised.value, attempted)
+    assert rejected_prompt_samples(raised.value) == [("anthropic:api", 1_200_000)]
 
 
 @pytest.mark.parametrize(

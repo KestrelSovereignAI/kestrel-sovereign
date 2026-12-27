@@ -159,7 +159,8 @@ def _anthropic_error(status: int, message: str):
     request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
     response = httpx.Response(status, request=request, json={
         "type": "error", "error": {"type": "invalid_request_error", "message": message}})
-    error_class = {400: anthropic.BadRequestError, 500: anthropic.InternalServerError}[status]
+    error_class = {400: anthropic.BadRequestError, 413: anthropic.RequestTooLargeError,
+                   500: anthropic.InternalServerError}[status]
     return error_class(f"Error code: {status} - {message}", response=response, body=None)
 
 
@@ -193,14 +194,20 @@ class _Answering(_Adapter):
 
 
 class _Rejecting(_Adapter):
-    """Rejects every request for size, naming ``count_of()`` tokens."""
+    """Rejects every request for size, naming ``count_of()`` tokens.
 
-    def __init__(self, count_of):
+    ``status`` 400 is how Anthropic rejects a prompt for size: a provider's
+    400, which ends the route walk (rv-4726-2). 413 carries the same count in
+    an error that is not a 400, so the walk goes on to the next route.
+    """
+
+    def __init__(self, count_of, *, status=400):
         super().__init__()
         self.count_of = count_of
+        self.status = status
 
     async def act(self):
-        raise _anthropic_error(400, _too_long(self.count_of()))
+        raise _anthropic_error(self.status, _too_long(self.count_of()))
 
 
 class _Failing(_Adapter):
@@ -1009,20 +1016,61 @@ def test_row_34_a_tool_result_holding_special_token_text_is_measured_as_text_and
 
 
 @pytest.mark.asyncio
-async def test_row_20_a_first_send_every_route_fails_feeds_its_size_rejection_under_its_route(
+async def test_row_20a_a_first_send_size_400_ends_the_walk_and_is_learned_under_its_route(
     feature, monkeypatch,
 ):
-    """Every route fails, one for size: ``generate`` raises ``LLMAllProvidersFailedError``.
+    """One route fails, the next rejects the request for size with a 400.
 
-    That is an ``LLMError`` but not an ``LLMServiceError``. Its size rejection
-    is learned under the route that counted it, and the service's own error
-    leaves the gated send unchanged.
+    A provider's 400 ends ``get_response``'s walk with the marked rejection, an
+    ``LLMServiceError`` (rv-4726-1, rv-4726-2). Its size rejection is learned
+    under the route that counted it, and the service's own error leaves the
+    gated send unchanged.
+    """
+    from kestrel_sovereign.llm.retry import request_rejected
+    from kestrel_sovereign.llm.service import LLMServiceError
+
+    calls = _spy_gate(feature, monkeypatch)
+    failing = _Failing()
+    rejecting = _Rejecting(lambda: calls[-1].check.bound.tokens + 500)
+    service = _service(("anthropic:api", failing), ("anthropic:plan", rejecting))
+    from_service = _capture_raises(monkeypatch, service, "generate")
+    from_send = _capture_raises(monkeypatch, feature, "_subagent_measured_send")
+    feature.agent.llm_service = service
+    try:
+        result = await drive_native(feature.agent, lambda: feature.execute_as_subagent(
+            task="Task: read one record.", model_override=CLAUDE,
+        ))
+    finally:
+        await service.close()
+
+    if not (failing.calls and rejecting.calls):
+        raise RuntimeError(f"precondition: both routes must be tried ({failing.calls}, "
+                           f"{rejecting.calls})")
+    assert result["success"] is False
+    assert len(from_service) == 1 and type(from_service[0]) is LLMServiceError
+    assert request_rejected(from_service[0])
+    assert len(from_send) == 1 and from_send[0] is from_service[0], "the error was replaced"
+    epoch = _agent_epoch(feature.agent)
+    assert _route_overhead("anthropic:plan", epoch) == 500, "the size rejection was not learned"
+    assert _route_overhead("anthropic:api", epoch) == 0
+
+
+@pytest.mark.asyncio
+async def test_row_20b_a_first_send_every_route_fails_feeds_its_size_rejection_under_its_route(
+    feature, monkeypatch,
+):
+    """Every route fails, one for size in an error that is not a 400.
+
+    ``generate`` raises ``LLMAllProvidersFailedError``: an ``LLMError`` but not
+    an ``LLMServiceError``, so a send that caught only ``LLMServiceError``
+    would learn nothing. Its size rejection is learned under the route that
+    counted it, and the service's own error leaves the gated send unchanged.
     """
     from kestrel_sovereign.llm.error_handling import LLMAllProvidersFailedError
 
     calls = _spy_gate(feature, monkeypatch)
     failing = _Failing()
-    rejecting = _Rejecting(lambda: calls[-1].check.bound.tokens + 500)
+    rejecting = _Rejecting(lambda: calls[-1].check.bound.tokens + 500, status=413)
     service = _service(("anthropic:api", failing), ("anthropic:plan", rejecting))
     from_service = _capture_raises(monkeypatch, service, "generate")
     from_send = _capture_raises(monkeypatch, feature, "_subagent_measured_send")
@@ -1271,8 +1319,11 @@ async def test_a_text_only_first_send_still_hands_the_loop_its_text(feature):
 )
 @pytest.mark.asyncio
 async def test_row_24_a_size_rejection_another_route_absorbed_is_learned(feature, monkeypatch):
+    # A size 400 now ends the walk (rv-4726-2), so for openai and anthropic
+    # 400s this case no longer exists; a size rejection that is not a 400
+    # still reaches the next route.
     calls = _spy_gate(feature, monkeypatch)
-    rejecting = _Rejecting(lambda: calls[-1].check.bound.tokens + 500)
+    rejecting = _Rejecting(lambda: calls[-1].check.bound.tokens + 500, status=413)
     # The answer reports less than the bound, so it teaches nothing itself.
     answering = _Answering(lambda: calls[-1].check.bound.tokens - 100)
     service = _service(("anthropic:api", rejecting), ("anthropic:plan", answering))

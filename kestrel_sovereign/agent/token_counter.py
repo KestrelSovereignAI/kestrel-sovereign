@@ -382,9 +382,10 @@ def rejected_prompt_samples(error: BaseException) -> List[Tuple[Optional[str], i
     ``generate`` takes) the service raises ``LLMAllProvidersFailedError``,
     which holds each route's own error under the route's name: each count is
     returned under that name. Any other error is read through its cause chain:
-    a route walk such as ``generate_with_messages`` raises its own error from
-    the last route's, and the service names on each route attempt's error the
-    route it was sent to (:func:`~kestrel_sovereign.llm.error_handling.attempt_route`).
+    a route walk raises its own error from the last route's (as both walks do
+    when a provider's 400, such as Anthropic's size rejection, ends them), and
+    the service names on each route attempt's error the route it was sent to
+    (:func:`~kestrel_sovereign.llm.error_handling.attempt_route`).
     The count is returned under the route of the attempt error that carries
     it. A count no attempt error carries is returned with no route: which
     route counted it is not known, and it is never the route of an earlier
