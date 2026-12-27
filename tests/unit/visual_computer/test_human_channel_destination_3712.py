@@ -14,16 +14,20 @@ any one of them turns that test red.
 
 Every case also runs on a local session, where nothing changes.
 """
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 import json
 from types import SimpleNamespace
 
 import pytest
+from kestrel_sdk.computer_use import ControlRequest
 from kestrel_sdk.computer_use.human_control import HumanActionRequest
 from kestrel_sdk.operator import OperatorAuthorizationError
+from kestrel_sdk.resources import ResourceOutcomeUnknown
 
 from kestrel_sovereign.visual_computer.human import HumanComputerRuntime
+from kestrel_sovereign.visual_computer.runtime import VisualAction
 from tests.unit.visual_computer.conftest import Adapter
 from tests.unit.visual_computer.test_feature_destination_3712 import BOTH, PROCESSING_REFUSED, RemoteAdapter, bound
 from tests.unit.visual_computer.test_host import AUTH, intent, path, serve_visual_hosts
@@ -48,7 +52,7 @@ async def admitted(harness, monkeypatch, location):
         response = await client.post(path()+"/requests", headers=AUTH, json=intent() | {"location": location})
         assert response.status_code == 200, response.text
         sid = response.json()["session_id"]
-        yield SimpleNamespace(client=client, agent=agent, extension=extension, sid=sid,
+        yield SimpleNamespace(client=client, agent=agent, adapter=adapter, extension=extension, sid=sid,
                               base=path()+f"/sessions/{sid}", human=path()+f"/sessions/{sid}/human/control")
 
 
@@ -244,6 +248,107 @@ async def test_leaving_cloud_during_a_manual_operation_stops_it_before_the_machi
         assert "typed-after-leaving-cloud" not in response.text
         assert (s.extension.frame is not seen) is (permitted and operation == "observe")
         assert s.extension.effects == (1 if permitted and operation == "act" else 0)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_leaves_the_retirement_to_a_stop_that_fenced_first(harness, monkeypatch):
+    """A refused view retires the lease only if nothing fenced the session
+    after the view read it. Here a Stop fences while the view is between its
+    read and its refusal, and is part-way through retiring the lease itself
+    when the view is refused. Retiring it again would fence the session again,
+    and the Stop would fail as superseded."""
+    async with admitted(harness, monkeypatch, "remote") as s:
+        await in_human_control(s)
+        leave_cloud(s)
+        runtime = s.agent.features["VisualComputerFeature"].runtime
+        human = runtime.human
+        view_parked, view_go, stop_parked, stop_go = (asyncio.Event() for _ in range(4))
+        require_ready, read_record = human._require_ready, human._record
+        park_next_read = False
+
+        async def parked_view(*args):
+            view_parked.set()
+            await view_go.wait()
+            return await require_ready(*args)
+
+        async def parked_read(*args, **kwargs):
+            nonlocal park_next_read
+            if park_next_read:
+                # The Stop's own retirement, after it read the control serial.
+                park_next_read = False
+                stop_parked.set()
+                await stop_go.wait()
+            return await read_record(*args, **kwargs)
+
+        monkeypatch.setattr(human, "_require_ready", parked_view)
+        monkeypatch.setattr(human, "_record", parked_read)
+        stop = ControlRequest(request_id="stop", session_id=s.sid, expected_control_epoch=1, operation="pause")
+        async with bound(s.agent.features["VisualComputerFeature"]) as context:
+            view = asyncio.create_task(human.observe(context, s.sid, "control"))
+            await asyncio.wait_for(view_parked.wait(), 5)
+            park_next_read = True
+            stopping = asyncio.create_task(runtime.control(context, s.sid, stop, action=VisualAction.STOP))
+            await asyncio.wait_for(stop_parked.wait(), 5)
+            view_go.set()
+            with pytest.raises(OperatorAuthorizationError, match=PROCESSING_REFUSED):
+                await asyncio.wait_for(view, 5)
+            assert s.extension.lease.state == "active", "the refusal retired the lease the Stop is retiring"
+            stop_go.set()
+            session = await asyncio.wait_for(stopping, 5)
+        assert (session.state, session.controller) == ("paused", "none")
+        assert s.extension.lease.state == "revoked"
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_during_a_release_does_not_fence_it(harness, monkeypatch):
+    """Once a release has begun, the channel is no longer open, and a refused
+    view leaves the session to the release: it records no retirement and does
+    not fence the session again."""
+    async with admitted(harness, monkeypatch, "remote") as s:
+        await in_human_control(s)
+        s.adapter.unknown_release = True
+        released = await s.client.post(s.base+"/release", headers=AUTH)
+        assert released.status_code != 200, released.text
+        runtime = s.agent.features["VisualComputerFeature"].runtime
+        assert (await s.client.get(s.base, headers=AUTH)).json()["phase"] == "releasing"
+        leave_cloud(s)
+        serials = dict(runtime._control_serials)
+        assert_outcome(await s.client.get(s.human+"/observation", headers=AUTH), False)
+        assert runtime._control_serials == serials
+
+
+@pytest.mark.asyncio
+async def test_a_failed_retirement_keeps_the_refusal_and_the_next_refusal_retries_it(harness, monkeypatch):
+    """The caller is told the location is not granted even when retiring the
+    lease fails, and the retirement it recorded is finished by the next
+    refused use, not left half done."""
+    async with admitted(harness, monkeypatch, "remote") as s:
+        await in_human_control(s)
+        leave_cloud(s)
+        revoke = s.extension.revoke
+
+        async def lost(session, request):
+            s.extension.revoke = revoke
+            raise ResourceOutcomeUnknown("revocation acknowledgement lost")
+
+        s.extension.revoke = lost
+        assert_outcome(await s.client.get(s.human+"/observation", headers=AUTH), False)
+        assert s.extension.revoke is revoke, "the retirement never reached the machine"
+        assert s.extension.lease.state == "active"
+        assert_outcome(await s.client.get(s.human+"/observation", headers=AUTH), False)
+        assert s.extension.lease.state == "revoked"
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_naming_another_control_id_retires_the_live_lease(harness, monkeypatch):
+    """The lease retired is the session's current one, not the one the
+    request's control ID names."""
+    async with admitted(harness, monkeypatch, "remote") as s:
+        await in_human_control(s)
+        leave_cloud(s)
+        other = s.human.removesuffix("/control")+"/other"
+        assert_outcome(await s.client.get(other+"/observation", headers=AUTH), False)
+        assert s.extension.lease.state == "revoked"
 
 
 @pytest.mark.asyncio

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 from kestrel_sdk.operator import OperatorAuthorizationError
-from kestrel_sdk.resources import ResourceConflict, ResourceNotFound, ResourceOutcomeUnknown, ResourceUnsupported
+from kestrel_sdk.resources import ResourceConflict, ResourceError, ResourceNotFound, ResourceOutcomeUnknown, ResourceUnsupported
 from kestrel_sdk.computer_use.human_control import (
     HumanActionReceipt, HumanActionRequest, HumanControlLease, HumanControlRequest,
     HumanControlRevocation, HumanControlRevocationTombstone, HumanScreenFrame,
@@ -71,21 +71,41 @@ class HumanComputerRuntime:
         self.runtime = runtime
         self.repository = runtime.repository
 
-    async def _require_ready(self, context, record, stored, check):
+    async def _require_ready(self, context, record, check, serial):
         """Refuse an operation on a channel that is not ready, at its entry.
 
         Both entries call this: ``delivery``, which every human route passes
-        through first, and ``_operation``. When the refusal is the
-        destination's (rv-3712-5), a live lease on the channel is first
-        retired through the owned fence-and-drain path, the one Stop and
-        handback use, so no further frame or input reaches a location that is
-        no longer granted.
+        through first, and ``_operation``. ``record`` is the snapshot the
+        operation read, and ``serial`` the control serial it read before it.
+
+        When the refusal is the destination's (rv-3712-5), the session's live
+        lease is first retired through the owned fence-and-drain path, the one
+        Stop and handback use, so no further frame or input reaches a location
+        that is no longer granted. It is the session's current lease, whatever
+        control ID the request named, and a retirement an earlier refusal
+        recorded but did not finish is retried.
+
+        A refusal retires only a channel that is still open in that snapshot
+        and only when no Stop, takeover, handback, release or revocation has
+        fenced the session since: one that has owns the lease's retirement,
+        and a second fence would supersede it. A control that fences after
+        this operation read its serial, but has not yet recorded itself, is
+        not visible here; in that window both retire, and the later fence
+        supersedes the earlier one, which a retry of it completes.
+
+        A failed retirement does not replace the refusal: the caller gets the
+        destination's error, with the failure as its cause, and the next
+        refused use retries.
         """
         try:
             self._ready(record)
-        except OperatorAuthorizationError:
-            if stored is not None and stored.lease is not None:
-                await self.retire_owned(context, record, check)
+        except OperatorAuthorizationError as refusal:
+            r = self.runtime
+            if self._channel_open(record) and serial == r._control_serials.get(r._key(record.request.scope, record.session_id), 0):
+                try:
+                    await self.retire_owned(context, record, check)
+                except ResourceError as failure:
+                    raise refusal from failure
             raise
 
     async def _record(self, scope, sid, cid, *, check, accept=None, update=None):
@@ -102,10 +122,15 @@ class HumanComputerRuntime:
         # and release never do, so tightening privacy cannot strand a paid
         # remote machine. Its only authorization refusal is the destination's.
         r._destination(record.request.location)
-        if (s is None or s.state != "paused" or s.controller != "human" or record.phase != "fenced"
-                or record.pending_control is not None or r._key(record.request.scope, record.session_id) not in r._verified_sessions
-                or r._now() >= min(s.expires_at, record.lease.expires_at)):
+        if not self._channel_open(record):
             raise ResourceConflict("manual control requires a verified paused human session")
+
+    def _channel_open(self, record):
+        """The state half of ``_ready``: a verified, unexpired, human-paused session with no control pending."""
+        r, s = self.runtime, record.session
+        return not (s is None or s.state != "paused" or s.controller != "human" or record.phase != "fenced"
+                or record.pending_control is not None or r._key(record.request.scope, record.session_id) not in r._verified_sessions
+                or r._now() >= min(s.expires_at, record.lease.expires_at))
 
     def _extension(self, record):
         driver = self.runtime._driver(record)
@@ -146,8 +171,8 @@ class HumanComputerRuntime:
                         if original.lease is None:
                             raise ResourceOutcomeUnknown("reconcile original human open")
                         original.lease.require_active(record.session, at=r._now())
-            if not metadata and not revoke and (original is None or original.revocation is None):
-                await self._require_ready(context, record, original, check)
+            if not metadata and not revoke:
+                await self._require_ready(context, record, check, serial)
             current()
             yield current
             current()
@@ -206,8 +231,8 @@ class HumanComputerRuntime:
                     if stored.lease is None:
                         raise ResourceOutcomeUnknown("reconcile original human open")
                     stored.lease.require_active(record.session, at=r._now())
-            if not metadata and stored.revocation is None:
-                await self._require_ready(context, record, stored, check)
+            if not metadata:
+                await self._require_ready(context, record, check, serial)
             current()
             yield record, stored, current
             current()
