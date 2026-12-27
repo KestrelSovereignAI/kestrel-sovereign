@@ -359,3 +359,50 @@ async def test_a_relayed_security_set_changes_nothing(tmp_path, monkeypatch):
 def test_host_admin_commands_are_sovereign_commands():
     """The matrix above reads ``SOVEREIGN_COMMANDS``; host commands must be in it."""
     assert HOST_ADMIN_COMMANDS <= SOVEREIGN_COMMANDS
+
+
+# --- The invariant, at the command gate itself ----------------------------------
+
+
+def _handler():
+    from unittest.mock import MagicMock
+
+    from kestrel_sovereign.command_handler import CommandHandler
+    from kestrel_sovereign.kestrel_agent import KestrelAgent
+
+    agent = MagicMock(spec=KestrelAgent)
+    agent._safe_mode = True
+    agent.exit_safe_mode = MagicMock(return_value="Safe mode deactivated.")
+    return CommandHandler(agent), agent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sender",
+    [relayed_sender(), CHANNEL_VERIFIED_SOVEREIGN, None],
+    ids=["relayed", "channel-verified", "no-sender"],
+)
+async def test_the_sovereign_key_runs_no_command_in_a_turn_someone_else_sent(sender):
+    """The next endpoint that pairs the Sovereign's caller with another
+    sender is refused here, whatever it passes as the caller."""
+    from kestrel_sovereign.auth import caller_context_scope
+    from kestrel_sovereign.verified_senders.standing import bind_turn_sender
+
+    handler, agent = _handler()
+    with caller_context_scope(SOVEREIGN), bind_turn_sender(sender):
+        reply = await handler.handle("!safe-mode exit", caller=SOVEREIGN)
+    assert "Unauthorized" in reply
+    agent.exit_safe_mode.assert_not_called()
+
+    with caller_context_scope(SOVEREIGN), bind_turn_sender(api_key_sender(SOVEREIGN)):
+        reply = await handler.handle("!safe-mode exit", caller=SOVEREIGN)
+    assert "deactivated" in reply.lower()
+
+
+def test_a_relayed_turn_writes_as_the_agent_not_as_a_principal():
+    from kestrel_sovereign.llm.provider_policy import OverrideSource, provenance_for_caller
+
+    relayed = provenance_for_caller(CallerContext.bridge_relay(), via="model_override")
+    assert relayed.source is OverrideSource.AGENT
+    console = provenance_for_caller(CONSOLE, via="model_override")
+    assert console.source is OverrideSource.OPERATOR
