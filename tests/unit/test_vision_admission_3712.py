@@ -397,12 +397,12 @@ def _codex_service(llm_service, plan_accepts_images):
     app.aclose = AsyncMock()
     original_request = app.request
 
-    async def request(method, params=None, *, timeout):
+    async def request(method, params=None, **kwargs):
         if method == "model/list":
             app.requests.append((method, params))
             return {"data": [{"model": "live-plan-model", "isDefault": True,
                               "inputModalities": ["text", "image"] if plan_accepts_images else ["text"]}]}
-        return await original_request(method, params, timeout=timeout)
+        return await original_request(method, params, **kwargs)
 
     app.request = request
     llm_service.providers = [{
@@ -489,11 +489,11 @@ async def test_a_codex_turn_that_would_drop_its_image_is_refused_before_turn_sta
     app = adapter._client
     original_request = app.request
 
-    async def request(method, params=None, *, timeout):
+    async def request(method, params=None, **kwargs):
         if method == "model/list":
             app.requests.append((method, params))
             return {"data": [{"model": "live-plan-model", "isDefault": True, "inputModalities": ["text", "image"]}]}
-        return await original_request(method, params, timeout=timeout)
+        return await original_request(method, params, **kwargs)
 
     app.request = request
     admission = VisionAdmission()
@@ -524,12 +524,12 @@ async def test_a_retried_codex_turn_reports_only_its_own_findings():
         app = adapter._client
         original_request = app.request
 
-        async def request(method, params=None, *, timeout, app=app, original_request=original_request):
+        async def request(method, params=None, *, app=app, original_request=original_request, **kwargs):
             if method == "model/list":
                 app.requests.append((method, params))
                 return {"data": [{"model": "live-plan-model", "isDefault": True,
                                   "inputModalities": ["text", "image"]}]}
-            return await original_request(method, params, timeout=timeout)
+            return await original_request(method, params, **kwargs)
 
         app.request = request
         await adapter.get_response(
@@ -538,6 +538,22 @@ async def test_a_retried_codex_turn_reports_only_its_own_findings():
         )
     assert admission.record() == {"image_transport": CODEX_LOCAL_IMAGE,
                                   "vision_admission": [ROUTE_DECLARED, CODEX_CATALOG, PAYLOAD_CARRIES_IMAGE]}
+
+
+def _pin_plan_turn_cap(monkeypatch, cap=20_480):
+    """Give the ``openai:plan`` route a known per-turn cap.
+
+    The Codex adapter retries an idle stall once only when it can tell the
+    payload was under that cap; with no cap configured (as in CI) it raises
+    the first stall unretried. A test of the retry pins one, so it runs the
+    retry wherever it runs.
+    """
+    from kestrel_sovereign.llm.model_catalog import get_catalog_service
+
+    catalog = get_catalog_service()
+    configured = catalog.get_route_context_cap
+    monkeypatch.setattr(catalog, "get_route_context_cap",
+                        lambda model_id: cap if model_id == "openai:plan" else configured(model_id))
 
 
 class _StallingAppServer:
@@ -557,7 +573,7 @@ class _StallingAppServer:
         self.model_lists = 0
         original_request = self.app.request
 
-        async def request(method, params=None, *, timeout=120):
+        async def request(method, params=None, **kwargs):
             if method == "model/list":
                 self.model_lists += 1
                 self.app.requests.append((method, params))
@@ -569,7 +585,7 @@ class _StallingAppServer:
                 raise CodexAppServerError("thread/start failed on the wedged app-server")
             if method == "turn/start":
                 self.turns.append([item["type"] for item in params["input"]])
-            return await original_request(method, params, timeout=timeout)
+            return await original_request(method, params, **kwargs)
 
         async def iter_turn_events(sink, **_kwargs):
             from kestrel_sovereign.llm.codex_app_server import (
@@ -596,6 +612,7 @@ async def test_a_retried_turn_that_sends_nothing_keeps_what_the_first_turn_sent(
     from kestrel_sovereign.llm.codex_app_server import CodexAppServerError
 
     monkeypatch.setattr(module, "_codex_retry_wait_seconds", lambda: 0.0)
+    _pin_plan_turn_cap(monkeypatch)
     server = _StallingAppServer(second_turn)
     adapter = CodexAdapter()
     adapter._client = server.app
@@ -607,6 +624,7 @@ async def test_a_retried_turn_that_sends_nothing_keeps_what_the_first_turn_sent(
             None, "auto", [{"role": "user", "content": "describe the image"}], session_id="retry-3712",
             eager_images=[PNG], require_images=True, image_admission=admission,
         )
+    assert server.model_lists == 2, "the stalled turn was not retried"
     assert server.turns == [["text", "localImage"]]  # the first turn sent it; the retry sent nothing
     assert admission.record() == {"image_transport": CODEX_LOCAL_IMAGE,
                                   "vision_admission": [ROUTE_DECLARED, CODEX_CATALOG, PAYLOAD_CARRIES_IMAGE]}

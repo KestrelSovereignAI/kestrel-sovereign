@@ -169,7 +169,8 @@ class TestOpenAIPlanListModels:
         app._initialized = True
         restart_on_config = False
 
-        async def rpc(method, _params, *, timeout):
+        async def rpc(method, _params, *, timeout, on_write=None):
+            assert on_write is None, "only an image turn's turn/start carries on_write"
             if method == "config/read":
                 if restart_on_config:
                     if replaced:
@@ -863,8 +864,12 @@ class _FakeAppServer:
     async def ensure_started(self):
         self.started = True
 
-    async def request(self, method, params=None, *, timeout=120):
+    async def request(self, method, params=None, *, timeout=120, on_write=None):
         self.requests.append((method, params))
+        if on_write is not None:
+            # The scripted app-server takes every request it is given: the
+            # frame is written (#4724).
+            on_write()
         if method == "thread/start":
             self.dynamic_tools = (params or {}).get("dynamicTools")
             return {"thread": {"id": "thr-1"}, "approvalPolicy": self.reported_approval_policy, "sandbox": self.reported_sandbox}
@@ -1176,9 +1181,9 @@ class TestAdapterTextPath:
                 app._runtime_home.name = "second"
                 restart_on_turn = restarting = False
 
-        async def rpc(method, params, *, timeout):
+        async def rpc(method, params, *, timeout, on_write=None):
             sent.append((app.thread_runtime, method, params))
-            result = await transport.request(method, params, timeout=timeout)
+            result = await transport.request(method, params, timeout=timeout, on_write=on_write)
             if method == "thread/start":
                 if app.thread_runtime == "second":
                     result["thread"]["id"] = "thr-2"

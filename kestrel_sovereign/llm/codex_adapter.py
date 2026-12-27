@@ -40,6 +40,7 @@ from contextlib import aclosing
 import asyncio
 import base64
 import binascii
+import functools
 import json
 import logging
 import os
@@ -3278,6 +3279,10 @@ class CodexAdapter(LLMAdapter):
                 _turn_input_to_request_input(turn_input),
                 retirement_owner=image_retirement_owner,
             )
+            # Recorded when ``turn/start`` is written to the app-server, never
+            # at the check: a failure before the write leaves this turn's
+            # record ``not_sent`` (#4724, rv-4724-1).
+            image_written: Optional[Callable[[], None]] = None
             if image_admission is not None:
                 # Materializing drops a corrupt image and the prompt format
                 # can lose one, so read what this turn will actually send.
@@ -3287,7 +3292,7 @@ class CodexAdapter(LLMAdapter):
                     self._forget_unsubmitted_thread(session_id, thread_id, fresh)
                     raise CodexAppServerError(VISION_REFUSAL_TEXT)
                 image_admission.attempt_passed(PAYLOAD_CARRIES_IMAGE)
-                image_admission.sent(transport)
+                image_written = functools.partial(image_admission.sent, transport)
             turn_params: Dict[str, Any] = {
                 "threadId": thread_id,
                 "input": request_input,
@@ -3336,6 +3341,9 @@ class CodexAdapter(LLMAdapter):
             from kestrel_sovereign.execution_custody import require_execution_work
             require_execution_work()
             request_options = {"expected_runtime": runtime} if runtime is not None else {}
+            if image_written is not None:
+                # Only the request that carries the image fires it.
+                request_options["on_write"] = image_written
             async with callback_scope.wait():
                 turn_start_response = await app.request("turn/start", turn_params, timeout=60, **request_options)
             if isinstance(turn_start_response, dict):
