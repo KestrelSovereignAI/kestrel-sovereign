@@ -12,6 +12,7 @@ from kestrel_sdk.llm import LLMResponse, RequestOptions, ToolCallStarted
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from kestrel_sovereign.agent.invocation import InvocationCancelledError
 from kestrel_sovereign.audit_time import utc_now_iso
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.features.storage_access import (
@@ -24,7 +25,7 @@ from .error_handling import LLMError
 from .generation_gate import NATURAL_STOP_REASONS, OUTPUT_LIMIT_STOP_REASONS
 from .invocation_context import LLMInvocationContext
 from .output_ceiling import incomplete_generation, reported_usage
-from .route_conformance_wire import CompletionEvidence
+from .route_conformance_wire import REASONING_SETTING_PATTERN, CompletionEvidence
 
 SUITE_REVISION = "route-conformance-1"
 SCHEMA_VERSION = 1
@@ -65,7 +66,7 @@ class ConformanceRequest(BaseModel):
     expected_agent_did: str = Field(pattern=r"^did:[!-~]+$", max_length=512)
     route: str = Field(pattern=r"^[a-z0-9_-]+:[a-z0-9_-]+$", max_length=128)
     model: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$", max_length=256)
-    reasoning_setting: str = Field(pattern=r"^[a-z][a-z0-9_-]*$", max_length=32)
+    reasoning_setting: str = Field(pattern=REASONING_SETTING_PATTERN, max_length=32)
     suite_revision: str = Field(pattern=f"^{SUITE_REVISION}$")
     max_requests: int = Field(gt=0, le=10)
     max_output_tokens: int = Field(gt=0, le=10 * _STANDARD_CAP)
@@ -104,6 +105,10 @@ class ConformanceUnavailable(ValueError):
 
 class _CheckFailed(ValueError):
     """A fixed fixture assertion failed."""
+
+
+class _CheckUntested(Exception):
+    """The attempt could not measure the requested capability."""
 
 
 def _require(condition, reason):
@@ -183,6 +188,8 @@ class _Run:
                     publish_identity=False, require_completion=True,
                     metadata={"suite_revision": SUITE_REVISION, "probe": self.check},
                 )
+            except InvocationCancelledError:
+                raise
             except Exception as error:
                 if is_execution_control_error(error):
                     raise
@@ -209,10 +216,16 @@ class _Run:
             "http_status": wire.response_status,
             "duration_ms": int((monotonic() - started) * 1000),
             "output_cap": output_cap,
-            "reasoning_effort": wire.request.get("reasoning_effort") if wire.request else None,
+            "reasoning_effort": wire.request_effort,
             "terminal": terminal,
             "usage": usage,
         })
+        # An adapter retry is refused at the wire. The first response still
+        # determines whether the check had a chance to measure a capability.
+        if wire.provider_unavailable:
+            raise _CheckUntested("provider_unavailable")
+        if not wire.sent and wire.request_error == "reasoning_setting_not_applied":
+            raise _CheckUntested(wire.request_error)
         if changed_model or wire.request_error in {"request_model_mismatch", "unexpected_target", "extra_request"}:
             self.serving_model = None
             self.stop_reason = "serving_identity_changed" if changed_model else wire.request_error
@@ -334,12 +347,10 @@ def _declaration(capabilities, check):
     return None if check.capability is None else capabilities.get(check.capability) is True
 
 
-async def run_conformance(service, request, *, correlation_id):
+async def run_conformance(service, request, *, selector, correlation_id):
     """Run a fixed suite with no route walk, discovered aliases, or agent tools."""
     try:
-        providers, model = service.resolve_provider_routing(
-            model_override=f"{request.route}/{request.model}",
-        )
+        providers, model = service.resolve_provider_routing(model_override=selector)
     except LLMError as error:
         raise ConformanceUnavailable("The test route is unavailable under this agent's policy.") from error
     if len(providers) != 1 or providers[0]["name"] != request.route or model != request.model:
@@ -379,6 +390,8 @@ async def run_conformance(service, request, *, correlation_id):
             try:
                 await run.measure(check)
                 status = "confirmed"
+            except _CheckUntested as untested:
+                reason = str(untested)
             except _CheckFailed as failure:
                 status, reason = "failed", str(failure)
         checks[check.name] = {
@@ -387,6 +400,7 @@ async def run_conformance(service, request, *, correlation_id):
 
     return {
         "schema_version": SCHEMA_VERSION,
+        "transport": "chat_completions",
         "suite_revision": SUITE_REVISION,
         "recorded_at": utc_now_iso(),
         "route": request.route,

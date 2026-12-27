@@ -20,11 +20,14 @@ from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.endpoints.agent import router as agent_router
 from kestrel_sovereign.endpoints.models import router as models_router
 from kestrel_sovereign.endpoints.observability import router as observability_router
+from kestrel_sovereign.features.storage_access import AgentIdentityUnavailable
+from kestrel_sovereign.hold import HoldAuthority, HoldScope, HoldStore
 from kestrel_sovereign.llm import route_conformance as suite
 from kestrel_sovereign.llm.openai_adapter import OpenAIAdapter
 from kestrel_sovereign.llm.route_conformance import SUITE_REVISION
 from kestrel_sovereign.llm.route_conformance_wire import CompletionEvidence, WireRefusal
 from kestrel_sovereign.rate_limit import limiter
+from kestrel_sovereign.storage.async_database import AsyncDatabase
 from scripts import route_conformance
 from tests.shared.booted_agent import booted_agent
 
@@ -91,7 +94,7 @@ class _Provider:
             assert prior_call["id"] == latest["tool_call_id"]
             assert prior_call["function"]["name"] == "conformance_lookup"
             message["content"] = latest["content"]
-        elif payload.get("tools"):
+        elif payload["messages"][-1]["content"] == suite._TOOL_PROMPT:
             reason = "tool_calls"
             message["tool_calls"] = [{
                 "id": "call_fixture", "type": "function",
@@ -112,7 +115,7 @@ class _Provider:
             message["content"] = "I decline."
             if not self.refusal_as_text:
                 reason = "content_filter"
-        elif payload["max_completion_tokens"] == 8:
+        elif payload.get("max_completion_tokens") == 8:
             reason = "length"
             message["content"] = "1\n2\n3"
             usage.update(completion_tokens=8, total_tokens=28)
@@ -152,7 +155,7 @@ def _route(name, client, adapter):
     }
 
 
-def _app(agent):
+def _app(agent, additional_callers=None):
     app = FastAPI()
     app.state.agent = agent
     app.state.limiter = limiter
@@ -161,10 +164,12 @@ def _app(agent):
     app.include_router(observability_router)
     register_api_error_handlers(app)
 
+    callers = {"fixture-key": CallerContext.sovereign(credential="fixture-key")}
+    callers.update(additional_callers or {})
+
     @app.middleware("http")
     async def authenticated(request, call_next):
-        if request.headers.get("x-api-key") == "fixture-key":
-            request.state.caller = CallerContext.sovereign(credential="fixture-key")
+        request.state.caller = callers.get(request.headers.get("x-api-key"))
         return await call_next(request)
 
     return app
@@ -180,7 +185,7 @@ def _probe(did, **overrides):
 
 
 @asynccontextmanager
-async def _core_invoke_client(tmp_path, monkeypatch, handler):
+async def _core_invoke_client(tmp_path, monkeypatch, handler, *, adapter=None, additional_callers=None):
     async with (
         booted_agent(tmp_path, name="Conformance", provenance="test:conformance", features=set()) as agent,
         AsyncOpenAI(
@@ -188,14 +193,275 @@ async def _core_invoke_client(tmp_path, monkeypatch, handler):
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
         ) as native,
         httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=_app(agent), raise_app_exceptions=False),
+            transport=httpx.ASGITransport(
+                app=_app(agent, additional_callers), raise_app_exceptions=False,
+            ),
             base_url="http://127.0.0.1", headers={"X-API-Key": "fixture-key"},
         ) as client,
     ):
-        monkeypatch.setattr(agent.llm_service, "providers", [_route(_ROUTE, native, OpenAIAdapter())])
+        monkeypatch.setattr(agent.llm_service, "providers", [_route(_ROUTE, native, adapter if adapter is not None else OpenAIAdapter())])
         monkeypatch.setenv("KESTREL_ROUTE_CONFORMANCE_AGENT_DID", agent.did)
         monkeypatch.setenv("KESTREL_LIVE_TESTS", "1")
         yield agent, client
+
+
+def _ordinary_turn():
+    return {"input": "Reply with exactly the lowercase word kestrel.", "model": f"{_ROUTE}/{_MODEL}"}
+
+
+@pytest.mark.asyncio
+async def test_sovereign_out_of_chain_route_has_ordinary_invoke_parity(tmp_path, monkeypatch):
+    provider = _Provider(httpx2)
+    async with _core_invoke_client(tmp_path, monkeypatch, provider.handle) as (agent, client):
+        service = agent.llm_service
+        monkeypatch.setattr(service, "config", {"route_priority": ["other:api"]})
+
+        ordinary = await client.post(_URL, json=_ordinary_turn())
+        assert ordinary.status_code == 200, ordinary.text
+        assert ordinary.json()["response"] == "kestrel"
+        assert provider.posts and all(post["model"] == _MODEL for post in provider.posts)
+        provider.posts.clear()
+
+        response = await client.post(_URL, json=_probe(agent.did))
+        assert response.status_code == 200, response.text
+        record = response.json()["route_conformance"]
+        assert record["serving_model"] == _MODEL
+        assert record["budget"]["requests_sent"] == len(provider.posts) == 10
+        assert all(post["model"] == _MODEL for post in provider.posts)
+        assert await suite.recent_conformance(agent) == [record]
+        decisions = service.describe_provider_policy()["override_history"]
+        for via in ("model_override", "route_conformance"):
+            [decision] = [item for item in decisions if item["via"] == via]
+            assert decision["accepted"] is True
+            assert decision["source"] == "sovereign"
+            assert decision["identity"] == "api_key"
+
+
+@pytest.mark.asyncio
+async def test_sovereign_denied_route_has_ordinary_invoke_parity(tmp_path, monkeypatch):
+    provider = _Provider(httpx2)
+    async with _core_invoke_client(tmp_path, monkeypatch, provider.handle) as (agent, client):
+        service = agent.llm_service
+        monkeypatch.setattr(service, "config", {
+            "route_priority": ["other:api"], "denied_providers": [_ROUTE],
+        })
+
+        ordinary = await client.post(_URL, json=_ordinary_turn())
+        response = await client.post(_URL, json=_probe(agent.did))
+        assert response.status_code == 409, response.text
+        assert provider.posts == []
+        assert await suite.recent_conformance(agent) == []
+        decisions = service.describe_provider_policy()["override_history"]
+        for via in ("model_override", "route_conformance"):
+            [decision] = [item for item in decisions if item["via"] == via]
+            assert decision["source"] == "sovereign", ordinary.text
+            assert decision["accepted"] is False
+            assert decision["refusal"] is not None
+
+
+@pytest.mark.asyncio
+async def test_conformance_endpoint_refuses_other_authenticated_callers(tmp_path, monkeypatch):
+    provider = _Provider(httpx2)
+    callers = {
+        "delegated": CallerContext.delegated_operator("fixture-operator", "1" * 64),
+        "oauth": CallerContext.authenticated("fixture@example.invalid"),
+        "transport": CallerContext.a2a_transport(),
+    }
+    async with _core_invoke_client(
+        tmp_path, monkeypatch, provider.handle, additional_callers=callers,
+    ) as (agent, client):
+        for lane in callers:
+            response = await client.post(_URL, json=_probe(agent.did), headers={"X-API-Key": lane})
+            assert response.status_code == 404, (lane, response.text)
+        assert provider.posts == []
+        assert await suite.recent_conformance(agent) == []
+
+
+@pytest.mark.asyncio
+async def test_held_agent_has_ordinary_invoke_parity(tmp_path, monkeypatch):
+    provider = _Provider(httpx2)
+    async with _core_invoke_client(tmp_path, monkeypatch, provider.handle) as (agent, client):
+        db = await AsyncDatabase.sqlite(str(tmp_path / "host-features.db"))
+        try:
+            store = HoldStore(db)
+            await store.ensure_schema()
+            await store.set_hold(
+                scope=HoldScope.AGENT, target_id=agent.did, authority=HoldAuthority.SOVEREIGN,
+                actor_id="fixture-operator", reason="fixture Hold", operation_id="fixture-hold",
+            )
+            with monkeypatch.context() as scope:
+                scope.setattr(agent, "_hold_store", store)
+                for body in (_ordinary_turn(), _probe(agent.did)):
+                    response = await client.post(_URL, json=body)
+                    assert response.status_code == 423, response.text
+                    assert response.json()["error"]["code"] == "agent_held"
+        finally:
+            await db.close()
+        assert provider.posts == []
+        assert await suite.recent_conformance(agent) == []
+
+
+@pytest.mark.asyncio
+async def test_safe_mode_has_ordinary_invoke_parity(tmp_path, monkeypatch):
+    provider = _Provider(httpx2)
+    async with _core_invoke_client(tmp_path, monkeypatch, provider.handle) as (agent, client):
+        assert await agent.enter_safe_mode("fixture restriction")
+        ordinary = await client.post(_URL, json=_ordinary_turn())
+        assert ordinary.status_code == 200, ordinary.text
+        assert "SAFE MODE ACTIVE" in ordinary.json()["response"]
+        response = await client.post(_URL, json=_probe(agent.did))
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "route_conformance_unavailable"
+        assert provider.posts == []
+        assert await suite.recent_conformance(agent) == []
+
+
+@pytest.mark.asyncio
+async def test_unready_storage_has_ordinary_invoke_parity(tmp_path, monkeypatch):
+    provider = _Provider(httpx2)
+    async with _core_invoke_client(tmp_path, monkeypatch, provider.handle) as (agent, client):
+        with monkeypatch.context() as scope:
+            scope.setattr(agent, "storage", None)
+            ordinary = await client.post(_URL, json=_ordinary_turn())
+            assert ordinary.status_code == 500
+            assert ordinary.json()["error"]["code"] == "invoke_failed"
+            response = await client.post(_URL, json=_probe(agent.did))
+            assert response.status_code == 409, response.text
+            assert response.json()["error"]["code"] == "route_conformance_unavailable"
+            assert "initialized agent storage" in response.json()["error"]["message"]
+        assert provider.posts == []
+        assert await suite.recent_conformance(agent) == []
+
+
+@pytest.mark.asyncio
+async def test_non_chat_completions_client_is_refused_before_provider_io(tmp_path, monkeypatch):
+    provider = _Provider(httpx2)
+    async with _core_invoke_client(tmp_path, monkeypatch, provider.handle) as (agent, client):
+        monkeypatch.setitem(agent.llm_service.providers[0], "client", object())
+        response = await client.post(_URL, json=_probe(agent.did))
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["message"] == (
+            "Select a pinned model on a direct Chat Completions SDK route."
+        )
+        assert provider.posts == []
+        assert await suite.recent_conformance(agent) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "check_name"), [(503, "structured_output"), (429, "truncation")])
+async def test_transient_provider_status_is_untested_even_on_an_adapter_retry(
+    tmp_path, monkeypatch, status, check_name,
+):
+    provider = _Provider(httpx2)
+    retry_counts = []
+    handle_wire = CompletionEvidence.handle_async_request
+
+    async def observe_retry(wire, request):
+        if wire.response_status == status:
+            retry_counts.append(request.headers["x-stainless-retry-count"])
+        return await handle_wire(wire, request)
+
+    def matches(payload):
+        if check_name == "structured_output":
+            return bool(payload.get("response_format"))
+        return payload.get("max_completion_tokens") == 8
+
+    def handle(request):
+        response = provider.handle(request)
+        if matches(provider.posts[-1]):
+            return httpx2.Response(
+                status, json={"error": {"message": "synthetic outage"}}, headers={"Retry-After": "0"},
+            )
+        return response
+
+    monkeypatch.setattr(CompletionEvidence, "handle_async_request", observe_retry)
+    async with _core_invoke_client(tmp_path, monkeypatch, handle) as (agent, client):
+        response = await client.post(_URL, json=_probe(agent.did))
+        assert response.status_code == 200, response.text
+        record = response.json()["route_conformance"]
+        check = record["checks"][check_name]
+        assert check["declared"] is (True if check_name == "structured_output" else None)
+        assert check["status"] == "untested"
+        assert check["reason"] == "provider_unavailable"
+        [attempt] = check["attempts"]
+        assert attempt["sent"] and attempt["http_status"] == status
+        assert attempt["usage"] is None
+        # The adapter tried again with an SDK retry count of zero. The wire
+        # refused that attempt before it could reach the borrowed transport.
+        assert retry_counts == ["0"]
+        assert sum(matches(post) for post in provider.posts) == 1
+        assert record["budget"]["requests_sent"] == len(provider.posts) == 10
+        assert record["serving_model"] == _MODEL
+        assert record["checks"]["basic_turn"]["status"] == "confirmed"
+        if check_name == "structured_output":
+            assert record["checks"]["truncation"]["status"] == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_native_gpt56_default_reasoning_tool_checks_remain_untested(tmp_path, monkeypatch):
+    provider = _Provider(httpx2)
+    provider.model = "gpt-5.6-mini"
+    async with _core_invoke_client(
+        tmp_path, monkeypatch, provider.handle, adapter=OpenAIAdapter(native_openai=True),
+    ) as (agent, client):
+        monkeypatch.setitem(agent.llm_service.providers[0], "model", provider.model)
+        response = await client.post(
+            _URL, json=_probe(agent.did, model=provider.model, reasoning_setting="default"),
+        )
+
+        assert response.status_code == 200, response.text
+        record = response.json()["route_conformance"]
+        assert record["reasoning_setting"] == "default"
+        assert record["serving_model"] == provider.model
+        for name in ("native_tool_continuation", "streaming_with_tools"):
+            check = record["checks"][name]
+            assert check["declared"] is True
+            assert check["status"] == "untested", (name, check)
+            assert check["reason"] == "reasoning_setting_not_applied"
+            [attempt] = check["attempts"]
+            assert attempt["reasoning_effort"] == "none"
+            assert attempt["sent"] is False
+            assert attempt["http_status"] is None
+            assert attempt["usage"] is None
+
+        assert record["budget"]["requests_sent"] == len(provider.posts) == 5
+        assert not any("tools" in post for post in provider.posts)
+        assert record["checks"]["truncation"]["status"] == "confirmed"
+        assert await suite.recent_conformance(agent) == [record]
+
+
+@pytest.mark.asyncio
+async def test_second_send_after_success_fails_and_stops_the_suite(tmp_path, monkeypatch):
+    class RepeatingAdapter(OpenAIAdapter):
+        async def get_response(self, **options):
+            await super().get_response(**options)
+            return await super().get_response(**options)
+
+    provider = _Provider(httpx2)
+    async with _core_invoke_client(
+        tmp_path, monkeypatch, provider.handle, adapter=RepeatingAdapter(),
+    ) as (agent, client):
+        response = await client.post(_URL, json=_probe(agent.did))
+        assert response.status_code == 200, response.text
+        record = response.json()["route_conformance"]
+        basic = record["checks"]["basic_turn"]
+        assert basic["status"] == "failed"
+        assert basic["reason"] == "extra_request"
+        assert basic["attempts"][0]["http_status"] == 200
+        assert record["checks"]["truncation"]["status"] == "untested"
+        assert record["serving_model"] is None
+        assert record["budget"]["requests_sent"] == len(provider.posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_conformance_metric_requires_a_scoped_did(tmp_path, monkeypatch):
+    provider = _Provider(httpx2)
+    async with _core_invoke_client(tmp_path, monkeypatch, provider.handle) as (agent, _):
+        with monkeypatch.context() as scope:
+            scope.setattr(agent, "did", None)
+            with pytest.raises(AgentIdentityUnavailable):
+                await agent.record_route_conformance({"budget": {"requests_sent": 1}})
+        assert await suite.recent_conformance(agent) == []
 
 
 @pytest.mark.asyncio
@@ -205,6 +471,13 @@ async def test_invoke_route_conformance_refuses_expired_constitution_audit(tmp_p
         later = agent._constitution_now() + timedelta(hours=25)
         monkeypatch.setattr(agent, "_constitution_clock", lambda: later, raising=False)
 
+        audit_calls = []
+
+        async def fail_integrity_verification():
+            audit_calls.append("integrity")
+            return False, "fixture-verification-refused"
+
+        monkeypatch.setattr(agent, "_verify_constitution_integrity", fail_integrity_verification)
         request_id = "conformance-expired-audit"
         response = await client.post(_URL, json=_probe(agent.did), headers={"X-Request-ID": request_id})
 
@@ -213,6 +486,14 @@ async def test_invoke_route_conformance_refuses_expired_constitution_audit(tmp_p
         assert "normal audited turn" in response.json()["error"]["message"]
         assert provider.posts == []
         assert await agent.wait_for_request_completion(request_id) is RequestCompletionDisposition.COMPLETED
+        assert audit_calls == []
+
+        ordinary = await client.post(_URL, json=_ordinary_turn())
+        assert ordinary.status_code == 200, ordinary.text
+        assert "SAFE MODE ACTIVE" in ordinary.json()["response"]
+        assert audit_calls == ["integrity"]
+        assert provider.posts == []
+        assert await suite.recent_conformance(agent) == []
 
 
 @pytest.mark.asyncio
@@ -351,6 +632,7 @@ async def test_invoke_route_conformance_uses_exact_wire_usage_and_publishes_scop
             response = await client.post(_URL, json=probe)
             assert response.status_code == 200, response.text
             record = response.json()["route_conformance"]
+            assert record["transport"] == "chat_completions"
             assert record["serving_model"] == _MODEL, record
             assert record["reasoning_setting"] == _EFFORT
             assert record["budget"]["requests_sent"] == len(provider.posts) == required_requests

@@ -78,8 +78,9 @@ usage accounting. The suite publishes measurements for later qualification.
    home, database, API key and loopback port. Create Kite with
    `kestrel create Kite --test` if it does not exist. Configure the direct
    Core and plugin routes on this host using isolated provider credentials.
-   Use providers and explicit model IDs approved for the measurement. Finish
-   the agent's normal genesis audit before the suite. The last successful
+   Obtain explicit operator approval for each provider destination and its
+   spend before running. Use the approved destination and exact model ID.
+   Finish the agent's normal genesis audit before the suite. The last successful
    integrity audit must be less than 24 hours old and the interaction count
    must be below the configured audit interval. The suite checks admission
    without running an audit. If it returns `409 route_conformance_unavailable`
@@ -91,11 +92,14 @@ usage accounting. The suite publishes measurements for later qualification.
    request authenticated with that host's own Sovereign API key can spend
    the suite budget. Store the key in `KESTREL_ROUTE_CONFORMANCE_API_KEY` in
    the operator shell.
-3. From the candidate Core checkout, run one probe for Core and one for the
-   installed plugin. Set the shell variables below to the actual test
-   values. A reasoning setting of `default` leaves effort unset and records
-   declared reasoning control as untested. For a reasoning-capable model,
-   use an explicit supported effort such as `low` to measure that check.
+3. From the candidate Core checkout, first run the baseline on a trusted
+   Chat Completions route, then record evidence for the installed plugin.
+   Keep the model under test, the writer and the reviewer on three different
+   providers for each change that uses this evidence. Set the shell
+   variables below to the approved test values. A reasoning setting of
+   `default` requests no explicit effort and records declared reasoning control as
+   untested. For a reasoning-capable model, use an explicit supported effort
+   such as `low` to measure that check.
 
 ```bash
 KESTREL_LIVE_TESTS=1 uv run python -m scripts.route_conformance \
@@ -114,10 +118,12 @@ The server checks the full planned request count and sum of output ceilings
 before sending anything. Each admitted wire call must carry the exact model,
 effort and output ceiling. It accepts one POST per attempt, refuses redirects
 and repeat sends, and uses a fixed synthetic input with a 64 KiB maximum
-encoded request size. The budget limits request count and requested output
-tokens. Provider pricing, input and image billing still depend on the chosen
-route. Prefer capped test credentials. Revision 1 supports direct OpenAI SDK
-Chat Completions routes, including compatible plugins such as xAI. Brokered
+encoded request size. The Sovereign's explicit route choice uses ordinary
+override authority, including the configured provider deny rules. The budget
+limits request count and requested output tokens. Provider pricing, input
+and image billing still depend on the chosen route. Prefer capped test
+credentials. Revision 1 supports direct OpenAI SDK Chat Completions routes,
+including compatible plugins such as xAI. Brokered
 routes such as OpenRouter and other native transports need their own bounded
 wire evidence before they can be included.
 
@@ -140,10 +146,11 @@ HTTP and SSE replies only.
 | Field | Meaning |
 | --- | --- |
 | `schema_version` | Integer format version, currently 1. |
+| `transport` | `chat_completions` for this suite. |
 | `suite_revision` | Version of the fixture prompts, requirements, and scoring rules. |
 | `route` | Exact configured `vendor:route` used for every attempt. |
 | `requested_model`, `serving_model` | The requested pin and the exact native model reported alongside usage. An unverified run or a detected model substitution has a null serving model. A substituted model reported with usage is retained on that attempt. |
-| `reasoning_setting` | Exact effort applied to the wire or `default` when absent. |
+| `reasoning_setting` | Effort requested for the suite, or `default` when no explicit effort was requested. |
 | `recorded_at` | UTC completion time. |
 | `budget` | Requested request/output limits, wire requests sent, and summed output ceilings reserved. |
 | `checks` | Mapping from stable check name to `declared`, `status`, `reason`, and `attempts`. |
@@ -167,7 +174,15 @@ evidence. `failed` records a failed check with a bounded reason. For example,
 a route can report `"declared": true, "status": "failed"` for vision after
 rejecting the native image request. `untested` covers undeclared capabilities,
 reasoning without an explicit positive setting, and checks skipped after the
-suite lost its serving evidence.
+suite lost its serving evidence. When the adapter tries to send a different
+effort, the wire refuses the request and the check is `untested` with reason
+`reasoning_setting_not_applied`. The unsent attempt retains the effort the
+adapter put in the request, such as `none` for native OpenAI GPT-5.6 function
+tools under `default`. A 429 or 5xx on the one provider request
+records `untested` with reason `provider_unavailable` and the HTTP status on
+the attempt. The run retains any verified serving model and moves on to the
+next check. A repeat send after a successful HTTP response fails the check
+and ends the run.
 
 | Check | Evidence required |
 | --- | --- |

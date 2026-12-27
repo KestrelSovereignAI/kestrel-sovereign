@@ -8,10 +8,14 @@ from pydantic import ValidationError
 
 from kestrel_sovereign.agent.constitution import ConstitutionalCognitionAdmissionError
 from kestrel_sovereign.agent.invocation import bind_async_invocation
-from kestrel_sovereign.agent.runtime_start import require_input_storage_ready
+from kestrel_sovereign.agent.runtime_start import (
+    InputStorageUnavailableError,
+    require_input_storage_ready,
+)
 from kestrel_sovereign.api_errors import ApiHTTPException
 from kestrel_sovereign.auth import AuthMethod, CallerContext
 from kestrel_sovereign.hold import require_turn_start_allowed
+from kestrel_sovereign.llm.provider_policy import caller_call_override_scope
 from kestrel_sovereign.llm.route_conformance import (
     ConformanceRequest,
     ConformanceUnavailable,
@@ -60,8 +64,14 @@ def validate_conformance_invoke(request: Request, agent: Any, body: dict) -> Con
 @bind_async_invocation("request_id", track_request_lifecycle=True)
 async def invoke_conformance(agent, probe, *, request_id, caller, invocation_provenance):
     await require_turn_start_allowed(agent)
-    require_input_storage_ready(agent)
-    async with agent._turn_lifecycle(), agent._get_privacy_transition_lock():
+    try:
+        require_input_storage_ready(agent)
+    except InputStorageUnavailableError as error:
+        raise ApiHTTPException(
+            status_code=409, code="route_conformance_unavailable",
+            message="Conformance requires initialized agent storage.",
+        ) from error
+    async with agent._turn_lifecycle(), agent._get_privacy_transition_lock().policy_span():
         await require_turn_start_allowed(agent)
         try:
             await agent.require_cognition_admission()
@@ -78,8 +88,12 @@ async def invoke_conformance(agent, probe, *, request_id, caller, invocation_pro
                 status_code=409, code="route_conformance_unavailable",
                 message="A test agent in normal privacy mode with observability storage is required.",
             )
+        selector = f"{probe.route}/{probe.model}"
         try:
-            result = await run_conformance(agent.llm_service, probe, correlation_id=request_id)
+            with caller_call_override_scope(selector, caller, via="route_conformance"):
+                result = await run_conformance(
+                    agent.llm_service, probe, selector=selector, correlation_id=request_id,
+                )
         except ConformanceUnavailable as error:
             raise ApiHTTPException(
                 status_code=409, code="route_conformance_unavailable", message=str(error),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import httpx2
@@ -18,6 +19,7 @@ _REQUEST_FIELDS = frozenset({
 })
 _MAX_REQUEST_BYTES = 64 * 1024
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+REASONING_SETTING_PATTERN = r"^[a-z][a-z0-9_-]{0,31}$"
 
 
 def _count(value):
@@ -57,6 +59,7 @@ class CompletionEvidence(httpx.AsyncBaseTransport, httpx2.AsyncBaseTransport):
         self.response_status = None
         self.body = bytearray()
         self.request = None
+        self.request_effort = None
 
     def scoped_client(self):
         return self._transport_sdk.AsyncClient(transport=self, trust_env=False)
@@ -64,6 +67,11 @@ class CompletionEvidence(httpx.AsyncBaseTransport, httpx2.AsyncBaseTransport):
     @property
     def successful_response(self):
         return self.response_status is not None and 200 <= self.response_status < 300
+
+    @property
+    def provider_unavailable(self):
+        status = self.response_status
+        return status is not None and (status == 429 or 500 <= status < 600)
 
     def refuse(self, reason):
         self.request_error = reason
@@ -93,7 +101,10 @@ class CompletionEvidence(httpx.AsyncBaseTransport, httpx2.AsyncBaseTransport):
         caps = [body[key] for key in ("max_completion_tokens", "max_tokens") if key in body]
         if len(caps) != 1 or _count(caps[0]) != self.output_cap or _count(body.get("n", 1)) != 1:
             self.refuse("output_budget_not_applied")
-        if body.get("reasoning_effort") != self.effort:
+        effort = body.get("reasoning_effort")
+        if isinstance(effort, str) and re.fullmatch(REASONING_SETTING_PATTERN, effort):
+            self.request_effort = effort
+        if effort != self.effort:
             self.refuse("reasoning_setting_not_applied")
         if body.get("stream", False) is not self.streaming:
             self.refuse("streaming_mode_not_applied")

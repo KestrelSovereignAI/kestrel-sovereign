@@ -131,7 +131,7 @@ def test_every_recorder_of_our_own_events_writes_the_did():
     offenders = [
         f"{path}:{line} passes {expr}"
         for path, line, expr in _agent_name_expressions()
-        if expr != "self.did"
+        if expr not in {"self.did", "resolve_scoped_agent_did(self)"}
     ]
 
     assert offenders == [], (
