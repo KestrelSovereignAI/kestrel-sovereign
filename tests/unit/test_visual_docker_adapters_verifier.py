@@ -1,4 +1,5 @@
 """Evidence/cleanup guard tests; only the opt-in daemon run proves isolation."""
+import hashlib
 import json
 
 import pytest
@@ -48,14 +49,14 @@ async def test_a_run_records_the_image_store_builds_in_a_window_and_retires_its_
     custody = await verifier.run(output, "/fixture.sock", scenario=_passes)
 
     assert custody["outcome"] == "passed" and custody["cleanup_confirmed"] is True
-    assert custody["image_store"] == {"driver": "overlay2", "driver_status": [["Backing Filesystem", "extfs"]]}
+    assert custody["image_store"] == {"driver": "overlay2", "driver_type": None}
     tag = "kestrel-visual-adapter-proof:" + custody["identity"]
     build = build_arguments(LABEL, custody["identity"], tag, CONTEXT)
     assert build[:3] == ["build", "--force-rm", "--no-cache"]
     commands = daemon.commands
     assert commands.index(["info", "--format", "{{json .}}"]) < commands.index(
         ["image", "ls", "-aq", "--no-trunc"]) < commands.index(build)
-    assert (output / "images-before-build.txt").read_text() == fake_id("base") + "\n"
+    assert (output / "images-before-build.private.txt").read_text() == fake_id("base") + "\n"
     assert set(daemon.images) == {fake_id("base")}
     assert custody["image_removal"]["removed"] == custody["image_removal"]["proven"] == sorted(
         [fake_id("built-final"), fake_id("built-step")])
@@ -145,3 +146,12 @@ async def test_a_container_another_client_made_from_the_runs_image_is_never_remo
     assert custody["cleanup_refusals"] == [f"container {another[:12]}: still on the run's image; not forced"]
     assert custody["cleanup_confirmed"] is False and custody["outcome"] == "failed"
     assert fake_id("built-final") in daemon.images
+
+
+def test_the_evidence_pins_the_build_custody_code():
+    """Review P3: the helper decides whether cleanup is confirmed, so the run's source identity hashes it."""
+    from scripts.verify_visual_browser_sandbox import ROOT, source_identity
+
+    files = source_identity()["build_context_files"]
+    helper = (ROOT / "scripts" / "visual_build_custody.py").read_bytes()
+    assert files["verification/visual_build_custody.py"] == hashlib.sha256(helper).hexdigest()

@@ -106,13 +106,17 @@ from kestrel_sdk.resources import ResourceNotFound
 
 
 async def image_store(boundary):
-    """The daemon's storage driver and its status, as ``docker info`` reports them.
+    """Which image store the daemon uses: its storage driver, and the snapshotter it reports, if any.
 
     Recorded in the run's evidence, so each result names the image store it
-    was measured on. The cleanup below is the same on every store.
+    was measured on. The cleanup below is the same on every store. Measured on
+    29.10.2: the containerd store reports ``driver-type`` in ``DriverStatus``
+    (``io.containerd.snapshotter.v1``); the classic store reports none, which
+    is kept as ``None``. The rest of ``DriverStatus`` can name host
+    filesystems and pools, and is not kept.
     """
     info = json.loads(await boundary.invoke(["info", "--format", "{{json .}}"]))
-    return {"driver": info["Driver"], "driver_status": info["DriverStatus"]}
+    return {"driver": info["Driver"], "driver_type": dict(info["DriverStatus"]).get("driver-type")}
 
 
 def build_arguments(label, identity, tag, context):
@@ -244,8 +248,9 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     removes its own containers through stronger proofs passes false: a
     container left on the image is then refused, and it and the image stay.
     ``custody["forced_cleanup_containers"]`` names each container that needed
-    forcing, before its removal is tried; ``owned_containers_left`` says
-    whether it went.
+    forcing, before its removal is tried. ``owned_containers_left`` then says
+    whether it went, unless ``before_removal`` or the removal raised first:
+    the error propagates and nothing after it is recorded.
     """
     proof_key = f"{label}.proof"
     proof = f"label={proof_key}={identity}"

@@ -358,20 +358,28 @@ async def test_a_pruned_unproven_parent_is_caught_even_if_no_prune_is_ignored():
     assert custody["image_removal"]["removed"] == sorted([final, cached])
 
 
-CLASSIC = {"driver": "overlay2", "driver_status": [["Backing Filesystem", "extfs"], ["Supports d_type", "true"]]}
+CLASSIC_STATUS = [["Backing Filesystem", "extfs"], ["Supports d_type", "true"]]
+CLASSIC = {"driver": "overlay2", "driver_type": None}
 
 
 def _classic(daemon):
-    daemon.driver, daemon.driver_status = CLASSIC["driver"], CLASSIC["driver_status"]
+    daemon.driver, daemon.driver_status = CLASSIC["driver"], CLASSIC_STATUS
     daemon.reported_layers = [fake_id("layer-one"), fake_id("layer-two")]
     return daemon
 
 
 @pytest.mark.asyncio
 async def test_the_image_store_is_read_as_docker_info_reports_it():
-    assert await image_store(Daemon()) == {
-        "driver": "overlayfs", "driver_status": [["driver-type", "io.containerd.snapshotter.v1"]]}
+    assert await image_store(Daemon()) == {"driver": "overlayfs", "driver_type": "io.containerd.snapshotter.v1"}
     assert await image_store(_classic(Daemon())) == CLASSIC
+
+
+@pytest.mark.asyncio
+async def test_the_image_store_keeps_no_host_storage_detail():
+    """Review P3: DriverStatus can name host pools and datasets; only the store's identity is kept."""
+    daemon = Daemon()
+    daemon.driver, daemon.driver_status = "zfs", [["Zpool", "host-pool"], ["Parent Dataset", "host-pool/docker"]]
+    assert await image_store(daemon) == {"driver": "zfs", "driver_type": None}
 
 
 @pytest.mark.asyncio

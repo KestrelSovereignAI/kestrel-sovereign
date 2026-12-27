@@ -212,8 +212,8 @@ name, immutable ID), at each lifecycle stage observed, before any policy check
 reads it. Only inspections made through the boundaries the verifier attaches
 are kept: its own, the provider's and its drivers'. The driver that the
 provider builds inside its own `inspect` is not attached, so its inspections
-are not kept. Apart from those daemon-wide snapshots, nothing about any other
-resource is written. A daemon whose identity or isolation configuration changes
+are not kept. Apart from those daemon-wide snapshots and the build custody described
+below, nothing about any other resource is written. A daemon whose identity or isolation configuration changes
 before the final snapshot fails the run. The comparison covers its ID, version,
 OS, architecture, kernel, runtimes and default runtime, security options,
 cgroup version and driver, and live-restore setting. Only the start and final
@@ -269,8 +269,16 @@ or a socket path that is not absolute) writes no custody at all.
 The worker image is built and retired by `scripts/visual_build_custody.py`,
 which the visual product fixture also uses:
 
-- It records the daemon's storage driver and its status in `custody.json`
-  (`image_store`), so each result names the image store it was measured on.
+- It records which image store the daemon uses in `custody.json`
+  (`image_store`: the storage driver and the snapshotter it reports), so each
+  result names the store it was measured on. No other storage detail is kept.
+- Before the build it writes every image ID on the daemon to
+  `images-before-build.private.txt`, so a run killed before cleanup still
+  leaves what tells its build's images apart. To account for its removal,
+  `custody.json` can also name images that are not the run's: images that
+  arrived during the build (the pulled base, with its tags and digests),
+  untagged images that appeared with the step that created each, and any
+  image a removal took beyond the run.
 - It builds with `--force-rm --no-cache`.
 - It finds the run's image and containers by the run's label, tagged or not.
 - It removes the image through its tag. Untagged parents are pruned only when
@@ -282,13 +290,14 @@ which the visual product fixture also uses:
 - Images that an unfinished build committed are recorded, never removed:
   removal by image ID is not done (#4670). A build whose end was not observed,
   such as one with an unknown outcome, never confirms cleanup.
-- The verifier removes containers only through its release and peer steps,
-  which prove ownership by owner label, exact name and ID. A container still
-  on the run's image when the image step reaches it, such as one a failed
-  release left, is refused, never forced: the label it carries is copied from
-  the image by Docker, so it proves nothing about who made the container. It
-  and the image are both left, and cleanup fails. (The product fixture, whose
-  host may leave containers behind, does force those, on its isolated daemon.)
+- The image step forces no container. Containers are removed by the steps
+  that made them: the release, the network peers, and a scenario's own
+  servers, each with its own ownership proof. A container still on the run's
+  image when the image step reaches it, such as one a failed release left, is
+  refused: the label it carries is copied from the image by Docker, so it
+  proves nothing about who made the container. It and the image are both
+  left, and cleanup fails. (The product fixture, whose host may leave
+  containers behind, does force those, on its isolated daemon.)
 - `custody.json` is written before each removal, naming what it removes; a
   removal it cannot name is not made.
 

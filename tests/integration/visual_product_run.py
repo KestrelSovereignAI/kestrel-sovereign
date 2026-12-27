@@ -105,7 +105,7 @@ async def run_visual_product(tmp_path: Path, monkeypatch, *, inference: Inferenc
         window=await BuildWindow.open(boundary)
         # Write ahead what existed before the build, so that a hard kill (whose
         # cleanup never runs) still leaves what tells the build's images apart.
-        (output/"images-before-build.txt").write_text("".join(i+"\n" for i in sorted(window.before)))
+        (output/"images-before-build.private.txt").write_text("".join(i+"\n" for i in sorted(window.before)))
         custody.update(build="started",build_started_at=datetime.now(UTC).isoformat());record()
         build=await boundary.invoke(build_arguments(LABEL,identity,tag,CONTEXT),timeout=600)
         await window.close(boundary)

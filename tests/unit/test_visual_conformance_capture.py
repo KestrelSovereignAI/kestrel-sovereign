@@ -1095,7 +1095,7 @@ async def test_scenario_run_passes_only_after_confirmed_cleanup(tmp_path, monkey
     removal = daemon.argv().index(["image", "rm", custody["image_tag"]])
     assert daemon.argv()[removal + 1] == ["image", "ls", "-aq", "--no-trunc"]
     assert custody["image_removal"]["removed"] == custody["image_removal"]["proven"] == [IMAGE_ID]
-    assert custody["image_store"] == {"driver": INFO["Driver"], "driver_status": INFO["DriverStatus"]}
+    assert custody["image_store"] == {"driver": "overlayfs", "driver_type": "io.containerd.snapshotter.v1"}
     assert custody_of(tmp_path / "evidence") == custody
 
 

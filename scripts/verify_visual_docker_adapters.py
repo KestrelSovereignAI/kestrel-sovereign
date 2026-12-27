@@ -374,7 +374,7 @@ async def run(output, socket, *, scenario=None, capture=False):
         window = await BuildWindow.open(boundary)
         # Written ahead, so a hard kill, whose cleanup never runs, still leaves
         # what tells this build's images apart from those before it.
-        (output / "images-before-build.txt").write_text(
+        (output / "images-before-build.private.txt").write_text(
             "".join(image_id + "\n" for image_id in sorted(window.before))
         )
         try:
