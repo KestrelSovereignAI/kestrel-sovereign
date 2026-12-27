@@ -1915,17 +1915,31 @@ class CodexAppServerClient:
             q.put_nowait({"__closed__": True})
 
     # ------------------------------------------------------------------- rpc io
-    def _send(self, obj: dict) -> None:
+    def _send(self, obj: dict, *, on_write: Optional[Callable[[], None]] = None) -> None:
+        """Write one frame to the app-server's stdin.
+
+        ``on_write`` is the one positive signal that this frame's bytes may
+        have left the host (#4724, rv-4724-1). It fires after the closed-stdin
+        guard passes and the frame is encoded, immediately before the write,
+        with nothing between the two that can raise or yield: no state exists
+        in which the bytes may have left while the caller's record says they
+        did not. A ``write`` that itself raises leaves the record claiming the
+        send, the direction the ruling accepts.
+        """
         proc = self._proc
         if proc is None or proc.stdin is None or proc.stdin.is_closing():
             raise CodexAppServerConnectionClosed("codex app-server stdin closed")
         import json
 
-        proc.stdin.write((json.dumps(obj) + "\n").encode())
+        frame = (json.dumps(obj) + "\n").encode()
+        if on_write is not None:
+            on_write()
+        proc.stdin.write(frame)
 
     async def request(
         self, method: str, params: Optional[dict] = None, *, timeout: float = 120,
         expected_runtime: str | None = None,
+        on_write: Optional[Callable[[], None]] = None,
     ) -> Any:
         await_started = method != "initialize"
         if await_started:
@@ -1939,17 +1953,17 @@ class CodexAppServerClient:
         if self._require_chatgpt_account and method == "model/list":
             params = {**(params or {}), "modelProvider": "openai"}
         if not self._require_chatgpt_account or method not in {"thread/start", "turn/start"}:
-            return await self._request_unguarded(method, params, timeout=timeout)
+            return await self._request_unguarded(method, params, timeout=timeout, on_write=on_write)
         # A turn-level cwd can select the default environment again. Pin the
         # empty selection on every turn, including reused threads.
         isolated = {**(params or {}), "environments": []}
         if method == "turn/start":
-            return await self._request_unguarded(method, isolated, timeout=timeout)
+            return await self._request_unguarded(method, isolated, timeout=timeout, on_write=on_write)
         isolated["modelProvider"] = "openai"
         if isolated.get("dynamicTools"):
             catalog_file = self._direct_tool_catalog_file(isolated.get("model"))
             isolated["config"] = {**isolated.get("config", {}), "model_catalog_json": str(catalog_file)}
-        result = await self._request_unguarded(method, isolated, timeout=timeout)
+        result = await self._request_unguarded(method, isolated, timeout=timeout, on_write=on_write)
         thread = result.get("thread") if isinstance(result, dict) else None
         if not isinstance(thread, dict) or thread.get("environments") != []:
             if isinstance(thread, dict) and isinstance(thread.get("id"), str):
@@ -2016,10 +2030,13 @@ class CodexAppServerClient:
         *,
         timeout: float = 120,
         cancellation_token: Optional[AuthCancellationToken] = None,
+        on_write: Optional[Callable[[], None]] = None,
     ) -> Any:
         """Send a request without going through ``ensure_started``.
         For use from inside ``_handshake`` where the start lock is
         already held — calling ``request`` from there would deadlock.
+        ``on_write`` reaches ``_send`` and fires only when this request's
+        frame is written.
         """
         if cancellation_token is not None:
             cancellation_token.raise_if_cancelled(self._auth_cancelled)
@@ -2048,7 +2065,7 @@ class CodexAppServerClient:
         elif method == "turn/start":
             self._pending_turn_starts[mid] = (params or {}).get("threadId")
         try:
-            self._send({"id": mid, "method": method, "params": params or {}})
+            self._send({"id": mid, "method": method, "params": params or {}}, on_write=on_write)
             return await asyncio.wait_for(
                 await_or_auth_cancelled(
                     fut,

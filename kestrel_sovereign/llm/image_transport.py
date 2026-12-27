@@ -25,6 +25,17 @@ OLLAMA_IMAGES = VisionInputMode.OLLAMA_IMAGES.value
 # OpenAI-shaped parts it was given.
 CODEX_LOCAL_IMAGE = "codex_local_image"
 CODEX_IMAGE_URL = "codex_image_url"
+# What "sent" means differs by who owns the write (#4724, rv-4724-1). A row
+# records the format the image left in, never that a model received it.
+# - Codex: the adapter owns the pipe, so a Codex transport is recorded as the
+#   ``turn/start`` frame carrying the image is written to the app-server's
+#   stdin. A failure before that write leaves the row ``not_sent``; anything
+#   after it, including a timeout or the process exiting, keeps the transport.
+# - Every other route: the client library owns the write, so "sent" means the
+#   request carrying the image was handed to the route's adapter
+#   (``LLMService._admit_sent_images``, just before the adapter call). A
+#   failure inside the adapter or its library before the HTTP write still
+#   reads as sent: the row over-claims, the safe direction.
 NOT_SENT = "not_sent"
 UNKNOWN = "unknown"
 

@@ -39,8 +39,11 @@ class _CodexAttempt(CodexAdapter):
     """A Codex route whose attempt runs its own checks and then fails.
 
     ``turns`` lists what each turn of the one attempt does: ``"refused"``
-    (its payload check refuses, nothing sent) or ``"sent"`` (the image left,
-    then the turn failed). It never contacts an app-server.
+    (its payload check refuses, nothing sent), ``"unsent"`` (its payload check
+    passes, then the turn fails before ``turn/start`` is written) or
+    ``"sent"`` (``turn/start`` was written, then the turn failed). The real
+    adapter records the transport at that write, not at the check (#4724,
+    rv-4724-1). It never contacts an app-server.
     """
 
     def __init__(self, *turns):
@@ -55,8 +58,10 @@ class _CodexAttempt(CodexAdapter):
             image_admission.attempt_passed(CODEX_CATALOG)
             if turn == "refused":
                 image_admission.refused(PAYLOAD_CARRIES_IMAGE)
-            else:
-                image_admission.attempt_passed(PAYLOAD_CARRIES_IMAGE)
+                continue
+            image_admission.attempt_passed(PAYLOAD_CARRIES_IMAGE)
+            if turn == "sent":
+                # The write of ``turn/start``.
                 image_admission.sent(CODEX_IMAGE_URL)
         raise CodexAppServerError(VISION_REFUSAL_TEXT if self.turns[-1] == "refused" else "turn failed")
 
@@ -83,11 +88,11 @@ def _real_codex_first(x, monkeypatch):
     app.aclose = AsyncMock()
     original_request = app.request
 
-    async def request(method, params=None, *, timeout):
+    async def request(method, params=None, **kwargs):
         if method == "model/list":
             app.requests.append((method, params))
             return {"data": [{"model": "gpt-4o", "isDefault": True, "inputModalities": ["text", "image"]}]}
-        return await original_request(method, params, timeout=timeout)
+        return await original_request(method, params, **kwargs)
 
     app.request = request
     x.service.providers[0] = {**x.service.providers[0], "adapter": adapter, "client": None}
@@ -131,7 +136,25 @@ async def test_a_codex_attempt_refused_at_its_payload_check_is_not_named_as_a_se
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("turns", [("sent",), ("sent", "refused")], ids=["sent", "sent-then-refused"])
+async def test_a_codex_attempt_that_failed_before_its_write_is_not_named_as_a_send(inference):
+    """Its payload check passed, but ``turn/start`` was never written (#4724):
+    nothing left the host, and the row is an unsent failure, not a refusal."""
+    x = inference
+    adapter = _codex_first(x, "unsent")
+    store = _store_refuses_after_the_first_row(x)
+    with pytest.raises(VisualRecordRefused) as refused:
+        await _plan(x)
+    assert type(refused.value) is VisualRecordRefused
+    assert "openai:first" not in str(refused.value)
+    assert adapter.calls == 1 and x.posts == []
+    [row] = store.rows
+    assert row["metadata"]["image_transport"] == NOT_SENT
+    assert "refused_check" not in row["metadata"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turns", [("sent",), ("sent", "refused"), ("sent", "unsent")],
+                         ids=["sent", "sent-then-refused", "sent-then-unsent"])
 async def test_a_codex_attempt_that_sent_the_image_is_named(inference, turns):
     """The image left in a turn of the attempt (the record keeps that turn,
     even when a later turn of the same attempt refused), so the refusal

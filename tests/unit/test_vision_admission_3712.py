@@ -397,12 +397,12 @@ def _codex_service(llm_service, plan_accepts_images):
     app.aclose = AsyncMock()
     original_request = app.request
 
-    async def request(method, params=None, *, timeout):
+    async def request(method, params=None, **kwargs):
         if method == "model/list":
             app.requests.append((method, params))
             return {"data": [{"model": "live-plan-model", "isDefault": True,
                               "inputModalities": ["text", "image"] if plan_accepts_images else ["text"]}]}
-        return await original_request(method, params, timeout=timeout)
+        return await original_request(method, params, **kwargs)
 
     app.request = request
     llm_service.providers = [{
@@ -489,11 +489,11 @@ async def test_a_codex_turn_that_would_drop_its_image_is_refused_before_turn_sta
     app = adapter._client
     original_request = app.request
 
-    async def request(method, params=None, *, timeout):
+    async def request(method, params=None, **kwargs):
         if method == "model/list":
             app.requests.append((method, params))
             return {"data": [{"model": "live-plan-model", "isDefault": True, "inputModalities": ["text", "image"]}]}
-        return await original_request(method, params, timeout=timeout)
+        return await original_request(method, params, **kwargs)
 
     app.request = request
     admission = VisionAdmission()
@@ -524,12 +524,12 @@ async def test_a_retried_codex_turn_reports_only_its_own_findings():
         app = adapter._client
         original_request = app.request
 
-        async def request(method, params=None, *, timeout, app=app, original_request=original_request):
+        async def request(method, params=None, *, app=app, original_request=original_request, **kwargs):
             if method == "model/list":
                 app.requests.append((method, params))
                 return {"data": [{"model": "live-plan-model", "isDefault": True,
                                   "inputModalities": ["text", "image"]}]}
-            return await original_request(method, params, timeout=timeout)
+            return await original_request(method, params, **kwargs)
 
         app.request = request
         await adapter.get_response(
@@ -557,7 +557,7 @@ class _StallingAppServer:
         self.model_lists = 0
         original_request = self.app.request
 
-        async def request(method, params=None, *, timeout=120):
+        async def request(method, params=None, **kwargs):
             if method == "model/list":
                 self.model_lists += 1
                 self.app.requests.append((method, params))
@@ -569,7 +569,7 @@ class _StallingAppServer:
                 raise CodexAppServerError("thread/start failed on the wedged app-server")
             if method == "turn/start":
                 self.turns.append([item["type"] for item in params["input"]])
-            return await original_request(method, params, timeout=timeout)
+            return await original_request(method, params, **kwargs)
 
         async def iter_turn_events(sink, **_kwargs):
             from kestrel_sovereign.llm.codex_app_server import (
