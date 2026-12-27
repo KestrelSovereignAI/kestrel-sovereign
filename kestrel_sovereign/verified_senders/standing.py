@@ -17,7 +17,7 @@ import contextvars
 from contextlib import AbstractContextManager, contextmanager
 from typing import Iterator, Optional
 
-from kestrel_sovereign.auth import current_caller_context
+from kestrel_sovereign.auth import CallerContext, current_caller_context
 from kestrel_sovereign.turn_scope import turn_scoped
 
 from .resolution import SenderResolution, api_key_sender
@@ -31,6 +31,19 @@ def current_turn_sender() -> Optional[SenderResolution]:
     """The resolved sender of the live turn, or ``None`` when none opened it."""
 
     return _TURN_SENDER.get()
+
+
+def caller_wrote_turn(caller: Optional[CallerContext]) -> bool:
+    """Whether ``caller`` wrote the live turn's text, not only carried it.
+
+    A key proves the carrier, never the author (rv-bridge-authority-1). The
+    caller wrote the turn exactly when the turn's sender is the one its own
+    credential resolves to: none for a console login, the key holder for an
+    API key. A message a gateway relays through the bridge (#4631) has a
+    sender of its own, so the gateway's key only carried it.
+    """
+
+    return _TURN_SENDER.get() == api_key_sender(caller)
 
 
 @contextmanager
@@ -78,6 +91,7 @@ turn_scoped(
 
 __all__ = [
     "bind_turn_sender",
+    "caller_wrote_turn",
     "current_turn_sender",
     "open_turn_sender",
 ]

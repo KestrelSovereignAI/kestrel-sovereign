@@ -74,7 +74,7 @@ TABLE = [
      {SOVEREIGN: ALLOWED, OAUTH: REFUSED, JWT: REFUSED}),
     ("POST", "/api/security/approve",
      {"approval_id": "req-1", "approved": False, "scope": "always"},
-     {OAUTH: REFUSED, JWT: REFUSED}),
+     {OAUTH: ALLOWED, JWT: ALLOWED}),
     ("POST", "/api/security/approve",
      {"approval_id": "req-1", "approved": True, "scope": "once", "remember": True},
      {SOVEREIGN: ALLOWED, OAUTH: REFUSED, JWT: REFUSED}),
@@ -379,3 +379,25 @@ def test_every_mutating_security_route_declares_exactly_one_gate():
         assert declared == [expected], route.path
         seen.add(route.path)
     assert POLICY_ROUTES | POLICY_IN_HANDLER <= seen
+
+
+@pytest.mark.parametrize("path, body", [
+    ("/api/security/approve", {"approval_id": "req-1", "approved": True, "scope": "forever"}),
+    ("/api/security/auto-mode", {"scope": "forever"}),
+], ids=["approve", "auto-mode"])
+def test_a_malformed_scope_is_a_bad_request_not_a_host_key_prompt(host, path, body):
+    """Validate before asking for authority: the console prompts for the host
+    key on a 403 sovereign_authority_required, and no key fixes a typo."""
+    with _client(host, OAUTH) as client:
+        response = client.post(path, json=body)
+    assert response.status_code == 400, response.text
+
+
+@pytest.mark.parametrize("scope", ["session", "always"])
+def test_a_console_operator_may_deny_at_any_scope(host, scope):
+    """A denial grants nothing and writes no rule, whatever scope it names."""
+    with _client(host, OAUTH) as client:
+        response = client.post("/api/security/approve", json={
+            "approval_id": "req-1", "approved": False, "scope": scope,
+        })
+    assert response.status_code == ALLOWED, response.text

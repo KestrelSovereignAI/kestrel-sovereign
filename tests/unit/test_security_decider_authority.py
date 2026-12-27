@@ -98,11 +98,12 @@ async def _user_decisions(store):
 
 
 @asynccontextmanager
-async def _auto_agent(tmp_path):
+async def _auto_agent(tmp_path, *, auto_scope: str = "always"):
     """A real agent under global Auto, with an ``ALWAYS_ASK`` risky tool.
 
     Interactive (not a headless test instance), so a request for the risky
     tool waits in the queue for a person, as it does on a console agent.
+    ``auto_scope="off"`` boots the same agent with Auto off.
     """
     from kestrel_sovereign.features.security.permissions import PermissionLevel
 
@@ -112,7 +113,7 @@ async def _auto_agent(tmp_path):
     ) as agent:
         security = _security(agent)
         store = security.permission_store
-        await store.set_global_auto_mode_scope("always")
+        await store.set_global_auto_mode_scope(auto_scope)
         await store.set_permission(RISKY[0], RISKY[1], PermissionLevel.ALWAYS_ASK, operator_edit=True)
         # The state after the model's first dispatch to the feature: its own
         # tools are mounted and offered to the model by name.
@@ -406,6 +407,44 @@ def test_every_call_to_submit_decision_in_the_package_names_its_decider():
     assert missing == [], f"submit_decision called without a decider at {missing}"
 
 
+#: Every place that withdraws a pending request: the console's two routes,
+#: the private channel and shutdown. None is a tool the model can call
+#: (rv-security-routes-4, item 2).
+_WITHDRAWERS = {
+    ("endpoints/security.py", "cancel_request"),
+    ("endpoints/security.py", "cancel_all_requests"),
+    ("services/channel_approval.py", "notify"),
+    ("features/security/feature.py", "shutdown"),
+}
+
+
+def test_only_the_console_the_private_channel_and_shutdown_withdraw_a_request():
+    """Withdrawing a pending request is deciding it by other means. A new
+    caller of either queue method fails here until it is shown not to be
+    reachable from a model tool call."""
+    package = Path(__file__).resolve().parents[2] / "kestrel_sovereign"
+    found = set()
+
+    def visit(path, node, function):
+        for child in ast.iter_child_nodes(node):
+            inner = (
+                child.name
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                else function
+            )
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and child.func.attr in ("cancel_request", "cancel_all")
+            ):
+                found.add((str(path.relative_to(package)), function))
+            visit(path, child, inner)
+
+    for path in package.rglob("*.py"):
+        visit(path, ast.parse(path.read_text(), filename=str(path)), None)
+    assert found == _WITHDRAWERS
+
+
 async def test_a_model_call_inside_another_typed_command_is_not_that_command(tmp_path):
     """A typed command whose work runs a model (a feature subagent) binds its
     caller for the whole command. A decision tool the model calls there is
@@ -425,3 +464,78 @@ async def test_a_model_call_inside_another_typed_command_is_not_that_command(tmp
         finally:
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
+
+
+@pytest.mark.parametrize("scope", ["once", "always"])
+async def test_a_command_a_gateway_relays_decides_nothing(tmp_path, scope):
+    """A bridge turn carries the gateway's host key, but the text is a relayed
+    sender's: the carrier is not the person who typed the command."""
+    from kestrel_sovereign.verified_senders.resolution import relayed_sender
+
+    async with _auto_agent(tmp_path) as (agent, security):
+        queue = security.approval_queue
+        waiter = asyncio.create_task(queue.request_approval(*RISKY, timeout=60))
+        request = await _until_pending(queue)
+        try:
+            with caller_context_scope(SOVEREIGN):
+                reply = await agent.process_input(
+                    _command("approve", request.id, scope), session_id="bridge",
+                    caller=SOVEREIGN, turn_sender=relayed_sender(),
+                )
+            assert "not approved" in reply, reply
+            assert [r.id for r in queue.pending_requests] == [request.id]
+            assert await _user_decisions(security.permission_store) == []
+        finally:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+
+
+async def test_a_console_login_deciding_a_sovereign_only_request_gets_the_step_up_code(
+    tmp_path, monkeypatch, isolated_process_rate_limiter,
+):
+    """The approve route answers a Sovereign-only refusal with the code the
+    console prompts for the host key on, not a 404 that says it is gone."""
+    from uuid import uuid4
+
+    from httpx import ASGITransport, AsyncClient
+
+    from kestrel_sovereign.endpoints.auth_oauth import _create_jwt
+    from kestrel_sovereign.endpoints.security import router
+    from tests.shared.agent_http import authenticated_agent_app
+
+    monkeypatch.setenv("KESTREL_API_KEY", uuid4().hex)
+    monkeypatch.setenv("JWT_SECRET_KEY", uuid4().hex)
+    async with _auto_agent(tmp_path) as (agent, security):
+        queue = security.approval_queue
+        waiter = asyncio.create_task(queue.request_approval(
+            "SecurityFeature", "set_permission", {"change": "tool permission"},
+            timeout=60, sovereign_once=True,
+        ))
+        request = await _until_pending(queue)
+        app = authenticated_agent_app(agent, session_secret=uuid4().hex)
+        app.include_router(router)
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://owned.invalid",
+                headers={"Authorization": f"Bearer {_create_jwt('operator@example.com')}"},
+            ) as client:
+                response = await client.post("/api/security/approve", json={
+                    "approval_id": request.id, "approved": True, "scope": "once",
+                })
+            assert response.status_code == 403, response.text
+            assert response.json()["error"]["code"] == "sovereign_authority_required"
+            assert [r.id for r in queue.pending_requests] == [request.id]
+        finally:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+
+
+async def test_a_refusal_inside_a_private_channel_turn_is_logged_too(caplog):
+    caplog.set_level(logging.INFO, logger="kestrel_sovereign.features.security.policy_authority")
+    queue = _queue()
+    with queue.bind_channel((queue, object(), lambda: True)):
+        result = await queue.submit_decision("any", True, "once", operator_caller=SOVEREIGN)
+    assert not result.in_memory
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("security_policy_decision")]
+    assert len(lines) == 1, lines
+    assert "outcome=refused" in lines[0]

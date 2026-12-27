@@ -19,6 +19,11 @@ from kestrel_sovereign.endpoints.agent_helpers import (
     require_security_policy_authority,
 )
 from kestrel_sovereign.features.security.permissions import RetiredPermissionGroupError, UnknownFeatureError
+from kestrel_sovereign.features.security.policy_authority import (
+    DECIDER_REFUSAL_CODES,
+    is_lasting_decision,
+)
+from kestrel_sovereign.api_errors import ApiHTTPException
 
 logger = logging.getLogger(__name__)
 
@@ -418,13 +423,13 @@ async def set_auto_mode(request: Request, data: AutoModeRequest):
     Turning Auto off takes authority away, so any console operator may.
     Any other tier is policy and needs the Sovereign.
     """
-    if data.scope != "off":
-        require_security_policy_authority(request)
     if data.scope not in ("off", "session", "always"):
         raise HTTPException(
             status_code=400,
             detail=f"Invalid scope '{data.scope}'. Use: off, session, always",
         )
+    if data.scope != "off":
+        require_security_policy_authority(request)
 
     security = get_security_feature(request)
     await security.permission_store.set_global_auto_mode_scope(data.scope)
@@ -459,18 +464,20 @@ async def submit_approval(request: Request, data: ApprovalDecisionRequest):
         scope: "once", "session", or "always"
 
     Deciding the one call in front of the operator is open to any console
-    operator. A decision that outlasts it, a session or permanent scope or a
-    remembered rule, is policy and needs the Sovereign, whichever way it goes.
+    operator, and so is denying at any scope: a denial writes nothing. An
+    approval that outlasts the call, a session or permanent scope or a
+    remembered rule, is policy and needs the Sovereign. So does any decision
+    on a request only the Sovereign may answer; the queue refuses it with
+    ``sovereign_authority_required``, and so does this route.
     """
-    if data.scope != "once" or data.remember:
-        require_security_policy_authority(request)
-    security = get_security_feature(request)
-
     if data.scope not in ("once", "session", "always"):
         raise HTTPException(
             status_code=400,
             detail=f"Invalid scope '{data.scope}'. Use: once, session, always"
         )
+    if is_lasting_decision(data.approved, data.scope, remember=data.remember):
+        require_security_policy_authority(request)
+    security = get_security_feature(request)
 
     # Capture the request BEFORE submit_decision resolves/pops it, so
     # "Approve-and-remember" can derive a rule from its args.
@@ -500,6 +507,9 @@ async def submit_approval(request: Request, data: ApprovalDecisionRequest):
     )
 
     if not decision.in_memory:
+        if decision.code in DECIDER_REFUSAL_CODES:
+            # Not gone: still pending, and this caller may not decide it.
+            raise ApiHTTPException(403, code=decision.code, message=decision.error)
         raise HTTPException(
             status_code=404,
             detail=f"Request '{data.approval_id}' not found or expired"

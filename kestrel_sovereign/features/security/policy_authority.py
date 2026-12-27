@@ -54,6 +54,16 @@ def is_security_operator(caller: Optional[CallerContext]) -> bool:
     )
 
 
+def is_lasting_decision(approved: bool, scope: str, *, remember: bool = False) -> bool:
+    """Whether approving with ``scope`` (and ``remember``) outlasts the call.
+
+    A session or permanent scope writes a permission row, and a remembered
+    approval writes an auto-approve rule. A denial writes neither, whatever
+    scope it names.
+    """
+    return approved and (scope != "once" or remember)
+
+
 def holds_policy_authority(caller: Optional[CallerContext]) -> bool:
     """Whether ``caller`` may change what outlasts the call in front of it.
 
@@ -70,6 +80,18 @@ SOVEREIGN_AUTHORITY_REQUIRED = "sovereign_authority_required"
 #: request). No credential the console could supply would change that, so the
 #: console does not prompt on it.
 SECURITY_OPERATOR_REQUIRED = "security_operator_required"
+
+#: The decision has no person behind it: the model calling a tool, a relayed
+#: or signal-driven turn, or a private-channel turn's own command.
+OWNER_DECISION_REQUIRED_CODE = "owner_decision_required"
+
+#: Every code a decider refusal carries. The approval route answers each with
+#: a 403: the request is still pending, and this caller may not decide it.
+DECIDER_REFUSAL_CODES = frozenset({
+    SOVEREIGN_AUTHORITY_REQUIRED,
+    SECURITY_OPERATOR_REQUIRED,
+    OWNER_DECISION_REQUIRED_CODE,
+})
 
 #: How long the Sovereign has to decide a request only the Sovereign may
 #: approve. ``request_approval`` refuses an unbounded window for such requests.
