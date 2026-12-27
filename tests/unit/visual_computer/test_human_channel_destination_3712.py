@@ -16,13 +16,16 @@ Every case also runs on a local session, where nothing changes.
 """
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+import json
 from types import SimpleNamespace
 
 import pytest
+from kestrel_sdk.computer_use.human_control import HumanActionRequest
+from kestrel_sdk.operator import OperatorAuthorizationError
 
 from kestrel_sovereign.visual_computer.human import HumanComputerRuntime
 from tests.unit.visual_computer.conftest import Adapter
-from tests.unit.visual_computer.test_feature_destination_3712 import BOTH, RemoteAdapter
+from tests.unit.visual_computer.test_feature_destination_3712 import BOTH, PROCESSING_REFUSED, RemoteAdapter, bound
 from tests.unit.visual_computer.test_host import AUTH, intent, path, serve_visual_hosts
 from tests.unit.visual_computer.test_human import Extension
 
@@ -99,11 +102,7 @@ async def test_manual_input_needs_the_location_granted_now(harness, monkeypatch,
         lease = await in_human_control(s)
         frame = (await s.client.get(s.human+"/observation", headers=AUTH)).json()["frame"]
         leave_cloud(s)
-        payload = {"control_id": "control", "consumer_id": lease["request"]["consumer_id"], "action": {
-            "action_id": "manual", "session_id": s.sid, "observation_id": frame["observation_id"], "control_epoch": 1,
-            "not_after": (datetime.now(UTC)+timedelta(seconds=5)).isoformat(),
-            "action": {"kind": "type", "text": "typed-after-leaving-cloud"}}}
-        typed = await s.client.post(s.human+"/actions", headers=AUTH, json=payload)
+        typed = await s.client.post(s.human+"/actions", headers=AUTH, json=manual_input(s, lease, frame))
         assert_outcome(typed, permitted)
         assert "typed-after-leaving-cloud" not in typed.text
         assert s.extension.effects == (1 if permitted else 0)
@@ -173,3 +172,65 @@ async def test_handback_needs_the_location_granted_now(harness, monkeypatch, loc
         request = {"request_id": "handback", "session_id": s.sid, "expected_control_epoch": 1, "operation": "resume",
                    "share_screen": True}
         assert_outcome(await s.client.post(s.base+"/handback", headers=AUTH, json=request), permitted)
+
+
+def manual_input(s, lease, frame, action_id="manual"):
+    return {"control_id": "control", "consumer_id": lease["request"]["consumer_id"], "action": {
+        "action_id": action_id, "session_id": s.sid, "observation_id": frame["observation_id"], "control_epoch": 1,
+        "not_after": (datetime.now(UTC)+timedelta(seconds=5)).isoformat(),
+        "action": {"kind": "type", "text": "typed-after-leaving-cloud"}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+@pytest.mark.parametrize("operation", ["open", "observe", "act"])
+async def test_each_human_operation_checks_the_location_itself(harness, monkeypatch, location, permitted, operation):
+    """Every human route passes the delivery gate first, so over HTTP one
+    method's own check is never the one that refuses. These call the runtime
+    methods directly: each must refuse by itself."""
+    async with admitted(harness, monkeypatch, location) as s:
+        human = s.agent.features["VisualComputerFeature"].runtime.human
+        if operation == "open":
+            assert (await take_over(s)).status_code == 200
+        else:
+            lease = await in_human_control(s)
+            frame = (await s.client.get(s.human+"/observation", headers=AUTH)).json()["frame"]
+        leave_cloud(s)
+        async with bound(s.agent.features["VisualComputerFeature"]) as context:
+            call = {"open": lambda: human.open(context, s.sid, "control"),
+                    "observe": lambda: human.observe(context, s.sid, "control"),
+                    "act": lambda: human.act(context, s.sid, "control", HumanActionRequest.model_validate_json(
+                        json.dumps(manual_input(s, lease, frame))))}[operation]
+            if permitted:
+                await call()
+            else:
+                with pytest.raises(OperatorAuthorizationError, match=PROCESSING_REFUSED):
+                    await call()
+        assert s.extension.effects == (1 if permitted and operation == "act" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,permitted", LOCATIONS)
+@pytest.mark.parametrize("operation", ["observe", "act"])
+async def test_leaving_cloud_during_a_manual_operation_stops_it_before_the_machine(harness, monkeypatch, location, permitted, operation):
+    """Not a preflight only: processing leaves cloud after the operation's
+    entry, just before the driver's own guard, and the guard refuses."""
+    async with admitted(harness, monkeypatch, location) as s:
+        lease = await in_human_control(s)
+        frame = (await s.client.get(s.human+"/observation", headers=AUTH)).json()["frame"]
+        seen = s.extension.frame
+
+        async def leave_cloud_in_flight():
+            s.extension.before = None
+            leave_cloud(s)
+
+        s.extension.before = leave_cloud_in_flight
+        if operation == "observe":
+            response = await s.client.get(s.human+"/observation", headers=AUTH)
+        else:
+            response = await s.client.post(s.human+"/actions", headers=AUTH, json=manual_input(s, lease, frame, "in-flight"))
+        assert s.agent.privacy_config.processing == "local", "the in-flight hook did not run"
+        assert_outcome(response, permitted)
+        assert "typed-after-leaving-cloud" not in response.text
+        assert (s.extension.frame is not seen) is (permitted and operation == "observe")
+        assert s.extension.effects == (1 if permitted and operation == "act" else 0)
