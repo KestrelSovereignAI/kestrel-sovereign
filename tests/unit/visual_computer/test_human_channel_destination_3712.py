@@ -261,3 +261,23 @@ async def test_the_session_stays_visible_and_says_its_location_is_not_granted(ha
         assert status.json()["destination_granted"] is permitted
         session = status.json()["session"]
         assert (session["controller"], session["state"]) == ("human", "paused")
+
+
+def test_the_granted_fact_is_read_only_by_status():
+    """``_destination_granted`` turns a refusal into a bool for the status
+    view. A bool is easy to branch on, so it must never become an
+    authorization path: the only reader is ``status``, and every use still
+    goes through ``_destination`` itself."""
+    import ast
+    from pathlib import Path
+    import kestrel_sovereign
+
+    readers = []
+    for source in Path(kestrel_sovereign.__file__).parent.rglob("*.py"):
+        tree = ast.parse(source.read_text(), filename=str(source))
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for node in ast.walk(function):
+                    if isinstance(node, ast.Attribute) and node.attr == "_destination_granted":
+                        readers.append((source.name, function.name))
+    assert readers == [("runtime.py", "status")]
