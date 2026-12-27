@@ -510,3 +510,21 @@ def test_a_managed_remote_route_raises_the_record_refusal_as_itself():
     with pytest.raises(AttributionRecordRefused) as caught:
         host._raise_managed_remote_failure(refusal)
     assert caught.value is refusal and host._last_remote_error == before
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_refused_with_nothing_sent_is_named(inference, monkeypatch):
+    """The latch is set after the plan's own check and before its first
+    attempt: the attempt's check refuses it by name, and nothing was sent."""
+    x = inference
+    x.service.set_observability_store(_Store())
+    answers = iter([None])
+    monkeypatch.setattr(x.service, "attribution_record_refusal",
+                        lambda: next(answers, ATTRIBUTION_STORE_FAILING))
+
+    with pytest.raises(VisualRecordRefused) as refused:
+        await _plan(x)
+
+    assert type(refused.value) is VisualRecordRefused
+    assert refused.value.reason == ATTRIBUTION_STORE_FAILING
+    assert str(refused.value).endswith("Nothing was sent") and x.posts == []
