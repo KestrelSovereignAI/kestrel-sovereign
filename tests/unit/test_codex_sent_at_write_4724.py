@@ -46,6 +46,7 @@ from kestrel_sovereign.llm.image_transport import (
 )
 from tests.unit.test_codex_adapter import _TEXT_TURN, _FakeAppServer
 from tests.unit.test_lease_stream_images_4583 import PNG
+from tests.unit.test_vision_admission_3712 import _pin_plan_turn_cap
 from tests.unit.test_lease_stream_images_4583 import (
     _cold_model_cache as _cold_model_cache,  # noqa: PLC0414 - autouse fixture reexport
 )
@@ -90,6 +91,7 @@ class _AppServer:
         self.streams = list(streams)
         # (method, the admission's image_transport when the frame was written)
         self.writes: list[tuple[str, str]] = []
+        self.turn_start_requests = 0
         self.app = app = CodexAppServerClient(binary="offline-codex-not-invoked", require_chatgpt_account=chatgpt)
         app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
         app._initialized = True
@@ -101,6 +103,7 @@ class _AppServer:
 
         async def request(method, params=None, **kwargs):
             if method == "turn/start":
+                self.turn_start_requests += 1
                 fault = self.before_turn_start.pop(0) if self.before_turn_start else None
                 if fault is not None:
                     fault(app, params)
@@ -327,6 +330,7 @@ async def test_the_transport_is_recorded_before_the_frame_is_written_and_by_that
 @pytest.mark.asyncio
 async def test_a_retry_that_fails_before_its_write_keeps_what_the_first_turn_wrote(app_server, monkeypatch):
     monkeypatch.setattr(codex_module, "_codex_retry_wait_seconds", lambda: 0.0)
+    _pin_plan_turn_cap(monkeypatch)
     admission = _admission()
     server = app_server(
         admission,
@@ -334,5 +338,6 @@ async def test_a_retry_that_fails_before_its_write_keeps_what_the_first_turn_wro
     )
     with pytest.raises(CodexAppServerTransportError, match="retried once"):
         await server.ask()
+    assert server.turn_start_requests == 2, "the stalled turn was not retried"
     assert server.turn_start_writes() == [CODEX_LOCAL_IMAGE]
     assert admission.record() == SENT

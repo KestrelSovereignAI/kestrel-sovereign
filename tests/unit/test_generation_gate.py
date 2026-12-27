@@ -2506,6 +2506,7 @@ async def test_codex_turn_admission_restart_renders_the_replacement_model(tmp_pa
         return await guarded_request(method, params, **kwargs)
 
     async def rpc(method, params, *, timeout, on_write=None):
+        assert on_write is None, "this turn carries no image, so no request carries on_write"
         runtime = app.thread_runtime
         model = "gpt-5.5" if runtime == "first" else "gpt-5.4"
         sent.append((runtime, method, params))
@@ -2513,7 +2514,7 @@ async def test_codex_turn_admission_restart_renders_the_replacement_model(tmp_pa
             return {"data": [{"model": model, "hidden": False}], "nextCursor": None}
         if method == "config/read":
             return {"config": {"model": model}}
-        result = await transport.request(method, params, timeout=timeout, on_write=on_write)
+        result = await transport.request(method, params, timeout=timeout)
         if method == "thread/start":
             result["thread"].update(id=f"thread-{runtime}", environments=[])
             result.update(model=model, modelProvider="openai")
