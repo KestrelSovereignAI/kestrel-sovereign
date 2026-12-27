@@ -2,17 +2,24 @@
 
 #3712 asks that local-only refuse remote inference, environment and
 materialization. The runtime asks its ``check_destination`` before it looks up
-any provider, and again before every later use of a session: observation,
-action and workspace transfer. The visual computer feature supplies that check
-from the agent's privacy ``processing`` setting. The runtime tests inject their
-own check, so these drive the feature's.
+any provider, and again before each of the agent's later uses of a session:
+observation, action, inference's observation and the workspace transfer that
+materialization and saving use. The visual computer feature supplies that
+check from the agent's privacy ``processing`` setting. The runtime tests inject
+their own check, so these drive the feature's.
 
 Two keys decide, and both are required. The host must list ``remote`` in
 ``permitted_locations``, and the agent's processing must be ``cloud``. Each
 refusal names its own reason, which is how these tests tell the keys apart:
 the HTTP body carries only ``visual_access_denied`` for either.
+
+Not pinned here: stop, takeover and the human channel do not re-check the
+destination (only handback to the agent does), so a person can still drive an
+admitted remote session after processing leaves ``cloud``. Whether that is
+intended is a question for the architect on #3712.
 """
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 import json
 
 import pytest
@@ -85,6 +92,7 @@ async def test_cloud_processing_alone_does_not_permit_a_remote_environment(harne
         assert agent.privacy_config.processing == "cloud"
         response = await client.post(path()+"/requests", headers=AUTH, json=remote_intent())
         assert response.status_code == 403, response.text
+        assert response.json() == {"error": {"code": "visual_access_denied"}}
         with pytest.raises(OperatorAuthorizationError, match=NOT_GRANTED):
             await admit(agent.features["VisualComputerFeature"])
         assert adapter.provider_calls == 0 and adapter.acquires == 0
@@ -102,35 +110,74 @@ async def test_cloud_processing_and_a_remote_grant_together_admit_it(harness, mo
         assert (await client.get(path()+f"/sessions/{sid}/observation", headers=AUTH)).status_code == 200
 
 
+async def admitted_remote_session(client):
+    response = await client.post(path()+"/requests", headers=AUTH, json=remote_intent())
+    assert response.status_code == 200, response.text
+    return response.json()["session_id"]
+
+
+def click(sid, frame, action_id):
+    return {"action_id": action_id, "session_id": sid, "observation_id": frame["observation_id"], "control_epoch": 0,
+            "not_after": (datetime.now(UTC)+timedelta(seconds=20)).isoformat(), "action": {"kind": "click", "x": 1, "y": 1}}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("processing", ["local", "trusted"])
-async def test_leaving_cloud_processing_refuses_every_later_use_of_a_remote_session(harness, monkeypatch, processing):
+async def test_leaving_cloud_processing_refuses_the_agents_use_of_an_active_remote_session(harness, monkeypatch, processing):
     adapter = RemoteAdapter()
     async with serve_visual_hosts(harness, monkeypatch, adapter=adapter, permitted_locations=BOTH) as (client, agents, _):
         agent = agents["kite"]
         feature = agent.features["VisualComputerFeature"]
-        response = await client.post(path()+"/requests", headers=AUTH, json=remote_intent())
-        assert response.status_code == 200, response.text
-        sid = response.json()["session_id"]
-        stop = {"request_id": "pause", "session_id": sid, "expected_control_epoch": 0, "operation": "pause"}
-        assert (await client.post(path()+f"/sessions/{sid}/stop", headers=AUTH, json=stop)).json()["stopped"] is True
-        async with bound(feature) as context:
-            async with feature.runtime.session_operation(context, sid):
-                pass  # a workspace transfer may use the paused session while processing is cloud
+        sid = await admitted_remote_session(client)
+        observed = await client.get(path()+f"/sessions/{sid}/observation", headers=AUTH)
+        assert observed.status_code == 200, observed.text
+        frame = observed.json()["frame"]
 
         agent.privacy_config.processing = processing
         observed = await client.get(path()+f"/sessions/{sid}/observation", headers=AUTH)
         assert observed.status_code == 403, observed.text
+        acted = await client.post(path()+f"/sessions/{sid}/actions", headers=AUTH, json=click(sid, frame, "refused"))
+        assert acted.status_code == 403, acted.text
+        assert adapter.effects == 0
+        async with bound(feature) as context:
+            with pytest.raises(OperatorAuthorizationError, match=PROCESSING_REFUSED):
+                async with feature.runtime.session_operation(context, sid, VisualAction.OBSERVE):
+                    pytest.fail("inference observed a remote session under local-only")
+
+        # The same session and the same kind of action, back under cloud: the
+        # refusals above were the destination's, not the session's state.
+        agent.privacy_config.processing = "cloud"
+        acted = await client.post(path()+f"/sessions/{sid}/actions", headers=AUTH, json=click(sid, frame, "permitted"))
+        assert acted.status_code == 200, acted.text
+        assert adapter.effects == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("processing", ["local", "trusted"])
+async def test_leaving_cloud_processing_refuses_workspace_transfer_but_not_stop_or_release(harness, monkeypatch, processing):
+    adapter = RemoteAdapter()
+    async with serve_visual_hosts(harness, monkeypatch, adapter=adapter, permitted_locations=BOTH) as (client, agents, _):
+        agent = agents["kite"]
+        feature = agent.features["VisualComputerFeature"]
+        sid = await admitted_remote_session(client)
+
+        agent.privacy_config.processing = processing
+        # Stopping stays available under local-only, so the session can be wound down.
+        stop = {"request_id": "pause", "session_id": sid, "expected_control_epoch": 0, "operation": "pause"}
+        stopped = await client.post(path()+f"/sessions/{sid}/stop", headers=AUTH, json=stop)
+        assert stopped.json() == {"session_id": sid, "stopped": True}, stopped.text
         async with bound(feature) as context:
             # Workspace materialization and saving go through this operation.
             with pytest.raises(OperatorAuthorizationError, match=PROCESSING_REFUSED):
                 async with feature.runtime.session_operation(context, sid):
                     pytest.fail("a workspace transfer used a remote session under local-only")
-            with pytest.raises(OperatorAuthorizationError, match=PROCESSING_REFUSED):
-                async with feature.runtime.session_operation(context, sid, VisualAction.OBSERVE):
-                    pytest.fail("inference observed a remote session under local-only")
-        assert adapter.effects == 0
-        # Stopping and releasing stay available, so local-only never strands the lease.
+
+        agent.privacy_config.processing = "cloud"
+        async with bound(feature) as context:
+            async with feature.runtime.session_operation(context, sid):
+                pass  # the paused session is ready for a transfer: the refusal above was the destination's
+
+        agent.privacy_config.processing = processing
         assert (await client.post(path()+f"/sessions/{sid}/release", headers=AUTH)).json()["released"] is True
 
 
