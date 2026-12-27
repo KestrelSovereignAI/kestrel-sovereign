@@ -142,10 +142,21 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     custody["unproven_parents"] = unproven
     removal = ["image", "rm", tag] if not unproven else ["image", "rm", "--no-prune", tag]
     proven = {image["Id"], *(() if unproven else parents)}
+    custody["image_removal"] = await remove_and_compare(boundary, removal, proven, refusals)
+
+
+async def remove_and_compare(boundary, removal, proven, refusals):
+    """Run ``removal`` and require the images it took to be exactly ``proven`` (rv-4674-1).
+
+    Every image is listed immediately before and immediately after the
+    removal; the printed ``Deleted:`` lines are kept as evidence only. An image
+    removed beyond ``proven``, or one in it left behind, is appended to
+    ``refusals``; nothing is repaired. Returns the record of the removal.
+    """
     before = await _all_images(boundary)
     lines = (await boundary.invoke(removal)).decode().splitlines()
     removed = before - await _all_images(boundary)
-    custody["image_removal"] = {
+    record = {
         "command": removal,
         "untagged": [line.removeprefix("Untagged: ") for line in lines if line.startswith("Untagged: ")],
         # As printed: evidence only. On the classic store these also name layers.
@@ -161,6 +172,7 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     left = sorted(proven - removed)
     if left:
         refusals.append(f"the removal left images proven to be the run's: {left}")
+    return record
 
 
 class BuildWindow:
