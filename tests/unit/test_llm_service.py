@@ -425,13 +425,13 @@ async def test_automatic_plan_vision_uses_live_model_modalities(llm_service, pla
     original_request = app.request
     model = "live-plan-model"
 
-    async def request(method, params=None, *, timeout):
+    async def request(method, params=None, **kwargs):
         if method == "model/list":
             app.requests.append((method, params))
             return {"data": [{"model": model, "isDefault": True,
                 "inputModalities": ["text", "image"] if plan_accepts_images else ["text"],
             }]}
-        return await original_request(method, params, timeout=timeout)
+        return await original_request(method, params, **kwargs)
 
     app.request = request
     llm_service.providers = [{

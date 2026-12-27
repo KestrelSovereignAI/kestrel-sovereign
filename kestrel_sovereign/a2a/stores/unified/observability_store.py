@@ -197,22 +197,74 @@ ToolCallLogEntry = ToolDispatchEntry
 
 
 @dataclass(frozen=True)
-class ToolDispatchAuditHealth:
-    """This process's own ``a2a_tool_dispatches`` writes, for the health surface.
+class LoggedLLMCall:
+    """One ``llm_calls`` row as it was written (#4699, rv-4699-2).
 
-    Every audit write failed silently for three days once (#4002): a best-effort
-    writer caught the error, and nothing an operator looks at counted it.
-    ``last_success_at`` is when the last row committed: a row written inside
-    a caller's transaction counts only once that transaction commits, and
-    never if it rolls back. ``failures`` counts every write that raised since
-    the store was built and never resets: a row lost earlier is still lost
-    when a later one lands.
+    ``metadata`` is the dict the row persisted, after the privacy gate: in
+    EPHEMERAL, ISOLATED and DEIDENTIFIED modes, or when the policy cannot be
+    read, it is the gated marker; in ANONYMOUS mode its strings have passed
+    through the anonymizer. A caller compares it with what it sent to tell
+    whether the row can still be joined by its identifiers.
+    """
+
+    event_id: str
+    metadata: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class StoreWriteHealth:
+    """One process's own writes of one kind of row, for the health surface.
+
+    Every dispatch audit write failed silently for three days once (#4002): a
+    best-effort writer caught the error, and nothing an operator looks at
+    counted it. ``last_success_at`` is when the last row landed; for the
+    dispatch audit that is when it committed, so a row written inside a
+    caller's transaction counts only once that transaction commits, and never
+    if it rolls back. ``failures`` counts every write that raised since the
+    ledger was built and never resets: a row lost earlier is still lost when a
+    later one lands. ``failing`` says the most recent outcome was a failure:
+    none has landed since. It is ordered by the ledger's own count of
+    outcomes, not by the timestamps, which a clock step can reorder.
     """
 
     last_success_at: Optional[datetime]
     failures: int
     last_failure_at: Optional[datetime]
     last_error: Optional[str]
+    failing: bool = False
+
+
+class StoreWriteLedger:
+    """Counts one writer's landed and failed rows (#4002, #4699)."""
+
+    def __init__(self) -> None:
+        self._last_success_at: Optional[datetime] = None
+        self._failures = 0
+        self._last_failure_at: Optional[datetime] = None
+        self._last_error: Optional[str] = None
+        self._failing = False
+
+    def failed(self, error: BaseException) -> str:
+        """Count a write that raised; return its content-free summary."""
+        self._failures += 1
+        self._last_failure_at = datetime.now(timezone.utc)
+        self._last_error = exception_log_summary(error)
+        self._failing = True
+        return self._last_error
+
+    def landed(self) -> None:
+        self._last_success_at = datetime.now(timezone.utc)
+        self._failing = False
+
+    @property
+    def health(self) -> StoreWriteHealth:
+        return StoreWriteHealth(
+            last_success_at=self._last_success_at,
+            failures=self._failures,
+            last_failure_at=self._last_failure_at,
+            last_error=self._last_error,
+            failing=self._failing,
+        )
 
 
 class ObservabilityStore(UnifiedStoreBase):
@@ -238,20 +290,12 @@ class ObservabilityStore(UnifiedStoreBase):
         # (tests, standalone use) means "no gating" — payloads persist as-is,
         # preserving the legacy behaviour.
         self._privacy_config_provider: Optional[Callable[[], Any]] = None
-        self._dispatch_audit_last_success_at: Optional[datetime] = None
-        self._dispatch_audit_failures = 0
-        self._dispatch_audit_last_failure_at: Optional[datetime] = None
-        self._dispatch_audit_last_error: Optional[str] = None
+        self._dispatch_audit = StoreWriteLedger()
 
     @property
-    def tool_dispatch_audit_health(self) -> ToolDispatchAuditHealth:
+    def tool_dispatch_audit_health(self) -> StoreWriteHealth:
         """When a dispatch row last landed, and how many writes failed (#4002)."""
-        return ToolDispatchAuditHealth(
-            last_success_at=self._dispatch_audit_last_success_at,
-            failures=self._dispatch_audit_failures,
-            last_failure_at=self._dispatch_audit_last_failure_at,
-            last_error=self._dispatch_audit_last_error,
-        )
+        return self._dispatch_audit.health
 
     def set_privacy_config_provider(
         self, provider: Optional[Callable[[], Any]]
@@ -542,22 +586,17 @@ class ObservabilityStore(UnifiedStoreBase):
                 ),
             )
         except Exception as exc:
-            self._dispatch_audit_failures += 1
-            self._dispatch_audit_last_failure_at = datetime.now(timezone.utc)
-            self._dispatch_audit_last_error = exception_log_summary(exc)
+            summary = self._dispatch_audit.failed(exc)
             if required:
                 raise
             logger.warning(
                 "a2a_tool_dispatches write failed for %s: %s",
-                entry.tool_name, self._dispatch_audit_last_error,
+                entry.tool_name, summary,
             )
         else:
             # A write inside the caller's transaction is not a landed row until
             # that transaction commits; a rollback must not report one (#4002).
-            call_after_backend_commit(self._backend, self._record_dispatch_audit_landed)
-
-    def _record_dispatch_audit_landed(self) -> None:
-        self._dispatch_audit_last_success_at = datetime.now(timezone.utc)
+            call_after_backend_commit(self._backend, self._dispatch_audit.landed)
 
     async def log_structured_tool_call(self, entry: ToolDispatchEntry) -> None:
         """Compatibility alias for callers/tests using the original #1239 name."""
@@ -1169,7 +1208,7 @@ class ObservabilityStore(UnifiedStoreBase):
         tool_calls: Optional[list[dict]] = None,
         metadata: Optional[dict[str, Any]] = None,
         agent_did: Optional[str] = None,
-    ) -> str:
+    ) -> LoggedLLMCall:
         """
         Log an LLM call with full details for observability.
 
@@ -1195,7 +1234,8 @@ class ObservabilityStore(UnifiedStoreBase):
             agent_did: Agent DID that owns the LLM call
 
         Returns:
-            event_id for the logged call
+            The row's event_id and the metadata it persisted, after the
+            privacy gate (:class:`LoggedLLMCall`).
         """
         event_id = generate_id()
         now = self.now_utc_param()
@@ -1274,7 +1314,7 @@ class ObservabilityStore(UnifiedStoreBase):
             f"Logged LLM call: {provider}/{model} "
             f"(duration: {duration_ms}ms, success: {success})"
         )
-        return event_id
+        return LoggedLLMCall(event_id=event_id, metadata=metadata)
 
     async def query_llm_calls(
         self,

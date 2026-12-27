@@ -2505,7 +2505,8 @@ async def test_codex_turn_admission_restart_renders_the_replacement_model(tmp_pa
             app._runtime_home.name = "second"
         return await guarded_request(method, params, **kwargs)
 
-    async def rpc(method, params, *, timeout):
+    async def rpc(method, params, *, timeout, on_write=None):
+        assert on_write is None, "this turn carries no image, so no request carries on_write"
         runtime = app.thread_runtime
         model = "gpt-5.5" if runtime == "first" else "gpt-5.4"
         sent.append((runtime, method, params))

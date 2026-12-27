@@ -8,7 +8,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import inspect
-import logging
 from typing import Any, Awaitable, Callable, Iterator
 
 from kestrel_sovereign.a2a.media import encode_inline_json
@@ -33,13 +32,10 @@ from kestrel_sovereign.tool_effect_store import (
     ToolEffectReconciliationRequired, ToolEffectStore,
 )
 from kestrel_sovereign.tools.effect_failures import (
-    carried_uncertainty_sites, describe_uncertainty_site, tool_registration_name,
+    carried_uncertainty_sites, tool_registration_name,
 )
 from kestrel_sovereign.tools.execution_outcome import TOOL_OUTCOME_UNCONFIRMED
 from kestrel_sovereign.turn_scope import turn_scoped
-
-
-logger = logging.getLogger(__name__)
 
 
 TOOL_INPUT_REQUIRED_MESSAGE = 'A tool is waiting for operator input. No final result has been received.'
@@ -165,27 +161,40 @@ def _record_uncertain_effect(turn, error: BaseException, *, phase: str,
     """Retain the original cause once, independently of acknowledged claims.
 
     Each newly recorded uncertainty also records its site (#4712), whether or
-    not the error is wrapped: the transport that ends the turn names it
-    without reading the error's content. An original terminal error is
-    retained unwrapped and undecorated. The instance the journal raises to end
-    the turn carries its site instead or, when the turn ends on that original
-    terminal, the turn's close logs it.
+    not the error is wrapped, so the invoke endpoint can name it without
+    reading the error's content. A claimed effect always records its claim's
+    site, even when its error is already recorded or carries the sites of a
+    nested turn it ran: the claim itself settles uncertain. A wrapper carries
+    its own site. An original terminal error is retained unwrapped and
+    undecorated: its site reaches the invoke log only on an instance the
+    journal raises later to end the turn (``require_confirmed``, or the close
+    of a turn without an original terminal), which carries every site
+    recorded so far.
     """
     wrapper = None
     if not _requires_original_terminal_error(error):
         original = error
         error = wrapper = ToolEffectOutcomeUnconfirmed(message)
         error.__cause__ = original
-    if not any(item is error for item in turn.unconfirmed):
+    recorded = any(item is error for item in turn.unconfirmed)
+    if not recorded:
         turn.unconfirmed.append(error)
-        # The journal's own end of a turn, observed again (its turn_terminal),
-        # is no new uncertainty: the sites it carries are already recorded.
-        if not carried_uncertainty_sites(error):
-            site = _record_uncertainty_site(turn, phase, claim=claim, claim_state=claim_state,
-                registration=registration)
-            if wrapper is not None:
-                wrapper.sites = (site,)
+    # Without a claim, an error already recorded or the journal's own end of a
+    # turn observed again (its turn_terminal) is no new uncertainty: the sites
+    # it carries are this turn's own, already recorded.
+    if claim is not None or not (recorded or _carries_recorded_sites(turn, error)):
+        site = _record_uncertainty_site(turn, phase, claim=claim, claim_state=claim_state,
+            registration=registration)
+        if wrapper is not None:
+            wrapper.sites = (site,)
     return error
+
+
+def _carries_recorded_sites(turn, error: BaseException) -> bool:
+    """Whether ``error`` carries sites, every one already recorded by this turn."""
+    carried = carried_uncertainty_sites(error)
+    return bool(carried) and all(
+        any(site is recorded for recorded in turn.uncertainty_sites) for site in carried)
 
 
 def _turn_outcome_unconfirmed(turn) -> ToolEffectOutcomeUnconfirmed:
@@ -193,24 +202,6 @@ def _turn_outcome_unconfirmed(turn) -> ToolEffectOutcomeUnconfirmed:
     unconfirmed = ToolEffectOutcomeUnconfirmed('tool_effect_outcome_unconfirmed')
     unconfirmed.sites = tuple(turn.uncertainty_sites)
     return unconfirmed
-
-
-def _log_uncarried_uncertainty(turn, terminal: BaseException) -> None:
-    """Name this attempt's sites that an original terminal cannot carry (#4712).
-
-    A terminal the journal must keep unchanged (execution control,
-    cancellation, an unwrapped reconciliation-required error) has no
-    journal-made carrier for the sites it recorded, so they are logged here
-    in the same content-free terms the transports use.
-    """
-    carried = [site for carrier in execution_evidence_carriers(terminal)
-               for site in carried_uncertainty_sites(carrier)]
-    missing = [site for site in turn.uncertainty_sites
-               if site.attempt_id == turn.attempt.attempt_id
-               and not any(site is prior for prior in carried)]
-    if missing:
-        logger.error("Tool-effect attempt ended on an original terminal with uncertain effects: %s",
-            '; '.join(describe_uncertainty_site(site) for site in missing))
 
 
 def _record_terminal_uncertainty(turn, error: BaseException | None) -> None:
@@ -385,8 +376,6 @@ class ToolEffectTurn:
                         terminal = execution_observation_error(terminal, retirement_error,
                             prefer_cancellation=isinstance(terminal, asyncio.CancelledError))
             if terminal is not None:
-                if self.unconfirmed:
-                    _log_uncarried_uncertainty(self, terminal)
                 raise terminal
             self._closed_confirmed = finished
 

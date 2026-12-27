@@ -18,10 +18,13 @@ from kestrel_sdk.resources import (
     ResourceNotFound,
     ResourceOutcomeUnknown,
 )
+from kestrel_sdk.resources import ResourceUnsupported as ResourceUnsupportedError
 
 from kestrel_sovereign._async_rwlock import AsyncReaderWriterLock
 from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError,
+    execution_commit_outcome,
+    is_execution_control_error,
 )
 from kestrel_sovereign.privacy import PrivacyConfig, PrivacyMode
 from kestrel_sovereign.security.capability_authority import HostCapabilityAuthority
@@ -134,7 +137,7 @@ async def invoke(
         h.session.session_id,
         identifier,
         prompt,
-        planner=planner,
+        admit_plan=lambda: None, planner=planner,
         configuration={"model": "native-test-fixture"},
         configuration_current=lambda: None,
     )
@@ -164,7 +167,7 @@ async def test_native_claim_ack_precedes_planner_and_reopen(step_host):
             assert type(stored) is PlanningRecord and stored.state == "planning"
         finally:
             await db.close()
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         result = await invoke(h, plan)
@@ -196,7 +199,7 @@ async def test_unknown_native_claim_ack_never_starts_planning(step_host, monkeyp
 
     async def plan(owner):
         calls.append(owner)
-        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         with pytest.raises((RuntimeError, BaseExceptionGroup, ExecutionAuthorityError)):
@@ -252,7 +255,7 @@ async def test_current_host_retirement_at_actual_commit_keeps_zero_model(
 
     async def plan(owner):
         calls.append(owner)
-        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with (
         h.bind(),
@@ -286,7 +289,7 @@ async def test_same_id_concurrency_never_second_planning(step_host):
         calls.append(owner)
         entered.set()
         await resume.wait()
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         original = asyncio.create_task(invoke(h, plan))
@@ -309,7 +312,7 @@ async def test_stop_during_planning_keeps_unknown_host_intent_without_input(step
     async def plan(owner):
         entered.set()
         await resume.wait()
-        return {"action_request": None, "answer": "must not deliver", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "must not deliver", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         task = asyncio.create_task(invoke(h, plan))
@@ -373,7 +376,7 @@ async def test_current_step_cannot_enter_any_original_late_writer(
     monkeypatch.setattr(backend, "_commit_current_visual_step", denied_late)
 
     async def plan(owner):
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         assert (await invoke(h, plan))["state"] == "finished"
@@ -396,7 +399,7 @@ async def test_native_step_promotion_uses_same_dispatch_and_receipt(step_host):
             not_after=datetime.now(UTC) + timedelta(seconds=10),
             action={"kind": "click", "x": 1, "y": 1},
         )
-        return {"action_request": request.model_dump(mode="json"), "answer": "", "attribution": ATTRIBUTION}
+        return {"action_request": request.model_dump(mode="json"), "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         result = await invoke(h, plan)
@@ -422,7 +425,7 @@ async def test_auxiliary_owner_trigger_refuses_before_planning(step_host):
 
     async def plan(owner):
         calls.append(owner)
-        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind(), pytest.raises(ExecutionAuthorityError):
         await invoke(h, plan)
@@ -507,11 +510,11 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
 
     async def old_plan(owner):
         calls.append("old")
-        return {"action_request": None, "answer": "old", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "old", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     async def new_plan(owner):
         calls.append("new")
-        return {"action_request": None, "answer": "new", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "new", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     lookup = other_store.action
 
@@ -539,7 +542,7 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
                     h.session.session_id,
                     "stable-native",
                     "private original task",
-                    planner=new_plan,
+                    admit_plan=lambda: None, planner=new_plan,
                     configuration={"model": "native-test-fixture"},
                     configuration_current=lambda: None,
                 )
@@ -596,7 +599,7 @@ async def test_native_owner_lock_one_last_action_slot_across_sessions(step_host)
         calls.append(owner)
         entered.set()
         await resume.wait()
-        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind():
         other = await h.runtime.admit(
@@ -620,7 +623,7 @@ async def test_native_owner_lock_one_last_action_slot_across_sessions(step_host)
                     other.session_id,
                     "last-slot",
                     "private original task",
-                    planner=plan,
+                    admit_plan=lambda: None, planner=plan,
                     configuration={},
                     configuration_current=lambda: None,
                 )
@@ -631,3 +634,120 @@ async def test_native_owner_lock_one_last_action_slot_across_sessions(step_host)
         assert (
             await h.store.db.fetchone("SELECT COUNT(*) FROM visual_computer_actions")
         )[0] == 1
+
+
+# ----------------------------------------------- the failed state (#4709)
+
+
+async def _stored(h, identifier="stable-native"):
+    """The step row as the database holds it, read through a fresh connection."""
+    from kestrel_sovereign.visual_computer.repository import VisualCustodyRepository
+
+    db = await h.reopen()
+    try:
+        rows = await db.fetchall("SELECT pending FROM visual_computer_actions")
+        stored = await VisualCustodyRepository(db).action(
+            h.runtime.scope(h.ctx), h.session.session_id, identifier
+        )
+        return [row[0] for row in rows], stored
+    finally:
+        await db.close()
+
+
+def _refused_planner(calls, *, before=None):
+    from kestrel_sovereign.llm.image_transport import LEASE_MODEL_EVIDENCE
+    from kestrel_sovereign.visual_computer.inference import VisualPlanError
+    from kestrel_sovereign.visual_computer.step import PlanFailure
+
+    async def plan(owner):
+        calls.append(owner)
+        if before is not None:
+            before(owner)
+        raise VisualPlanError("synthetic lease refusal", plan_failure=PlanFailure(
+            "refused_before_dispatch", "none", LEASE_MODEL_EVIDENCE))
+    return plan
+
+
+async def _answers(owner):
+    return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION,
+            "attribution_state": "first_call"}
+
+
+@pytest.mark.asyncio
+async def test_a_classified_plan_failure_ends_the_step_failed_natively(step_host):
+    """rv-4709-1 test 1 on each backend: the owner's own write mode moves the
+    row from planning to failed, which is not pending."""
+    from kestrel_sovereign.llm.image_transport import LEASE_MODEL_EVIDENCE
+
+    h = step_host
+    calls = []
+    with h.bind():
+        with pytest.raises(ResourceUnsupportedError, match="synthetic lease refusal"):
+            await invoke(h, _refused_planner(calls))
+        pending, stored = await _stored(h)
+        assert pending == [0] and type(stored) is PlanningRecord
+        assert (stored.state, stored.reason, stored.refused_check, stored.image_sent) == (
+            "failed", "refused_before_dispatch", LEASE_MODEL_EVIDENCE, "none")
+        assert not await h.store.has_pending_actions(h.runtime.scope(h.ctx), h.session.session_id)
+        assert await invoke(h, _refused_planner(calls)) == {
+            "action_id": "stable-native", "state": "failed", "reason": "refused_before_dispatch",
+            "image_sent": "none", "receipt": None, "attribution": None, "attribution_state": "not_retained",
+        }
+        assert len(calls) == 1 and not h.adapter.effects
+        # A new step ID plans again.
+        assert (await invoke(h, _answers, identifier="next-native"))["answer"] == "Done"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_that_misses_its_claim_leaves_the_step_planning(step_host):
+    """rv-4709-1 test 6 on each backend: the compare-and-swap is against the
+    claim bytes, so a write that does not match them changes nothing."""
+    h = step_host
+    calls = []
+
+    def lose_the_claim(owner):
+        owner._claim = bytes(len(owner._claim))
+
+    with h.bind():
+        with pytest.raises(BaseException) as raised:
+            await invoke(h, _refused_planner(calls, before=lose_the_claim))
+        # The native writer's refusal is execution-control evidence: it
+        # reaches the caller in place of the plan's error.
+        assert is_execution_control_error(raised.value)
+        pending, stored = await _stored(h)
+        assert pending == [1] and stored.state == "planning"
+        with pytest.raises(ResourceOutcomeUnknown):
+            await invoke(h, _refused_planner(calls))
+        assert len(calls) == 1 and not h.adapter.effects
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_whose_ack_is_lost_raises_execution_control(step_host, monkeypatch):
+    """rv-4709-1 test 6 on each backend: a lost native ACK is never taken as a
+    written ``failed``; the caller gets execution-control evidence that the
+    COMMIT landed. The carrier differs by backend (SQLite: an
+    ``ExecutionCommitOutcomeError``; Postgres: a group holding the ACK
+    receipt), so the test reads the shared classifiers, not the type. The row
+    is what the database committed, so a repeat reports it truthfully."""
+    from kestrel_sovereign.storage.current_visual_step import _CurrentVisualStepMutation
+
+    h = step_host
+    calls = []
+    original = _CurrentVisualStepMutation.acknowledged
+
+    def lost(self, backend):
+        original(self, backend)
+        if self._mode == "fail":
+            raise RuntimeError("original native ACK observation lost")
+
+    monkeypatch.setattr(_CurrentVisualStepMutation, "acknowledged", lost)
+    with h.bind():
+        with pytest.raises(BaseException) as raised:
+            await invoke(h, _refused_planner(calls))
+        monkeypatch.setattr(_CurrentVisualStepMutation, "acknowledged", original)
+        assert is_execution_control_error(raised.value)
+        assert execution_commit_outcome(raised.value) == "committed"
+        pending, stored = await _stored(h)
+        assert pending == [0] and stored.state == "failed"
+        assert (await invoke(h, _refused_planner(calls)))["state"] == "failed"
+        assert len(calls) == 1 and not h.adapter.effects

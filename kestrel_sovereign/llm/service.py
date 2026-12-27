@@ -13,13 +13,16 @@ import json
 import time
 import asyncio
 import inspect
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from kestrel_sovereign._async_ownership import await_owned_task, raise_owned_outcome
 from kestrel_sovereign.security.access_log import redact_private_capability_tool_calls
-from kestrel_sovereign.llm.retry import state_aggregate_verdicts
+from kestrel_sovereign.llm.retry import (
+    is_provider_bad_request, mark_request_rejected, mark_routes_spent,
+    state_aggregate_verdicts,
+)
 from kestrel_sovereign.kestrel_config.constants import STORAGE_CACHE_TTL_SECONDS
 from typing import AsyncIterator, Awaitable, Callable, List, Dict, Any, Mapping, NamedTuple, Optional, Sequence, Union, Type, TYPE_CHECKING
 from uuid import uuid4
@@ -47,6 +50,7 @@ from .error_handling import (
     LLMProviderError,
     LLMProviderUnavailableError,
     LLMAllProvidersFailedError,
+    attempt_route,
     stamp_attempt_route,
 )
 from .openai_adapter import OpenAIAdapter
@@ -85,8 +89,16 @@ from .constitutional_awareness import ConstitutionalAwarenessMixin
 from .remote_backend import REMOTE_ROUTE_NAME, BackendType, RemoteBackendMixin
 from .image_transport import (
     ADAPTER_ATTACH,
+    ATTRIBUTION_FIRST_CALL,
+    ATTRIBUTION_METADATA_WITHHELD,
+    ATTRIBUTION_NOT_RECORDED,
+    ATTRIBUTION_STORE_FAILING,
+    ATTRIBUTION_STORE_UNAVAILABLE,
     ATTACHABLE_FORMATS,
     IMAGE_RECORD_KEYS,
+    IMAGE_SENT_NONE,
+    IMAGE_SENT_SOME,
+    IMAGE_SENT_UNKNOWN,
     LEASE_MODEL_EVIDENCE,
     MODEL_DISCOVERED,
     NOT_SENT,
@@ -334,6 +346,59 @@ def resolve_active_model_selection(llm_service) -> Dict[str, Optional[str]]:
 
 class LLMServiceError(LLMError):
     """Raised when LLM service cannot fulfill a request."""
+
+
+class AttributionRecordRefused(LLMServiceError):
+    """An attempt that requires its ``llm_calls`` row was refused before
+    dispatch, because that row cannot be written now (#4699, rv-4699-1).
+
+    ``reason`` is ``ATTRIBUTION_STORE_UNAVAILABLE`` or
+    ``ATTRIBUTION_STORE_FAILING``. Every route shares the one store, so no
+    other route may take the request: a route walk re-raises it.
+
+    ``sent`` is ``None`` when no attempt of the call reached its adapter.
+    Otherwise the request already left the host, so the refusal must not
+    read as "nothing was sent" (rv-4699-1a): ``sent`` names the last route
+    whose adapter ran, as ``provider``, ``model`` and ``locality``.
+    """
+
+    def __init__(self, reason: str, *, sent: Optional[Dict[str, str]] = None) -> None:
+        if reason not in (ATTRIBUTION_STORE_UNAVAILABLE, ATTRIBUTION_STORE_FAILING):
+            raise ValueError(f"unknown attribution record refusal: {reason!r}")
+        if sent is not None and set(sent) != {"provider", "model", "locality"}:
+            raise ValueError("a sent route is named by provider, model and locality")
+        self.reason = reason
+        self.sent = sent
+        if sent is None:
+            super().__init__(f"model-call record unavailable: {reason}; nothing was sent")
+        else:
+            super().__init__(
+                f"model-call record unavailable: {reason}; route {sent['provider']} "
+                "had already received the request, and no other route was tried"
+            )
+
+
+@dataclass(frozen=True)
+class CorrelationRecord:
+    """What the attempt rows of one record-requiring call hold (#4699, #4709).
+
+    ``attribution_state`` is ``first_call``, ``not_recorded`` (a row failed
+    to write, rv-4699-1) or ``metadata_withheld`` (a row was written without
+    its identifiers, rv-4699-2). ``image_sent`` is ``none``, ``some`` or
+    ``unknown`` (rv-4709-1). ``has_rows`` says whether any attempt of the call
+    wrote a row or failed to write one; without one, ``image_sent`` reads
+    ``none`` only because nothing says otherwise (#4714, rv-4714-1).
+    """
+
+    attribution_state: str
+    image_sent: str
+    has_rows: bool = False
+
+
+@dataclass
+class _CorrelationNote:
+    state: str = ATTRIBUTION_FIRST_CALL
+    image_left: bool = False
 
 
 class VisionAdmissionRefused(LLMServiceError):
@@ -4794,6 +4859,120 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self._observability_store = store
         logger.info("LLM observability enabled")
 
+    #: How many correlation IDs of record-requiring calls are remembered
+    #: until their caller asks. A caller asks right after its own call, so
+    #: this bounds only callers that never ask.
+    _CORRELATION_RECORDS_KEPT = 1024
+
+    #: The identifiers a record-requiring call's row is joined by (#4699,
+    #: rv-4699-2). The row counts as kept only when the store persisted each
+    #: of them exactly as it was sent.
+    _RECORD_IDENTITY_KEYS = ("correlation_id", "attempt_id", "locality", "record_labels")
+
+    def _llm_call_ledger(self):
+        # Built on first use: tests build services with ``__new__``.
+        ledger = getattr(self, "_llm_call_write_ledger", None)
+        if ledger is None:
+            from kestrel_sovereign.a2a.stores.unified.observability_store import (
+                StoreWriteLedger,
+            )
+
+            ledger = self._llm_call_write_ledger = StoreWriteLedger()
+        return ledger
+
+    @property
+    def llm_call_record_health(self):
+        """This service's ``llm_calls`` writes: when one last landed, and how
+        many raised (#4699). ``failing`` while none has landed since the last
+        failure."""
+        return self._llm_call_ledger().health
+
+    def _note_correlation(self, correlation_id: str, *, state: Optional[str] = None,
+                          image_left: bool = False) -> None:
+        """Remember what a row of this correlation says.
+
+        ``state`` is ``not_recorded`` when the row failed to write and
+        ``metadata_withheld`` when it was written without its identifiers;
+        ``not_recorded`` is never downgraded. ``image_left`` is set by a
+        written row that says the image was sent (rv-4709-1).
+        """
+        notes = getattr(self, "_correlation_records", None)
+        if notes is None:
+            notes = self._correlation_records = OrderedDict()
+        note = notes.get(correlation_id) or _CorrelationNote()
+        if state is not None and note.state != ATTRIBUTION_NOT_RECORDED:
+            note.state = state
+        note.image_left = note.image_left or image_left
+        notes[correlation_id] = note
+        notes.move_to_end(correlation_id)
+        while len(notes) > self._CORRELATION_RECORDS_KEPT:
+            notes.popitem(last=False)
+
+    def correlation_record(self, correlation_id: str) -> CorrelationRecord:
+        """What the rows of this correlation's attempts hold (#4699, #4709).
+
+        ``attribution_state`` is ``first_call`` when every row was written
+        with its identifiers as sent; ``not_recorded`` once any failed to
+        write (rv-4699-1), which wins; otherwise ``metadata_withheld`` once
+        any was written without them (rv-4699-2). ``image_sent`` is
+        ``unknown`` once any row failed to write, ``some`` once a written row
+        says the image was sent, and ``none`` otherwise (rv-4709-1).
+        ``has_rows`` is true once any row was written or failed to write
+        (rv-4714-1). Asking forgets the ID.
+        """
+        notes = getattr(self, "_correlation_records", None)
+        note = notes.pop(correlation_id, None) if notes is not None else None
+        if note is None:
+            return CorrelationRecord(ATTRIBUTION_FIRST_CALL, IMAGE_SENT_NONE)
+        if note.state == ATTRIBUTION_NOT_RECORDED:
+            image_sent = IMAGE_SENT_UNKNOWN
+        else:
+            image_sent = IMAGE_SENT_SOME if note.image_left else IMAGE_SENT_NONE
+        return CorrelationRecord(note.state, image_sent, has_rows=True)
+
+    def _row_kept_identity(self, sent: Mapping[str, Any], written: Any) -> bool:
+        """Whether the store persisted each identifier as it was sent.
+
+        A store that does not report what it persisted proves nothing, so
+        its row is not counted as kept (rv-4699-2).
+        """
+        from kestrel_sovereign.a2a.stores.unified.observability_store import LoggedLLMCall
+
+        if type(written) is not LoggedLLMCall or not isinstance(written.metadata, dict):
+            return False
+        return all(written.metadata.get(key) == sent.get(key) for key in self._RECORD_IDENTITY_KEYS)
+
+    def _require_record_writable(self, context: LLMInvocationContext) -> None:
+        """Refuse an attempt that requires its row while it cannot be written.
+
+        The latch is shared by every call, so another call's row can clear it
+        between two attempts of this one. A row of this call's own that failed
+        still refuses the next attempt (rv-4699-1a): the ID stays noted until
+        the caller asks :meth:`correlation_record`.
+        """
+        if getattr(context, "require_record", False):
+            reason = self.attribution_record_refusal()
+            note = (getattr(self, "_correlation_records", None) or {}).get(context.correlation_id)
+            if reason is None and note is not None and note.state == ATTRIBUTION_NOT_RECORDED:
+                # A row written without its identifiers is a successful
+                # write and refuses nothing (rv-4699-2).
+                reason = ATTRIBUTION_STORE_FAILING
+            if reason is not None:
+                raise AttributionRecordRefused(reason)
+
+    def attribution_record_refusal(self) -> Optional[str]:
+        """Why attributed visual inference must not dispatch now, or ``None``.
+
+        The model-call row is the only durable record of which provider saw a
+        screenshot (rv-4699-1). With no store attached it would never be
+        written; after a write failed, none is known to land until one does.
+        """
+        if getattr(self, "_observability_store", None) is None:
+            return ATTRIBUTION_STORE_UNAVAILABLE
+        if self.llm_call_record_health.failing:
+            return ATTRIBUTION_STORE_FAILING
+        return None
+
     def set_metering_callback(self, callback) -> None:
         """Set the metering callback for usage billing (Vending Machine).
 
@@ -5358,6 +5537,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             self._guard_dispatch(
                 provider_name, model, path=path, force_local_only=force_local_only
             )
+            self._require_record_writable(invocation_context)
             # rv-3712-1b: after every guard, with no await before the adapter
             # call below; inside this block so a failure to write it still
             # closes the attempt it would have dispatched.
@@ -5595,7 +5775,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         observability_store = getattr(self, "_observability_store", None)
         if observability_store:
             try:
-                await observability_store.log_llm_call(
+                written = await observability_store.log_llm_call(
                     provider=provider,
                     model=model,
                     duration_ms=duration_ms,
@@ -5618,14 +5798,46 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             except Exception as exc:  # noqa: BLE001 - independent best-effort sink
                 if is_execution_control_error(exc):
                     raise
+                self._llm_call_ledger().failed(exc)
                 # The store's exception text can echo the row it failed to
                 # write. A row with redacted content, or with private caller
                 # labels (#3712, rv-3712-1c), is reported by the class alone.
                 withheld = getattr(context, "redact_content", False) or bool(context.record_labels)
-                logger.warning(
-                    "Observability store failed for LLM call: %s",
-                    type(exc).__name__ if withheld else exc,
-                )
+                if context.require_record and context.correlation_id:
+                    # A call that requires its row (#4699, rv-4699-1): its
+                    # caller returns an attribution with no row behind it, so
+                    # the failure is an ERROR, joined to the dispatch and
+                    # usage lines. Every HTTP request carries a correlation
+                    # ID, so that alone does not mark such a call.
+                    self._note_correlation(context.correlation_id, state=ATTRIBUTION_NOT_RECORDED)
+                    logger.error(
+                        "Observability store failed for attributed LLM call "
+                        "correlation_id=%s attempt_id=%s: %s",
+                        context.correlation_id,
+                        record_metadata.get("attempt_id"),
+                        type(exc).__name__ if withheld else exc,
+                    )
+                else:
+                    logger.warning(
+                        "Observability store failed for LLM call: %s",
+                        type(exc).__name__ if withheld else exc,
+                    )
+            else:
+                # A row written without its identifiers still landed: it
+                # neither sets the latch nor counts as a failure (rv-4699-2).
+                self._llm_call_ledger().landed()
+                if context.require_record and context.correlation_id:
+                    identity_withheld = not self._row_kept_identity(record_metadata, written)
+                    # Any value but ``not_sent``, or none at all, may have
+                    # carried the image (rv-4709-1). Every written row is
+                    # noted, so the caller can tell a call with no row
+                    # (rv-4714-1).
+                    image_left = record_metadata.get("image_transport") != NOT_SENT
+                    self._note_correlation(
+                        context.correlation_id,
+                        state=ATTRIBUTION_METADATA_WITHHELD if identity_withheld else None,
+                        image_left=image_left,
+                    )
 
         # Prometheus metrics (no-op when prometheus-client not installed)
         try:
@@ -6668,12 +6880,24 @@ No other text or formatting.
                 # enforcing-audit turn records only the exception class, never the
                 # raw provider error text (which can embed the withheld prompt /
                 # response body). Bound to THIS context, never global state.
+                redact = getattr(invocation_context, "redact_content", False)
                 telemetry.record_llm_attempt_failure(
-                    provider["name"], e,
-                    redact_content=getattr(
-                        invocation_context, "redact_content", False
-                    ),
+                    provider["name"], e, redact_content=redact,
                 )
+                rejected = e.original_error
+                if is_provider_bad_request(rejected):
+                    # The provider answered that the request itself is broken
+                    # (400), so no other route receives it, as in
+                    # generate_with_messages (#4726, rv-4726-1). Read from the
+                    # wrapper's own field, one level, never a cause chain; the
+                    # route is the loop's, since the wrapper names 'unknown'.
+                    diagnostic = type(rejected).__name__ if redact else str(rejected)
+                    logger.error(
+                        f"Provider {provider['name']} rejected request (400): {diagnostic}"
+                    )
+                    raise mark_request_rejected(LLMServiceError(
+                        f"Request rejected by {provider['name']}: {diagnostic}"
+                    )) from e
                 if is_harness_owned_stall(provider, e):
                     # The harness owns this route's transport and its stall
                     # was abandoned on the route's bound (#1968): fail the
@@ -7645,6 +7869,10 @@ No other text or formatting.
         last_error = None
         route_errors: list[BaseException] = []
         last_provider_name = None
+        # The last route whose adapter ran and, on a strict visual call, whose
+        # attempt record does not say ``not_sent``: the request left the host
+        # there, which a later record refusal must say (rv-4699-1a, #4715).
+        sent: Optional[Dict[str, str]] = None
         for provider_index, provider in enumerate(providers):
             if not explicit_selection and self._skip_paid_fallback(
                 provider, providers, provider_index
@@ -7743,19 +7971,38 @@ No other text or formatting.
                 if isinstance(response, LLMResponse):
                     return self._annotate_and_return(span, response.content or "", redact=_redact)
                 return self._annotate_and_return(span, response, redact=_redact)
-            except openai.BadRequestError as e:
-                if is_execution_control_error(e):
-                    raise
-                # 400 = request problem (context too big, bad format, etc.)
-                # Don't fall back — the request itself is broken, not the provider.
-                diagnostic = type(e).__name__ if _redact else str(e)
-                logger.error(f"Provider {provider['name']} rejected request (400): {diagnostic}")
-                raise LLMServiceError(f"Request rejected by {provider['name']}: {diagnostic}") from e
             except ExecutionAuthorityError:
                 raise
             except Exception as e:
                 if is_execution_control_error(e) or is_tool_execution_terminal_error(e):
                     raise
+                if is_provider_bad_request(e):
+                    # 400 = request problem (context too big, bad format,
+                    # etc.), on every client library (#4722, rv-4722-1).
+                    # Don't fall back: the request itself is broken, not the
+                    # provider. Marked: the provider answered the request
+                    # (#4714, rv-4714-1).
+                    diagnostic = type(e).__name__ if _redact else str(e)
+                    logger.error(f"Provider {provider['name']} rejected request (400): {diagnostic}")
+                    raise mark_request_rejected(
+                        LLMServiceError(f"Request rejected by {provider['name']}: {diagnostic}")
+                    ) from e
+                if isinstance(e, AttributionRecordRefused):
+                    # The store every route writes to cannot take this
+                    # attempt's row: no other route may take the image.
+                    if sent is None:
+                        raise
+                    raise AttributionRecordRefused(e.reason, sent=sent) from None
+                if attempt_route(e) == provider["name"] and (
+                        admission is None
+                        or admission.record()["image_transport"] != NOT_SENT):
+                    # Stamped only once the adapter ran (#4068), so this
+                    # route received the request. A strict visual attempt
+                    # also says whether its image left: a Codex attempt that
+                    # refused at its own payload check sent nothing, and its
+                    # row, written from the same record, says so (#4715).
+                    sent = {"provider": provider["name"], "model": model,
+                            "locality": self._attempt_locality(provider["name"], provider)}
                 if isinstance(e, VisionAdmissionRefused) and not dispatched:
                     # rv-3712-2 condition 5: a route refused before dispatch
                     # leaves a row; the walk then treats it as it always has.
@@ -7779,9 +8026,12 @@ No other text or formatting.
                 last_error = e
                 route_errors.append(e)
                 if explicit_selection:
-                    raise LLMServiceError(
+                    # Its one route is spent. Marked, not stamped: its cause
+                    # is that route's error and carries the verdicts (#4709,
+                    # rv-4709-1b).
+                    raise mark_routes_spent(LLMServiceError(
                         f"Selected route {provider['name']} failed: {diagnostic}"
-                    ) from e
+                    ), [e]) from e
                 if self._configured_routes_exhausted(
                     providers, provider_index, configured_vendors
                 ):
@@ -7805,7 +8055,7 @@ No other text or formatting.
                     # This too is an aggregate of every attempted route: its
                     # verdicts describe them all, not this route's error.
                     state_aggregate_verdicts(exhausted, route_errors)
-                    raise exhausted from e
+                    raise mark_routes_spent(exhausted, route_errors) from e
                 logger.warning(
                     "Falling through from %s in generate_with_messages: %s",
                     provider["name"], diagnostic,
@@ -7817,7 +8067,7 @@ No other text or formatting.
             f"(last: {last_provider_name}): {type(last_error).__name__ if _redact else last_error}"
         )
         state_aggregate_verdicts(aggregate, route_errors)
-        raise aggregate from last_error
+        raise mark_routes_spent(aggregate, route_errors) from last_error
 
     # generate_stream, stream_with_messages, and stream_with_tool_detection
     # are provided by StreamingMixin

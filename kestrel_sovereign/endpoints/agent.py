@@ -123,6 +123,9 @@ router = APIRouter(prefix="/api/agent", tags=["agent"])
 _INVALID_JSON_ESCAPE = re.compile(rb'\\([^"\\/bfnrtu])')
 
 LEGACY_CONTEXT_MODEL = "legacy/unknown"
+# What the invoke log names when a classified tool-effect failure's cause
+# graph cannot be described (#4712). Fixed, so it carries nothing of the failure.
+UNDESCRIBED_TOOL_EFFECT_CAUSES = "causes not described: the description failed"
 _KITE_EVIDENCE_CONTRACT = "kite-http-evidence-v1"
 _KITE_EVIDENCE_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
 _KITE_EVIDENCE_VALUE_RE = re.compile(r"^kite-evidence-[A-Za-z0-9_-]{20,128}$")
@@ -427,6 +430,43 @@ def _privacy_transition_conflict(
         detail=message,
         headers={"Retry-After": "1"},
     )
+
+
+class _DetachedToolEffectLog(Exception):
+    """Handled in place of the failure while its invoke line is emitted (#4712)."""
+
+
+def _log_tool_effect_failure(code: str, error: Exception) -> None:
+    """Name the effect that ended an invocation with a tool-effect failure (#4712).
+
+    The response is content-free by design, so this line is the one record of
+    which effect ended the turn and why: classes, raise sites and the
+    journal's own identifiers, never content. It runs between classifying the
+    failure and raising its response, so it never raises an ``Exception``:
+    if the causes cannot be described the line says so in fixed words, and if
+    the log call itself fails (a logger filter raises) nothing further can be
+    recorded and the classified response leaves unchanged.
+
+    The line is emitted while a content-free marker, not the failure, is the
+    exception being handled. A handler whose ``emit`` fails reports its own
+    error through ``logging.Handler.handleError``, which prints that error
+    with its implicit context; inside the invoke handler's ``except`` block
+    that context would be the failure, messages included.
+    """
+    try:
+        from kestrel_sovereign.tools.effect_failures import describe_tool_effect_causes
+
+        causes = describe_tool_effect_causes(error)
+    except Exception:
+        causes = UNDESCRIBED_TOOL_EFFECT_CAUSES
+    try:
+        raise _DetachedToolEffectLog
+    except _DetachedToolEffectLog as detached:
+        detached.__context__ = None
+        try:
+            logger.error("Agent invocation ended %s: %s", code, causes)
+        except Exception:
+            return
 
 
 def _invalid_json_message(error: ValueError) -> str:
@@ -816,17 +856,10 @@ async def invoke_agent(request: Request, http_response: Response):
         if is_execution_control_error(exc):
             raise
         from kestrel_sovereign.api_errors import tool_effect_api_error
-        from kestrel_sovereign.tools.effect_failures import describe_tool_effect_causes
 
         effect_error = tool_effect_api_error(exc)
         if effect_error is not None:
-            # The response is content-free by design, so this line is the one
-            # record of which effect ended the turn and why (#4712): classes,
-            # raise sites and the journal's own identifiers, never content.
-            logger.error(
-                "Agent invocation ended %s: %s",
-                effect_error.code, describe_tool_effect_causes(exc),
-            )
+            _log_tool_effect_failure(effect_error.code, exc)
             raise effect_error from exc
         # A retry loop that declined a server-advised wait is not an internal
         # error: the route is rate limited until a known time, and the caller

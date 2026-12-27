@@ -130,7 +130,7 @@ async def test_genuine_families_inverse_copy_roles_and_same_connection_reset(
             quote = await q.call.run_original()
             assert quote.request_id == q.request.request_id
         async def plan(owner):
-            return {"action_request": None, "answer": "Finished", "attribution": ATTRIBUTION}
+            return {"action_request": None, "answer": "Finished", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
         with h.bind():
             assert (await invoke(h, plan))["state"] == "finished"
         assert h.adapter.effects == 0
@@ -214,7 +214,7 @@ async def test_current_cutoff_rolls_back_then_other_family_uses_same_native_engi
             calls = []
             async def must_not_plan(owner):
                 calls.append(owner)
-                return {"action_request": None, "answer": "", "attribution": ATTRIBUTION}
+                return {"action_request": None, "answer": "", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
             with h.bind(), pytest.raises(BaseException) as denied:
                 await invoke(h, must_not_plan)
             assert not calls and h.adapter.effects == 0
@@ -231,7 +231,7 @@ async def test_current_cutoff_rolls_back_then_other_family_uses_same_native_engi
             assert (await fresh.call.run_original()).request_id == fresh.request.request_id
     async with original_step_host(custody, request_id="step-after-rollback") as fresh:
         async def done(owner):
-            return {"action_request": None, "answer": "Finished", "attribution": ATTRIBUTION}
+            return {"action_request": None, "answer": "Finished", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
         with fresh.bind():
             assert (await invoke(fresh, done))["state"] == "finished"
     _assert_native_reset(backend, store.db.backend_type)

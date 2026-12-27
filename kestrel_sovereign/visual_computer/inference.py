@@ -20,11 +20,19 @@ from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError, bind_native_execution_admission, is_execution_control_error,
 )
 from kestrel_sovereign.llm.image_transport import (
-    ADAPTER_ATTACH, CODEX_CATALOG, IMAGE_TRANSPORTS, LEASE_MODEL_EVIDENCE, MODEL_DISCOVERED,
+    ADAPTER_ATTACH, ATTRIBUTION_FIRST_CALL, ATTRIBUTION_METADATA_WITHHELD, ATTRIBUTION_NOT_RECORDED,
+    ATTRIBUTION_STORE_FAILING, ATTRIBUTION_STORE_UNAVAILABLE, CODEX_CATALOG, IMAGE_SENT_NONE, IMAGE_SENT_SOME,
+    IMAGE_SENT_UNKNOWN,
+    IMAGE_TRANSPORTS, LEASE_MODEL_EVIDENCE, MODEL_DISCOVERED,
     PAYLOAD_CARRIES_IMAGE, ROUTE_DECLARED, TRANSPORT_FORMAT, UNKNOWN, VISION_CHECKS,
 )
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
+from kestrel_sovereign.llm.retry import request_rejected, routes_spent
 from .runtime import VisualAction
+from .step import (
+    PLAN_PROPOSAL_REJECTED, PLAN_PROVIDER_FAILED, PLAN_RECORD_STORE_REFUSED, PLAN_REFUSED_BEFORE_DISPATCH,
+    PLAN_REQUEST_REJECTED, PLAN_SCREEN_CHANGED, PlanFailure,
+)
 
 
 class VisualProposal(BaseModel):
@@ -58,6 +66,104 @@ _LOCALITIES = frozenset({"local", "remote", "unknown"})
 # (#3712, rv-3712-3 condition 3, rv-3712-3a Q2), keyed by the check that
 # failed. Fixed text, never built from the exception: nothing was sent, so
 # there is no provider text to carry, and none may be.
+#: Why a visual plan is refused before it observes (#4699, rv-4699-1). The
+#: model-call row is the only durable record of which provider saw a
+#: screenshot, so no screenshot leaves while no row can be written.
+_RECORD_REFUSALS = {
+    ATTRIBUTION_STORE_UNAVAILABLE: (
+        "visual inference refused (visual_attribution_store_unavailable): no model-call store is "
+        "attached to the LLM service, so no record of which provider saw the screen could be kept. "
+        "An agent attaches its observability store at boot; a standalone service needs "
+        "LLMService.set_observability_store. Nothing was sent"
+    ),
+    ATTRIBUTION_STORE_FAILING: (
+        "visual inference refused (visual_attribution_store_failing): the last model-call record "
+        "write failed and none has landed since. The next model call whose record is written "
+        "clears this. Nothing was sent"
+    ),
+}
+
+
+class VisualPlanError(ResourceUnsupported):
+    """A visual plan that failed for a reason the planner observed (#4709).
+
+    ``plan_failure`` says which of the closed reasons it was and whether the
+    screenshot left the host (rv-4709-1), so a step can end its record. The
+    message is the one the caller was always given.
+    """
+
+    def __init__(self, message, *, plan_failure):
+        if type(plan_failure) is not PlanFailure:
+            raise TypeError("a visual plan error carries its PlanFailure")
+        self.plan_failure = plan_failure
+        super().__init__(message)
+
+
+class VisualRecordRefused(VisualPlanError):
+    """A visual plan refused because its model-call row cannot be written
+    (#4699, rv-4699-1). ``reason`` names why, so every surface can say it:
+    ``visual_attribution_store_unavailable`` or
+    ``visual_attribution_store_failing``. ``image_sent`` is ``none`` unless an
+    attempt of the plan had run (rv-4709-1).
+    """
+
+    def __init__(self, reason, message=None, *, image_sent=IMAGE_SENT_NONE):
+        if reason not in _RECORD_REFUSALS:
+            raise ValueError(f"unknown record refusal: {reason!r}")
+        self.reason = reason
+        super().__init__(message or _RECORD_REFUSALS[reason],
+                         plan_failure=PlanFailure(PLAN_RECORD_STORE_REFUSED, image_sent))
+
+
+class VisualRecordRefusedAfterSend(VisualRecordRefused):
+    """A record refusal after one of the plan's routes had received the
+    screenshot (#4699, rv-4699-1a).
+
+    The walk stopped before the next route because the model-call store
+    could not take that attempt's row. The screenshot had left the host, so
+    the refusal says so: ``attribution`` names the last route that received
+    it, in the shape a plan returns, and ``attribution_state`` says what the
+    plan's rows hold, as for a plan that answered.
+    """
+
+    def __init__(self, reason, *, attribution, attribution_state, image_sent):
+        if attribution_state not in (ATTRIBUTION_FIRST_CALL, ATTRIBUTION_NOT_RECORDED,
+                                     ATTRIBUTION_METADATA_WITHHELD):
+            raise ValueError(f"unknown attribution state: {attribution_state!r}")
+        self.attribution = attribution
+        self.attribution_state = attribution_state
+        super().__init__(
+            reason,
+            _RECORD_REFUSALS[reason].removesuffix("Nothing was sent")
+            + f"The screenshot had already been sent to route {attribution['provider']} "
+            f"(model {attribution['model']}, {attribution['locality']}); attribution_state "
+            f"{attribution_state}, correlation_id {attribution['correlation_id']}. No other route was tried",
+            image_sent=image_sent,
+        )
+
+
+class _ProposalRejected(ResourceUnsupported):
+    """The model answered with output or a proposal this session cannot take.
+    Raised and mapped inside :meth:`VisualInference.plan` only, at the sites
+    rv-4709-1 and rv-4709-1a name."""
+
+
+class _ScreenChanged(ResourceConflict):
+    """The screen changed between the model's frame and the action frame.
+    Raised and mapped inside :meth:`VisualInference.plan` only (rv-4709-1a)."""
+
+
+def require_record_writable(llm_service):
+    """Refuse a new visual plan while its model-call row cannot be written.
+
+    Called before anything is observed, and by a step before it claims its
+    planning record, so a refusal leaves no record to reconcile (#4699).
+    """
+    refusal = llm_service.attribution_record_refusal()
+    if refusal is not None:
+        raise VisualRecordRefused(refusal)
+
+
 _VISION_REFUSALS = {
     ROUTE_DECLARED: "visual inference refused: the selected route does not declare image input; nothing was sent",
     TRANSPORT_FORMAT: "visual inference refused: the selected route uses no image format this runtime attaches; nothing was sent",
@@ -122,6 +228,7 @@ class VisualInference:
             if type(_step_owner) is not _OriginalVisualStep:
                 raise ExecutionAuthorityError("Exact original visual step owner required")
             _step_owner.require_plan(self.runtime, context, session_id, prompt)
+        require_record_writable(self.llm_service)
         observation = await self.runtime.observe(context, session_id)
         frame, pixels = _bounded_observation(observation)
         async with self.runtime.session_operation(context, session_id, VisualAction.OBSERVE) as (session, _, check):
@@ -145,6 +252,7 @@ class VisualInference:
             async def admit():
                 current()
 
+            correlation_id = None
             try:
                 current()
                 remaining = min(self.runtime.policy.operation_seconds,
@@ -185,22 +293,31 @@ class VisualInference:
                             images=[pixels], response_format=VisualProposal,
                             model_override=model_override, force_local_only=force_local_only,
                             invocation_context=LLMInvocationContext(
-                                redact_content=True, correlation_id=correlation_id, record_labels=labels),
+                                redact_content=True, correlation_id=correlation_id, record_labels=labels,
+                                # Every attempt re-checks the record store just
+                                # before dispatch: no fallback route takes the
+                                # screenshot once a row failed (rv-4699-1).
+                                require_record=True),
                             **({"request_options":self.request_options} if self.request_options is not None else {}),
                         )
                 current()
                 content = getattr(result, "content", result)
-                if not isinstance(content, str) or len(content.encode("utf-8")) > 64 * 1024:
-                    raise ValueError("invalid visual proposal size")
-                proposal = VisualProposal.model_validate_json(content)
+                try:
+                    if not isinstance(content, str) or len(content.encode("utf-8")) > 64 * 1024:
+                        raise ValueError("invalid visual proposal size")
+                    proposal = VisualProposal.model_validate_json(content)
+                except ValueError:
+                    # A route answered with output that is no proposal
+                    # (rv-4709-1a). Only this site counts.
+                    raise _ProposalRejected("model returned no valid visual proposal") from None
                 request = None
                 action_frame = frame
                 if proposal.action is not None:
                     action = proposal.action
                     if action.kind not in session.capabilities:
-                        raise ResourceUnsupported("model proposed an unavailable action")
+                        raise _ProposalRejected("model proposed an unavailable action")
                     if action.kind == "click" and (action.x >= frame.width or action.y >= frame.height):
-                        raise ResourceUnsupported("model proposed a click outside the screen")
+                        raise _ProposalRejected("model proposed a click outside the screen")
                     # A local model can take longer than the driver's input
                     # frame window. Obtain a NEW observation, without renewing
                     # the original caller/epoch/model-frame authority, and bind
@@ -213,7 +330,7 @@ class VisualInference:
                             or action_frame.image_sha256 != frame.image_sha256
                             or (action_frame.width, action_frame.height) != (frame.width, frame.height)
                             or not 0 <= (self.runtime._now()-action_frame.observed_at).total_seconds() <= 15):
-                        raise ResourceConflict("screen changed while the model was planning")
+                        raise _ScreenChanged("screen changed while the model was planning")
                     request = ActionRequest(action_id=uuid4().hex if _step_owner is None else _step_owner.proposal_action_id(), session_id=session_id,
                         observation_id=action_frame.observation_id, control_epoch=session.control_epoch,
                         not_after=min(context.expires_at, session.expires_at,
@@ -226,18 +343,65 @@ class VisualInference:
                         "model_frame":frame.model_dump(mode="json"),
                         "action_request":request.model_dump(mode="json") if request is not None else None,
                         "answer":proposal.answer,
-                        "attribution":_attribution(result, correlation_id)}
+                        "attribution":_attribution(result, correlation_id),
+                        # The attribution stays true when a row failed to
+                        # write (rv-4699-1 Q2) or was written without its
+                        # identifiers (rv-4699-2); the state says which.
+                        "attribution_state": self.llm_service.correlation_record(correlation_id).attribution_state}
             except BaseException as error:
                 if isinstance(error, (asyncio.CancelledError, ExecutionAuthorityError)) or is_execution_control_error(error):
                     raise
-                from kestrel_sovereign.llm.service import VisionAdmissionRefused
+                from kestrel_sovereign.llm.service import (
+                    AttributionRecordRefused, VisionAdmissionRefused,
+                )
 
-                if isinstance(error, VisionAdmissionRefused) and error.check in _VISION_REFUSALS:
+                # One read of what this plan's attempt rows hold, which also
+                # forgets the ID: whether the screenshot left (rv-4709-1).
+                rows = self.llm_service.correlation_record(correlation_id) if correlation_id is not None else None
+                image_sent = rows.image_sent if rows is not None else IMAGE_SENT_NONE
+                if isinstance(error, AttributionRecordRefused):
+                    # Refused before dispatch: nothing more was sent. When an
+                    # earlier route had received the screenshot, say which
+                    # (rv-4699-1a).
+                    if error.sent is None:
+                        raise VisualRecordRefused(error.reason, image_sent=image_sent) from None
+                    raise VisualRecordRefusedAfterSend(
+                        error.reason,
+                        attribution={**error.sent, "image_transport": UNKNOWN,
+                                     "vision_admission": UNKNOWN, "correlation_id": correlation_id},
+                        attribution_state=rows.attribution_state,
+                        image_sent=image_sent,
+                    ) from None
+
+                if type(error) is VisionAdmissionRefused and error.check in _VISION_REFUSALS:
                     # The route was refused before anything was sent. Say
-                    # which check refused it, from the fixed table.
-                    raise ResourceUnsupported(_VISION_REFUSALS[error.check]) from None
+                    # which check refused it, from the fixed table. Only the
+                    # lease route raises it as itself (rv-4709-1a).
+                    raise VisualPlanError(_VISION_REFUSALS[error.check], plan_failure=PlanFailure(
+                        PLAN_REFUSED_BEFORE_DISPATCH, image_sent, refused_check=error.check)) from None
                 # Provider errors may echo raw pixels/prompts. No contentful
                 # exception chain crosses into tool or operator telemetry.
-                raise ResourceUnsupported("visual inference failed or returned unsupported input") from None
+                failed = "visual inference failed or returned unsupported input"
+                if type(error) is _ProposalRejected:
+                    raise VisualPlanError(failed, plan_failure=PlanFailure(
+                        PLAN_PROPOSAL_REJECTED, IMAGE_SENT_SOME)) from None
+                if type(error) is _ScreenChanged:
+                    raise VisualPlanError(failed, plan_failure=PlanFailure(
+                        PLAN_SCREEN_CHANGED, IMAGE_SENT_SOME)) from None
+                if routes_spent(error):
+                    # No route answered: every route tried failed or was
+                    # refused, including a pinned route. ``image_sent`` says
+                    # whether any took the screenshot (rv-4709-1a, -1b).
+                    raise VisualPlanError(failed, plan_failure=PlanFailure(
+                        PLAN_PROVIDER_FAILED, image_sent)) from None
+                if request_rejected(error):
+                    # A provider answered the request with a 400, so the plan
+                    # saw its own end. ``image_sent`` comes from the rows and
+                    # is ``unknown`` when the plan has none; a 400 means the
+                    # request went out, so nothing is assumed (rv-4714-1).
+                    raise VisualPlanError(failed, plan_failure=PlanFailure(
+                        PLAN_REQUEST_REJECTED,
+                        image_sent if rows is not None and rows.has_rows else IMAGE_SENT_UNKNOWN)) from None
+                raise ResourceUnsupported(failed) from None
             finally:
                 active = False

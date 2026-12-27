@@ -60,13 +60,15 @@ class ToolEffectUncertaintySite:
     Every field is a Core-made identifier or a fixed code: ``phase`` is one of
     ``UNCERTAINTY_PHASES``; ``attempt_id`` and ``claim_id`` are the journal's
     server-generated UUIDs; ``claim_state`` is the state the journal settles
-    the claim with, or ``STARTED`` when that settlement failed; ``tool`` is
-    the claim's registration name (``tool_registration_name``). It carries no
+    the claim with (a settlement that fails adds a separate
+    ``claim_settlement`` site whose state is ``STARTED``); ``tool`` is the
+    claim's registration name (``tool_registration_name``). It carries no
     arguments, results, messages or caller-supplied identifiers, so a
     transport may log it.
 
-    The journal records one site whenever it records an uncertainty, whether
-    or not it wraps the error, and keeps it beside the turn's fence.
+    The journal records one site whenever it records a new uncertainty,
+    whether or not it wraps the error, and one for every claimed effect that
+    settles uncertain, and keeps them beside the turn's fence.
     """
 
     phase: str
@@ -79,14 +81,16 @@ class ToolEffectUncertaintySite:
 class ToolEffectOutcomeUnconfirmed(ResourceOutcomeUnknown):
     """A turn observed an uncertain effect and must not narrate success.
 
-    ``sites`` is set only on the instances the journal creates itself: the
+    The journal sets ``sites`` on the instances it creates itself: the
     wrapper it records for an ordinary failure carries that failure's site,
     and the instance it raises to end the turn (``require_confirmed`` or the
     close of a turn without an original terminal) carries every site
-    recorded for the turn's input so far, nested turns included. It is empty
-    on every other instance, and an original error the journal keeps
-    unwrapped is never decorated with one; the journal logs that error's
-    site when its turn closes.
+    recorded for the turn's input so far, nested turns included. Other
+    instances are left empty, and an original error the journal keeps
+    unwrapped is never decorated with one: a turn that ends on such an error
+    is named at the invoke endpoint by its classes and raise sites only.
+    Nothing stops other code from setting ``sites``, so every reader
+    re-validates the sites it finds.
     """
 
     sites: tuple[ToolEffectUncertaintySite, ...] = ()

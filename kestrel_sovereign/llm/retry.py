@@ -9,9 +9,11 @@ import logging
 import math
 import random
 from datetime import UTC, datetime, timedelta
-from typing import Any, Callable, Iterable, Optional, TypeVar
+from typing import Any, Callable, Iterable, Optional, Sequence, TypeVar
 
+import anthropic
 import httpx
+import openai
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError, await_execution_work, is_execution_control_error
 
 from kestrel_sovereign.llm.generation_gate import first_unfinished_attempt
@@ -121,6 +123,11 @@ RETRYABLE_PATTERNS = [
 #
 # Matched against the message BEFORE the status-code short-circuit, and kept
 # narrow on purpose: a genuine malformed-request 400 must stay permanent.
+#
+# A match also keeps the 400 out of ``is_provider_bad_request``, so it falls
+# through to the next route instead of ending the walk (#4722, rv-4722-2).
+# Every pattern added here therefore widens fall-through as well as retry, and
+# needs its own measured example.
 PLAN_LIMIT_PATTERNS = [
     "out of extra usage",
 ]
@@ -308,6 +315,105 @@ def state_aggregate_verdicts(
         first_unfinished_attempt(route_errors),
     )
     return aggregate
+
+
+#: Presence marks an error as the end of a call whose routes are spent. Its
+#: value carries no meaning, and no verdict reader reads it (#4709, rv-4709-1b).
+ROUTES_SPENT_ATTR = "routes_spent"
+
+
+def mark_routes_spent(
+    error: BaseException,
+    route_errors: Sequence[BaseException],
+) -> BaseException:
+    """Mark ``error`` as raised because every route it tried failed (#4709).
+
+    Called at exactly three raises of the non-streaming
+    ``generate_with_messages``, on the error each one builds: the walk's
+    aggregate, a preferred vendor exhausted, and an explicit selection whose
+    route failed. A walk that tried no route spent nothing, so its aggregate
+    is not marked: when none was configured, every one was skipped or none
+    was available, that is a route-selection failure (rv-4709-1a A4). Returns
+    ``error``.
+    """
+    if route_errors:
+        setattr(error, ROUTES_SPENT_ATTR, True)
+    return error
+
+
+def routes_spent(error: BaseException) -> bool:
+    """Whether ``error`` is the service's own report that the routes it tried
+    are spent (#4709, rulings rv-4709-1a and rv-4709-1b).
+
+    True only for an exact ``LLMServiceError`` that :func:`mark_routes_spent`
+    marked. The marker's presence counts, not its value. A subclass, a
+    wrapper of a marked error, an error raised at once (a provider 400,
+    which :func:`request_rejected` reports, or a harness-owned failure) and a
+    route-selection error are not.
+    """
+    from kestrel_sovereign.llm.service import LLMServiceError
+
+    return type(error) is LLMServiceError and ROUTES_SPENT_ATTR in vars(error)
+
+
+#: Presence marks an error as the provider's own rejection of the request
+#: (HTTP 400). Its value carries no meaning (#4714, rv-4714-1).
+REQUEST_REJECTED_ATTR = "request_rejected"
+
+
+#: The client libraries whose HTTP 400 is a provider's rejection of the
+#: request itself (#4722, rv-4722-1). A library joins only with a test that
+#: constructs its real 400 exception and shows it ends the walk.
+_PROVIDER_BAD_REQUEST_TYPES = (openai.BadRequestError, anthropic.BadRequestError)
+
+
+def is_provider_bad_request(error: BaseException) -> bool:
+    """Whether ``error`` is a provider's HTTP 400 answer to the request
+    (#4722, ruling rv-4722-1).
+
+    True for an exception of a member client library's bad-request type whose
+    own ``status_code`` is exactly 400, unless :func:`is_plan_limit_error`
+    recognises it: a subscription's plan-limit window wears a 400 though the
+    request was fine, so it keeps falling through (rv-4722-2). That existing
+    classifier is the only reading of the message; any other status, type or
+    wrapper is not one, and stays an ordinary route failure. Adapters raise
+    their library's exception unchanged, so this is the one place that names
+    those types.
+    """
+    return (
+        isinstance(error, _PROVIDER_BAD_REQUEST_TYPES)
+        and error.status_code == 400
+        and not is_plan_limit_error(error)
+    )
+
+
+def mark_request_rejected(error: BaseException) -> BaseException:
+    """Mark ``error`` as a provider's rejection of the request itself (#4714).
+
+    Called at the two non-streaming raises that report a provider's 400 at
+    once, without trying another route: in ``generate_with_messages`` and in
+    ``get_response``'s walk (#4726), each for an error
+    :func:`is_provider_bad_request` recognises (#4722). At both, the mark
+    means the same thing: the request was sent and the provider answered it,
+    so the caller observed its own end. Returns ``error``.
+    """
+    setattr(error, REQUEST_REJECTED_ATTR, True)
+    return error
+
+
+def request_rejected(error: BaseException) -> bool:
+    """Whether ``error`` is the service's own report that a provider rejected
+    the request (#4714, ruling rv-4714-1).
+
+    True only for an exact ``LLMServiceError`` that
+    :func:`mark_request_rejected` marked, at either of its raises. The
+    marker's presence counts, not its value. A subclass, a wrapper of a
+    marked error, and an error whose text merely names a rejection are not;
+    nothing is read from the message or the cause.
+    """
+    from kestrel_sovereign.llm.service import LLMServiceError
+
+    return type(error) is LLMServiceError and REQUEST_REJECTED_ATTR in vars(error)
 
 
 def retry_after_seconds(error: Exception) -> Optional[float]:

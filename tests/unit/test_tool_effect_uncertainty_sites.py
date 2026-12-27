@@ -2,14 +2,14 @@
 
 A site is recorded whenever the journal records an uncertainty: when it wraps
 an ordinary failure, and when it must keep an original terminal error
-unwrapped. The instance the journal raises to end the turn carries every
-site; a site an original terminal cannot carry is logged when the turn closes.
-These run the real journal, store and native scope on an isolated SQLite
-store; no external I/O.
+unwrapped. A wrapper carries its own site; the instance the journal raises to
+end the turn carries every site recorded so far. An original terminal is never
+decorated, so a turn ending on one is named at the invoke endpoint by its
+classes and raise sites only. These run the real journal, store and native
+scope on an isolated SQLite store; no external I/O.
 """
 
 import asyncio
-import logging
 
 import pytest
 import pytest_asyncio
@@ -24,7 +24,7 @@ from kestrel_sovereign.tool_effect_errors import ToolEffectUncertaintySite
 from kestrel_sovereign.tools.effect_failures import describe_tool_effect_causes
 from kestrel_sovereign.tools.effect_journal import (
     ToolEffectOutcomeUnconfirmed, admit_tool_effect_turn, bind_tool_effect_turn,
-    execute_tool_effect,
+    execute_tool_effect, record_tool_effect_completion_failure,
 )
 from kestrel_sovereign.testing.fixtures import native_tool_effect_agent as native_tool_effect_agent
 
@@ -33,7 +33,6 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(30)]
 
 REGISTRATION = ['GitHubFeature', 'add_github_issue_comment']
 TOOL = 'GitHubFeature/add_github_issue_comment'
-JOURNAL_LOGGER = 'kestrel_sovereign.tools.effect_journal'
 
 
 def _static_registration() -> None:
@@ -63,12 +62,11 @@ async def _claim_id(owner) -> str:
     return claim_id
 
 
-def _journal_lines(caplog) -> list[str]:
-    return [record.getMessage() for record in caplog.records if record.name == JOURNAL_LOGGER]
+def _ends_502(error) -> bool:
+    return tool_effect_api_error(error).code == 'tool_effect_outcome_unconfirmed'
 
 
-async def test_a_wrapped_failure_carries_its_site_to_the_end_of_the_turn(owner, caplog):
-    caplog.set_level(logging.ERROR, logger=JOURNAL_LOGGER)
+async def test_a_wrapped_failure_carries_its_site_to_the_end_of_the_turn(owner):
     turn = await _admit(owner)
 
     async def fail():
@@ -89,14 +87,11 @@ async def test_a_wrapped_failure_carries_its_site_to_the_end_of_the_turn(owner, 
     described = describe_tool_effect_causes(ended.value)
     assert described.count(f'[phase=claimed_effect attempt={turn.attempt.attempt_id} '
                            f'claim={claim_id} claim_state=UNCONFIRMED tool={TOOL}]') == 1
-    assert 'PRIVATE' not in described
-    # Its end carries the site, so the journal has nothing more to log.
-    assert _journal_lines(caplog) == []
+    assert 'PRIVATE' not in described and _ends_502(ended.value)
 
 
-async def test_an_original_terminal_is_not_decorated_and_its_site_is_logged_at_close(owner, caplog):
-    """The review's dead phases: a reconciliation-required error stays unwrapped."""
-    caplog.set_level(logging.ERROR, logger=JOURNAL_LOGGER)
+async def test_an_original_terminal_is_not_decorated_but_the_journals_own_end_names_it(owner):
+    """A reconciliation-required error stays unwrapped; its site is still recorded."""
     turn = await _admit(owner)
     original = ResourceOutcomeUnknown('PRIVATE_lost_reply')
 
@@ -111,28 +106,84 @@ async def test_an_original_terminal_is_not_decorated_and_its_site_is_logged_at_c
     site, = turn.uncertainty_sites
     assert site == ToolEffectUncertaintySite('claimed_effect', turn.attempt.attempt_id,
                                              claim_id, 'UNCONFIRMED', TOOL)
+    # Turn output after it is refused by the journal's own instance, which names it.
+    with pytest.raises(ToolEffectOutcomeUnconfirmed) as refused:
+        turn.require_confirmed()
+    assert refused.value.sites == (site,) and refused.value.__cause__ is original
+    assert (f'[phase=claimed_effect attempt={turn.attempt.attempt_id} claim={claim_id} '
+            f'claim_state=UNCONFIRMED tool={TOOL}]') in describe_tool_effect_causes(refused.value)
 
     with pytest.raises(ResourceOutcomeUnknown) as ended:
         await turn.close(original)
-    # The original terminal leaves unchanged, so it cannot carry the site...
+    # The original terminal leaves unchanged, so it carries no site: the
+    # invoke line names its class and raise site, never its content.
     assert ended.value is original and 'sites' not in vars(original)
     assert turn.uncertainty_sites == [site]
-    # ...and the journal names it in the same content-free terms.
-    line, = _journal_lines(caplog)
-    assert line == ('Tool-effect attempt ended on an original terminal with uncertain effects: '
-                    f'phase=claimed_effect attempt={turn.attempt.attempt_id} claim={claim_id} '
-                    f'claim_state=UNCONFIRMED tool={TOOL}')
-    assert tool_effect_api_error(ended.value).code == 'tool_effect_outcome_unconfirmed'
+    described = describe_tool_effect_causes(ended.value)
+    assert 'phase=' not in described and 'PRIVATE' not in described
+    assert 'kestrel_sdk.resources.ResourceOutcomeUnknown@' in described
+    assert _ends_502(ended.value)
 
 
-async def test_a_native_scope_uncertainty_names_its_phase_and_attempt(owner, caplog):
+async def test_an_uncertain_claim_admission_names_its_phase_tool_and_attempt(owner, monkeypatch):
+    """The journal could not tell whether it admitted a claim: no claim id exists."""
+    turn = await _admit(owner)
+    original = ResourceOutcomeUnknown('PRIVATE_admission_reply_lost')
+
+    async def unknown_claim(*_args, **_kwargs):
+        raise original
+
+    async def never():
+        raise AssertionError('an unadmitted effect must not start')
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', unknown_claim)
+    with bind_tool_effect_turn((turn, None)):
+        with pytest.raises(ResourceOutcomeUnknown) as raised:
+            await _effect(owner, never)
+    assert raised.value is original and 'sites' not in vars(original)
+    site, = turn.uncertainty_sites
+    assert site == ToolEffectUncertaintySite('claim_admission', turn.attempt.attempt_id,
+                                             None, None, TOOL)
+
+    with pytest.raises(ToolEffectOutcomeUnconfirmed) as refused:
+        turn.require_confirmed()
+    described = describe_tool_effect_causes(refused.value)
+    assert f'[phase=claim_admission attempt={turn.attempt.attempt_id} tool={TOOL}]' in described
+    assert 'claim=' not in described and 'PRIVATE' not in described
+    assert _ends_502(refused.value)
+    with pytest.raises(ResourceOutcomeUnknown):
+        await turn.close(original)
+
+
+async def test_a_nested_turns_terminal_names_its_phase_and_attempt_on_its_parents_end(owner):
+    """A subagent's turn ended on a reconciliation-required error no claim raised."""
+    turn = await _admit(owner)
+    original = ResourceOutcomeUnknown('PRIVATE_nested_terminal')
+    with bind_tool_effect_turn((turn, None)):
+        nested = await _admit(owner, key='sites-nested-terminal-op')
+        with pytest.raises(ResourceOutcomeUnknown) as ended_nested:
+            await nested.close(original)
+    assert ended_nested.value is original and 'sites' not in vars(original)
+    site, = turn.uncertainty_sites
+    assert site == ToolEffectUncertaintySite('turn_terminal', nested.attempt.attempt_id)
+
+    with pytest.raises(ToolEffectOutcomeUnconfirmed) as refused:
+        turn.require_confirmed()
+    described = describe_tool_effect_causes(refused.value)
+    assert f'[phase=turn_terminal attempt={nested.attempt.attempt_id}]' in described
+    assert turn.attempt.attempt_id not in described and 'PRIVATE' not in described
+    assert _ends_502(refused.value)
+    with pytest.raises(ResourceOutcomeUnknown):
+        await turn.close(original)
+
+
+async def test_a_native_scope_uncertainty_names_its_phase_and_attempt(owner):
     """A native task's commit uncertainty is recorded unwrapped, as control.
 
     It is named on the instance ``require_confirmed`` raises. That instance
     carries execution control, so the invoke endpoint re-raises it as
     ``execution_control`` and it never reaches the 502 log.
     """
-    caplog.set_level(logging.ERROR, logger=JOURNAL_LOGGER)
     turn = await _admit(owner)
 
     async def native_commit():
@@ -158,11 +209,10 @@ async def test_a_native_scope_uncertainty_names_its_phase_and_attempt(owner, cap
     assert any(carrier is ended.value for carrier in execution_evidence_carriers(closed.value))
     # Observing the journal's own end again records no new uncertainty.
     assert turn.uncertainty_sites == [site]
-    assert _journal_lines(caplog) == []
 
 
-async def test_a_failed_settlement_records_a_started_site(owner, caplog):
-    caplog.set_level(logging.ERROR, logger=JOURNAL_LOGGER)
+async def test_a_failed_settlement_records_a_started_site(owner):
+    """A claim that could not settle keeps STARTED, and the journal's end names it."""
     turn = await _admit(owner)
     db = owner.tool_effect_store.database
 
@@ -180,14 +230,20 @@ async def test_a_failed_settlement_records_a_started_site(owner, caplog):
         site, = turn.uncertainty_sites
         assert site == ToolEffectUncertaintySite('claim_settlement', turn.attempt.attempt_id,
                                                  claim_id, 'STARTED', TOOL)
+        with pytest.raises(ToolEffectOutcomeUnconfirmed) as refused:
+            turn.require_confirmed()
     finally:
         await db.execute('DROP TRIGGER reject_sites_settlement')
         with pytest.raises(BaseException) as closed:
             await turn.close()
-    named = describe_tool_effect_causes(closed.value) + ' '.join(_journal_lines(caplog))
-    assert (f'phase=claim_settlement attempt={turn.attempt.attempt_id} claim={claim_id} '
-            f'claim_state=STARTED tool={TOOL}') in named
+    named = describe_tool_effect_causes(refused.value)
+    assert (f'[phase=claim_settlement attempt={turn.attempt.attempt_id} claim={claim_id} '
+            f'claim_state=STARTED tool={TOOL}]') in named
     assert 'PRIVATE' not in named
+    assert _ends_502(refused.value)
+    # The refused write fence is execution control: the turn's end re-raises
+    # it as control, which the invoke endpoint never turns into a 502.
+    assert is_execution_control_error(closed.value) and tool_effect_api_error(closed.value) is None
 
 
 async def test_a_nested_turn_records_into_its_parents_sites(owner):
@@ -200,9 +256,64 @@ async def test_a_nested_turn_records_into_its_parents_sites(owner):
     await turn.close()
 
 
-async def test_a_nested_turns_site_is_logged_once_by_its_own_close(owner, caplog):
-    """Sites are shared with the parent; each close logs only its own attempt's."""
-    caplog.set_level(logging.ERROR, logger=JOURNAL_LOGGER)
+async def test_a_claimed_effect_that_ran_an_uncertain_nested_turn_names_its_own_claim(owner):
+    """The nested turn's end carries the leaf's site, and the claim around it
+    settles uncertain too: both claims are named, each once."""
+    turn = await _admit(owner)
+
+    async def fail():
+        raise ValueError('PRIVATE_leaf_failure')
+
+    async def delegate():
+        nested = await _admit(owner, key='sites-delegated-op')
+        with bind_tool_effect_turn((nested, None)):
+            with pytest.raises(ToolEffectOutcomeUnconfirmed):
+                await execute_tool_effect(owner, registration=['LeafFeature', 'leaf_write'],
+                    arguments={'body': 'PRIVATE_leaf_arg'}, execute=fail,
+                    validate_registration=_static_registration)
+        await nested.close()
+
+    with bind_tool_effect_turn((turn, None)):
+        with pytest.raises(ToolEffectOutcomeUnconfirmed) as raised:
+            await _effect(owner, delegate)
+    leaf_site, = raised.value.sites
+    assert leaf_site.tool == 'LeafFeature/leaf_write'
+    rows = dict(await owner.tool_effect_store.database.fetchall(
+        'SELECT claim_id, state FROM tool_effect_claims'))
+    assert sorted(rows.values()) == ['UNCONFIRMED', 'UNCONFIRMED']
+    [outer_claim] = [claim_id for claim_id in rows if claim_id != leaf_site.claim_id]
+    outer_site = ToolEffectUncertaintySite('claimed_effect', turn.attempt.attempt_id,
+                                           outer_claim, 'UNCONFIRMED', TOOL)
+    assert turn.uncertainty_sites == [leaf_site, outer_site]
+
+    with pytest.raises(ToolEffectOutcomeUnconfirmed) as ended:
+        await turn.close()
+    described = describe_tool_effect_causes(ended.value)
+    for site in (leaf_site, outer_site):
+        assert described.count(f'claim={site.claim_id} ') == 1
+    assert 'PRIVATE' not in described and _ends_502(ended.value)
+
+
+async def test_sites_another_turn_recorded_do_not_hide_a_new_uncertainty(owner):
+    """Only sites this turn recorded mark an error as already recorded."""
+    turn = await _admit(owner)
+    other_attempt = '5d1e7c3a-2b4f-4e6a-8c9d-1f0e2a3b4c5d'
+    foreign = ToolEffectOutcomeUnconfirmed('tool_effect_outcome_unconfirmed')
+    foreign.sites = (ToolEffectUncertaintySite('claimed_effect', other_attempt),)
+    with bind_tool_effect_turn((turn, None)):
+        assert record_tool_effect_completion_failure(owner, foreign) is foreign
+    site, = turn.uncertainty_sites
+    assert site == ToolEffectUncertaintySite('completion_failure', turn.attempt.attempt_id)
+
+    with pytest.raises(ToolEffectOutcomeUnconfirmed) as ended:
+        await turn.close()
+    assert ended.value.sites == (site,)
+    assert f'phase=completion_failure attempt={turn.attempt.attempt_id}]' in (
+        describe_tool_effect_causes(ended.value))
+
+
+async def test_a_nested_turns_claim_site_reaches_its_parents_end(owner):
+    """Sites are shared with the parent, and keep the nested attempt that recorded them."""
     turn = await _admit(owner)
     original = ResourceOutcomeUnknown('PRIVATE_nested_lost_reply')
 
@@ -217,10 +328,12 @@ async def test_a_nested_turns_site_is_logged_once_by_its_own_close(owner, caplog
         with pytest.raises(ResourceOutcomeUnknown):
             await nested.close(original)
     site, = turn.uncertainty_sites
+    assert site.phase == 'claimed_effect'
     assert site.attempt_id == nested.attempt.attempt_id != turn.attempt.attempt_id
+    with pytest.raises(ToolEffectOutcomeUnconfirmed) as refused:
+        turn.require_confirmed()
+    described = describe_tool_effect_causes(refused.value)
+    assert f'attempt={nested.attempt.attempt_id} ' in described
+    assert turn.attempt.attempt_id not in described
     with pytest.raises(ResourceOutcomeUnknown):
         await turn.close(original)
-
-    line, = _journal_lines(caplog)
-    assert f'attempt={nested.attempt.attempt_id} ' in line
-    assert turn.attempt.attempt_id not in line

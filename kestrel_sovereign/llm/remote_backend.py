@@ -515,13 +515,22 @@ class RemoteBackendMixin:
 
         A strict visual refusal is raised as itself, so its caller sees the
         enumerated reason, not this route's generic failure (#3712,
-        rv-3712-3). Every other error becomes that generic failure.
+        rv-3712-3). So is a refusal because the host cannot write the
+        attempt's record (#4699), which says nothing about the lease. Every
+        other error becomes that generic failure.
         """
 
-        from .service import LLMServiceError, VisionAdmissionRefused
+        from .service import (
+            AttributionRecordRefused,
+            LLMServiceError,
+            VisionAdmissionRefused,
+        )
 
         if isinstance(exc, VisionAdmissionRefused):
             self._last_remote_error = "vision_admission_refused"
+            raise exc
+        if isinstance(exc, AttributionRecordRefused):
+            # The host's record store refused it, not the lease (#4699).
             raise exc
         self._last_remote_error = type(exc).__name__
         raise LLMServiceError(self._managed_remote_failure_message) from exc

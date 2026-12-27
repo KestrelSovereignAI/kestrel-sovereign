@@ -37,7 +37,7 @@ def _stub_client() -> CodexAppServerClient:
     c._client_version = "test"
     c._next_id = 1
     c._sent = []
-    c._send = lambda obj: c._sent.append(obj)
+    c._send = lambda obj, on_write=None: c._sent.append(obj)
     c.notify = lambda method, params=None: c._sent.append(
         {"method": method, "params": params or {}}
     )

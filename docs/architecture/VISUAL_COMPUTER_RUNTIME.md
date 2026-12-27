@@ -224,7 +224,9 @@ is introduced, and the current claim writer has no late-result privilege.
 The claim binds the original owner/session, prompt and host model/configuration
 facts. A repeat checks the same row before inference: a terminal SDK receipt or
 host no-action result is returned, while planning and uncertain dispatch remain
-UNKNOWN and are never planned or typed again. Changed prompt, configuration or
+UNKNOWN and are never planned or typed again. The one exception is a plan that
+the step's own owner saw fail before any proposal was bound: that step ends
+`failed` (below). Changed prompt, configuration or
 source facts conflict with that original ID. Real input reconciliation also
 requires STATUS; returning an already terminal result does not. A host no-action
 result is a separate terminal fact with `receipt=null`, not an SDK input receipt.
@@ -235,6 +237,99 @@ charged across restart, Stop and physical release. Terminal payload reclamation
 follows the existing verified-release rules; unresolved ownership is not freed
 from task completion or inventory absence. The existing 15-second action
 proposal, frame, lease and original operation deadlines remain unchanged.
+
+A step whose plan fails before a proposal is bound ends `failed` (#4709,
+rulings rv-4709-1, rv-4709-1a and rv-4709-1b; #4714, ruling rv-4714-1), but only when the live step
+owner saw the failure and its type says how the plan ended. The owner writes `failed` under
+the session lock, as a compare-and-swap against the planning record it
+claimed, through its own native write mode, and only while no proposal is
+bound. A failed record is not pending, so the session can take a new step.
+The first call still raises its original error unchanged, unless writing
+`failed` produced execution-control evidence (below). The same step ID
+then returns `{"action_id", "state": "failed", "reason", "image_sent",
+"receipt": null}` with `attribution: null` and `attribution_state:
+"not_retained"`, and is never planned again; a new step ID may run. `reason`
+is one of six values:
+
+- `refused_before_dispatch`: the managed lease route refused the screenshot
+  before sending it. Only this reason carries `refused_check`, which names the
+  check that refused. A route-qualified pin never takes the lease route, so a
+  pinned call reaches it only with a bare model name.
+- `record_store_refused`: the model-call store refused the plan after the
+  claim (see the model-call rows below).
+- `provider_failed`: the routes the call tried are spent. Either every route
+  the walk tried failed or was refused, or the preferred vendor's routes ran
+  out and only unconfigured vendors were left, or the route the call pinned
+  (a route-qualified model such as `openai:first`) failed or was refused. The
+  LLM service marks exactly these three errors (`mark_routes_spent` in
+  `llm/retry.py`), and only when at least one route was tried. A route
+  refused inside the walk counts as tried, whether the vision gate refused it
+  or its catalog lacks the model.
+- `request_rejected`: a route answered the request with a 400 that
+  `is_provider_bad_request` in `llm/retry.py` recognises: an
+  `openai.BadRequestError` or an `anthropic.BadRequestError` whose own status
+  code is exactly 400 (#4714, #4722). The service raises that at once
+  without trying another route, whether the route was walked or pinned, and
+  marks exactly that error (`mark_request_rejected`). Visual planning calls
+  the non-streaming `generate_with_messages`, which marks it, as
+  `get_response` also does (#4726); the streaming walks do not. Two kinds
+  of 400 are not recognised and stay a route failure: a walked route falls
+  through to the next route, which then receives the screenshot, and a
+  pinned route ends `provider_failed`.
+  - A subscription's plan-limit window, which wears a 400 though the request
+    was fine. `is_plan_limit_error` recognises it, and it keeps its retry
+    budget first (rv-4722-2).
+  - A 400 from a library the predicate does not name: google-genai,
+    Ollama's client, the Codex app-server and Claude Code.
+
+  The managed lease route's 400 is not recognised either. That route turns
+  every failure into one unmarked error raised at once, so its 400 would
+  leave the step planning. Visual calls cannot reach that route until #4698,
+  and the change that admits them must decide whether its 400 is marked.
+- `proposal_rejected`: a model answered, but its output was not a valid
+  proposal (over 64 KiB, or not the required JSON object), it proposed an
+  action the session does not offer or a click outside the screen, or the
+  action request built from it was invalid.
+- `screen_changed`: the screen changed while the model was planning.
+
+`image_sent` says whether the screenshot left this host during the plan, read
+from the plan's own attempt rows: `none` when the plan wrote no row or every
+row says `not_sent`, `some` when any row says otherwise, and `unknown` when a
+row failed to write. `request_rejected` is the exception for a plan with no
+row: the request went out, so with no row to say what it carried, the record
+says `unknown`, never `none`. `proposal_rejected` and `screen_changed` are always
+`some`, since a model answered. So `provider_failed` with `image_sent:
+"none"` means no route took the screenshot, including the case where every
+route was refused.
+
+Everything else leaves the record planning and UNKNOWN, as before: the step
+deadline, cancellation, execution-control and custody errors, a harness-owned
+route failure, a route-selection failure (including a walk that tried no
+route, because none was configured, every route was disabled or none was
+local in a local-only call), the plan's own model-call timeout, a failure of
+the second observation, any error that is not classified, and any failure
+after the proposal is bound. rv-4714-1 keeps the harness-owned and
+route-selection cases planning: a transport error does not show that the
+harness turn ended, and the errors raised before any attempt are an open set
+with no closed type to allow. If visual planning ever streams, the change
+that makes it stream must mark the streaming walks under the same rules. The
+write of `failed` is never assumed to have landed. If it fails with an
+ordinary error, that is logged at WARNING by type only and the plan's own
+error is raised. The record stays planning, unless the error came after the
+write committed (the step's authority was withdrawn in that instant), when it
+is `failed`; a repeat of the same step ID says which. If the native writer
+refuses it (the compare-and-swap found other bytes) or its acknowledgment is
+lost, that is execution-control evidence and reaches the caller in place of
+the plan's error. The record is then what the database committed: planning
+after a refusal, and `failed` when the write committed before its
+acknowledgment was lost, which a repeat of the same ID reports. A planning
+record that an earlier release left behind stays UNKNOWN; nothing sweeps it.
+The record keeps its kind, `visual-step-v1`. `reason`, `refused_check` and
+`image_sent` appear only on a failed record, so planning and finished records
+are written exactly as before. Downgrading is
+fail-closed: code from before #4709 cannot read a failed record and raises
+`CustodyIntegrityError` for it. What that code then does with the session has
+not been established.
 
 Each proposal starts with a fresh driver screenshot and retains the original
 session/grant/privacy operation through model delivery. PNG identity, dimensions,
@@ -336,17 +431,81 @@ response, or a stamp outside the closed sets below, reports `unknown`; nothing
 is filled from the requested model or configuration. A repeated step ID returns
 `attribution: null` with `attribution_state: "not_retained"`, because step
 records do not store it. The rows are the durable account of attempts that
-ended, including after a crash before the step record finished. They exist only
-where an observability store is configured; otherwise the `llm.usage:` line is
-the only record of them. The dispatch and usage lines are written to the same
+ended, including after a crash before the step record finished, so no
+screenshot leaves unless its row can be written (#4699, rulings rv-4699-1 and
+rv-4699-1a). `plan` checks before it observes, and `visual_computer_step`
+before it claims its planning record, so a step refused there leaves nothing
+to reconcile and the same step ID can run once the store is back. If the
+latch is set after that check, while the step is planning, the refusal comes
+after the claim, and the step ends `failed` with `reason:
+"record_store_refused"` (#4709, above). With no model-call store attached to
+the LLM service it
+raises `VisualRecordRefused`, a `ResourceUnsupported` whose `reason` is
+`visual_attribution_store_unavailable`, with a message that says how a store
+is attached. An
+agent attaches its observability store at boot. After a row failed to write,
+and until any model-call row lands again, it names
+`visual_attribution_store_failing`. Ordinary model calls keep writing rows, so
+a store that recovers clears this without a restart. Nothing is observed or
+sent, and the HTTP surface returns 422 `visual_unsupported` with the reason
+beside it (`{"error": {"code": "visual_unsupported", "reason": ...}}`). The
+plan's model
+call also carries `require_record` on its invocation context, and every
+attempt checks the store again just before dispatch, so a fallback route never
+receives the screenshot once a row has failed to write, and the walk does not
+move past that refusal. Because the latch is shared, another call's row can
+land between two attempts of one plan; a failed row of the plan's own still
+refuses its next attempt. When an earlier route of the same plan had already
+received the screenshot, the refusal is `VisualRecordRefusedAfterSend`, a
+`VisualRecordRefused` that says so: its `attribution` names the last route
+whose adapter ran and whose attempt record does not say `not_sent` (a Codex
+attempt refused at its own payload check sent nothing, #4715) (provider,
+model, locality and the plan's `correlation_id`;
+`image_transport` and `vision_admission` are `unknown`), its
+`attribution_state` is `not_recorded` when a row of the plan failed to write
+and, when that route's row landed and another call's failure set the latch,
+the state a plan reports for its rows (`first_call`, or `metadata_withheld`
+in a mode that withholds row metadata, below), and its message carries the same facts instead of "Nothing was
+sent". Over HTTP the 422 body carries both fields beside the code and the
+reason. The plan
+whose answering row failed still proceeds: its `attribution` is a true account
+of the call, so it is kept, with `attribution_state: "not_recorded"` in place
+of `"first_call"`, and its action is not blocked. The failure is logged at
+ERROR with the plan's correlation ID and the attempt ID, and its `llm.usage:`
+line is still written, which is then the only record of that attempt. Only a
+call that requires its row is logged at ERROR and reported `not_recorded`;
+every HTTP request carries a correlation ID, so that alone marks nothing, and
+any other call whose row fails is logged at WARNING as before. Non-visual
+calls are never refused for this. The health check `llm_call_record` says whether a
+visual plan would be refused now (`details.visual_planning`). It warns with no
+store attached, and once any row write failed, with the count since start,
+which does not reset. An execution-control error raised by the store is not a
+store failure and is re-raised, as before. The dispatch and usage lines are written to the same
 logger at the same level (INFO), so a log configuration that drops one drops
 both; they are log lines, not store records. The store's privacy mode applies
 to the row's metadata too. In EPHEMERAL, ISOLATED and DEIDENTIFIED modes the
 whole metadata (locality, attempt ID, correlation ID, labels) is withheld from
 the row, except `inference_lease_id` and `refused_check` (below), and in
 ANONYMOUS mode its strings are anonymized. In those modes, too,
-the log lines are the only record, and they carry no visual IDs. With no store,
-or in a mode that withholds row metadata, the only join from a visual session
+the log lines are the only record, and they carry no visual IDs. Such a row is
+written but cannot be joined to the plan, so the plan reports
+`attribution_state: "metadata_withheld"` and keeps its `attribution` (#4699
+item 5, ruling rv-4699-2). The state is decided per row, not by mode: the
+store returns the metadata it persisted (`LoggedLLMCall`), and a row counts
+as kept only when its `correlation_id`, `attempt_id`, `locality` and
+`record_labels` are exactly what was sent. So the elided modes, a privacy
+policy that cannot be read and an anonymizer failure all give
+`metadata_withheld`; ANONYMOUS gives `first_call` only when the anonymizer
+left those four values intact; and a store that does not report what it
+persisted gives `metadata_withheld`. The re-stamped `inference_lease_id` and
+`refused_check` do not make a row count as kept. A withheld row is a
+successful write: it sets no latch, counts no failure in health, and does not
+stop a fallback route. `not_recorded` wins when any row of the plan failed to
+write. The four states a plan, a step or the HTTP plan route returns
+unchanged are `first_call`, `not_recorded`, `metadata_withheld` and, for a
+repeated step ID, `not_retained`. A Kite acceptance run cannot cite a
+`metadata_withheld` row: it must run in a mode that keeps the metadata. In a mode that
+withholds row metadata, the only join from a visual session
 to its log lines is the `attribution.correlation_id` that `plan` returns; after
 a crash before `plan` returns there is none. That gap is accepted (rv-3712-1c).
 Structured decisions (`decide`) and the other modality recorders do not write

@@ -333,3 +333,82 @@ def test_described_causes_are_bounded_and_carry_native_commit_evidence():
     assert describe_tool_effect_causes(
         _raised(ResourceOutcomeUnknown('PRIVATE_outer'), committed)
     ).startswith('commit_outcome=unknown cleanup_debts=0 causes=')
+
+
+def test_a_class_or_frame_without_a_name_is_described_as_unknown():
+    """#4712 review: a heap class can lack ``__module__``, which classification
+    never reads; describing it prints ``?`` instead of raising, so the invoke
+    endpoint's description cannot fail where its 502 did not."""
+    from kestrel_sovereign.tools.effect_failures import describe_tool_effect_causes
+
+    namespace = {}
+    exec("Nameless = type('Nameless', (ResourceOutcomeUnknown,), {})",
+         {'ResourceOutcomeUnknown': ResourceOutcomeUnknown}, namespace)
+    nameless = namespace['Nameless']
+    with pytest.raises(AttributeError):
+        type.__dict__['__module__'].__get__(nameless)
+    carrier = _raised(nameless('PRIVATE_nameless'))
+    assert tool_effect_api_error(carrier).code == 'tool_effect_outcome_unconfirmed'
+
+    described = describe_tool_effect_causes(carrier)
+    assert described == ('commit_outcome=none cleanup_debts=0 causes='
+                         f'?.Nameless@tests.unit.test_tool_effect_failures._raised:{_RAISE_LINE}')
+
+    # A frame whose globals name no module, raised from compiled-in-place code.
+    frame_globals = {'ResourceOutcomeUnknown': ResourceOutcomeUnknown}
+    exec("def raise_nameless():\n    raise ResourceOutcomeUnknown('PRIVATE_frame')", frame_globals)
+    try:
+        frame_globals['raise_nameless']()
+    except ResourceOutcomeUnknown as raised:
+        frameless = raised
+    assert describe_tool_effect_causes(frameless).endswith(
+        'kestrel_sdk.resources.ResourceOutcomeUnknown@?.raise_nameless:2')
+    assert 'PRIVATE' not in described + describe_tool_effect_causes(frameless)
+
+
+def test_described_sites_are_bounded_and_the_rest_counted():
+    from kestrel_sovereign.tool_effect_errors import ToolEffectOutcomeUnconfirmed
+    from kestrel_sovereign.tools.effect_failures import (
+        MAX_DESCRIBED_SITES, describe_tool_effect_causes,
+    )
+
+    ended = ToolEffectOutcomeUnconfirmed('tool_effect_outcome_unconfirmed')
+    ended.sites = tuple(_site() for _ in range(MAX_DESCRIBED_SITES + 3))
+    wrapper = ToolEffectOutcomeUnconfirmed('tool_effect_outcome_unconfirmed')
+    wrapper.sites = ended.sites[:2] + (_site(phase='native_scope'),)
+    described = describe_tool_effect_causes(_raised(ended, _raised(wrapper)))
+
+    assert described.count('phase=claimed_effect') == MAX_DESCRIBED_SITES
+    assert f'; +3 more sites] <- ' in described
+    # The wrapper's first two sites were already counted on the outer carrier;
+    # its new one is past the bound.
+    assert described.endswith(f'_raised:{_RAISE_LINE}[+1 more sites]')
+
+
+def test_sites_and_registration_names_are_read_without_application_hooks():
+    """The journal reads carried sites and registration names on its uncertainty
+    path, where nothing contains an error, so neither may run a hook (#4712)."""
+    from kestrel_sovereign.tool_effect_errors import ToolEffectOutcomeUnconfirmed
+    from kestrel_sovereign.tools.effect_failures import (
+        carried_uncertainty_sites, tool_registration_name,
+    )
+
+    class HookedDict(dict):
+        def get(self, *_args):
+            raise RuntimeError('Application dict hook ran')
+
+    carrier = ToolEffectOutcomeUnconfirmed('tool_effect_outcome_unconfirmed')
+    site = _site()
+    carrier.__dict__ = HookedDict(sites=(site,))
+    assert carried_uncertainty_sites(carrier) == (site,)
+
+    class HookedMeta(type):
+        def __eq__(cls, other):
+            raise RuntimeError('Application metaclass equality ran')
+
+        __hash__ = type.__hash__
+
+    class Registration(metaclass=HookedMeta):
+        pass
+
+    assert tool_registration_name(Registration()) is None

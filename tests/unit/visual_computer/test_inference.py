@@ -14,6 +14,7 @@ from uuid import uuid4
 import httpx
 import openai
 import pytest
+from unittest.mock import AsyncMock
 import pytest_asyncio
 from kestrel_sdk.computer_use import ActionRequest, ControlRequest, ScreenFrame, ScreenObservation
 from kestrel_sdk.resources import ResourceConflict, ResourceUnsupported
@@ -31,6 +32,17 @@ from kestrel_sovereign.visual_computer.runtime import VisualAction
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 
 
+def recording_store():
+    """A stand-in model-call store that reports each row persisted as sent,
+    as the real store does in a mode that keeps metadata (rv-4699-2)."""
+    from kestrel_sovereign.a2a.stores.unified.observability_store import LoggedLLMCall
+
+    store = AsyncMock()
+    store.log_llm_call.side_effect = lambda **row: LoggedLLMCall(
+        event_id="synthetic", metadata=dict(row.get("metadata") or {}))
+    return store
+
+
 @pytest_asyncio.fixture
 async def inference(harness, monkeypatch, tmp_path):
     h = harness
@@ -46,6 +58,9 @@ async def inference(harness, monkeypatch, tmp_path):
     monkeypatch.setattr(service_module, "load_config", lambda _: {})
     monkeypatch.setattr(service_module.ProviderRegistry, "initialize_providers", lambda _: [])
     service = service_module.LLMService(agent_data_dir=tmp_path)
+    # A visual plan refuses with no model-call store attached (rv-4699-1).
+    # Tests that read the rows attach their own.
+    service.set_observability_store(recording_store())
     cache = get_shared_model_cache()
     cache.clear()
     # Scripted discovery evidence, separate from the actual image wire proof.

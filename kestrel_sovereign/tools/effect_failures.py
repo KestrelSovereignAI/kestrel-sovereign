@@ -58,8 +58,10 @@ def tool_effect_failure(error: BaseException) -> ToolEffectFailure | None:
     return None
 
 
-# A described cause graph names at most this many carriers.
+# A described cause graph names at most this many carriers...
 MAX_DESCRIBED_CAUSES = 16
+# ...and at most this many uncertainty sites.
+MAX_DESCRIBED_SITES = 16
 # A registration name has at most this many parts.
 MAX_REGISTRATION_PARTS = 4
 _CODE_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_.<>]{0,199}')
@@ -93,17 +95,19 @@ def _journal_id(value: object) -> str | None:
 
 
 def tool_registration_name(registration: object) -> str | None:
-    """The code-defined name of a journal claim's registration (#4712).
+    """The name of a journal claim's registration, as its door built it (#4712).
 
     A registration is the list each door passes to ``execute_tool_effect``:
     its kind, owner and tool names (``['feature_subagent', 'github',
     'github']``, ``['GitHubFeature', 'add_github_issue_comment']``),
     sometimes followed by native evidence. Only its leading strings are
     named, at most ``MAX_REGISTRATION_PARTS``, each printed as ``?`` unless
-    it is an identifier; anything after the first non-string, such as a
-    native action's context, is never read.
+    it reads as a name (letters, digits, ``_``, ``.`` and ``-``), so an
+    owner named by a DID or a remote MCP connection prints as ``?``;
+    anything after the first non-string, such as a native action's context,
+    is never read.
     """
-    if type(registration) not in (list, tuple):
+    if type(registration) is not list and type(registration) is not tuple:
         return None
     parts = []
     for part in registration[:MAX_REGISTRATION_PARTS]:
@@ -123,19 +127,43 @@ def _vetted_tool(value: object) -> str:
                     for part in parts)
 
 
+def _type_attribute(descriptor, kind: type) -> object:
+    """A type's own name attribute through its native getter, else None.
+
+    A heap class with no ``__module__`` in its namespace (one made by
+    ``type()`` under globals without ``__name__``) has none, and the getter
+    raises ``AttributeError``; classification never reads it, so the
+    description must not depend on it either (#4712).
+    """
+    try:
+        return descriptor.__get__(kind)
+    except AttributeError:
+        return None
+
+
 def _class_name(kind: type) -> str:
-    return f"{_code_name(_TYPE_MODULE.__get__(kind))}.{_code_name(_TYPE_QUALNAME.__get__(kind))}"
+    """``module.qualname`` of a class, each part ``?`` unless it reads as code."""
+    return (f"{_code_name(_type_attribute(_TYPE_MODULE, kind))}."
+            f"{_code_name(_type_attribute(_TYPE_QUALNAME, kind))}")
 
 
 def _raise_site(error: BaseException) -> str:
-    """The code location that raised ``error``: module, function and line only."""
+    """The code location that raised ``error``: module, function and line only.
+
+    Each part that is missing or not a code name prints as ``?``. Only
+    native frame, code and traceback attributes are read, never a local.
+    """
     traceback = _TRACEBACK.__get__(error, type(error))
     if traceback is None:
         return '?'
     while traceback.tb_next is not None:
         traceback = traceback.tb_next
-    module = dict.get(traceback.tb_frame.f_globals, '__name__')
-    return f"{_code_name(module)}.{_code_name(traceback.tb_frame.f_code.co_qualname)}:{traceback.tb_lineno}"
+    frame = traceback.tb_frame
+    module = dict.get(frame.f_globals, '__name__')
+    function = getattr(frame.f_code, 'co_qualname', None)
+    line = traceback.tb_lineno
+    return (f"{_code_name(module)}.{_code_name(function)}:"
+            f"{line if type(line) is int else '?'}")
 
 
 def describe_uncertainty_site(site: object) -> str | None:
@@ -155,12 +183,13 @@ def describe_uncertainty_site(site: object) -> str | None:
 def carried_uncertainty_sites(carrier: BaseException) -> tuple[ToolEffectUncertaintySite, ...]:
     """The sites a journal-made ``ToolEffectOutcomeUnconfirmed`` carries.
 
-    Only an instance of exactly that class is read, so no subclass hook runs;
-    anything else carries none.
+    Only an instance of exactly that class is read, so no subclass hook runs,
+    and its instance dictionary is read through ``dict.get``; anything else
+    carries none.
     """
     if type(carrier) is not ToolEffectOutcomeUnconfirmed:
         return ()
-    sites = vars(carrier).get('sites', ())
+    sites = dict.get(vars(carrier), 'sites', ())
     if type(sites) is not tuple:
         return ()
     return tuple(site for site in sites if type(site) is ToolEffectUncertaintySite)
@@ -176,26 +205,37 @@ def describe_tool_effect_causes(error: BaseException) -> str:
     never read, so a transport may log the description beside a content-free
     client response.
 
-    It must not fail where classification succeeded: the invoke endpoint logs
-    it between classifying a failure and raising the response. Class,
-    traceback and site fields are read through native descriptors. The commit
-    outcome and cleanup-debt count, the native evidence the journal fences
-    on, are read from each carrier's ``__dict__``, as classification's
-    execution-control check already did; a transport describes only errors
-    that check found free of control. At most ``MAX_DESCRIBED_CAUSES``
-    carriers are named; the rest are counted.
+    It should not fail where classification succeeded: the invoke endpoint
+    logs it between classifying a failure and raising the response, and
+    logs a fixed line in its place if it does. Class and traceback fields
+    are read through native descriptors, sites through ``dict.get`` on the
+    carrier's instance dictionary, and a missing class or frame name prints
+    as ``?``. The commit outcome and cleanup-debt count, the
+    native evidence the journal fences on, are read from each carrier's
+    ``__dict__``, as classification's execution-control check already did; a
+    transport describes only errors that check found free of control. At
+    most ``MAX_DESCRIBED_CAUSES`` carriers and ``MAX_DESCRIBED_SITES`` sites
+    are named; the rest are counted.
     """
     carriers = execution_evidence_carriers(error)
     described = []
-    named: list[ToolEffectUncertaintySite] = []
+    # By identity: a forged site's fields could hook equality or hashing.
+    seen: set[int] = set()
+    named = 0
     for carrier in carriers[:MAX_DESCRIBED_CAUSES]:
         entry = f"{_class_name(type(carrier))}@{_raise_site(carrier)}"
-        # By identity: a forged site's fields could hook equality.
-        sites = [site for site in carried_uncertainty_sites(carrier)
-                 if not any(site is prior for prior in named)]
-        named.extend(sites)
-        if sites:
-            entry += f"[{'; '.join(describe_uncertainty_site(site) for site in sites)}]"
+        sites = []
+        for site in carried_uncertainty_sites(carrier):
+            if id(site) not in seen:
+                seen.add(id(site))
+                sites.append(site)
+        shown = sites[:max(MAX_DESCRIBED_SITES - named, 0)]
+        named += len(shown)
+        texts = [describe_uncertainty_site(site) for site in shown]
+        if len(sites) > len(shown):
+            texts.append(f"+{len(sites) - len(shown)} more sites")
+        if texts:
+            entry += f"[{'; '.join(texts)}]"
         described.append(entry)
     omitted = len(carriers) - len(described)
     if omitted:

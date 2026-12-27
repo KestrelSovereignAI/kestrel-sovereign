@@ -25,12 +25,50 @@ OLLAMA_IMAGES = VisionInputMode.OLLAMA_IMAGES.value
 # OpenAI-shaped parts it was given.
 CODEX_LOCAL_IMAGE = "codex_local_image"
 CODEX_IMAGE_URL = "codex_image_url"
+# What "sent" means differs by who owns the write (#4724, rv-4724-1). A row
+# records the format the image left in, never that a model received it.
+# - Codex: the adapter owns the pipe, so a Codex transport is recorded as the
+#   ``turn/start`` frame carrying the image is written to the app-server's
+#   stdin. A failure before that write leaves the row ``not_sent``; anything
+#   after it, including a timeout or the process exiting, keeps the transport.
+# - Every other route the strict gate admits: the client library owns the
+#   write, so "sent" means the request carrying the image was handed to the
+#   route's adapter (``LLMService._admit_sent_images``, just before the adapter
+#   call). A failure inside the adapter or its library before the HTTP write
+#   still reads as sent: the row over-claims, the safe direction. The managed
+#   remote lease route never reaches this; the strict gate refuses it (#4698).
 NOT_SENT = "not_sent"
 UNKNOWN = "unknown"
 
 # What a caller is told when a route cannot take a visual observation. The
 # reason travels separately, as an enumerated check.
 VISION_REFUSAL_TEXT = "selected route cannot transport this visual observation"
+
+# Why a visual plan is refused before it observes, when the model-call row
+# that would record which provider saw the screen cannot be written (#4699,
+# rv-4699-1): no store is attached, or the last write failed and none has
+# landed since.
+ATTRIBUTION_STORE_UNAVAILABLE = "visual_attribution_store_unavailable"
+ATTRIBUTION_STORE_FAILING = "visual_attribution_store_failing"
+
+# What a visual plan's ``attribution_state`` says about its model-call rows
+# (#4699): every row written with its identifiers as sent; a row failed to
+# write (rv-4699-1); a row written without them, as the store's privacy mode
+# requires (rv-4699-2). A repeated step reports ``not_retained`` instead,
+# because step records do not keep the attribution.
+ATTRIBUTION_FIRST_CALL = "first_call"
+ATTRIBUTION_NOT_RECORDED = "not_recorded"
+ATTRIBUTION_METADATA_WITHHELD = "metadata_withheld"
+ATTRIBUTION_NOT_RETAINED = "not_retained"
+
+# Whether a visual plan's screenshot reached any provider, from its attempt
+# rows (#4709, rv-4709-1): ``none`` only when every attempt row says
+# ``not_sent``; ``unknown`` once any row failed to write, which never reads as
+# ``none``; ``some`` otherwise.
+IMAGE_SENT_NONE = "none"
+IMAGE_SENT_SOME = "some"
+IMAGE_SENT_UNKNOWN = "unknown"
+IMAGE_SENT_STATES = (IMAGE_SENT_NONE, IMAGE_SENT_SOME, IMAGE_SENT_UNKNOWN)
 
 # The formats an adapter's ``attach_images_to_last_user_message`` builds.
 ATTACHABLE_FORMATS = frozenset({

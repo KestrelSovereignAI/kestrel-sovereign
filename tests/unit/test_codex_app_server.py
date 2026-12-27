@@ -227,7 +227,8 @@ class TestDirectToolCatalog:
         provider = "openai"
         acknowledged_model = "gpt-6.2-sol"
 
-        async def record_request(method, params, *, timeout):
+        async def record_request(method, params, *, timeout, on_write=None):
+            assert on_write is None, "thread/start never carries on_write"
             requests.append((method, params))
             if catalog_path := params.get("config", {}).get("model_catalog_json"):
                 catalogs.append(json.loads(Path(catalog_path).read_text(encoding="utf-8")))
@@ -471,7 +472,7 @@ class TestDispatchLogic:
         c._inflight_server_requests = {}
         c._closed_error = None
         c._sent = []
-        c._send = lambda obj: c._sent.append(obj)
+        c._send = lambda obj, on_write=None: c._sent.append(obj)
         return c
 
     @pytest.mark.asyncio
@@ -537,7 +538,7 @@ class TestServerRequestHandlerRegistration:
         c._inflight_server_requests = {}
         c._closed_error = None
         c._sent = []
-        c._send = lambda obj: c._sent.append(obj)
+        c._send = lambda obj, on_write=None: c._sent.append(obj)
         return c
 
     @pytest.mark.asyncio
@@ -1010,7 +1011,7 @@ class TestIdleWatchdogInflightServerRequest:
         c._stderr_tail = []
         c._codex_home = None
         c._sent = []
-        c._send = lambda obj: c._sent.append(obj)
+        c._send = lambda obj, on_write=None: c._sent.append(obj)
         return c
 
     async def test_handler_tracks_inflight_count(self):

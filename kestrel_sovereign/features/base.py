@@ -2898,10 +2898,12 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         too long`` rejection. A failed send raises the service's own error,
         unchanged, after its counts are fed.
 
-        ``LLMError`` is the base both service failures share: the first
+        ``LLMError`` is the base both service failures share. A failed first
         ``generate`` raises ``LLMAllProvidersFailedError`` when every route
-        failed, which is not an ``LLMServiceError``. Its rejections are fed
-        under the route each came from.
+        failed, which is not an ``LLMServiceError``; its rejections are fed
+        under the route each came from. It raises the marked rejection, an
+        ``LLMServiceError``, when a provider answered 400, which ends the walk
+        (rv-4726-2); Anthropic's size rejection is such a 400.
 
         A rejection is fed only under the route that counted it. The bound's
         route is the route of the previous response, and a continuation may
