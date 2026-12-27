@@ -19,6 +19,7 @@ from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.command_handler import CommandHandler
 from kestrel_sovereign.features.constitution import ConstitutionFeature
 from scripts import build_docs_site, docs_okf, docs_verify, generate_feature_docs
+from tests.shared.caller_turn import handle_as
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGACY_INPUTS = ROOT / "tests/fixtures/archival/doctrine_reader_legacy"
@@ -163,8 +164,8 @@ async def test_reanchor_preview_labels_verified_historical_receipt_separately(tm
         _resolve_project_root_for_doctrine=AsyncMock(return_value=tmp_path),
         context_builder=SimpleNamespace(_bootstrap_files=bootstrap),
     )
-    preview = await CommandHandler(agent).handle(
-        "!reanchor-doctrine", caller=CallerContext.sovereign(),
+    preview = await handle_as(
+        CommandHandler(agent), "!reanchor-doctrine", CallerContext.sovereign(),
     )
     assert "Current receipt: verified" in preview
     assert f"Literal candidate from this agent's loaded inputs: {literal.hash}" in preview
