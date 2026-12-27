@@ -451,7 +451,9 @@ land between two attempts of one plan; a failed row of the plan's own still
 refuses its next attempt. When an earlier route of the same plan had already
 received the screenshot, the refusal is `VisualRecordRefusedAfterSend`, a
 `VisualRecordRefused` that says so: its `attribution` names the last route
-whose adapter ran (provider, model, locality and the plan's `correlation_id`;
+whose adapter ran and whose attempt record does not say `not_sent` (a Codex
+attempt refused at its own payload check sent nothing, #4715) (provider,
+model, locality and the plan's `correlation_id`;
 `image_transport` and `vision_admission` are `unknown`), its
 `attribution_state` is `not_recorded` when a row of the plan failed to write
 and, when that route's row landed and another call's failure set the latch,

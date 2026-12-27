@@ -7856,8 +7856,9 @@ No other text or formatting.
         last_error = None
         route_errors: list[BaseException] = []
         last_provider_name = None
-        # The last route whose adapter ran: the request left the host there,
-        # which a later record refusal must say (rv-4699-1a).
+        # The last route whose adapter ran and, on a strict visual call, whose
+        # attempt record does not say ``not_sent``: the request left the host
+        # there, which a later record refusal must say (rv-4699-1a, #4715).
         sent: Optional[Dict[str, str]] = None
         for provider_index, provider in enumerate(providers):
             if not explicit_selection and self._skip_paid_fallback(
@@ -7979,9 +7980,14 @@ No other text or formatting.
                     if sent is None:
                         raise
                     raise AttributionRecordRefused(e.reason, sent=sent) from None
-                if attempt_route(e) == provider["name"]:
+                if attempt_route(e) == provider["name"] and (
+                        admission is None
+                        or admission.record()["image_transport"] != NOT_SENT):
                     # Stamped only once the adapter ran (#4068), so this
-                    # route received the request.
+                    # route received the request. A strict visual attempt
+                    # also says whether its image left: a Codex attempt that
+                    # refused at its own payload check sent nothing, and its
+                    # row, written from the same record, says so (#4715).
                     sent = {"provider": provider["name"], "model": model,
                             "locality": self._attempt_locality(provider["name"], provider)}
                 if isinstance(e, VisionAdmissionRefused) and not dispatched:
