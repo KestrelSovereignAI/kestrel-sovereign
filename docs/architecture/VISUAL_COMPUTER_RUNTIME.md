@@ -366,8 +366,9 @@ received the screenshot, the refusal is `VisualRecordRefusedAfterSend`, a
 whose adapter ran (provider, model, locality and the plan's `correlation_id`;
 `image_transport` and `vision_admission` are `unknown`), its
 `attribution_state` is `not_recorded` when a row of the plan failed to write
-and `first_call` when that route's row landed and another call's failure set
-the latch, and its message carries the same facts instead of "Nothing was
+and, when that route's row landed and another call's failure set the latch,
+the state a plan reports for its rows (`first_call`, or `metadata_withheld`
+in a mode that withholds row metadata, below), and its message carries the same facts instead of "Nothing was
 sent". Over HTTP the 422 body carries both fields beside the code and the
 reason. The plan
 whose answering row failed still proceeds: its `attribution` is a true account
