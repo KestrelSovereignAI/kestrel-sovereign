@@ -15,6 +15,7 @@ import httpx2
 import openai
 import pytest
 
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError, is_execution_control_error
 from kestrel_sovereign.llm.adapter import LLMResponse
 from kestrel_sovereign.llm.retry import (
     PLAN_LIMIT_MAX_RETRIES,
@@ -237,3 +238,19 @@ async def test_an_openai_400_still_ends_the_walk(llm_service):
     with pytest.raises(LLMServiceError) as raised:
         await _walk(llm_service)
     assert attempted == ["openai:plan"] and request_rejected(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_400_carrying_execution_control_evidence_is_raised_as_itself(llm_service):
+    """rv-4722-1 condition 1: ``is_execution_control_error`` is checked before
+    the predicate, so a member 400 whose explicit cause is authority evidence
+    is raised unchanged, never wrapped or marked as a rejection."""
+    rejected = _status_error(anthropic, 400, MALFORMED)
+    rejected.__cause__ = ExecutionAuthorityError("original admission expired")
+    assert is_provider_bad_request(rejected) and is_execution_control_error(rejected)
+    providers, attempted = _routes(rejected)
+    _configure(llm_service, providers)
+    with pytest.raises(anthropic.BadRequestError) as raised:
+        await _walk(llm_service)
+    assert raised.value is rejected and attempted == ["anthropic:api"]
+    assert not request_rejected(raised.value)

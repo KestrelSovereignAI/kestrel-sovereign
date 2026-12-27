@@ -272,7 +272,7 @@ is one of six values:
   without trying another route, whether the route was walked or pinned, and
   marks exactly that error (`mark_request_rejected`). Only the non-streaming
   `generate_with_messages` marks it; the streaming walks do not, and visual
-  planning does not stream. Three kinds of 400 are not recognised and stay a
+  planning does not stream. Two kinds of 400 are not recognised and stay a
   route failure: a walked route falls through to the next route, which then
   receives the screenshot, and a pinned route ends `provider_failed`.
   - A subscription's plan-limit window, which wears a 400 though the request
@@ -280,10 +280,11 @@ is one of six values:
     budget first (rv-4722-2).
   - A 400 from a library the predicate does not name: google-genai,
     Ollama's client, the Codex app-server and Claude Code.
-  - The managed lease route's 400. That route turns every failure into one
-    unmarked error raised at once, so its 400 would leave the step planning.
-    Visual calls cannot reach that route until #4698, and the change that
-    admits them must decide whether its 400 is marked.
+
+  The managed lease route's 400 is not recognised either. That route turns
+  every failure into one unmarked error raised at once, so its 400 would
+  leave the step planning. Visual calls cannot reach that route until #4698,
+  and the change that admits them must decide whether its 400 is marked.
 - `proposal_rejected`: a model answered, but its output was not a valid
   proposal (over 64 KiB, or not the required JSON object), it proposed an
   action the session does not offer or a click outside the screen, or the
