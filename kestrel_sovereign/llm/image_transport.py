@@ -31,11 +31,12 @@ CODEX_IMAGE_URL = "codex_image_url"
 #   ``turn/start`` frame carrying the image is written to the app-server's
 #   stdin. A failure before that write leaves the row ``not_sent``; anything
 #   after it, including a timeout or the process exiting, keeps the transport.
-# - Every other route: the client library owns the write, so "sent" means the
-#   request carrying the image was handed to the route's adapter
-#   (``LLMService._admit_sent_images``, just before the adapter call). A
-#   failure inside the adapter or its library before the HTTP write still
-#   reads as sent: the row over-claims, the safe direction.
+# - Every other route the strict gate admits: the client library owns the
+#   write, so "sent" means the request carrying the image was handed to the
+#   route's adapter (``LLMService._admit_sent_images``, just before the adapter
+#   call). A failure inside the adapter or its library before the HTTP write
+#   still reads as sent: the row over-claims, the safe direction. The managed
+#   remote lease route never reaches this; the strict gate refuses it (#4698).
 NOT_SENT = "not_sent"
 UNKNOWN = "unknown"
 
