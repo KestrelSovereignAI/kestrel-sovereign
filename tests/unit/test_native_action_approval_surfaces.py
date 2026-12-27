@@ -4,7 +4,6 @@ import asyncio
 import json
 from uuid import uuid4
 
-from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 import pytest
 
@@ -16,6 +15,7 @@ from kestrel_sovereign.features.security.permissions import PermissionStore, Per
 from kestrel_sovereign.security.auto_approve import AutoApprovePolicy, AutoApproveRule
 from tests.unit.test_governed_tool_bindings import host as host, _mount
 from tests.unit.test_governed_native_actions import ActionTool, context_for
+from tests.shared.agent_http import authenticated_agent_app
 from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.security.input_guardrails import MAX_TOOL_ARG_LENGTH
 
@@ -23,7 +23,7 @@ from kestrel_sovereign.security.input_guardrails import MAX_TOOL_ARG_LENGTH
 @pytest.mark.asyncio
 @pytest.mark.parametrize('native_consumer', ['deny-tool', 'approve-scope'])
 async def test_actual_native_approval_bus_and_http_refuse_remembered_scopes(
-        host, tmp_path, isolated_process_rate_limiter, native_consumer):
+        host, tmp_path, isolated_process_rate_limiter, native_consumer, monkeypatch):
     agent, _ = host
     tool = ActionTool()
     binding = _mount(agent, tool)
@@ -40,9 +40,13 @@ async def test_actual_native_approval_bus_and_http_refuse_remembered_scopes(
     feature.permission_store, feature.approval_queue = permissions, queue
     agent.features['SecurityFeature'] = feature
     agent.hooks_manager.register(SecurityHook(permissions, queue))
-    app = FastAPI()
+    # The console decides through the production auth rail as the Sovereign:
+    # session, always and remember are Sovereign-only (rv-security-routes-1),
+    # so the native once-only refusal is what answers them here.
+    credential = uuid4().hex
+    monkeypatch.setenv('KESTREL_API_KEY', credential)
+    app = authenticated_agent_app(agent, session_secret=uuid4().hex)
     app.include_router(router)
-    app.state.agent = agent
     context = context_for(binding)
     call = asyncio.create_task(binding.invoke_action('cancel', {}, native_action=context,
         session_id='owned-session', operation_id=uuid4().hex))
@@ -52,7 +56,8 @@ async def test_actual_native_approval_bus_and_http_refuse_remembered_scopes(
         listing = await feature.pending_approvals()
         assert context.method in listing.confirmation and context.task_handle in listing.confirmation
         assert listing.data['requests'][0].get('native_action') == context.to_dict()
-        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://owned.invalid') as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://owned.invalid',
+                               headers={'X-API-Key': credential}) as client:
             pending = await client.get('/api/security/pending')
             assert pending.status_code == 200
             assert pending.json()['pending'][0]['native_action'] == context.to_dict()
