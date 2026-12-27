@@ -69,7 +69,6 @@ import json
 
 from kestrel_sdk.resources import ResourceNotFound
 
-
 CONTAINERD_IMAGE_STORE = ["driver-type", "io.containerd.snapshotter.v1"]
 
 

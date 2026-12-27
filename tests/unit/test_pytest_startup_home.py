@@ -30,7 +30,7 @@ def test_pytest_startup_leaves_the_home_folder_empty(tmp_path):
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "--noconftest", "-p", "no:cacheprovider",
          "-c", str(REPO / "pyproject.toml"), "--rootdir", str(tmp_path), str(tmp_path / "test_trivial.py")],
-        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=120)
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=120, check=False)
 
     assert run.returncode == 0, run.stdout + run.stderr
     assert "1 test collected" in run.stdout, run.stdout
