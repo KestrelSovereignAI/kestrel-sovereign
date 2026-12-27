@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-26
-**Scope:** 4153 tracked files (3200 `.py`, 419 `.md`, 534 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-27
+**Scope:** 4175 tracked files (3222 `.py`, 419 `.md`, 534 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -180,7 +180,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/a2a/stores/unified/memory_service.py** — Unified MemoryService — Task Completion Archive.
   - `class MemoryEntry`; `class MemoryService`
 - **kestrel_sovereign/a2a/stores/unified/observability_store.py** — Unified ObservabilityStore - Backend-Agnostic Telemetry.
-  - `class ObservabilityPurgeError`; `class ObservabilityEvent`; `class LLMCallEvent`; `class ToolDispatchEntry`; `class ToolDispatchAuditHealth`; `class ObservabilityStore`; `def redact_tool_args_json(value)`; `def infer_tool_result_status(result, status_hint)`; `…`
+  - `class ObservabilityPurgeError`; `class ObservabilityEvent`; `class LLMCallEvent`; `class ToolDispatchEntry`; `class LoggedLLMCall`; `class StoreWriteHealth`; `class StoreWriteLedger`; `class ObservabilityStore`; `…`
 - **kestrel_sovereign/a2a/stores/unified/orchestration_store.py** — Unified OrchestrationStore - Backend-Agnostic Workflow Coordination.
   - `class OrchestrationStatus`; `class OrchestrationTask`; `class OrchestrationStore`
 - **kestrel_sovereign/a2a/stores/unified/outbound_store.py** — Native outbound dispatch evidence; local IDs never become remote task IDs.
@@ -1212,6 +1212,8 @@ Repo entry points and standard project files.
   - `class GoogleAdapter`
 - **kestrel_sovereign/llm/gpt5_overlay.py** — GPT-5 system-prompt overlay.
   - `def is_gpt5_model_id(model_id)`; `def prepend_gpt5_overlay(base, model_id)`
+- **kestrel_sovereign/llm/image_transport.py** — How a strict visual observation reached a model, read from what was sent.
+  - `class VisionAdmission`; `def classify_image_transport(messages)`; `def classify_codex_turn_input(items)`
 - **kestrel_sovereign/llm/image_utils.py** — Centralized image handling utilities for LLM adapters.
   - `def project_image_budget(messages)`; `class ProcessedImage`; `def detect_mime_type_from_bytes(data)`; `def detect_mime_type_from_base64(data)`; `def detect_mime_type_from_extension(path)`; `def resize_image_if_needed(image_bytes, max_dimensions, output_format)`; `def process_image(image, max_dimensions, provider)`; `def process_images(images, max_dimensions, provider)`; `…`
 - **kestrel_sovereign/llm/inference_leases.py** — Provider-neutral orchestration for owner-scoped inference leases.
@@ -1229,7 +1231,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/llm/model_cache.py** — Shared Model Discovery Cache
   - `class DiscoveryStatus`; `class VendorDiscoveryOutcome`; `class ModelCatalogSnapshot`; `class SharedModelCache`; `def get_shared_model_cache()`
 - **kestrel_sovereign/llm/model_catalog.py** — Model Catalog Service
-  - `class ModelCatalogService`; `def get_catalog_service()`
+  - `def discovery_cache_file()`; `class ModelCatalogService`; `def get_catalog_service()`
 - **kestrel_sovereign/llm/model_discovery.py** — Model Discovery Service
   - `def collect_discovery_outcomes(outcomes)`; `def discovery_call()`; `class ModelDiscoveryMixin`
 - **kestrel_sovereign/llm/model_metadata.py** — Re-exports of model metadata types from the SDK.
@@ -1253,11 +1255,11 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/llm/remote_backend.py** — Readiness-gated private inference routing for :class:`LLMService`.
   - `class RemoteRouteSnapshot`; `class RemoteBackendMixin`
 - **kestrel_sovereign/llm/retry.py** — Retry Utilities for LLM Adapters
-  - `class AdvisedWaitExceedsRetryBudget`; `def advised_wait_exceeding_budget(error)`; `def common_declined_wait(errors)`; `def state_aggregate_verdicts(aggregate, route_errors)`; `def retry_after_seconds(error)`; `def is_plan_limit_error(error)`; `def is_retryable_error(error)`; `async def with_retry(func)`; `…`
+  - `class AdvisedWaitExceedsRetryBudget`; `def advised_wait_exceeding_budget(error)`; `def common_declined_wait(errors)`; `def state_aggregate_verdicts(aggregate, route_errors)`; `def mark_routes_spent(error, route_errors)`; `def routes_spent(error)`; `def retry_after_seconds(error)`; `def is_plan_limit_error(error)`; `…`
 - **kestrel_sovereign/llm/route_credentials.py** — Single source of truth for which env vars satisfy an LLM route.
   - `def accepted_credential_envs(route_id, route)`
 - **kestrel_sovereign/llm/service.py** — LLM Service - Unified LLM provider management with remote GPU support.
-  - `class EmbeddingSpaceConflictError`; `class AuditResult`; `def resolve_active_model_selection(llm_service)`; `class LLMServiceError`; `class PolicyDeniedError`; `class LLMServiceAlreadyAttachedError`; `class MandateChangeInProgressError`; `class ModelNotAvailableForRoute`; `…`
+  - `class EmbeddingSpaceConflictError`; `class AuditResult`; `def resolve_active_model_selection(llm_service)`; `class LLMServiceError`; `class AttributionRecordRefused`; `class CorrelationRecord`; `class VisionAdmissionRefused`; `class PolicyDeniedError`; `…`
 - **kestrel_sovereign/llm/sponsor_transport.py** — Request-owned sponsor credentials and wire-level accounting for OpenRouter.
   - `class SponsorTransport`
 - **kestrel_sovereign/llm/streaming.py** — Streaming response logic for LLM Service.
@@ -1350,7 +1352,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/paths.py** — Project-root and package-root resolution.
   - `def package_dir()`; `def agent_workspace_path(storage_path)`; `def project_dir()`; `def load_project_env(home)`; `def spawned_agent_env(project_dir)`; `def spawned_agent_data_key(env, agent_name)`; `class StoragePathOutsideTestRootsError`; `def guard_storage_path(path)`; `…`
 - **kestrel_sovereign/phoenix_supervisor.py** — Host-supervised Arize Phoenix subprocess + same-origin embed helpers (#2570).
-  - `def phoenix_available()`; `def phoenix_enabled()`; `def should_supervise_phoenix()`; `def phoenix_port()`; `def phoenix_grpc_port()`; `def phoenix_host_data_root()`; `def phoenix_working_dir()`; `def legacy_phoenix_working_dir()`; `…`
+  - `def phoenix_available()`; `def phoenix_enabled()`; `def should_supervise_phoenix()`; `def phoenix_port(env)`; `def phoenix_grpc_port(env)`; `def phoenix_host_data_root()`; `def phoenix_working_dir()`; `def legacy_phoenix_working_dir()`; `…`
 - **kestrel_sovereign/privacy.py** — Privacy modes — sovereign-side presets and configuration.
   - `class PrivacyMode`; `class PrivacyConfig`; `def most_restrictive_privacy_mode()`; `def get_privacy_preset(name)`; `def privacy_mode_to_config(mode)`; `def privacy_config_to_mode(config)`
 - **kestrel_sovereign/private_storage.py** — POSIX-oriented custody primitives for sensitive host-runtime files.
@@ -2021,7 +2023,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/visual_computer/docker_human.py** — SDK0.45 human extension over exact-incarnation authenticated Docker IPC.
   - `def human_operation_id(control_id, operation, action_id)`; `def parse(model, value)`; `class DockerHumanControl`
 - **kestrel_sovereign/visual_computer/docker_policy.py** — Canonical reviewed offline Docker browser profile, shared with real verification.
-  - `def verified_seccomp_policy()`; `def verified_host_configuration()`; `def container_arguments(image, identity)`; `def verify_container(record, image, identity)`
+  - `def admitted_platform(info)`; `def verified_seccomp_policy()`; `def verified_host_configuration()`; `def container_arguments(image, identity)`; `def verify_container(record, image, identity)`
 - **kestrel_sovereign/visual_computer/docker_profile/host-config.json** — (configuration)
 - **kestrel_sovereign/visual_computer/docker_profile/seccomp.json** — (configuration)
 - **kestrel_sovereign/visual_computer/egress.py** — Lexical egress custody borrowed from one original visual action RPC.
@@ -2033,7 +2035,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/visual_computer/human_http.py** — Private authenticated manual proxy; no agent tools or raw remote endpoint.
   - `def add_human_routes(router, runtime)`
 - **kestrel_sovereign/visual_computer/inference.py** — One fresh visual proposal through the existing model router and SDK actions.
-  - `class VisualProposal`; `class VisualInference`
+  - `class VisualProposal`; `class VisualPlanError`; `class VisualRecordRefused`; `class VisualRecordRefusedAfterSend`; `def require_record_writable(llm_service)`; `class VisualInference`
 - **kestrel_sovereign/visual_computer/local_worker.py** — Original local two-domain setup and a pinned, finite browser transport.
   - `class LocalWorkerSetupHost`; `def bind_local_worker_hosts(runtime)`; `class LocalTwoDomainProvider`; `class LocalTwoDomainDriver`; `def environment_provider_factory()`; `def computer_driver_factory()`
 - **kestrel_sovereign/visual_computer/native_response.py** — Bounded response mechanics for the finite closed original HTTP owners.
@@ -2048,7 +2050,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/visual_computer/runtime.py** — Canonical host orchestration of the SDK's visual computer contracts.
   - `class VisualAccessDenied`; `class VisualAction`; `class VisualPolicy`; `class VisualComputerRuntime`
 - **kestrel_sovereign/visual_computer/step.py** — One original current visual step; its row is an intent, never an SDK input receipt.
-  - `class StepIntent`; `class PlanningRecord`; `def step_intent(runtime, context, session_id, action_id, …)`; `async def run_step(runtime, context, session_id, action_id, …)`
+  - `class PlanFailure`; `class StepIntent`; `class PlanningRecord`; `def step_intent(runtime, context, session_id, action_id, …)`; `async def run_step(runtime, context, session_id, action_id, …)`
 - **kestrel_sovereign/visual_computer/storage_acquisition.py** — Private SDK acquisition facade over the SAME original encrypted row.
 - **kestrel_sovereign/visual_computer/worker_broker.py** — Fixed two-process TLS/Unix byte bridge; no RPC parser or action authority.
   - `class LaneRole`; `def validate_configuration(value)`; `def server_context(value, role)`; `def require_peer(sock, uid, gid)`; `def require_ipc(value, role)`; `class WorkerLane`; `async def supervise(value, program)`
@@ -2218,13 +2220,15 @@ Repo entry points and standard project files.
 - **scripts/verify_visual_browser_sandbox.py** — Build and verify the local browser substrate using only owned Docker resources.
   - `def verify_result(result)`; `def source_identity()`; `def run(output)`; `def main()`
 - **scripts/verify_visual_browser_worker.py** — Synthetic offline IPC acceptance; invoked by the owned substrate runner.
-  - `def exercise(checked, cid, output)`
+  - `def verify_sandbox_admission(evidence)`; `def exercise(checked, cid, output)`
 - **scripts/verify_visual_docker_adapters.py** — Opt-in real local SDK adapter/browser acceptance, using only owned resources.
   - `async def run(output, socket)`; `def main()`
 - **scripts/verify_visual_docker_egress.py** — Real browser HTTP acceptance against two exclusively owned synthetic servers.
   - `class OriginalCall`; `def owned_server_arguments(image_id, label, program)`; `async def scenario(boundary, image, identity, output)`; `def main()`
 - **scripts/verify_visual_docker_tls.py** — Owned HTTPS/Chromium proof; no public TLS interoperability claim or trust option.
   - `def certificate_authority()`; `def leaf_certificate(authority, hostname)`; `async def scenario(boundary, image, identity, output)`; `def main()`
+- **scripts/visual_conformance_capture.py** — Opt-in, verifier-only Docker conformance evidence capture.
+  - `class CaptureError`; `def proves_owned_container(record)`; `class ConformanceCapture`
 - **scripts/visual_owned_peers.py** — Owned dual-stack TCP fixtures for local Docker verification only.
   - `class OwnedNetworkPeers`
 - **scripts/workload_manager.py** — Workload Manager - Orchestrates all Mac Studio workloads.
@@ -3924,6 +3928,8 @@ Repo entry points and standard project files.
   - `class ProviderAfterNativeError`; `class FailingAfterNativeProvider`; `async def test_host_does_not_adopt_a_native_receipt_whose_original_joined_seal_was_refused(custody, vendor, peer, monkeypatch)`; `async def test_host_retains_original_pod_fact_when_provider_raises_after_native_run(custody, vendor, peer, monkeypatch)`; `async def test_original_native_entry_always_rechecks_spending_between_tls_writes(custody, vendor, peer, monkeypatch, …)`; `async def test_host_finalization_preserves_explicit_original_ack_without_another_write(custody, vendor, peer, monkeypatch, …)`; `async def test_host_finalization_retains_fact_after_original_grant_is_withdrawn(custody, vendor, peer, monkeypatch)`; `async def test_host_finalization_retains_fact_on_actual_original_caller_withdrawal(custody, vendor, peer, monkeypatch)`; `…`
 - **tests/integration/test_visual_computer_product.py** — Opt-in actual keyed host, Docker pixels, local vision and durable output.
   - `async def test_real_local_visual_product(tmp_path, monkeypatch)`
+- **tests/integration/test_visual_computer_remote_inference.py** — Opt-in visual product with REMOTE inference: the same run, a cloud model.
+  - `async def test_real_remote_inference_visual_product(tmp_path, monkeypatch)`
 - **tests/integration/test_visual_control_recovery_backends.py** — Original lost control replies reconcile through native encrypted custody.
   - `async def test_original_lost_worker_reply_survives_host_restart_without_second_control(harness, custody, operation, action)`
 - **tests/integration/test_visual_current_row_composition.py** — Both genuine current owners share one native engine, never late admission.
@@ -3972,6 +3978,12 @@ Repo entry points and standard project files.
   - `async def test_native_recipient_control_cannot_become_unverifiable_watch(native_pg, tmp_path, monkeypatch, route)`
 - **tests/integration/test_wait_resident_custody_pg.py** — Real wait-worker lifetime after hosted bootstrap admission retires (#3385).
   - `async def test_wait_resident_outlives_boot_admission_but_not_original_generation(native_pg, tmp_path, monkeypatch, retirement)`
+- **tests/integration/visual_fixture_custody.py** — Custody of the Docker resources the visual product fixture builds and runs.
+  - `def build_arguments(label, identity, tag, context)`; `class BuildWindow`; `async def retire_fixture_resources(boundary)`
+- **tests/integration/visual_product_run.py** — The visual product run shared by the local and remote inference fixtures.
+  - `class InferenceUnderTest`; `def isolate_environment(tmp_path, monkeypatch)`; `async def run_visual_product(tmp_path, monkeypatch)`
+- **tests/integration/visual_remote_checks.py** — What the remote-inference visual fixture checks, kept apart to run offline.
+  - `def remote_llm_config(route, model)`; `class UsageRecords`; `def require_observable(logger)`; `def summarize(calls)`; `def check_cloud_permitted(mode, processing)`; `def check_local_only_refusal(status, body, calls)`; `def check_callbacks_recorded(custody)`; `def check_served_by(calls, route, model)`
 - **tests/interop/README.md** — Native A2A interoperability — Run `python -m pytest tests/interop/test_a2a_go.py tests/interop/test_native_drainer_shutdown.py` from the Core checkout, using an environment with Core's current dependencies and Go on `PATH`.
 - **tests/interop/a2a_go_peer/go.mod** — —
 - **tests/interop/a2a_go_peer/go.sum** — —
@@ -4100,6 +4112,8 @@ Repo entry points and standard project files.
   - `def assert_unknown_task_admission(error, original)`
 - **tests/shared/owned_task_observation.py** — Observe original task joins and refuse real observation allocations.
   - `def refuse_owned_observation_allocation(monkeypatch, owner)`; `def observe_bounded_asyncio_wait(monkeypatch, before_wait)`; `def observe_owned_task(monkeypatch)`
+- **tests/shared/phoenix_processes.py** — Offline stand-ins for the OS facts the Phoenix supervisor consults.
+  - `class FakeProcess`; `class FakeProcessTable`; `class PhoenixHarness`; `def install_phoenix_harness(monkeypatch)`
 - **tests/shared/postgres_requirement.py** — Make the PostgreSQL leg of dual-backend tests fail instead of skip (#3381).
   - `def mark_native_postgres_cases(items)`; `def postgres_required(environ)`; `def check_session(environ)`; `def is_postgres_case(item)`; `def fail_skipped_postgres_case(item, report)`
 - **tests/shared/postgres_worker_isolation.py** — Give each xdist worker its own PostgreSQL database (#3383).
@@ -5592,6 +5606,8 @@ Repo entry points and standard project files.
   - `def test_adapter_family_maps_to_identity_substrate(vendor, route, model, family, …)`; `def test_composite_preference_selects_matching_route()`; `def test_heterogeneous_route_uses_active_model_family(vendor, model, expected)`; `def test_heterogeneous_route_keeps_explicit_fallback_when_model_is_auto(vendor, expected)`; `def test_plugin_family_is_preserved_without_framework_vendor_branch()`; `def test_missing_runtime_is_explicit_unknown()`; `async def test_exporter_uses_its_agent_llm_service_not_process_global_config()`
 - **tests/unit/test_image_budget.py** — —
   - `def test_budget_projects_native_images_without_mutating_the_outbound_message(message)`
+- **tests/unit/test_image_transport.py** — The image format an outgoing payload actually carries (#3712, rv-3712-2).
+  - `def test_each_adapter_attaches_the_format_it_declares(adapter, expected)`; `def test_a_payload_without_an_image_is_not_sent()`; `def test_an_ambiguous_or_unfamiliar_image_is_unknown(messages)`; `def test_non_dict_entries_are_ignored()`; `def test_codex_turn_input_is_classified_from_the_app_server_items(items, expected)`; `def test_every_reported_value_is_enumerated()`
 - **tests/unit/test_implicit_sessions.py** — Tests for implicit session_id derivation in AsyncConversationStore.
   - `async def store()`; `class TestImplicitSessionDerivation`; `class TestSessionGapBoundary`; `class TestSessionIdRetrieval`; `class TestErrorIsolation`; `class TestSessionGapMinutesCentralized`; `class TestSearchHistorySessionScoping`
 - **tests/unit/test_import_time_home_paths.py** — Paths derived from the home directory resolve when called, not at import (#3104).
@@ -5664,6 +5680,8 @@ Repo entry points and standard project files.
   - `def assertion()`; `def ownership()`; `def document(codec, value)`; `def test_rdf11_projection_round_trips_terms_lineage_temporal_metadata_and_lifecycle(golden_name, object_value, lineage, status, …)`; `def test_rdf11_golden_fixture_is_a_packaged_deterministic_export()`; `def test_serialized_rdf11_import_uses_the_fixed_offline_ntriples_parser()`; `def test_serialized_rdf_import_rejects_non_bytes_before_loading_a_parser()`; `def test_serialized_rdf_parser_enforces_raw_budgets_and_has_no_format_switch()`; `…`
 - **tests/unit/test_knowledge_registry.py** — Focused contracts for the offline semantic knowledge registry.
   - `def test_lookup_has_exact_version_and_digest_round_trip()`; `def test_new_codec_vocabulary_release_preserves_the_existing_immutable_pin()`; `def test_loading_and_resolution_are_offline(monkeypatch)`; `def test_iri_profile_closure_pins_the_normative_rfc3986_source()`; `def test_import_cycle_is_rejected_with_the_cycle_path()`; `def test_missing_import_is_rejected_without_a_fallback()`; `def test_duplicate_namespace_is_rejected()`; `def test_digest_mismatch_is_rejected()`; `…`
+- **tests/unit/test_lease_stream_images_4583.py** — A managed inference lease sees a turn's images on the streaming path (#4583).
+  - `async def lease_service(monkeypatch)`; `async def test_lease_stream_folds_the_image_into_the_human_request(lease_service, continuation)`; `async def test_lease_stream_text_turn_is_sent_unchanged(lease_service)`; `async def test_lease_without_vision_refuses_images_before_any_dispatch(lease_service, images)`; `async def test_lease_stream_formats_the_image_through_the_turn_attempt(lease_service, monkeypatch, continuation, notice)`; `async def test_lease_turn_budget_charges_the_image(lease_service, monkeypatch, images)`
 - **tests/unit/test_legacy_decrypt_fallback.py** — Regression tests for ``decrypt_with_legacy_fallback`` (#1458).
   - `class TestCurrentV2Passthrough`; `class TestPreV2RawAESGCMRecovery`; `class TestRejectionShape`
 - **tests/unit/test_legacy_runpod_paths.py** — Real subprocess refusal controls: no cloud fixture or successful mock.
@@ -5694,6 +5712,8 @@ Repo entry points and standard project files.
   - `def otel_exporter()`; `class TestSpanRedaction`; `class TestDbTelemetryRedaction`; `class TestDbToolCallAndErrorRedaction`; `class TestOtelAttemptFailureRedaction`; `class TestAuditProviderCallRedaction`; `class TestAuditHookPassesRedactFlag`
 - **tests/unit/test_llm_eager_original_close.py** — Actual eager SDK close settles its original native resource registry.
   - `async def test_original_eager_remote_close_reconciles_actual_sdk_resource(tmp_path, monkeypatch)`
+- **tests/unit/test_llm_gaps_4699.py** — #4699 items 2 and 4: two gaps under the visual inference attribution trail.
+  - `async def store(tmp_path)`; `def service(monkeypatch, store)`; `async def test_redacted_call_writes_no_system_prompt_text(service, store, entry)`; `async def test_unredacted_call_keeps_the_system_prompt_preview(service, store, entry)`; `def test_provider_less_entry_is_no_evidence_for_any_vendor(monkeypatch)`; `def test_two_vendors_sharing_an_id_each_answer_for_their_own_routes(monkeypatch)`; `def test_strict_image_gate_refuses_on_a_provider_less_vision_claim(monkeypatch)`; `def test_eager_vision_ignores_a_provider_less_text_only_entry(monkeypatch)`; `…`
 - **tests/unit/test_llm_original_cleanup_admission.py** — Original SDK transports, unpublished owners and usage writers retain custody.
   - `async def test_real_sdk_close_refusal_retains_inventory_and_closes_independent_peer(tmp_path, monkeypatch, refusal)`; `async def test_public_usage_close_retains_original_database_after_native_refusal(tmp_path, monkeypatch)`; `async def test_refused_writer_wrapper_does_not_close_original_writers_database(tmp_path, monkeypatch)`; `async def test_actual_sdk_failed_close_ack_keeps_unpublished_service_fatal(tmp_path, monkeypatch)`
 - **tests/unit/test_llm_provider_capabilities.py** — —
@@ -5830,6 +5850,8 @@ Repo entry points and standard project files.
   - `class TestModelCatalogServiceInit`; `class TestModelCatalogServiceLoad`; `class TestModelCatalogServiceEnrich`; `class TestModelCatalogServiceHelpers`; `class TestCatalogServiceSingleton`; `class TestCatalogWithRealConfig`; `class TestContextLimits`; `class TestTokenCounterCatalogIntegration`; `…`
 - **tests/unit/test_model_discovery.py** — ``discover_all_models`` over fixture vendors: no network, no credentials (#3270).
   - `class NoCredentialsError`; `def fixture_http(monkeypatch)`; `def fixture_catalog(tmp_path, monkeypatch)`; `async def discovery(fixture_http, fixture_catalog, monkeypatch)`; `class TestDiscoveryReturnsOnlyModelInfo`; `class TestVendorFailureOutcomes`; `class TestDiscoveryFilters`; `class TestDiscoveryCache`; `…`
+- **tests/unit/test_model_discovery_cache_path.py** — Where the model discovery cache lives (``KESTREL_MODEL_DISCOVERY_CACHE_FILE``).
+  - `def default_cache(tmp_path, monkeypatch)`; `def configured_cache(tmp_path, monkeypatch)`; `def test_the_variable_is_a_registered_runtime_path()`; `def test_unset_or_empty_keeps_the_package_default(tmp_path, monkeypatch, default_cache, unset)`; `def test_writes_go_to_the_configured_file_and_not_the_default(tmp_path, default_cache, configured_cache)`; `def test_reads_come_from_the_configured_file_and_not_the_default(tmp_path, default_cache, configured_cache)`; `def test_a_missing_configured_file_does_not_fall_back_to_the_default(tmp_path, default_cache, configured_cache)`; `def test_the_package_default_is_held_to_the_test_storage_guard(tmp_path, monkeypatch, storage_path_refusals, unset)`; `…`
 - **tests/unit/test_model_discovery_health_surface.py** — A dead model-discovery credential must be visible on the health surface (#3190).
   - `class TestModelDiscoveryCheck`; `class TestLlmServiceSurfacesDroppedMandate`; `class TestRegisteredInTheSharedList`; `class TestWorstStatus`
 - **tests/unit/test_model_discovery_shared_snapshot.py** — Every service on a host reports discovery for the catalog it reads (#3197).
@@ -6064,8 +6086,10 @@ Repo entry points and standard project files.
   - `class TestLighthouseConstructorContract`; `class TestLighthouseResolverOwnsTheKey`; `class TestLLMServiceDisabledFlag`
 - **tests/unit/test_phoenix_assets_redirect.py** — Root-absolute Phoenix chunk requests redirect into the /phoenix cookie scope.
   - `def client(monkeypatch)`; `def test_serving_the_host_leaves_its_app_state_as_it_found_it(monkeypatch)`; `def test_assets_redirects_unauthenticated_into_phoenix_scope(client)`; `def test_assets_404_when_phoenix_not_supervised(client)`; `def test_assets_post_stays_protected(client)`
+- **tests/unit/test_phoenix_port_ownership.py** — Regression tests for Phoenix port-ownership decisions.
+  - `def harness(monkeypatch)`; `def test_second_host_refuses_collector_on_its_http_port(tmp_path, harness)`; `def test_second_host_refuses_collector_on_its_grpc_port(tmp_path, harness)`; `def test_holder_hidden_from_the_listener_lookup_is_caught_by_the_bind_probe(tmp_path, harness)`; `def restored_app_state()`; `def test_real_lifespan_does_not_advertise_otlp_for_a_foreign_collector(monkeypatch, harness, restored_app_state)`; `def test_serving_orphan_is_refused_with_an_actionable_message(tmp_path, harness)`; `def test_reused_pid_record_is_stale_and_discarded_without_signal(tmp_path, harness)`; `…`
 - **tests/unit/test_phoenix_supervisor.py** — Tests for the host-supervised Phoenix subprocess + reverse proxy (#2570).
-  - `def test_defaults(monkeypatch)`; `def test_port_overrides(monkeypatch)`; `def test_enabled_requires_installed(monkeypatch)`; `def test_enabled_when_installed(monkeypatch)`; `def test_opt_out_flag(monkeypatch)`; `def test_supervision_suppressed_under_pytest(monkeypatch)`; `def test_supervision_active_outside_pytest(monkeypatch)`; `def test_supervision_off_when_disabled_outside_pytest(monkeypatch)`; `…`
+  - `def phoenix_harness(monkeypatch)`; `def test_defaults(monkeypatch)`; `def test_port_overrides(monkeypatch)`; `def test_port_readers_take_a_childs_environment(monkeypatch)`; `def test_enabled_requires_installed(monkeypatch)`; `def test_enabled_when_installed(monkeypatch)`; `def test_opt_out_flag(monkeypatch)`; `def test_supervision_suppressed_under_pytest(monkeypatch)`; `…`
 - **tests/unit/test_pii_detector.py** — Tests for the PII Detection module.
   - `def detector()`; `class TestRegexDetection`; `class TestAnonymization`; `class TestNERDetection`; `class TestPIIReport`; `class TestGlobalSingleton`; `class TestEdgeCases`; `class TestEntityOnlyDetection`
 - **tests/unit/test_pin_quotas.py** — Tests for pin quota enforcement, monitoring, and admin bulk-unpin.
@@ -6864,6 +6888,8 @@ Repo entry points and standard project files.
   - `async def test_get_response_sends_the_tools_as_function_declarations()`; `async def test_plain_stream_refuses_tools_before_native_request()`; `async def test_a_request_without_tools_carries_no_tools_key(tools)`; `async def test_a_request_with_nothing_to_configure_still_sends_no_config()`; `async def test_tools_travel_alongside_the_other_request_settings()`; `async def test_a_function_call_part_becomes_a_tool_call()`; `async def test_a_part_whose_function_call_is_none_never_becomes_a_tool_call()`; `async def test_streaming_with_tools_surfaces_the_call_end_to_end()`; `…`
 - **tests/unit/test_virtual_clock.py** — Tests for the loop-clock helpers in ``tests/utils/virtual_clock.py``.
   - `async def test_wait_observation_preserves_exact_futures_outcomes_and_bounds(failed, keyword)`; `async def test_wait_observation_restores_native_wait_after_invalid_input()`; `async def test_wait_observation_does_not_admit_a_single_future_as_an_iterable()`; `async def test_wait_observation_does_not_consume_one_shot_iterables()`; `async def test_wait_observer_cancellation_does_not_cancel_original_member()`; `def test_resuming_virtual_loop_keeps_its_origin_and_original_pending_timer()`; `def test_advanceable_clock_keeps_real_time_and_jumps_forward()`; `async def test_advance_brings_an_armed_deadline_due()`; `…`
+- **tests/unit/test_vision_admission_3712.py** — The strict visual gate names what it checked and what it refused (#3712).
+  - `async def test_an_admitted_attempt_lists_only_the_checks_that_ran(lease_service, capabilities, checks)`; `async def test_a_refusal_names_the_first_check_that_failed(lease_service, case, failed, passed)`; `async def test_a_lease_is_refused_without_reading_the_shared_model_cache(lease_service)`; `async def test_a_gate_that_runs_again_reports_only_its_last_run(lease_service)`; `async def test_codex_leaves_its_model_check_to_its_own_attempt(lease_service)`; `def test_a_refusal_carries_only_enumerated_checks()`; `async def test_a_lease_visual_call_is_refused_by_name_and_sends_nothing(lease_service, caplog)`; `async def test_a_lease_refusal_leaves_the_lease_serving_text(lease_service)`; `…`
 - **tests/unit/test_visual_browser_controller.py** — Private browser worker execution boundaries; no host capability is enabled.
   - `class Page`; `def controller()`; `async def action(driver, session)`; `def control(session, operation, request_id)`; `async def test_accepted_input_is_not_replayed_and_different_reuse_conflicts()`; `async def test_cancelled_accepted_effect_remains_unknown_without_replay()`; `async def test_pending_pause_fences_queued_input_and_drains_accepted_effect(operation)`; `async def test_close_uncertainty_cannot_be_resumed_or_claimed_closed()`; `…`
 - **tests/unit/test_visual_browser_human.py** — Candidate SDK contract against the actual worker state engine; no isolation claim.
@@ -6875,11 +6901,13 @@ Repo entry points and standard project files.
 - **tests/unit/test_visual_browser_substrate.py** — Substrate admission/cleanup checks; the real browser probe is opt-in.
   - `def network_fixture()`; `def peer_double_for_substrate_lifecycle_tests(monkeypatch)`; `def container()`; `def test_container_admission_and_command_agree_on_isolation()`; `def test_refuses_weakened_actual_docker_configuration(field, value)`; `def test_refuses_wrong_owner_image_and_implicit_image_volumes()`; `def evidence()`; `def test_refuses_incomplete_or_unverified_browser_evidence(change)`; `…`
 - **tests/unit/test_visual_browser_worker.py** — Real private IPC against an in-memory page; Docker proof runs separately.
-  - `def ipc_dir()`; `def controller()`; `def message(operation, arguments)`; `async def exchange(path, request)`; `async def test_socket_auth_scope_limits_and_no_private_error_echo(ipc_dir)`; `async def test_lost_transport_response_reconciles_without_repeating_effect(ipc_dir)`; `async def test_ipc_observation_and_control_share_the_execution_fence(ipc_dir)`; `async def test_excess_connections_do_not_queue_private_requests(ipc_dir)`; `…`
+  - `def ipc_dir()`; `def controller()`; `def message(operation, arguments)`; `async def exchange(path, request)`; `async def test_socket_auth_scope_limits_and_no_private_error_echo(ipc_dir)`; `async def test_unrepresentable_deadline_gets_a_refusal_reply_not_a_lost_one(ipc_dir)`; `async def test_lost_transport_response_reconciles_without_repeating_effect(ipc_dir)`; `async def test_ipc_observation_and_control_share_the_execution_fence(ipc_dir)`; `…`
 - **tests/unit/test_visual_browser_worker_verifier.py** — Reject misleading real-worker acceptance reports before claiming expiry.
-  - `def test_worker_verifier_requires_normal_physical_expiry(tmp_path, exit_code, after_expiry, oom, …)`
+  - `def test_worker_verifier_requires_normal_physical_expiry(tmp_path, exit_code, after_expiry, oom, …)`; `def test_worker_verifier_requires_complete_sandbox_admission(tmp_path, change)`; `def test_worker_verifier_refuses_the_old_minimal_admission_record(tmp_path)`
 - **tests/unit/test_visual_browser_workspace.py** — Workspace Linux filesystem guards; real SDK/Chromium proof is opt-in.
   - `def transport(tmp_path)`; `def export(session)`; `def incoming(session)`; `async def test_broker_retires_original_filesystem_transfer_without_work_capacity(transport, direction, fenced)`; `async def test_export_is_frozen_idempotent_and_released_ids_do_not_reexport(transport)`; `async def test_takeover_fences_data_while_cleanup_remains_available(transport)`; `def test_actual_filesystem_refuses_link_and_special_file_escapes(transport, tmp_path, kind)`; `def test_import_checks_each_payload_retry_and_partial_abort(transport)`; `…`
+- **tests/unit/test_visual_conformance_capture.py** — Synthetic proofs for verifier-only conformance capture; no daemon is reached.
+  - `def cli(value)`; `def container(owner, status)`; `def worker_image()`; `def no_docker_cli(monkeypatch)`; `def synthetic_source(monkeypatch)`; `class Held`; `def fixed_replies(monkeypatch, replies, calls)`; `def capture_for(root, owner)`; `…`
 - **tests/unit/test_visual_docker_adapters.py** — SDK adapter authority/identity regression checks; real Docker is separate.
   - `def provider()`; `def request()`; `def record(identity)`; `async def test_capabilities_quote_and_refused_advanced_profiles()`; `def test_driver_factory_refuses_implicit_or_remote_configuration(settings)`; `async def test_stable_private_credentials_bind_exact_process_incarnation(monkeypatch)`; `async def test_open_validates_identity_and_expiry_before_sending_credentials(monkeypatch)`; `async def test_release_does_not_turn_owner_mismatch_into_physical_absence(monkeypatch)`; `…`
 - **tests/unit/test_visual_docker_adapters_verifier.py** — Evidence/cleanup guard tests; only the opt-in daemon run proves isolation.
@@ -6892,10 +6920,14 @@ Repo entry points and standard project files.
   - `def session()`; `async def test_each_human_rpc_uses_exact_purpose_original_id_and_child(operation, monkeypatch)`; `async def test_grant_revocation_after_inspect_refuses_final_dispatch(operation, monkeypatch)`; `async def test_post_acceptance_reply_loss_is_unknown_and_missing_guard_refuses(monkeypatch)`; `def test_invalid_human_worker_model_is_unknown_not_invalid_client_input(model_name)`
 - **tests/unit/test_visual_docker_workspace_guard.py** — Retained workspace authority reaches the same native stdin guard as input.
   - `def session()`; `async def test_data_rpc_borrows_exact_original_id_in_owned_child(operation, arguments, monkeypatch)`; `async def test_revoked_original_transfer_after_inspect_cannot_dispatch(monkeypatch)`; `async def test_revoked_private_reply_after_native_acceptance_remains_unknown(monkeypatch)`; `async def test_retained_cleanup_never_borrows_new_data_authority(operation, monkeypatch)`; `async def test_priority_control_physically_joins_workspace_borrower(monkeypatch)`; `def test_factory_rejects_invalid_workspace_guard()`
+- **tests/unit/test_visual_fixture_custody.py** — Cleanup of the visual product fixture's own Docker resources, against a scripted daemon.
+  - `class Daemon`; `def test_the_build_removes_a_failed_steps_container_and_reuses_no_older_image()`; `async def test_a_completed_run_removes_its_image_and_intermediates()`; `async def test_an_image_tagged_after_the_build_timed_out_is_still_found_and_removed()`; `async def test_a_timed_out_builds_committed_step_is_recorded_not_removed()`; `async def test_an_image_that_appears_after_a_completed_build_is_not_the_builds()`; `async def test_images_that_existed_before_the_build_are_never_candidates()`; `async def test_a_tagged_image_that_arrives_during_the_build_is_recorded_not_an_orphan()`; `…`
 - **tests/unit/test_visual_native_dispatch_fact.py** — Concrete native facts require their original live invocation and settlement.
   - `def originals()`; `async def test_native_non_dispatch_fact_cannot_be_copied_rebound_or_used_after_retirement(monkeypatch)`; `async def test_done_native_task_without_physical_settlement_is_not_negative_proof(monkeypatch)`; `async def test_possible_native_stdin_write_cannot_become_a_negative_receipt(tmp_path, monkeypatch)`; `async def test_rpc_without_original_native_settlement_never_mints_negative_proof(monkeypatch)`
 - **tests/unit/test_visual_owned_peers.py** — Fixture ownership/refusal guards; only the daemon proof establishes isolation.
   - `def fixture()`; `def peer(tmp_path, invoke)`; `def test_refusal_result_must_identify_both_exact_owned_endpoints(tmp_path)`; `def test_network_data_admission_requires_exact_owned_internal_dual_stack(tmp_path, field, value)`; `async def test_lost_network_create_response_can_only_retire_the_original_owned_network(tmp_path)`; `async def test_cleanup_rejects_replacement_owner_and_unknown_daemon_failure(tmp_path)`; `def native_probe(monkeypatch)`; `def test_native_probe_validates_all_facts_before_any_connect(monkeypatch, target)`; `…`
+- **tests/unit/test_visual_remote_checks.py** — The remote-inference visual fixture's checks, driven by recorded usage lines.
+  - `def call(provider, model, success)`; `def usage()`; `def test_usage_records_parse_the_line_the_router_logs(usage)`; `def test_usage_lines_on_another_logger_are_not_counted(usage)`; `def test_router_still_logs_usage_in_the_parsed_format()`; `def test_require_observable_refuses_a_silenced_logger()`; `def test_refusal_passes_on_the_planner_refusal_with_no_call()`; `def test_refusal_fails_on_any_other_answer(status, body)`; `…`
 - **tests/unit/test_wait_fallback_driver.py** — Fallback wait-reconcile driver + reconcile serialization (#2729 P1).
   - `async def db(tmp_path, sqlite_database_factory)`; `def test_fallback_due_when_no_reconciler_yet()`; `def test_fallback_due_when_never_reconciled()`; `def test_fallback_stands_down_when_recently_reconciled()`; `def test_fallback_due_when_stale()`; `async def test_post_all_features_loaded_starts_fallback_task()`; `async def test_post_all_features_loaded_noop_without_wait_registry()`; `async def test_concurrent_reconciles_emit_one_signal(db)`; `…`
 - **tests/unit/test_wait_ownership_validation.py** — Provider/handle ownership validation + restart re-arm for wait watches (#2729).
@@ -6948,6 +6980,10 @@ Repo entry points and standard project files.
   - `def programs(tmp_path)`; `def test_helper_source_refuses_preexisting_replacement(programs, replacement)`; `def test_method_source_refuses_original_code_with_foreign_globals(programs)`; `def test_retained_helper_identity_does_not_allow_changed_program(programs)`; `def test_canonical_decoder_rejects_source_replacement_and_changed_retained_code(monkeypatch, replacement)`
 - **tests/unit/visual_computer/test_action_dispatch_recovery.py** — Actual SQLite preparation/CAS/control races and original worker receipts.
   - `async def handback(h, ctx, session)`; `async def next_input(h, ctx, session)`; `async def test_stop_between_acceptance_and_dispatch_retires_only_known_no_effect(harness, monkeypatch, at)`; `async def test_viewer_frame_cas_race_does_not_leave_a_permanent_input_wedge(harness, monkeypatch, at)`; `async def test_prepared_restart_is_denied_but_dispatch_cas_is_one_shot(harness)`; `async def unavailable()`; `async def test_lost_dispatch_ack_never_authorizes_a_second_dispatch(harness, monkeypatch)`; `async def test_generic_driver_conflict_after_effect_is_never_a_negative_receipt(harness)`; `…`
+- **tests/unit/visual_computer/test_attribution_metadata_withheld_4699.py** — A visual plan whose model-call row cannot be joined says so (#4699 item 5).
+  - `async def test_an_elided_mode_reports_metadata_withheld_and_the_next_plan_runs(inference, tmp_path, mode)`; `async def test_an_unreadable_policy_reports_metadata_withheld(inference, tmp_path)`; `async def test_a_mode_that_keeps_metadata_reports_first_call(inference, tmp_path, mode)`; `async def test_anonymous_with_the_identifiers_intact_reports_first_call(inference, tmp_path, monkeypatch)`; `async def test_anonymous_that_alters_an_identifier_reports_metadata_withheld(inference, tmp_path, monkeypatch)`; `async def test_an_anonymizer_failure_reports_metadata_withheld(inference, tmp_path, monkeypatch)`; `async def test_a_withheld_row_does_not_stop_the_fallback_route(inference, tmp_path)`; `async def test_not_recorded_wins_over_metadata_withheld(inference, tmp_path)`; `…`
+- **tests/unit/visual_computer/test_attribution_store_4699.py** — No screenshot leaves unless its model-call row can be written (#4699 item 1).
+  - `async def test_no_store_refuses_a_plan_by_name_before_it_observes(inference)`; `async def test_no_store_refuses_a_step_before_it_claims_so_the_session_recovers(inference)`; `async def test_health_names_a_missing_store(inference)`; `async def test_a_failed_row_keeps_the_attribution_as_not_recorded(inference, caplog)`; `async def test_a_step_whose_row_failed_reports_not_recorded(inference)`; `async def test_after_a_failed_row_the_next_plan_is_refused_until_a_row_lands(inference)`; `async def test_a_row_of_another_modality_clears_the_latch(inference)`; `async def test_a_non_visual_call_with_a_raising_store_still_answers(inference)`; `…`
 - **tests/unit/visual_computer/test_broker_expiry.py** — Broker lifetime boundaries with real owned Tasks and explicitly scripted IO.
   - `class Clock`; `def clock(monkeypatch)`; `def configuration(clock, role)`; `class Listener`; `async def test_expired_accept_revokes_without_poisoning_original_retirement(clock, step)`; `async def test_lane_check_cannot_extend_lifetime_after_backward_wall_step(clock)`; `async def test_unexpired_accept_retains_actual_control_and_native_errors(clock, kind)`; `async def test_lane_timer_keeps_original_monotonic_deadline_when_serve_starts_late(clock, monkeypatch)`; `…`
 - **tests/unit/visual_computer/test_broker_revocation_join.py** — Lane revocation joins the original sub-operations before retirement.
@@ -6958,6 +6994,8 @@ Repo entry points and standard project files.
   - `def test_distinct_groups_and_private_factory_settings(monkeypatch)`; `def test_duplicate_or_missing_factories_fail_without_fallback(monkeypatch)`
 - **tests/unit/visual_computer/test_docker_absence.py** — Native Docker absence facts stay exact and never classify transport errors.
   - `def test_exact_volume_api_refusal_proves_absence()`; `def test_incomplete_foreign_or_transport_refusal_is_not_absence(arguments, code, output, error)`; `def test_exact_network_api_refusal_proves_absence()`; `def test_network_wrong_target_kind_incomplete_and_transport_errors_remain_unknown(arguments, code, output, error)`; `def test_original_exact_daemon_formats_remain_supported(kind, prefix, code)`; `async def test_canonical_boundary_wires_native_response_classification(tmp_path, monkeypatch, style)`; `async def test_original_docker_cli_reaps_after_work_is_withdrawn(tmp_path, monkeypatch)`
+- **tests/unit/visual_computer/test_docker_platform.py** — Fail-closed platform checks using synthetic daemon info.
+  - `def boundary_with_info(info)`; `def test_the_admitted_engines_are_exactly_the_measured_releases()`; `async def test_reviewed_platform_is_accepted(version)`; `async def test_unreviewed_platform_is_rejected(field, value)`; `async def test_malformed_daemon_info_is_rejected()`; `async def test_non_object_daemon_info_is_rejected(daemon_info)`; `def test_daemon_info_that_is_not_an_object_is_never_admitted(info)`; `def worker_with_info(info)`; `…`
 - **tests/unit/visual_computer/test_driver_borrower_cancellation.py** — Driver-owned child cancellation is distinct from its original caller's Stop.
   - `async def borrowed(visual_host, harness, monkeypatch, tmp_path)`; `async def stop(b)`; `def submit(b, boundary)`; `async def assert_unknown_original(b)`; `async def test_session_stop_is_unknown_without_cancelling_original_caller(borrowed, boundary)`; `async def test_genuine_caller_cancellation_remains_original_control(borrowed, boundary)`; `async def test_stop_and_repeated_caller_cancellation_hold_exact_cleanup_and_map(borrowed, boundary)`; `class NativeAbort`; `…`
 - **tests/unit/visual_computer/test_egress.py** — —
@@ -6997,7 +7035,9 @@ Repo entry points and standard project files.
 - **tests/unit/visual_computer/test_human_transport_registration_race.py** — Actual authenticated host ASGI/SQLite with controlled SDK pixels only.
   - `async def test_original_revoke_ack_prevents_post_fence_transport_snapshot_delivery(visual_host, harness, monkeypatch, tmp_path)`
 - **tests/unit/visual_computer/test_inference.py** — Real router and OpenAI image transport; only the model server is scripted.
-  - `async def inference(harness, monkeypatch, tmp_path)`; `async def test_actual_router_transports_image_and_proposal_uses_canonical_receipt(inference)`; `async def test_changed_screen_after_model_never_rebinds_the_proposed_action(inference)`; `async def test_blind_route_is_not_dispatched_and_fallback_keeps_image(inference)`; `async def test_all_blind_routes_explicitly_refuse_without_model_submission(inference)`; `async def test_private_native_model_error_never_enters_adapter_or_host_logs(inference, caplog)`; `async def test_unknown_vision_evidence_never_becomes_family_level_fallback(inference, mode)`; `async def test_takeover_fence_blocks_native_dispatch_or_delivery_and_fallback(inference, phase)`; `…`
+  - `def recording_store()`; `async def inference(harness, monkeypatch, tmp_path)`; `async def test_actual_router_transports_image_and_proposal_uses_canonical_receipt(inference)`; `async def test_changed_screen_after_model_never_rebinds_the_proposed_action(inference)`; `async def test_blind_route_is_not_dispatched_and_fallback_keeps_image(inference)`; `async def test_all_blind_routes_explicitly_refuse_without_model_submission(inference)`; `async def test_private_native_model_error_never_enters_adapter_or_host_logs(inference, caplog)`; `async def test_unknown_vision_evidence_never_becomes_family_level_fallback(inference, mode)`; `…`
+- **tests/unit/visual_computer/test_inference_attribution.py** — Which route saw a visual observation (#3712, rulings rv-3712-1 and rv-3712-1a).
+  - `async def test_plan_reports_the_route_that_answered_and_labels_its_row(inference, caplog)`; `async def test_every_route_that_received_the_screenshot_is_attributed(inference, caplog)`; `async def test_no_visual_content_reaches_any_attribution_sink(inference, caplog)`; `async def test_step_rows_carry_the_action_and_a_repeat_is_not_retained(inference)`; `async def test_step_id_that_is_not_a_token_is_labelled_by_its_digest(inference)`; `async def test_unstamped_response_is_unknown_never_the_requested_model(inference)`; `async def test_an_image_stamp_outside_the_closed_sets_is_unknown(inference, stamp)`; `def test_attempt_locality_is_local_only_for_a_local_route(provider_name, route, expected)`; `…`
 - **tests/unit/visual_computer/test_launch_settlement.py** — Original native launch facts require real exec/reap and exact gated owners.
   - `def executable(tmp_path, name, body)`; `async def test_real_exec_refusal_settles_original_action_and_dedup(harness, monkeypatch, tmp_path, code, …)`; `async def test_factory_accept_then_raise_keeps_payload_gated_and_exact_owners_joined(monkeypatch, tmp_path, at, eager)`; `async def test_launch_result_publication_failure_reaps_retained_exact_process(monkeypatch, tmp_path)`; `async def test_possible_partial_stdin_remains_unknown_after_exact_reap(monkeypatch, tmp_path)`; `async def test_repeated_cancellation_joins_accepted_launch_without_stdin(monkeypatch, tmp_path)`; `async def test_foreign_launch_error_after_acceptance_is_unknown_not_exec_refusal(monkeypatch, tmp_path)`; `async def test_opaque_task_factory_keeps_explicit_native_dispatch_debt(tmp_path)`; `…`
 - **tests/unit/visual_computer/test_lifecycle_borrow_failures.py** — Lifecycle sweeps retain a failed session and continue healthy sessions.
@@ -7034,8 +7074,10 @@ Repo entry points and standard project files.
   - `def leaves(error)`; `async def controlled_setup(harness, monkeypatch, tmp_path)`; `async def admit(setup, request_id)`; `async def test_failed_setup_debt_does_not_abort_later_original_session(controlled_setup, monkeypatch, sweep, admission_task)`; `async def test_setup_completion_reports_retirement_not_closer_caller_cancellation(controlled_setup, monkeypatch, physical)`; `async def test_readonly_precreate_refusal_does_not_exhaust_original_request_capacity(harness, monkeypatch, tmp_path)`
 - **tests/unit/visual_computer/test_step.py** — The original same-row native claim precedes every planning call.
   - `async def test_current_native_claim_queued_before_later_stream_consumer_checks_it_at_commit(inference, monkeypatch, revoke)`; `async def step(x, ctx, sid)`; `async def test_claim_before_inference_same_id_receipt_no_second_model(inference)`; `async def test_no_action_host_terminal_is_not_sdk_receipt(inference)`; `async def test_failed_planning_stays_charged_no_replan_or_generic_abandon(inference)`; `async def test_act_withdrawn_before_native_model_send_admits_no_model(inference)`; `async def test_configuration_withdrawal_after_dispatch_cas_before_effect(inference, monkeypatch)`; `async def test_copied_step_owner_cannot_close_original_intent(inference)`; `…`
+- **tests/unit/visual_computer/test_step_failed_4709.py** — A step whose plan failed before any proposal was bound ends ``failed`` (#4709).
+  - `def test_planning_and_finished_records_serialize_as_before()`; `def test_a_record_carries_a_failure_only_when_failed_and_only_closed_values(fields)`; `def test_a_plan_failure_holds_the_same_rules()`; `def test_code_before_the_failed_state_cannot_open_a_failed_row()`; `async def test_a_strict_vision_refusal_after_the_claim_ends_the_step_failed(inference, monkeypatch)`; `async def test_every_ordinary_route_refused_ends_the_step_provider_failed_with_nothing_sent(inference, monkeypatch)`; `async def test_a_refused_route_then_one_that_took_the_screenshot_ends_the_step_provider_failed_with_some_sent(inference)`; `async def test_a_record_store_refusal_after_the_claim_ends_the_step_failed(inference, monkeypatch)`; `…`
 - **tests/unit/visual_computer/test_step_host.py** — Real feature caller binding and private diagnostics for the same-row step.
-  - `async def test_step_feature_binds_original_host_and_does_not_replan(visual_host, monkeypatch)`; `def test_step_classifier_redacts_actual_prompt_request_result()`
+  - `class RecordingService`; `async def test_step_feature_binds_original_host_and_does_not_replan(visual_host, monkeypatch)`; `def test_step_classifier_redacts_actual_prompt_request_result()`
 - **tests/unit/visual_computer/test_two_domain_acquire_order.py** — Real acquiring ACK before first possible create, after read-only checks.
   - `async def test_original_acquiring_ack_precedes_create_and_requires_verified_cleanup(local_setup, monkeypatch)`
 - **tests/unit/visual_computer/test_two_domain_lifecycle.py** — Lifecycle caller regression with real Host/Runtime/driver/SQLite.
@@ -7050,6 +7092,8 @@ Repo entry points and standard project files.
   - `async def test_original_pending_control_refuses_other_stop_and_reconciles_same_id(visual_host, harness, monkeypatch, tmp_path, …)`
 - **tests/unit/visual_computer/test_unused_local_setup_retirement.py** — Unused issued setup follows the existing encrypted no-acquisition CAS.
   - `async def test_unused_issued_setup_retires_original_unacquired_row(local_setup, monkeypatch, withdrawal)`
+- **tests/unit/visual_computer/test_vision_refusal.py** — A visual plan on a managed inference lease is refused, by name (#3712).
+  - `async def test_a_lease_plan_is_refused_by_name_and_sends_nothing(inference, monkeypatch)`; `async def test_a_lease_plan_over_http_is_visual_unsupported(visual_host, harness, lease_service, monkeypatch)`
 - **tests/unit/visual_computer/test_worker_bootstrap_retirement.py** — Pre-admission deadlines in real packaged programs; no native-worker proof.
   - `async def test_bootstrap_deadline_retires_before_configuration_or_native_admission(monkeypatch, tmp_path, canonical_private_worker_programs, role)`; `async def test_bootstrap_wait_preserves_original_cancellation_or_process_retirement(tmp_path, process_signals, withdrawal)`
 - **tests/unit/visual_computer/test_worker_create_outcome.py** — Interrupted create receipts through real Host/SQLite and original closers.
