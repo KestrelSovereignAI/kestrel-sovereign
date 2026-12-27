@@ -8,8 +8,11 @@ route refused by the model-call store must then say nothing was sent, not
 that the screenshot had already gone to the Codex route.
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 
+from kestrel_sovereign.llm import codex_adapter as codex_module
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.llm.codex_app_server import CodexAppServerError
 from kestrel_sovereign.llm.image_transport import (
@@ -21,6 +24,7 @@ from kestrel_sovereign.llm.image_transport import (
     VISION_REFUSAL_TEXT,
 )
 from kestrel_sovereign.visual_computer.inference import VisualRecordRefused, VisualRecordRefusedAfterSend
+from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
 from tests.unit.test_lease_stream_images_4583 import (
     _cold_model_cache as _cold_model_cache,  # noqa: PLC0414 - autouse fixture reexport
 )
@@ -28,6 +32,7 @@ from tests.unit.visual_computer.test_attribution_store_4699 import _plan, _Store
 from tests.unit.visual_computer.test_inference import (
     inference as inference,  # noqa: PLC0414 - explicit pytest fixture reexport
 )
+from tests.unit.visual_computer.test_step_failed_4709 import _RouteRaises
 
 
 class _CodexAttempt(CodexAdapter):
@@ -62,17 +67,47 @@ def _codex_first(x, *turns):
     return adapter
 
 
-def _store_refuses_after_the_first_row(x):
-    """The first route's row lands; another call's row then fails, so the
+def _real_codex_first(x, monkeypatch):
+    """The real Codex adapter on the first route, over the scripted
+    app-server the Codex adapter tests use. Its turn input loses the image at
+    the materializing seam (as ``test_vision_admission_3712`` induces it), so
+    the adapter's own payload check refuses before ``turn/start``."""
+    materialize = codex_module._materialize_app_server_data_images
+
+    def drop_images(request_input, **kwargs):
+        return materialize([item for item in request_input if item.get("type") != "image"], **kwargs)
+
+    monkeypatch.setattr(codex_module, "_materialize_app_server_data_images", drop_images)
+    adapter = _adapter_with(_TEXT_TURN)
+    app = adapter._client
+    app.aclose = AsyncMock()
+    original_request = app.request
+
+    async def request(method, params=None, *, timeout):
+        if method == "model/list":
+            app.requests.append((method, params))
+            return {"data": [{"model": "gpt-4o", "isDefault": True, "inputModalities": ["text", "image"]}]}
+        return await original_request(method, params, timeout=timeout)
+
+    app.request = request
+    x.service.providers[0] = {**x.service.providers[0], "adapter": adapter, "client": None}
+    return app
+
+
+def _store_refuses_after_the_first_row(x, rows=1):
+    """The first ``rows`` rows land; another call's row then fails, so the
     model-call store refuses the next route before dispatch (#4699)."""
     store = _Store()
     x.service.set_observability_store(store)
     ledger = x.service._llm_call_ledger()
     landed = ledger.landed
+    count = [0]
 
     def landed_then_another_call_failed():
         landed()
-        ledger.failed(RuntimeError("another call's row"))
+        count[0] += 1
+        if count[0] == rows:
+            ledger.failed(RuntimeError("another call's row"))
 
     ledger.landed = landed_then_another_call_failed
     return store
@@ -110,3 +145,40 @@ async def test_a_codex_attempt_that_sent_the_image_is_named(inference, turns):
     assert "openai:first" in str(refused.value) and x.posts == []
     [row] = store.rows
     assert row["metadata"]["image_transport"] == CODEX_IMAGE_URL
+
+
+@pytest.mark.asyncio
+async def test_the_real_codex_adapters_payload_refusal_is_not_named_as_a_send(inference, monkeypatch):
+    """The same case through the real adapter: its payload check refuses
+    before ``turn/start``, so the refusal names no route."""
+    x = inference
+    app = _real_codex_first(x, monkeypatch)
+    store = _store_refuses_after_the_first_row(x)
+    with pytest.raises(VisualRecordRefused) as refused:
+        await _plan(x)
+    assert type(refused.value) is VisualRecordRefused
+    assert refused.value.reason == ATTRIBUTION_STORE_FAILING
+    assert "openai:first" not in str(refused.value)
+    assert all(method != "turn/start" for method, _ in app.requests) and x.posts == []
+    [row] = store.rows
+    assert row["metadata"]["image_transport"] == NOT_SENT
+    assert row["metadata"]["refused_check"] == PAYLOAD_CARRIES_IMAGE
+
+
+@pytest.mark.asyncio
+async def test_a_route_that_sent_before_a_refused_codex_attempt_is_the_one_named(inference):
+    """Route A sent the screenshot and failed; Codex route B refused at its
+    payload check; the store then refuses route C. The refusal names A, the
+    last route the image reached, not B."""
+    x = inference
+    x.service.providers[0]["adapter"] = _RouteRaises(RuntimeError("route down"))
+    x.service.providers.append({**x.service.providers[1], "name": "openai:third", "route": "third"})
+    x.service.providers[1] = {**x.service.providers[1], "adapter": _CodexAttempt("refused")}
+    store = _store_refuses_after_the_first_row(x, rows=2)
+    with pytest.raises(VisualRecordRefusedAfterSend) as refused:
+        await _plan(x)
+    assert refused.value.attribution["provider"] == "openai:first"
+    assert "openai:second" not in str(refused.value) and x.posts == []
+    first, second = store.rows
+    assert first["metadata"]["image_transport"] != NOT_SENT
+    assert second["metadata"]["image_transport"] == NOT_SENT
