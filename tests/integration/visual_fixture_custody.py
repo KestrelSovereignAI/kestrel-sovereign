@@ -70,6 +70,22 @@ import json
 from kestrel_sdk.resources import ResourceNotFound
 
 
+CONTAINERD_IMAGE_STORE = ["driver-type", "io.containerd.snapshotter.v1"]
+
+
+async def require_containerd_image_store(boundary):
+    """Refuse a daemon on the classic image store before anything is built.
+
+    Every measurement above was taken on the containerd image store, where
+    ``image rm`` reports only image IDs. The classic store also reports each
+    layer it frees as ``Deleted:``. None of those IDs is in the proof, so a
+    correct removal would be refused as reaching beyond the run.
+    """
+    status = json.loads(await boundary.invoke(["info", "--format", "{{json .DriverStatus}}"]))
+    if CONTAINERD_IMAGE_STORE not in (status or []):
+        raise RuntimeError(f"the fixture needs Docker's containerd image store; the daemon reports {status!r}")
+
+
 def build_arguments(label, identity, tag, context):
     """The fixture's build command: labelled, uniquely tagged, never leaving a failed step's container."""
     return ["build", "--force-rm", "--no-cache", "--label", f"{label}.proof={identity}", "--tag", tag,
@@ -116,11 +132,11 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     deleted = [line.removeprefix("Deleted: ") for line in lines if line.startswith("Deleted: ")]
     custody["image_removal"] = {"command": removal, "untagged": untagged, "deleted": deleted}
     allowed = {image["Id"], *(() if unproven else parents)}
+    # A tag moved to another image shows here: Docker deletes that image when
+    # the tag was its last. Its untagged references are reported only with it.
     outside = [image_id for image_id in deleted if image_id not in allowed]
-    foreign_tags = [reference for reference in untagged
-                    if reference != tag and reference not in (image.get("RepoDigests") or [])]
-    if outside or foreign_tags:
-        refusals.append(f"the removal reached beyond the run: deleted {outside}, untagged {foreign_tags}")
+    if outside:
+        refusals.append(f"the removal reached beyond the run: deleted {outside}")
 
 
 class BuildWindow:
@@ -218,3 +234,23 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     return custody["build_end_observed"] and not (
         custody["owned_images_left"] or custody["owned_containers_left"] or orphans
         or custody.get("unproven_parents"))
+
+
+async def retire_keeping_primary_failure(boundary, *, primary_failed, custody, **arguments):
+    """Retire the run's resources without letting a cleanup error replace the run's own failure.
+
+    With no failure in flight, a cleanup error is raised as usual. While one
+    is propagating (a failed step, an interrupt or a cancellation), a cleanup
+    error is recorded in ``custody["cleanup_failure"]`` instead, cleanup stays
+    unconfirmed, and the original keeps propagating. Raising here would
+    replace it: an interrupt would no longer stop the session.
+    """
+    try:
+        return await retire_fixture_resources(boundary, custody=custody, **arguments)
+    except Exception as error:
+        # Every cleanup error, recorded and not raised, only while another
+        # failure propagates; ``custody["cleanup_failure"]`` names it.
+        if not primary_failed:
+            raise
+        custody["cleanup_failure"] = {"type": type(error).__qualname__, "reason": str(error)[:300]}
+        return False

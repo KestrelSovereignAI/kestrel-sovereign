@@ -28,7 +28,12 @@ from uuid import uuid4
 import httpx
 from cryptography.fernet import Fernet
 
-from tests.integration.visual_fixture_custody import BuildWindow, build_arguments, retire_fixture_resources
+from tests.integration.visual_fixture_custody import (
+    BuildWindow,
+    build_arguments,
+    require_containerd_image_store,
+    retire_keeping_primary_failure,
+)
 
 #: What the model is asked to do. The task contains no code: only actual
 #: screen pixels reveal it.
@@ -96,6 +101,7 @@ async def run_visual_product(tmp_path: Path, monkeypatch, *, inference: Inferenc
     sock=None
     window=None
     try:
+        await require_containerd_image_store(boundary)
         window=await BuildWindow.open(boundary)
         # Write ahead what existed before the build, so that a hard kill (whose
         # cleanup never runs) still leaves what tells the build's images apart.
@@ -244,8 +250,9 @@ async def run_visual_product(tmp_path: Path, monkeypatch, *, inference: Inferenc
                 # Retire only this fixture, even after another cleanup failure,
                 # and found by its label even when the build never returned.
                 # Forced test cleanup cannot prove host cleanup.
-                retired=await retire_fixture_resources(boundary,label=LABEL,identity=identity,tag=tag,
-                                                       custody=custody,window=window)
+                retired=await retire_keeping_primary_failure(boundary,primary_failed="primary_failure" in custody,
+                                                             label=LABEL,identity=identity,tag=tag,
+                                                             custody=custody,window=window)
             custody["physical_cleanup_confirmed"]=bool(retired) and not custody["forced_cleanup_containers"]
             # After a primary failure, custody.json carries the cleanup result.
             # An assertion here would replace that failure, or an interrupt.
