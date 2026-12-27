@@ -13,7 +13,7 @@ from kestrel_sdk.operator import OperatorAuthorizationError
 from kestrel_sdk.resources import ResourceConflict, ResourceNotFound, ResourceOutcomeUnknown, ResourceUnsupported
 
 from kestrel_sovereign.security.private_delivery import AuthorizedCapabilityResponse
-from .inference import VisualRecordRefused
+from .inference import VisualRecordRefused, VisualRecordRefusedAfterSend
 from .repository import CustodyIntegrityError
 from .runtime import VisualAccessDenied, VisualAction
 
@@ -61,10 +61,13 @@ def _error(error, prepared):
     else:
         status, code = 500, "visual_service_error"
     if not prepared and isinstance(error, VisualRecordRefused):
-        # A route had received the screenshot: a bare code would read as
-        # nothing sent (rv-4699-1a).
-        return _json({"error": {"code": code, "attribution": error.attribution,
-                                "attribution_state": error.attribution_state}}, status)
+        # The plan is refused by name (rv-4699-1). When a route had received
+        # the screenshot, a bare refusal would read as nothing sent, so the
+        # body names that route too (rv-4699-1a).
+        body = {"code": code, "reason": error.reason}
+        if isinstance(error, VisualRecordRefusedAfterSend):
+            body.update(attribution=error.attribution, attribution_state=error.attribution_state)
+        return _json({"error": body}, status)
     return _json({"error":{"code":code}}, status)
 
 

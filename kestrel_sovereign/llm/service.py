@@ -4871,9 +4871,18 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         return False
 
     def _require_record_writable(self, context: LLMInvocationContext) -> None:
-        """Refuse an attempt that requires its row while it cannot be written."""
+        """Refuse an attempt that requires its row while it cannot be written.
+
+        The latch is shared by every call, so another call's row can clear it
+        between two attempts of this one. A row of this call's own that failed
+        still refuses the next attempt (rv-4699-1a): the ID stays noted until
+        the caller asks :meth:`correlation_recorded`.
+        """
         if getattr(context, "require_record", False):
             reason = self.attribution_record_refusal()
+            unrecorded = getattr(self, "_unrecorded_correlations", None) or ()
+            if reason is None and context.correlation_id in unrecorded:
+                reason = ATTRIBUTION_STORE_FAILING
             if reason is not None:
                 raise AttributionRecordRefused(reason)
 

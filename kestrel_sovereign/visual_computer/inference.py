@@ -77,7 +77,21 @@ _RECORD_REFUSALS = {
 
 
 class VisualRecordRefused(ResourceUnsupported):
-    """A visual plan refused after one of its routes had received the
+    """A visual plan refused because its model-call row cannot be written
+    (#4699, rv-4699-1). ``reason`` names why, so every surface can say it:
+    ``visual_attribution_store_unavailable`` or
+    ``visual_attribution_store_failing``.
+    """
+
+    def __init__(self, reason, message=None):
+        if reason not in _RECORD_REFUSALS:
+            raise ValueError(f"unknown record refusal: {reason!r}")
+        self.reason = reason
+        super().__init__(message or _RECORD_REFUSALS[reason])
+
+
+class VisualRecordRefusedAfterSend(VisualRecordRefused):
+    """A record refusal after one of the plan's routes had received the
     screenshot (#4699, rv-4699-1a).
 
     The walk stopped before the next route because the model-call store
@@ -91,14 +105,14 @@ class VisualRecordRefused(ResourceUnsupported):
     def __init__(self, reason, *, attribution, attribution_state):
         if attribution_state not in ("first_call", "not_recorded"):
             raise ValueError(f"unknown attribution state: {attribution_state!r}")
-        self.reason = reason
         self.attribution = attribution
         self.attribution_state = attribution_state
         super().__init__(
+            reason,
             _RECORD_REFUSALS[reason].removesuffix("Nothing was sent")
             + f"The screenshot had already been sent to route {attribution['provider']} "
             f"(model {attribution['model']}, {attribution['locality']}); attribution_state "
-            f"{attribution_state}, correlation_id {attribution['correlation_id']}. No other route was tried"
+            f"{attribution_state}, correlation_id {attribution['correlation_id']}. No other route was tried",
         )
 
 
@@ -110,7 +124,7 @@ def require_record_writable(llm_service):
     """
     refusal = llm_service.attribution_record_refusal()
     if refusal is not None:
-        raise ResourceUnsupported(_RECORD_REFUSALS[refusal])
+        raise VisualRecordRefused(refusal)
 
 
 _VISION_REFUSALS = {
@@ -301,8 +315,8 @@ class VisualInference:
                     # earlier route had received the screenshot, say which
                     # (rv-4699-1a).
                     if error.sent is None:
-                        raise ResourceUnsupported(_RECORD_REFUSALS[error.reason]) from None
-                    raise VisualRecordRefused(
+                        raise VisualRecordRefused(error.reason) from None
+                    raise VisualRecordRefusedAfterSend(
                         error.reason,
                         attribution={**error.sent, "image_transport": UNKNOWN,
                                      "vision_admission": UNKNOWN, "correlation_id": correlation_id},

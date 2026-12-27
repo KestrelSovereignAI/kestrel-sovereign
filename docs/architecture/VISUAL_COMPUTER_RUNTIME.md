@@ -339,27 +339,37 @@ records do not store it. The rows are the durable account of attempts that
 ended, including after a crash before the step record finished, so no
 screenshot leaves unless its row can be written (#4699, rulings rv-4699-1 and
 rv-4699-1a). `plan` checks before it observes, and `visual_computer_step`
-before it claims its planning record, so a refused step leaves nothing to
-reconcile and the same step ID can run once the store is back. With no
-model-call store attached to the LLM service it raises `ResourceUnsupported`
-naming `visual_attribution_store_unavailable` and how a store is attached. An
+before it claims its planning record, so a step refused there leaves nothing
+to reconcile and the same step ID can run once the store is back. If the
+latch is set after that check, while the step is planning, the refusal comes
+after the claim: like any plan that fails after its claim, it leaves the
+planning record UNKNOWN, and the session takes no new step until it is
+released (#4709). With no model-call store attached to the LLM service it
+raises `VisualRecordRefused`, a `ResourceUnsupported` whose `reason` is
+`visual_attribution_store_unavailable`, with a message that says how a store
+is attached. An
 agent attaches its observability store at boot. After a row failed to write,
 and until any model-call row lands again, it names
 `visual_attribution_store_failing`. Ordinary model calls keep writing rows, so
 a store that recovers clears this without a restart. Nothing is observed or
-sent, and the HTTP surface returns 422 `visual_unsupported`. The plan's model
+sent, and the HTTP surface returns 422 `visual_unsupported` with the reason
+beside it (`{"error": {"code": "visual_unsupported", "reason": ...}}`). The
+plan's model
 call also carries `require_record` on its invocation context, and every
 attempt checks the store again just before dispatch, so a fallback route never
 receives the screenshot once a row has failed to write, and the walk does not
-move past that refusal. When an earlier route of the same plan had already
-received the screenshot, the refusal is `VisualRecordRefused`, a
-`ResourceUnsupported` that says so: its `attribution` names the last route
+move past that refusal. Because the latch is shared, another call's row can
+land between two attempts of one plan; a failed row of the plan's own still
+refuses its next attempt. When an earlier route of the same plan had already
+received the screenshot, the refusal is `VisualRecordRefusedAfterSend`, a
+`VisualRecordRefused` that says so: its `attribution` names the last route
 whose adapter ran (provider, model, locality and the plan's `correlation_id`;
 `image_transport` and `vision_admission` are `unknown`), its
 `attribution_state` is `not_recorded` when a row of the plan failed to write
 and `first_call` when that route's row landed and another call's failure set
 the latch, and its message carries the same facts instead of "Nothing was
-sent". Over HTTP the 422 body carries both fields beside the code. The plan
+sent". Over HTTP the 422 body carries both fields beside the code and the
+reason. The plan
 whose answering row failed still proceeds: its `attribution` is a true account
 of the call, so it is kept, with `attribution_state: "not_recorded"` in place
 of `"first_call"`, and its action is not blocked. The failure is logged at

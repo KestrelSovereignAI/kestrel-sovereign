@@ -31,7 +31,7 @@ from kestrel_sovereign.llm.image_transport import (
 )
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
 from kestrel_sovereign.llm.service import AttributionRecordRefused
-from kestrel_sovereign.visual_computer.inference import VisualRecordRefused
+from kestrel_sovereign.visual_computer.inference import VisualRecordRefused, VisualRecordRefusedAfterSend
 from tests.unit.visual_computer.test_inference import (
     inference as inference,  # noqa: PLC0414 - explicit pytest fixture reexport
 )
@@ -287,7 +287,7 @@ async def test_a_fallback_route_never_receives_the_screenshot_once_a_row_failed(
     x.service.set_observability_store(_Store(failing=True))
     client = _failing_first_route(x)
     try:
-        with pytest.raises(VisualRecordRefused) as refused:
+        with pytest.raises(VisualRecordRefusedAfterSend) as refused:
             await _plan(x)
     finally:
         await client.close()
@@ -322,7 +322,7 @@ async def test_a_refusal_after_a_recorded_route_reports_its_row_as_written(infer
     ledger.landed = landed_then_another_call_failed
     client = _failing_first_route(x)
     try:
-        with pytest.raises(VisualRecordRefused) as refused:
+        with pytest.raises(VisualRecordRefusedAfterSend) as refused:
             await _plan(x)
     finally:
         await client.close()
@@ -356,16 +356,64 @@ def test_the_http_surface_carries_the_route_that_received_the_screenshot():
 
     attribution = {"provider": "openai:first", "model": "gpt-4o", "locality": "local",
                    "image_transport": "unknown", "vision_admission": "unknown", "correlation_id": "c" * 32}
-    error = VisualRecordRefused(ATTRIBUTION_STORE_FAILING, attribution=attribution,
-                                attribution_state="not_recorded")
+    error = VisualRecordRefusedAfterSend(ATTRIBUTION_STORE_FAILING, attribution=attribution,
+                                         attribution_state="not_recorded")
     response = _error(error, False)
     assert response.status_code == 422
-    assert json.loads(response.body) == {"error": {"code": "visual_unsupported", "attribution": attribution,
-                                                   "attribution_state": "not_recorded"}}
+    assert json.loads(response.body) == {"error": {
+        "code": "visual_unsupported", "reason": ATTRIBUTION_STORE_FAILING,
+        "attribution": attribution, "attribution_state": "not_recorded"}}
     # Once input may have been prepared, the outcome is unknown, as for any error.
     assert json.loads(_error(error, True).body) == {"error": {"code": "visual_outcome_unknown"}}
+    named = _error(VisualRecordRefused(ATTRIBUTION_STORE_UNAVAILABLE), False)
+    assert json.loads(named.body) == {"error": {"code": "visual_unsupported",
+                                                "reason": ATTRIBUTION_STORE_UNAVAILABLE}}
     bare = _error(ResourceUnsupported("refused"), False)
     assert json.loads(bare.body) == {"error": {"code": "visual_unsupported"}}
+
+
+@pytest.mark.asyncio
+async def test_a_plan_over_http_is_refused_by_name(visual_host):
+    """The HTTP plan route names the record refusal beside its code."""
+    client, agents, _ = visual_host
+    service = agents["kite"].llm_service = RecordingService()
+    admitted = await client.post(path() + "/requests", headers=AUTH, json=intent())
+    sid = admitted.json()["session_id"]
+    for reason in (ATTRIBUTION_STORE_UNAVAILABLE, ATTRIBUTION_STORE_FAILING):
+        service.refusal = reason
+        response = await client.post(path() + f"/sessions/{sid}/plan", headers=AUTH,
+                                     json={"prompt": "Read the screen"})
+        assert response.status_code == 422, response.text
+        assert response.json() == {"error": {"code": "visual_unsupported", "reason": reason}}
+
+
+@pytest.mark.asyncio
+async def test_another_calls_row_landing_mid_walk_does_not_reopen_it(inference):
+    """The latch is shared: another call's row may land between this plan's
+    failed row and its next attempt. The plan's own failed row still keeps
+    the screenshot from the second route."""
+    x = inference
+    x.service.set_observability_store(_Store(failing=True))
+    ledger = x.service._llm_call_ledger()
+    failed = ledger.failed
+
+    def failed_then_another_call_landed(error):
+        summary = failed(error)
+        ledger.landed()
+        return summary
+
+    ledger.failed = failed_then_another_call_landed
+    client = _failing_first_route(x)
+    try:
+        with pytest.raises(VisualRecordRefusedAfterSend) as refused:
+            await _plan(x)
+    finally:
+        await client.close()
+
+    assert [host for host, _ in x.posts] == ["first.test"]
+    assert refused.value.attribution["provider"] == "openai:first"
+    assert refused.value.attribution_state == "not_recorded"
+    assert x.service.attribution_record_refusal() is None
 
 
 @pytest.mark.asyncio
