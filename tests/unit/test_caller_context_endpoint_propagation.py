@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from kestrel_sovereign.auth import AuthMethod, CallerRole
+from kestrel_sovereign.auth import AuthMethod, CallerContext, CallerRole
 
 pytestmark = pytest.mark.usefixtures("isolated_process_rate_limiter")
 
@@ -136,7 +136,7 @@ def _wire_bridge_feature(agent):
     return session.id
 
 
-def test_bridge_invoke_propagates_sovereign_caller_from_api_key():
+def test_bridge_invoke_hands_the_turn_a_relay_caller_whatever_key_carried_it():
     agent, captured = _capturing_agent()
     _wire_bridge_feature(agent)
 
@@ -161,10 +161,11 @@ def test_bridge_invoke_propagates_sovereign_caller_from_api_key():
         assert len(captured) == 1
         caller = captured[0]
         assert caller is not None, (
-            "bridge invoke handed off to agent without a caller. "
-            "Sovereign commands through the bridge would bypass the gate. See #736."
+            "bridge invoke handed off to agent without a caller. See #736."
         )
-        assert caller.is_sovereign
+        # The host key carried the message; the turn gets no Sovereign standing.
+        assert caller == CallerContext.bridge_relay()
+        assert not caller.is_sovereign
         # The gateway's key carried the message; it did not write it (#4631).
         from kestrel_sovereign.verified_senders import relayed_sender
         assert agent.turn_senders == [relayed_sender()]
@@ -172,7 +173,7 @@ def test_bridge_invoke_propagates_sovereign_caller_from_api_key():
         _restore_app(app, original)
 
 
-def test_bridge_stream_propagates_sovereign_caller_from_api_key():
+def test_bridge_stream_hands_the_turn_a_relay_caller_whatever_key_carried_it():
     agent, captured = _capturing_agent()
     _wire_bridge_feature(agent)
 
@@ -203,7 +204,8 @@ def test_bridge_stream_propagates_sovereign_caller_from_api_key():
         assert caller is not None, (
             "bridge stream handed off without a caller. See #736."
         )
-        assert caller.is_sovereign
+        assert caller == CallerContext.bridge_relay()
+        assert not caller.is_sovereign
         from kestrel_sovereign.verified_senders import relayed_sender
         assert agent.turn_senders == [relayed_sender()]
     finally:

@@ -239,8 +239,9 @@ def provenance_for_caller(caller: Any, *, via: str) -> OverrideProvenance:
     """Provenance for a write an endpoint-bound ``caller`` made directly.
 
     A sovereign caller is the Sovereign. An authenticated human principal is
-    an operator. A transport-only A2A caller, an anonymous caller and no
-    caller at all are not principals, so the write is the agent's.
+    an operator. A transport-only A2A caller, a message a gateway relays, an
+    anonymous caller and no caller at all are not principals, so the write is
+    the agent's.
     """
     from kestrel_sovereign.auth import AuthMethod, CallerRole
 
@@ -252,7 +253,8 @@ def provenance_for_caller(caller: Any, *, via: str) -> OverrideProvenance:
         source = OverrideSource.SOVEREIGN
     elif (
         getattr(caller, "role", None) is CallerRole.AUTHENTICATED
-        and getattr(caller, "auth_method", None) is not AuthMethod.A2A_TRANSPORT
+        and getattr(caller, "auth_method", None)
+        not in (AuthMethod.A2A_TRANSPORT, AuthMethod.BRIDGE_RELAY)
     ):
         source = OverrideSource.OPERATOR
     else:

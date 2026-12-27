@@ -33,17 +33,19 @@ def current_turn_sender() -> Optional[SenderResolution]:
     return _TURN_SENDER.get()
 
 
-def caller_wrote_turn(caller: Optional[CallerContext]) -> bool:
-    """Whether ``caller`` wrote the live turn's text, not only carried it.
+def turn_author(
+    caller: Optional[CallerContext], sender: Optional[SenderResolution],
+) -> Optional[CallerContext]:
+    """``caller``, if it wrote a turn whose sender is ``sender``; else ``None``.
 
     A key proves the carrier, never the author (rv-bridge-authority-1). The
     caller wrote the turn exactly when the turn's sender is the one its own
     credential resolves to: none for a console login, the key holder for an
-    API key. A message a gateway relays through the bridge (#4631) has a
-    sender of its own, so the gateway's key only carried it.
+    API key. So a Sovereign key whose turn has another sender, a relayed one
+    (#4631), a channel-verified one or none at all, wrote nothing in it.
     """
 
-    return _TURN_SENDER.get() == api_key_sender(caller)
+    return caller if sender == api_key_sender(caller) else None
 
 
 @contextmanager
@@ -91,7 +93,7 @@ turn_scoped(
 
 __all__ = [
     "bind_turn_sender",
-    "caller_wrote_turn",
     "current_turn_sender",
     "open_turn_sender",
+    "turn_author",
 ]
