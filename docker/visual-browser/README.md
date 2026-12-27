@@ -282,10 +282,13 @@ which the visual product fixture also uses:
 - Images that an unfinished build committed are recorded, never removed:
   removal by image ID is not done (#4670). A build whose end was not observed,
   such as one with an unknown outcome, never confirms cleanup.
-- A container still on the run's image, such as one a failed release left,
-  carries the run's label, which Docker copies from the image. It is removed
-  by force, and cleanup is not confirmed. One that fails that proof is
-  refused: it and the image are both left, and cleanup fails.
+- The verifier removes containers only through its release and peer steps,
+  which prove ownership by owner label, exact name and ID. A container still
+  on the run's image when the image step reaches it, such as one a failed
+  release left, is refused, never forced: the label it carries is copied from
+  the image by Docker, so it proves nothing about who made the container. It
+  and the image are both left, and cleanup fails. (The product fixture, whose
+  host may leave containers behind, does force those, on its isolated daemon.)
 - `custody.json` is written before each removal, naming what it removes; a
   removal it cannot name is not made.
 

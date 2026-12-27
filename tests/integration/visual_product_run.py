@@ -280,6 +280,7 @@ async def finish_run(boundary, *, stop_host: Callable[[], Awaitable[None]], cust
             # Custody names each removal's target before it is removed.
             retired=await retire_keeping_primary_failure(boundary,primary_failed="primary_failure" in custody,
                                                          custody=custody,before_removal=lambda resource:record(),
+                                                         force_containers=True,
                                                          **retire_arguments)
         custody["physical_cleanup_confirmed"]=bool(retired) and not custody["forced_cleanup_containers"]
         if "primary_failure" not in custody:

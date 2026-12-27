@@ -283,7 +283,6 @@ async def run(output, socket, *, scenario=None, capture=False):
         "image_tag": tag,
         "image_id": None,
         "lease": None,
-        "forced_cleanup_containers": [],
         "cleanup_confirmed": False,
         "source": source_identity(),
         "scope": "local SDK Docker adapter",
@@ -330,11 +329,14 @@ async def run(output, socket, *, scenario=None, capture=False):
             raise RuntimeError("owned container cleanup unconfirmed")
 
     async def remove_image():
-        """Retire the run's image, its build's leftovers and any container still using them.
+        """Retire the run's image and its build's leftovers.
 
         ``scripts/visual_build_custody.py`` decides what is provably this run's,
         removes only that, and records the rest. Custody is written before each
-        removal, once it names what that removal will remove.
+        removal, once it names what that removal will remove. Containers are
+        removed only by the release and peer steps, whose proofs are stronger
+        than the label a container copies from its image: one still on the
+        image is refused, and it and the image are left.
         """
         confirmed = await retire_fixture_resources(
             boundary,
@@ -344,11 +346,8 @@ async def run(output, socket, *, scenario=None, capture=False):
             custody=custody,
             window=window,
             before_removal=lambda resource: _record_before_removal(record, resource),
+            force_containers=False,
         )
-        if custody["forced_cleanup_containers"]:
-            raise RuntimeError(
-                "owned containers outlived their release and needed forced cleanup"
-            )
         if not confirmed:
             raise RuntimeError("owned image cleanup unconfirmed; see custody.json")
 

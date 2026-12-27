@@ -29,9 +29,10 @@ def _no_record(resource):
     """Tests of what is removed need no custody file."""
 
 
-async def _retire(daemon, custody, window, *, before_removal=_no_record):
+async def _retire(daemon, custody, window, *, before_removal=_no_record, force_containers=True):
     return await retire_fixture_resources(daemon, label=LABEL, identity=IDENTITY, tag=TAG,
-                                          custody=custody, window=window, before_removal=before_removal)
+                                          custody=custody, window=window, before_removal=before_removal,
+                                          force_containers=force_containers)
 
 
 def test_the_build_removes_a_failed_steps_container_and_reuses_no_older_image():
@@ -465,7 +466,7 @@ async def test_a_parent_deleted_during_cleanup_ends_the_parent_walk():
 async def _retire_after(daemon, custody, *, primary_failed):
     return await retire_keeping_primary_failure(daemon, primary_failed=primary_failed, label=LABEL,
                                                 identity=IDENTITY, tag=TAG, custody=custody, window=None,
-                                                before_removal=_no_record)
+                                                before_removal=_no_record, force_containers=True)
 
 
 @pytest.mark.asyncio
@@ -760,3 +761,17 @@ async def test_the_fixture_writes_custody_before_each_removal():
     worker = "worker".ljust(64, "c")
     assert writes[:2] == [([worker], None, 0), ([worker], final, 1)]
     assert not daemon.containers and set(daemon.images) == {fake_id("base")}
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_forces_no_containers_leaves_one_on_its_image_and_the_image():
+    """Review P2: the label a container copies from the image proves nothing about who made it."""
+    daemon, window, step, final = _built_with_a_worker()
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="still on the run's image; not forced"):
+        await _retire(daemon, custody, window, force_containers=False)
+    assert "worker".ljust(64, "c") in daemon.containers and {final, step} <= set(daemon.images)
+    assert not any(command[:2] in (["container", "rm"], ["image", "rm"]) for command in daemon.commands)
+    assert custody["forced_cleanup_containers"] == []
+    assert custody["owned_containers_left"] == ["worker".ljust(64, "c")]

@@ -100,19 +100,48 @@ async def test_an_unknown_build_does_not_claim_cleanup_even_with_nothing_left(tm
 
 
 @pytest.mark.asyncio
-async def test_a_container_left_on_the_image_is_forced_out_and_fails_cleanup(tmp_path, monkeypatch):
-    """A container outliving its release is the run's (it carries the image's label) but a cleanup failure."""
+async def test_a_container_left_on_the_image_is_refused_and_both_are_left(tmp_path, monkeypatch):
+    """A container outliving its release carries the run's label, copied from the image, but is never forced."""
     daemon = _daemon(monkeypatch)
     output = tmp_path / "evidence"
+    leftover = "leftover".ljust(64, "c")
 
     async def leaves_a_container(boundary, image, identity, output):
         daemon.container("leftover", image["Id"], image["Config"]["Labels"])
         return {"scenario": "complete"}
 
-    with pytest.raises(RuntimeError, match="needed forced cleanup"):
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
         await verifier.run(output, "/fixture.sock", scenario=leaves_a_container)
 
     custody = _custody(output)
-    assert custody["forced_cleanup_containers"] == ["leftover".ljust(64, "c")]
+    assert custody["cleanup_refusals"] == [f"container {leftover[:12]}: still on the run's image; not forced"]
+    assert custody["owned_containers_left"] == [leftover]
     assert custody["cleanup_confirmed"] is False and custody["outcome"] == "failed"
-    assert daemon.containers == {}
+    assert leftover in daemon.containers and fake_id("built-final") in daemon.images
+
+
+@pytest.mark.asyncio
+async def test_a_container_another_client_made_from_the_runs_image_is_never_removed(tmp_path, monkeypatch):
+    """Review P2: Docker copies the image's labels into the container, so they prove nothing about who made it.
+
+    The verifier removes containers only through the steps that prove its own
+    (the release and the peers); one still on the image is refused, and it and
+    the image are both left.
+    """
+    daemon = _daemon(monkeypatch)
+    output = tmp_path / "evidence"
+
+    async def another_client_runs_the_image(boundary, image, identity, output):
+        daemon.container("another", image["Id"], {**image["Config"]["Labels"], LABEL: "another-client"})
+        return {"scenario": "complete"}
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await verifier.run(output, "/fixture.sock", scenario=another_client_runs_the_image)
+
+    custody = _custody(output)
+    another = "another".ljust(64, "c")
+    assert another in daemon.containers
+    assert not any(command[:2] in (["container", "rm"], ["image", "rm"]) for command in daemon.commands)
+    assert custody["cleanup_refusals"] == [f"container {another[:12]}: still on the run's image; not forced"]
+    assert custody["cleanup_confirmed"] is False and custody["outcome"] == "failed"
+    assert fake_id("built-final") in daemon.images

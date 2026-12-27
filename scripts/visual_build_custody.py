@@ -87,6 +87,10 @@ So a run that uses this module does these things:
 * Before each removal, once custody names what it will remove, it calls the
   run's ``before_removal``, which writes custody down. A removal cannot be
   undone, so one that custody could not name is not made.
+* A container still on the run's image is forced out only when the run says
+  so (``force_containers``): the product fixture does, for containers its
+  host left; the adapters verifier, whose own steps prove ownership more
+  strongly, does not, and refuses any such container instead.
 
 Labels prove less than they appear to. Docker copies an image's labels into
 every container run from it, and into every image built ``FROM`` it. So a
@@ -218,7 +222,8 @@ class BuildWindow:
         return end - self.before
 
 
-async def retire_fixture_resources(boundary, *, label, identity, tag, custody, window, before_removal):
+async def retire_fixture_resources(boundary, *, label, identity, tag, custody, window, before_removal,
+                                   force_containers):
     """Remove this run's containers and image, and record anything left that cannot be removed.
 
     ``window`` is ``None`` when the build never started. The return value is
@@ -231,6 +236,16 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     each removal, once ``custody`` names what it will remove: a removal cannot
     be undone, so a caller can write custody down first. If it raises, nothing
     more is removed and its error propagates.
+
+    ``force_containers`` says whether a container still on the run's image,
+    and carrying its label, is removed by force. Docker copies an image's
+    labels into every container run from it, so the label proves the
+    container is the run's only on a daemon no other client uses. A run that
+    removes its own containers through stronger proofs passes false: a
+    container left on the image is then refused, and it and the image stay.
+    ``custody["forced_cleanup_containers"]`` names each container that needed
+    forcing, before its removal is tried; ``owned_containers_left`` says
+    whether it went.
     """
     proof_key = f"{label}.proof"
     proof = f"label={proof_key}={identity}"
@@ -250,6 +265,9 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
             continue
         if record["Image"] not in owned or (record["Config"].get("Labels") or {}).get(proof_key) != identity:
             refusals.append(f"container {container[:12]}: not proven this run's")
+            continue
+        if not force_containers:
+            refusals.append(f"container {container[:12]}: still on the run's image; not forced")
             continue
         custody["forced_cleanup_containers"].append(record["Id"])
         before_removal("container")

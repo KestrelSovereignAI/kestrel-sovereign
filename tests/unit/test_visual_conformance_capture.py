@@ -576,7 +576,6 @@ class ScriptedDaemon:
         self.held, self.interrupted = Held(), []
         self.calls, self.identity, self.owner, self.created_raw = [], None, None, None
         self.tag = None
-        self.forced_named = []
         self.labels = None
         self.image_present = self.container_present = self.refused = self.cleaned = (
             False
@@ -610,8 +609,6 @@ class ScriptedDaemon:
 
     async def invoke(self, boundary, arguments, **options):
         self.calls.append((list(arguments), self._custody()))
-        on_disk = json.loads(self.custody_path.read_text()) if self.custody_path.exists() else {}
-        self.forced_named.append((list(arguments), on_disk.get("forced_cleanup_containers")))
         if self.on_call is not None:
             self.on_call(self, list(arguments))
         if self.hold_when is not None and self.hold_when(list(arguments)):
@@ -660,7 +657,9 @@ class ScriptedDaemon:
         if arguments[:4] == ["ps", "-aq", "--no-trunc", "--filter"]:
             kind, value = arguments[4].split("=", 1)
             if not self.container_present or (self.refused and self.at_cleanup):
-                return b""  # "gone" and "foreign" both took the run's container away.
+                # "gone" and "foreign" both took the run's container away; the
+                # foreign one is on another image and carries another proof.
+                return b""
             if kind == "ancestor":
                 return (CID + "\n").encode() if value == IMAGE_ID and value in self._images() else b""
             key, wanted = value.split("=", 1)
@@ -703,11 +702,20 @@ class ScriptedDaemon:
             ):
                 raise ResourceNotFound("docker_resource_absent")
             if self.refused and self.at_cleanup == "foreign":
-                # The owned name now holds another run's container.
+                # The owned name now holds another run's container, on that
+                # run's image and carrying the labels it copied from it.
+                foreign_labels, _ = self._images()[FOREIGN_IMAGE_ID]
+                foreign = container(
+                    "f" * 64,
+                    "created",
+                    cid="1" * 64,
+                    labels=worker_image(**foreign_labels)["Config"]["Labels"],
+                )
                 return cli(
                     [
                         {
-                            **container("f" * 64, "created", cid="1" * 64),
+                            **foreign,
+                            "Image": FOREIGN_IMAGE_ID,
                             "Name": "/kestrel-visual-" + self.owner,
                         }
                     ]
@@ -766,17 +774,6 @@ class CustodyWrites:
 
 def custody_of(output):
     return json.loads((output / "custody.json").read_text())
-
-
-def forced_out_on_disk(daemon):
-    """For each container removal so far, the containers custody on disk then named as forced out.
-
-    Read from the custody state recorded with each call, so the answer is
-    what was written before the removal reached the daemon.
-    """
-    return [
-        named for arguments, named in daemon.forced_named if arguments[:2] == ["container", "rm"]
-    ]
 
 
 def assert_final_snapshot_is_last(daemon):
@@ -973,20 +970,21 @@ async def test_cleanup_failure_is_kept_beside_the_primary_failure(
     assert isinstance(error.exceptions[0], RuntimeError) and "isolated" in str(
         error.exceptions[0]
     )
-    # The image step still ran: one failed step never stops the next. The
-    # container the failed release left carries the run's proof label, copied
-    # from its image, so the image step forced it out once custody named it.
-    # The daemon failed that removal too, and the image was left.
-    assert error.exceptions[1:] == (rm_error, rm_error)
-    assert forced_out_on_disk(daemon) == [[], [CID]]
-    assert custody["forced_cleanup_containers"] == [CID]
+    # The image step still ran: one failed step never stops the next. It
+    # found the container the failed release left on the image, forced
+    # nothing, and left both.
+    refusal = error.exceptions[2]
+    assert error.exceptions[1] is rm_error and len(error.exceptions) == 3
+    assert type(refusal) is RuntimeError and str(refusal) == f"refusing cleanup: container {CID[:12]}: still on the run's image; not forced"
+    assert daemon.argv().count(["container", "rm", "--force", CID]) == 1  # The release's own.
     assert not any(arguments[:2] == ["image", "rm"] for arguments in daemon.argv())
     assert daemon.container_present and daemon.image_present
+    assert custody["owned_containers_left"] == [CID]
     assert assert_final_snapshot_is_last(daemon) == ("provisional", False)
     assert custody["cleanup_confirmed"] is False and custody["outcome"] == "failed"
     assert [failure["type"] for failure in custody["failures"]["cleanup"]] == [
         "DockerCommandError",
-        "DockerCommandError",
+        "RuntimeError",
     ]
     assert "daemon-diagnostic-marker" not in json.dumps(custody)
 
@@ -1526,18 +1524,14 @@ async def test_a_removal_waits_until_custody_names_what_it_removes(
     assert "isolated" in str(error.exceptions[0]) and len(error.exceptions) == expected
     assert type(left) is RuntimeError and left.__cause__ is writes.refused[0]
     assert str(left).startswith(f"owned {resource} left in place")
+    assert not any(arguments[:2] == removal for arguments in daemon.argv())
     if resource == "container":
-        # The release left it. It carries the run's proof label, copied from
-        # its image, so the image step forced it out, but only once custody
-        # on disk named it.
-        assert forced_out_on_disk(daemon) == [[CID]]
-        assert str(error.exceptions[2]) == (
-            "owned containers outlived their release and needed forced cleanup"
-        )
-        assert not daemon.container_present and not daemon.image_present
+        # The image step forces no container: it refused this one, and left
+        # it and the image.
+        assert str(error.exceptions[2]) == f"refusing cleanup: container {CID[:12]}: still on the run's image; not forced"
+        assert daemon.container_present and daemon.image_present
         assert custody["unknown_container_id"] == CID
     else:
-        assert not any(arguments[:2] == removal for arguments in daemon.argv())
         assert daemon.image_present and not daemon.container_present
         assert custody["image_id"] == IMAGE_ID
     assert custody["cleanup_confirmed"] is False
@@ -1763,12 +1757,10 @@ async def test_a_lease_release_waits_until_custody_names_the_lease(
     assert primary is writes.refused[0]
     assert type(left) is RuntimeError and left.__cause__ is writes.refused[1]
     assert str(left).startswith("owned container left in place")
-    # The release never ran. The image step forced the container out, but only
-    # once custody on disk named it.
-    assert forced_out_on_disk(daemon) == [[CID]]
-    assert str(error.exceptions[2]) == (
-        "owned containers outlived their release and needed forced cleanup"
-    )
+    # The release never ran, and the image step forces no container.
+    assert daemon.container_present
+    assert ["container", "rm", "--force", CID] not in daemon.argv()
+    assert str(error.exceptions[2]) == f"refusing cleanup: container {CID[:12]}: still on the run's image; not forced"
     assert custody["cleanup_confirmed"] is False
     assert custody["lease"]["state"] != "released"
     assert {"type": "RuntimeError", "message": str(left), "cause": "PermissionError"} in (

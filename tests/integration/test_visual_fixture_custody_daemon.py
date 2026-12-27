@@ -82,7 +82,8 @@ async def test_the_removal_check_on_a_real_daemon(tmp_path):
     try:
         confirmed = await retire_fixture_resources(boundary, label=LABEL, identity=identity, tag=tag,
                                                    custody=custody, window=window,
-                                                   before_removal=lambda resource: record())
+                                                   before_removal=lambda resource: record(),
+                                                   force_containers=True)
     finally:
         record()
     assert confirmed is True
