@@ -112,11 +112,13 @@ async def image_store(boundary):
     was measured on. The cleanup below is the same on every store. Measured on
     29.10.2: the containerd store reports ``driver-type`` in ``DriverStatus``
     (``io.containerd.snapshotter.v1``); the classic store reports none, which
-    is kept as ``None``. The rest of ``DriverStatus`` can name host
+    is kept as ``None``. A driver with no status at all (``vfs``) reports
+    ``DriverStatus: null``. The rest of ``DriverStatus`` can name host
     filesystems and pools, and is not kept.
     """
     info = json.loads(await boundary.invoke(["info", "--format", "{{json .}}"]))
-    return {"driver": info["Driver"], "driver_type": dict(info["DriverStatus"]).get("driver-type")}
+    status = dict(info["DriverStatus"] or ())
+    return {"driver": info["Driver"], "driver_type": status.get("driver-type")}
 
 
 def build_arguments(label, identity, tag, context):

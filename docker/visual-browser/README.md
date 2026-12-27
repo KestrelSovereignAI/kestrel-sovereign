@@ -275,10 +275,12 @@ which the visual product fixture also uses:
 - Before the build it writes every image ID on the daemon to
   `images-before-build.private.txt`, so a run killed before cleanup still
   leaves what tells its build's images apart. To account for its removal,
-  `custody.json` can also name images that are not the run's: images that
-  arrived during the build (the pulled base, with its tags and digests),
-  untagged images that appeared with the step that created each, and any
-  image a removal took beyond the run.
+  `custody.json` can also name images and containers that are not the
+  run's: images that arrived during the build (the pulled base, with its tags
+  and digests), untagged images that appeared with the step that created
+  each, the untagged parents a removal could prune and those not proven the
+  run's, any image a removal took beyond the run, and the first 12 characters
+  of the ID of each container it refused.
 - It builds with `--force-rm --no-cache`.
 - It finds the run's image and containers by the run's label, tagged or not.
 - It removes the image through its tag. Untagged parents are pruned only when

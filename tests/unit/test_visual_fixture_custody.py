@@ -383,6 +383,14 @@ async def test_the_image_store_keeps_no_host_storage_detail():
 
 
 @pytest.mark.asyncio
+async def test_a_driver_with_no_status_is_a_store_without_a_snapshotter():
+    """Review P3: the vfs driver reports ``DriverStatus: null``."""
+    daemon = Daemon()
+    daemon.driver, daemon.driver_status = "vfs", None
+    assert await image_store(daemon) == {"driver": "vfs", "driver_type": None}
+
+
+@pytest.mark.asyncio
 async def test_a_correct_removal_on_the_classic_store_is_confirmed():
     """Measured 12-27: the classic store prints freed layers as ``Deleted:`` beside the images (rv-4674-1)."""
     daemon = _classic(Daemon())
