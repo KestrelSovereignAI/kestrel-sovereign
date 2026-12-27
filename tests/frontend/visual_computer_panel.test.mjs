@@ -54,7 +54,7 @@ test('Stop stays independently usable while a screen request is blocked', async 
 });
 
 test('a session whose location is no longer granted says so, with both ways out', async () => {
-    const message = 'location no longer granted: release the session, or restore cloud processing';
+    const message = 'location no longer granted: release the session, or restore cloud processing and the location grant';
     const withdrawn = setup({status: {destination_granted: false}});
     await withdrawn.view.refresh();
     assert.ok(withdrawn.body.textContent.includes(message));
@@ -63,7 +63,7 @@ test('a session whose location is no longer granted says so, with both ways out'
     // A retired human lease cannot reopen: the way back is a fresh takeover.
     const human = setup({status: {destination_granted: false, session: {controller: 'human', control_epoch: 1}}});
     await human.view.refresh();
-    assert.ok(human.body.textContent.includes(message+' and take over again'));
+    assert.ok(human.body.textContent.includes(message+', then take over again'));
     human.view.destroy();
     for (const status of [{destination_granted: true}, {},
         ...['releasing', 'released', 'retired'].map(phase => ({destination_granted: false, phase}))]) {
