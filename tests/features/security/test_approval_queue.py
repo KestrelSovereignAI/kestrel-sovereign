@@ -21,6 +21,7 @@ from kestrel_sovereign.features.security.approval_queue import (
     ChannelListener,
 )
 from tests.shared.approval_deciders import SOVEREIGN_DECIDER
+from tests.shared.caller_turn import in_turn
 
 
 async def test_sovereign_approval_is_bound_to_the_waiter_and_an_operator_decision(monkeypatch):
@@ -29,13 +30,14 @@ async def test_sovereign_approval_is_bound_to_the_waiter_and_an_operator_decisio
     operator = CallerContext.sovereign(credential=credential)
     queue = ApprovalQueue()
     details = {"agent": "Nellie", "settings": {"limit": 5}}
-    waiter = asyncio.create_task(queue.request_approval(
+    # A Sovereign request is raised in a turn its caller wrote.
+    waiter = asyncio.create_task(in_turn(operator, queue.request_approval(
         feature_name="AdminFeature",
         tool_name="configure",
         tool_args=details,
         timeout=10,
         sovereign_once=True,
-    ))
+    )))
     async with asyncio.timeout(2):
         while not queue.pending_requests:
             await asyncio.sleep(0)

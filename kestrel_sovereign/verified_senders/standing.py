@@ -48,6 +48,20 @@ def turn_author(
     return caller if sender == api_key_sender(caller) else None
 
 
+def turn_may_ask_the_sovereign() -> bool:
+    """Whether the live turn may raise a request for the Sovereign to decide.
+
+    Only a turn its caller wrote may ask: the turn's sender is the one the
+    bound caller's own credential resolves to (rv-bridge-authority-2, (a)).
+    A relayed turn, one with an unverified sender and one with no caller
+    raise nothing; they are refused and pointed at the direct path. Senders
+    a channel proves (#4585 S1, (b)) are not admitted here until a channel
+    slice lands, so they are refused too.
+    """
+
+    return turn_author(current_caller_context(), current_turn_sender()) is not None
+
+
 def describe_turn_sender(sender: Optional[SenderResolution]) -> str:
     """Who opened a turn, in words a person deciding a request can read.
 
@@ -117,4 +131,5 @@ __all__ = [
     "describe_turn_sender",
     "open_turn_sender",
     "turn_author",
+    "turn_may_ask_the_sovereign",
 ]

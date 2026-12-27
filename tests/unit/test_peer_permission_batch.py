@@ -11,6 +11,8 @@ from kestrel_sovereign.features.security.permissions import (
     PermissionStore,
     PermissionChangeRefused,
 )
+from kestrel_sovereign.auth import CallerContext
+from tests.shared.caller_turn import caller_turn
 
 FEATURE = "EmailFeature"
 TOOLS = ("email_feature", "email_read", "email_send")
@@ -159,6 +161,33 @@ async def test_transaction_rolls_back_all_edits_and_audit(store, failure):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("level", [PermissionLevel.DENY, PermissionLevel.ALWAYS_ASK])
+async def test_a_turn_its_caller_did_not_write_raises_no_sovereign_request(store, level):
+    """rv-bridge-authority-2: refused before any policy read or audit write,
+    whatever the tool's own level, with no pending row."""
+    from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
+    from kestrel_sovereign.verified_senders.resolution import relayed_sender
+    from kestrel_sovereign.verified_senders.standing import bind_turn_sender
+    from kestrel_sovereign.auth import caller_context_scope
+
+    await store.set_permission("KestrelAdminFeature", "kestrel_admin_set_permissions", level, operator_edit=True)
+    queue = ApprovalQueue(permission_store=store)
+    before = await store.get_audit_log()
+    for turn in (
+        lambda: caller_context_scope(None),
+        lambda: bind_turn_sender(relayed_sender()),
+    ):
+        with turn():
+            decision = await queue.request_approval(
+                "KestrelAdminFeature", "kestrel_admin_set_permissions", {"feature": FEATURE},
+                timeout=1, sovereign_once=True, audit_action="peer_permission_change",
+            )
+        assert decision == (False, "unverified_turn")
+        assert queue.pending_requests == []
+        assert await store.get_audit_log() == before
+
+
+@pytest.mark.asyncio
 async def test_no_approver_no_edit_and_complete_audit(store):
     from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
 
@@ -172,15 +201,16 @@ async def test_no_approver_no_edit_and_complete_audit(store):
         "agent_did": "did:web:" + "x" * 96,
     }
     assert len(json.dumps(details)) > 500
-    decision = await queue.request_approval(
-        "KestrelAdminFeature",
-        "kestrel_admin_set_permissions",
-        details,
-        timeout=1,
-        sovereign_once=True,
-        allow_blocking=False,
-        audit_action="peer_permission_change",
-    )
+    with caller_turn(CallerContext.sovereign()):
+        decision = await queue.request_approval(
+            "KestrelAdminFeature",
+            "kestrel_admin_set_permissions",
+            details,
+            timeout=1,
+            sovereign_once=True,
+            allow_blocking=False,
+            audit_action="peer_permission_change",
+        )
     assert decision == (False, "no_approver")
     assert before == await levels(store)
     (entry,) = await store.get_audit_log()
