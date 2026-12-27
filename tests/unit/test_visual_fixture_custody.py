@@ -4,10 +4,7 @@ The daemon models what Docker 29.10.2's legacy builder was measured to leave
 behind (see ``scripts/visual_build_custody.py``).
 """
 
-import json
-
 import pytest
-from kestrel_sdk.resources import ResourceNotFound
 
 from scripts.visual_build_custody import (
     BuildWindow,
@@ -16,119 +13,12 @@ from scripts.visual_build_custody import (
     retire_fixture_resources,
     retire_keeping_primary_failure,
 )
+from tests.utils.visual_docker_daemon import Daemon, fake_id
 
 LABEL = "io.kestrel.visual-computer"
 IDENTITY = "a" * 32
 TAG = "kestrel-visual-host-proof:" + IDENTITY
 PROOF = {LABEL + ".proof": IDENTITY}
-
-
-def _id(name):
-    return "sha256:" + name.ljust(64, "0")
-
-
-class Daemon:
-    """Images with tags, labels and parents; containers with an image and labels.
-
-    As measured on 29.10.2, listing without ``-a`` hides untagged images.
-    """
-
-    def __init__(self):
-        self.images = {}
-        self.containers = {}
-        self.commands = []
-        self.before_removal = None
-        self.after_removal = None
-        self.driver = "overlayfs"
-        self.driver_status = [["driver-type", "io.containerd.snapshotter.v1"]]
-        # Measured on the classic store: ``image rm`` also prints freed layers as ``Deleted:``.
-        self.reported_layers = []
-
-    def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step"):
-        image_id = _id(name)
-        self.images[image_id] = {"tags": list(tags), "labels": labels, "parent": parent, "history": history}
-        return image_id
-
-    def container(self, name, image, labels):
-        self.containers[name.ljust(64, "c")] = {"image": image, "labels": labels}
-
-    def _resolve(self, reference):
-        if reference in self.images:
-            return reference
-        return next((image_id for image_id, image in self.images.items() if reference in image["tags"]), None)
-
-    def _descends(self, image_id, ancestor):
-        while image_id is not None:
-            if image_id == ancestor:
-                return True
-            image_id = self.images.get(image_id, {}).get("parent")
-        return False
-
-    def _remove_untagged_chain(self, image_id, *, prune):
-        """Delete the untagged image, then, when pruning, each untagged parent nothing else references."""
-        deleted = []
-        while image_id in self.images and not self.images[image_id]["tags"]:
-            if any(other["parent"] == image_id for other in self.images.values()):
-                break
-            parent = self.images.pop(image_id)["parent"]
-            deleted.append(image_id)
-            if not prune:
-                break
-            image_id = parent
-        return deleted
-
-    async def invoke(self, arguments, **_options):
-        self.commands.append(list(arguments))
-        if arguments[:2] == ["image", "ls"]:
-            listed = arguments[2] == "-aq"
-            assert arguments[2:4] in (["-aq", "--no-trunc"], ["-q", "--no-trunc"]), arguments
-            selected = {i: m for i, m in self.images.items() if listed or m["tags"]}
-            if arguments[4:6] and arguments[4] == "--filter":
-                key, value = arguments[5].removeprefix("label=").split("=", 1)
-                selected = {i: m for i, m in selected.items() if (m["labels"] or {}).get(key) == value}
-            return "\n".join(selected).encode()
-        if arguments[:4] == ["ps", "-aq", "--no-trunc", "--filter"]:
-            kind, value = arguments[4].split("=", 1)
-            if kind == "label":
-                key, wanted = value.split("=", 1)
-                found = [c for c, m in self.containers.items() if (m["labels"] or {}).get(key) == wanted]
-            else:
-                found = [c for c, m in self.containers.items() if self._descends(m["image"], value)]
-            return "\n".join(found).encode()
-        if arguments[:2] == ["image", "inspect"]:
-            image_id = self._resolve(arguments[2])
-            if image_id is None:
-                raise ResourceNotFound("docker_resource_absent")
-            image = self.images[image_id]
-            return json.dumps([{"Id": image_id, "RepoTags": image["tags"], "RepoDigests": [],
-                                "Parent": image["parent"] or "", "Config": {"Labels": image["labels"]}}]).encode()
-        if arguments == ["info", "--format", "{{json .}}"]:
-            return json.dumps({"Driver": self.driver, "DriverStatus": self.driver_status}).encode()
-        if arguments[:2] == ["image", "history"]:
-            return (self.images[arguments[-1]]["history"] + "\n").encode()
-        if arguments[:3] == ["container", "rm", "--force"]:
-            del self.containers[arguments[3]]
-            return b""
-        if arguments[:2] == ["image", "rm"]:
-            if self.before_removal is not None:
-                self.before_removal()
-            prune = arguments[2] != "--no-prune"
-            reference = arguments[-1]
-            image_id = self._resolve(reference)
-            if any(self._descends(m["image"], image_id) for m in self.containers.values()):
-                raise RuntimeError("conflict: image is being used by a container")
-            self.images[image_id]["tags"].remove(reference)
-            deleted = self._remove_untagged_chain(image_id, prune=prune) + self.reported_layers
-            if self.after_removal is not None:
-                self.after_removal()
-            return "\n".join([f"Untagged: {reference}", *(f"Deleted: {i}" for i in deleted)]).encode() + b"\n"
-        raise AssertionError(f"unexpected docker command {arguments}")
-
-    async def inspect(self, container):
-        if container not in self.containers:
-            raise ResourceNotFound("docker_resource_absent")
-        record = self.containers[container]
-        return {"Id": container, "Image": record["image"], "Config": {"Labels": record["labels"]}}
 
 
 def _custody(image_id=None):
@@ -290,7 +180,7 @@ async def test_an_unfinished_build_is_never_confirmed_even_when_nothing_is_seen(
     custody = _custody()
 
     assert await _retire(daemon, custody, window) is False
-    assert custody["build_orphan_candidates"] == {} and _id("late-step") in daemon.images
+    assert custody["build_orphan_candidates"] == {} and fake_id("late-step") in daemon.images
     assert custody["build_end_observed"] is False
 
 
@@ -343,7 +233,7 @@ async def test_a_tag_moved_to_an_unlabelled_image_is_refused():
     custody = _custody()
     with pytest.raises(RuntimeError, match="without the run's label"):
         await _retire(daemon, custody, None)
-    assert _id("moved") in daemon.images
+    assert fake_id("moved") in daemon.images
     assert custody["owned_images_left"] == [] and "build_orphan_candidates" in custody
 
 
@@ -355,7 +245,7 @@ async def test_a_tag_moved_to_another_labelled_image_is_refused():
 
     with pytest.raises(RuntimeError, match="names a different image"):
         await _retire(daemon, _custody(recorded), None)
-    assert _id("other") in daemon.images
+    assert fake_id("other") in daemon.images
 
 
 @pytest.mark.asyncio
@@ -468,7 +358,7 @@ CLASSIC = {"driver": "overlay2", "driver_status": [["Backing Filesystem", "extfs
 
 def _classic(daemon):
     daemon.driver, daemon.driver_status = CLASSIC["driver"], CLASSIC["driver_status"]
-    daemon.reported_layers = [_id("layer-one"), _id("layer-two")]
+    daemon.reported_layers = [fake_id("layer-one"), fake_id("layer-two")]
     return daemon
 
 
@@ -558,7 +448,7 @@ async def test_a_parent_deleted_during_cleanup_ends_the_parent_walk():
     """The final image's parent chain names an image that no longer exists."""
     daemon = Daemon()
     window = await BuildWindow.open(daemon)
-    step = daemon.image("step", parent=_id("vanished"))
+    step = daemon.image("step", parent=fake_id("vanished"))
     final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
     await window.close(daemon)
     custody = _custody(final)
