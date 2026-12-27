@@ -459,6 +459,26 @@ async def test_a_walk_that_tried_no_route_leaves_the_step_planning(inference, mo
 
 
 @pytest.mark.asyncio
+async def test_every_routes_model_unavailable_ends_the_step_provider_failed_with_nothing_sent(
+        inference, monkeypatch):
+    """A route whose catalog lacks the model is refused inside the walk, like a
+    strict vision refusal, so it counts as tried (rv-4709-1b addendum, read
+    literally). Whether it should stay planning instead is on #4714."""
+    x = inference
+    raised = _spy_walk(x, monkeypatch)
+
+    def model_unavailable(target_model, provider, **kwargs):
+        raise x.service._catalog_rejection(provider, "gpt-4o")
+
+    monkeypatch.setattr(x.service, "_resolve_concrete_model", model_unavailable)
+    with pytest.raises(ResourceUnsupported):
+        await _step(x)
+    assert routes_spent(raised[0]) and x.posts == []
+    record = await _record(x)
+    assert (record.state, record.reason, record.image_sent) == ("failed", "provider_failed", "none")
+
+
+@pytest.mark.asyncio
 async def test_a_pinned_route_disabled_earlier_leaves_the_step_planning(inference, monkeypatch):
     x = inference
     raised = _spy_walk(x, monkeypatch)
@@ -907,8 +927,36 @@ async def test_a_failed_write_that_raises_leaves_the_step_planning(inference, mo
         await _step(x)
     monkeypatch.setattr(_OriginalVisualStep, "fail", fail)
     assert "STEP-STORE-SENTINEL" not in caplog.text
-    assert any("stays for reconciliation" in record.getMessage() for record in caplog.records)
+    assert any("Visual step failure (proposal_rejected) is unconfirmed (RuntimeError)" in record.getMessage()
+               for record in caplog.records)
     await _stays_planning(x)
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_error_after_the_failed_write_committed_is_not_logged_as_unwritten(
+        inference, monkeypatch, caplog):
+    """The write committed, then the owner's check refused (its authority was
+    withdrawn in that instant): the record is failed, and the log must not
+    say it was not recorded (#4709 review P3)."""
+    x = inference
+    x.state.answer = {"action": {"kind": "key", "key": "Enter"}, "answer": ""}
+    write = _OriginalVisualStep._write
+
+    async def committed_then_retired(self, record, parent, *, mode, expected=b""):
+        written = await write(self, record, parent, mode=mode, expected=expected)
+        if mode == "fail":
+            raise ResourceConflict("Original visual step retired")
+        return written
+
+    monkeypatch.setattr(_OriginalVisualStep, "_write", committed_then_retired)
+    with pytest.raises(VisualPlanError):  # the plan's own error
+        await _step(x)
+    monkeypatch.setattr(_OriginalVisualStep, "_write", write)
+    record = await _record(x)
+    assert (record.state, record.reason) == ("failed", "proposal_rejected") and not await _pending(x)
+    messages = [entry.getMessage() for entry in caplog.records if "Visual step failure" in entry.getMessage()]
+    assert messages and not any("not recorded" in message or "stays" in message for message in messages)
+    await _replays(x, PlanFailure("proposal_rejected", "some"))
 
 
 @pytest.mark.asyncio

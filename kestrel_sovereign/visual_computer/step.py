@@ -564,8 +564,9 @@ def _plan_failure(error):
 async def _end_failed_plan(runtime, owner, scope, session_id, act, failure):
     """Record an observed plan failure; the caller re-raises the original error.
 
-    A write that fails with an ordinary error leaves the record planning, for
-    reconciliation as before (rv-4709-1), and is logged by type only. A native
+    A write that fails with an ordinary error is logged by type only. The
+    record then stays planning, for reconciliation as before (rv-4709-1),
+    unless the error came after the write committed, when it is failed. A native
     refusal or a lost acknowledgment is execution-control evidence and is
     raised in place of the plan's error; the record is then what the database
     committed, which a repeat of the same ID reports.
@@ -581,8 +582,11 @@ async def _end_failed_plan(runtime, owner, scope, session_id, act, failure):
     except Exception as error:  # noqa: BLE001 - the plan's own error is re-raised
         if is_execution_control_error(error):
             raise
+        # The error may come after the write committed (the owner's check
+        # refused in that instant), so the record may already be failed.
         logger.warning(
-            "Visual step failure (%s) was not recorded; the step stays for reconciliation: %s",
+            "Visual step failure (%s) is unconfirmed (%s): the step record is "
+            "planning, or failed if the write committed; a repeat of the step ID says which",
             failure.reason,
             type(error).__name__,
         )

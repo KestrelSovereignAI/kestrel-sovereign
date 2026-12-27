@@ -262,7 +262,9 @@ is one of five values:
   out and only unconfigured vendors were left, or the route the call pinned
   (a route-qualified model such as `openai:first`) failed or was refused. The
   LLM service marks exactly these three errors (`mark_routes_spent` in
-  `llm/retry.py`), and only when at least one route was tried.
+  `llm/retry.py`), and only when at least one route was tried. A route
+  refused inside the walk counts as tried, whether the vision gate refused it
+  or its catalog lacks the model.
 - `proposal_rejected`: a model answered, but its output was not a valid
   proposal (over 64 KiB, or not the required JSON object), it proposed an
   action the session does not offer or a click outside the screen, or the
@@ -286,16 +288,19 @@ model-call timeout, a failure of the second observation, any error that is
 not classified, and any failure after the proposal is bound. Whether the 400,
 harness-owned and route-selection cases should end `failed` is #4714. The
 write of `failed` is never assumed to have landed. If it fails with an
-ordinary error, that is logged at WARNING by type only, the record stays
-planning, and the plan's own error is raised. If the native writer refuses it
-(the compare-and-swap found other bytes) or its acknowledgment is lost, that
-is execution-control evidence and reaches the caller in place of the plan's
-error. The record is then what the database committed: planning after a
-refusal, and `failed` when the write committed before its acknowledgment was
-lost, which a repeat of the same ID reports. A planning record that an
-earlier release left behind stays UNKNOWN; nothing sweeps it. The record keeps its kind, `visual-step-v1`. `reason`,
-`refused_check` and `image_sent` appear only on a failed record, so planning
-and finished records are written exactly as before. Downgrading is
+ordinary error, that is logged at WARNING by type only and the plan's own
+error is raised. The record stays planning, unless the error came after the
+write committed (the step's authority was withdrawn in that instant), when it
+is `failed`; a repeat of the same step ID says which. If the native writer
+refuses it (the compare-and-swap found other bytes) or its acknowledgment is
+lost, that is execution-control evidence and reaches the caller in place of
+the plan's error. The record is then what the database committed: planning
+after a refusal, and `failed` when the write committed before its
+acknowledgment was lost, which a repeat of the same ID reports. A planning
+record that an earlier release left behind stays UNKNOWN; nothing sweeps it.
+The record keeps its kind, `visual-step-v1`. `reason`, `refused_check` and
+`image_sent` appear only on a failed record, so planning and finished records
+are written exactly as before. Downgrading is
 fail-closed: code from before #4709 cannot read a failed record and raises
 `CustodyIntegrityError` for it. What that code then does with the session has
 not been established.
