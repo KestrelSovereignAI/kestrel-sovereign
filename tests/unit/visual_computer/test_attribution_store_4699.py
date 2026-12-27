@@ -374,3 +374,16 @@ def test_the_latch_follows_the_last_outcome_not_the_clock(monkeypatch):
     assert ledger.health.failing is False
     ledger.failed(RuntimeError("down again"))  # and back again
     assert ledger.health.failing is True and ledger.health.failures == 2
+
+
+def test_a_managed_remote_route_raises_the_record_refusal_as_itself():
+    """The managed remote route hides every other failure behind its generic
+    message; this refusal says nothing about the lease, so it stays itself."""
+    from tests.unit.test_private_inference_routing import _Host
+
+    host = _Host()
+    before = host._last_remote_error
+    refusal = AttributionRecordRefused(ATTRIBUTION_STORE_FAILING)
+    with pytest.raises(AttributionRecordRefused) as caught:
+        host._raise_managed_remote_failure(refusal)
+    assert caught.value is refusal and host._last_remote_error == before

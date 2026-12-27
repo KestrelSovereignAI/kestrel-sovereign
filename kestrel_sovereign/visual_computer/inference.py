@@ -75,6 +75,7 @@ _RECORD_REFUSALS = {
     ),
 }
 
+
 def require_record_writable(llm_service):
     """Refuse a new visual plan while its model-call row cannot be written.
 
