@@ -201,6 +201,10 @@ async def test_the_model_cannot_decide_a_pending_request_under_auto(
             assert model.offered and tool in model.offered[0], model.offered
             assert len(model.results) == 1
             assert "Owner decision required" in model.results[0], model.results[0]
+            # The refusal sends the model to the person, not to a retry.
+            assert "Ask the person you are working with to decide it in the console." in (
+                model.results[0]
+            ), model.results[0]
             # The request still waits for a person, and nobody is on record
             # as having decided it.
             assert [r.id for r in queue.pending_requests] == [model.request_id]
