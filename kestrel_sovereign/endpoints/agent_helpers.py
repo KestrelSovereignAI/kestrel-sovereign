@@ -14,6 +14,7 @@ from kestrel_sovereign.agent.invocation import (
     validate_invocation_id,
 )
 from kestrel_sovereign.api_errors import ApiHTTPException
+from kestrel_sovereign.auth import AuthMethod, CallerRole
 from kestrel_sovereign.features.security.hooks import reserved_session_id
 from kestrel_sovereign.tools.effect_journal import logical_operation_key
 
@@ -74,6 +75,62 @@ def caller_is_sovereign(request: Request) -> bool:
     """
     caller = get_caller(request)
     return getattr(caller, "has_host_authority", False) is True
+
+
+#: The credentials a console operator presents: the host key itself
+#: (``X-API-Key``, the Sovereign's own or a delegated operator key), a browser
+#: login, or a token ``/auth/token`` minted for an allowlisted email. Named
+#: rather than inferred from the role, because A2A and MCP transport callers
+#: are ``CallerRole.AUTHENTICATED`` too, and a security control must not open
+#: to a peer agent or an MCP client (rv-security-routes-1).
+SECURITY_OPERATOR_AUTH_METHODS: frozenset[AuthMethod] = frozenset(
+    {AuthMethod.API_KEY, AuthMethod.OAUTH_SESSION, AuthMethod.JWT}
+)
+
+
+def require_security_operator(request: Request):
+    """Admit a console operator to the security controls that grant nothing.
+
+    Approving or denying one pending call, cancelling pending calls, turning
+    global Auto off, clearing session overrides and revoking a remembered
+    rule either spend authority once or take it away. A console login may do
+    them. Anything that grants authority beyond the call in front of the
+    operator is policy, and needs :func:`require_security_policy_authority`
+    as well.
+    """
+    caller = get_caller(request)
+    if (
+        caller is None
+        or caller.role is CallerRole.ANONYMOUS
+        or caller.auth_method not in SECURITY_OPERATOR_AUTH_METHODS
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="A console operator login or the host key is required.",
+        )
+    return caller
+
+
+def require_security_policy_authority(request: Request):
+    """Admit only the Sovereign to a change in an agent's security policy.
+
+    Policy is whatever outlasts the call in front of the operator: a tool
+    permission, a global Auto tier of ``session`` or ``always``, an approval
+    scoped to the session or for good, a remembered auto-approve rule. A
+    console login never holds it, whatever its email, because the login
+    allowlist admits people and confers no authority (rv-security-routes-1).
+
+    Declared as the dependency of a route whose every request is policy. A
+    route whose body decides it (``/auto-mode``, ``/approve``) declares
+    :func:`require_security_operator` and calls this first in its handler
+    for the lasting variants.
+    """
+    if not caller_is_sovereign(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Changing security policy requires Sovereign authority.",
+        )
+    return get_caller(request)
 
 
 def sovereign_actor_id(request: Request) -> str:
