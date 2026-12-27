@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import Literal
 
 import asyncpg
 from kestrel_sdk.spending import InferenceTariff, SpendingWindow, validate_micros
@@ -42,6 +43,13 @@ class SponsorPolicy(BaseModel):
     provider_context_tokens: int = Field(gt=0)
     tariff: InferenceTariff
     tools: tuple[ToolAllowance, ...] = ()
+    region: Literal["global", "us"] = "global"
+
+    @property
+    def base_url(self) -> str:
+        if self.region == "us":
+            return "https://us.openrouter.ai/api/v1"
+        return "https://openrouter.ai/api/v1"
 
     def allowance(self, registration: object) -> ToolAllowance | None:
         return next(
@@ -164,10 +172,20 @@ def require_sponsor_adapter(
 
     if force_local_only or (route and (route.get("is_local") or route.get("local"))):
         raise DispatchDenied("A local route cannot dispatch to OpenRouter")
-    if route and (base_url := route.get("base_url")):
-        SponsorTransport.require_endpoint(str(base_url))
     if dispatch.closed or type(adapter) is not OpenRouterAdapter:
         raise DispatchDenied("Provider has no sponsor dispatch policy")
+    if route is not None:
+        transport = SponsorTransport(dispatch)
+        if base_url := route.get("base_url"):
+            transport.require_endpoint(str(base_url))
+        client = route.get("client")
+        if dispatch.policy.region == "us":
+            actual_base = (
+                getattr(client, "base_url", None)
+                if client is not None
+                else base_url or adapter.base_url
+            )
+            transport.require_endpoint(str(actual_base))
     if model is not None and model != dispatch.policy.model:
         raise DispatchDenied("Unapproved sponsor model")
 

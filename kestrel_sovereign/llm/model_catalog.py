@@ -20,6 +20,8 @@ try:
 except ImportError:
     import tomli as tomllib
 
+from kestrel_sovereign.paths import MODEL_DISCOVERY_CACHE_FILE_ENV, runtime_path_env
+
 from .model_metadata import ModelInfo, ModelCategory
 
 
@@ -213,6 +215,25 @@ logger = logging.getLogger(__name__)
 DEFAULT_CATALOG_PATH = Path("model_catalog.toml")
 DEFAULT_CACHE_PATH = Path(__file__).parent.parent / "model_discovery_cache.json"
 
+
+def discovery_cache_file() -> Path:
+    """Where discovered models persist between runs.
+
+    ``$KESTREL_MODEL_DISCOVERY_CACHE_FILE`` when set and non-empty, else
+    :data:`DEFAULT_CACHE_PATH`, beside the ``kestrel_sovereign`` package. The
+    default is unchanged, and shared by every host run from one checkout; an
+    isolated host names its own file. Resolved on call, not at import, so the
+    environment in force when a catalog is built decides it. The default goes
+    through the test storage guard like a configured file does.
+    """
+    default = str(DEFAULT_CACHE_PATH)
+    configured = runtime_path_env(MODEL_DISCOVERY_CACHE_FILE_ENV, default)
+    if not configured:
+        # Set but empty means unset: read the default through the same guard.
+        configured = runtime_path_env(MODEL_DISCOVERY_CACHE_FILE_ENV, default, environ={})
+    return Path(configured).expanduser()
+
+
 def _read_kestrel_toml_route_caps(
     path: Optional[Path] = None,
 ) -> Dict[str, int]:
@@ -321,11 +342,12 @@ class ModelCatalogService:
 
         Args:
             config_path: Path to model_catalog.toml (default: project root)
-            cache_path: Path to model_discovery_cache.json (default: alongside catalog)
+            cache_path: Path to the discovery cache, read and written. Default:
+                :func:`discovery_cache_file`.
         """
         self._use_unified_config = config_path is None
         self.config_path = config_path or DEFAULT_CATALOG_PATH
-        self.cache_path = cache_path or DEFAULT_CACHE_PATH
+        self.cache_path = cache_path or discovery_cache_file()
         self._config: Dict = {}
         self._hidden: Dict[str, Set[str]] = {}
         self._categories: Dict[str, Dict[str, List[str]]] = {}
@@ -946,6 +968,7 @@ class ModelCatalogService:
                 "model_count": len(models),
                 "models": [m.to_dict() for m in models],
             }
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.cache_path, "w") as f:
                 json.dump(cache_data, f, indent=2, default=str)
             logger.info(f"Wrote discovery cache: {len(models)} models to {self.cache_path}")

@@ -181,6 +181,10 @@ def spawned_agent_env(project_dir: Path) -> dict:
             if value is not None
         })
     withhold_ask_api_key(env)
+    # Imported here: the supervisor imports this module at load time.
+    from kestrel_sovereign.phoenix_supervisor import withhold_own_collector_endpoint
+
+    withhold_own_collector_endpoint(env)
     return env
 
 
@@ -250,6 +254,12 @@ SERVE_STATE_DIR_ENV = "KESTREL_SERVE_STATE_DIR"
 #: ``agent.token_counter``). A file, not a root.
 CONTEXT_LIMITS_CACHE_FILE_ENV = "KESTREL_CONTEXT_LIMITS_CACHE_FILE"
 
+#: Models found by discovery, persisted for fast startup (see
+#: ``llm.model_catalog``). A file, not a root. Unset, the cache stays beside
+#: the ``kestrel_sovereign`` package, so every host run from one checkout
+#: shares it.
+MODEL_DISCOVERY_CACHE_FILE_ENV = "KESTREL_MODEL_DISCOVERY_CACHE_FILE"
+
 #: Operator override for the source project root holding anchored doctrine.
 PROJECT_ROOT_ENV = "KESTREL_PROJECT_ROOT"
 
@@ -291,6 +301,7 @@ RUNTIME_PATH_ENV_NAMES: tuple[str, ...] = (
     TRASH_DIR_ENV,
     SERVE_STATE_DIR_ENV,
     CONTEXT_LIMITS_CACHE_FILE_ENV,
+    MODEL_DISCOVERY_CACHE_FILE_ENV,
     PROJECT_ROOT_ENV,
     MULTI_AGENT_CONFIG_ENV,
     TRAINING_WORKING_DIR_ENV,

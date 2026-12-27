@@ -53,7 +53,10 @@ from kestrel_sovereign.multi_agent.process_manager import (
     refuse_signal_outside_test_session,
     session_process_marker,
 )
-from kestrel_sovereign.phoenix_supervisor import PhoenixSupervisor
+from kestrel_sovereign.phoenix_supervisor import (
+    PhoenixOwnershipError,
+    PhoenixSupervisor,
+)
 from tests.shared.child_pytest import run_child_pytest
 from tests.shared.environment_guard import unset_environment
 from tests.shared.live_host_guard import (
@@ -338,14 +341,22 @@ def test_kill_process_refuses_a_process_this_session_did_not_start(
 
 
 @posix_only
-def test_the_phoenix_reap_refuses_a_process_this_session_did_not_start(
-    live_host_guard_refusals, tmp_path,
+def test_phoenix_reconcile_refuses_a_foreign_port_holder_without_signalling_it(
+    tmp_path,
 ):
-    """Phoenix reconcile also finds what to reap by its port."""
-    supervisor = PhoenixSupervisor(working_dir=tmp_path / "phoenix", port=free_port())
+    """Phoenix reconcile no longer reaps by port at all (#4668).
+
+    A holder of the configured port is refused by name, whoever it is, and
+    left running; the session guard is not what spares it.
+    """
     with _foreign_listener() as foreign:
-        with pytest.raises(SignalOutsideTestSessionError):
-            supervisor._terminate_pid(foreign.pid, timeout=0.5)
+        supervisor = PhoenixSupervisor(
+            working_dir=tmp_path / "phoenix",
+            port=foreign.port,
+            grpc_port=free_port(),
+        )
+        with pytest.raises(PhoenixOwnershipError, match=str(foreign.port)):
+            supervisor.reconcile_storage_conflict()
         _assert_untouched(foreign)
 
 
