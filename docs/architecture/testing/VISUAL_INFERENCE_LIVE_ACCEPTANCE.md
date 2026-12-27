@@ -37,7 +37,7 @@ someone with providers.
 | --- | --- |
 | A permitted remote model drives local Docker | Fixture exists; first run 2026-12-26 passed, but before attribution was recorded. Rerun on current `main` (run 1 below). |
 | A compatible local model drives remote compute | **Blocked**: no remote environment provider is registered (run 2 below). |
-| Local-only refuses remote inference, environment and materialization | Inference: checked inside run 1. Environment: refused by the feature's destination check before admission; cite it in run 2. |
+| Local-only refuses remote inference, environment and materialization | Inference: checked inside run 1. Environment: the feature's destination check refuses a remote environment unless processing is `cloud`, before the provider is looked up or anything is written. This needs no remote provider, but no test covers the feature's check yet. Materialization: no check of its own; it writes only into a session whose environment already passed the destination check. Not covered by these runs; owned by #3711. |
 | Report actual provider, model, capability and image transport | Recorded on every plan since #4700 and #4706; run 1 must cite it. |
 | Runpod vision proven, or explicitly refused with tracked implementation | Refused: the lease route has no model-level vision evidence (`refused_check: lease_model_evidence`). Tracked in #4698. No live run needed to close #3712. |
 
@@ -57,7 +57,8 @@ and cite #4738. It must not claim that native formats are translated
   call. A paid remote environment (run 2) needs approval of the concrete
   resource, region and spend bound first, as the epic requires.
 - **Local models.** The local-inference fixture stays held while LoRA training
-  runs on the operator's Mac. Ask before any local-model run.
+  runs on the operator's development Mac (the host that runs the production
+  agents). Ask before any local-model run.
 - **Never against prod or its agents.** The fixture starts its own keyed host
   in a temporary home. It must never be pointed at the production host
   (port 8888) or the operator's shared Docker daemon.
@@ -80,9 +81,11 @@ reached only through a relay. This is the procedure Nellie ruled sufficient
    `docker exec -i <dind> docker system dial-stdio`.
 3. Check the daemon through the relay: engine 29.10.2, no images, no
    containers.
-4. Run the unmodified sandbox verifier through the relay, with
-   `DOCKER_HOST=unix://<relay socket>` and `DOCKER_CONTEXT` unset. It must
-   report `passed: true` and `cleanup_confirmed: true` before the product run.
+4. Run the unmodified sandbox verifier,
+   `scripts/verify_visual_browser_sandbox.py --output <new directory>`, through
+   the relay, with `DOCKER_HOST=unix://<relay socket>` and `DOCKER_CONTEXT`
+   unset. It must report `passed: true` and `cleanup_confirmed: true` before
+   the product run.
 5. After the run, stop the dind container and confirm the container and its
    volume are gone. Stop the relay with SIGINT, not a kill: a killed relay
    leaves its socket behind. If one is left, remove the socket and its
@@ -90,9 +93,9 @@ reached only through a relay. This is the procedure Nellie ruled sufficient
 
 ## Run 1: a cloud model drives a local Docker browser
 
-The fixture is `tests/integration/test_visual_computer_remote_inference.py`,
-which shares its body with the local fixture
-(`tests/integration/visual_product_run.py`). One keyed host drives a real
+The fixture is `tests/integration/test_visual_computer_remote_inference.py`.
+It shares its run body (`tests/integration/visual_product_run.py`) with the
+local fixture, `tests/integration/test_visual_computer_product.py`. One keyed host drives a real
 Docker browser built for the run. A model reads a code that only the screen
 shows, and proposes one observation-bound `type` action. The host performs
 it, and the resulting document is published as an artifact that outlives the
@@ -106,7 +109,12 @@ Opt in with all four variables. The fixture skips without them:
 - `KESTREL_VISUAL_TEST_REMOTE_MODEL`: the exact model the route must serve.
 - `KESTREL_VISUAL_TEST_EVIDENCE`: a new private directory for the evidence.
   The fixture refuses one that exists.
-- `KESTREL_VISUAL_TEST_DOCKER_SOCKET`: the relay socket.
+- `KESTREL_VISUAL_TEST_DOCKER_SOCKET`: the relay socket, as an absolute path.
+  Unlike `DOCKER_HOST` above, it is not a `unix://` URL; a URL is refused.
+
+Run it from a clean checkout of current `main` with
+`uv run pytest tests/integration/test_visual_computer_remote_inference.py -q`.
+Cite `1 passed`, and check that `custody.json` has no `primary_failure`.
 
 The host's whole `[llm]` section is that one route, with nothing to fall back
 to. The agent's own privacy mode must allow cloud processing; the fixture
@@ -144,8 +152,10 @@ From the evidence directory:
 1. `custody.json`: `route`, `model`, `privacy_permits_cloud`,
    `local_only_refusal` (status 422, no calls), `inference_calls`,
    `physical_cleanup_confirmed: true`, `artifact_survives_browser_release:
-   true`, `source_unchanged: true`, and `source_before.revision` (the commit
-   that ran).
+   true`, `source_unchanged: true`, `source_before.revision` (the commit that
+   ran) and `source_before.dirty: false`. The revision alone does not prove
+   which tree ran: `dirty` counts untracked files too, so run from a clean
+   checkout.
 2. `proposal.json`: the plan's response.
    - `attribution`: `provider` and `model` (the route and model that saw the
      screenshot, as the service stamped them, never as configured);
@@ -153,7 +163,9 @@ From the evidence directory:
      `codex_*` value); `vision_admission` (the list of checks that admitted
      the image); and `correlation_id`.
    - `attribution_state`. It must be `first_call`: every model-call row was
-     written with its identifiers. `metadata_withheld` means the store's
+     written with its identifiers. `first_call` is also what a plan reports
+     when no row was noted at all, so it is necessary but not enough; only the
+     rows in item 3 prove it. `metadata_withheld` means the store's
      privacy mode stripped the row's metadata, and `not_recorded` means a row
      failed to write. Either one means the trail cannot be cited, so fix the
      cause and rerun.
@@ -161,8 +173,10 @@ From the evidence directory:
    rv-3712-1 condition 6 requires the live run to cite the rows, not only the
    returned `attribution`. Each row carries `locality`, the `correlation_id`
    and an `attempt_id` in its metadata, plus `image_transport` and
-   `vision_admission`. The row's `record_labels` hold HMAC digests of the
-   visual session and action IDs, never the IDs themselves.
+   `vision_admission`. The row's `record_labels` hold an HMAC digest of the
+   visual session ID, never the ID itself. Run 1 plans through `/plan`, which
+   has no step owner, so its rows carry no action label; only a
+   `visual_computer_step` adds the action ID's digest.
    - The store must be attached. Since #4710, a plan with no store attached is
      refused before it observes (`visual_attribution_store_unavailable`).
    - The agent's privacy mode must keep row metadata: `normal` or `public`.
@@ -170,10 +184,13 @@ From the evidence directory:
      its strings (#4699 item 5).
    - **No reader yet.** Nothing queries rows by `correlation_id`.
      `ObservabilityStore.query_llm_calls` has no correlation filter, and no
-     API endpoint returns rows. Read them from the fixture host's own
-     database in its temporary home once the run has ended, matching
-     `metadata.correlation_id`. Never open a live agent's database to do
-     this.
+     API endpoint returns rows. Read them once the run has ended from the
+     fixture agent's own database, `agent.db` in the test's `tmp_path` (not
+     the `home` directory beside it): table `a2a_llm_calls`, matching
+     `correlation_id` inside the `metadata` column. pytest keeps only the
+     last three base temporary directories, so copy the database into the
+     evidence directory before running pytest again. Never open a live
+     agent's database to do this.
 4. The run's cost: the plan's usage before and after, or the provider's usage
    report for the run window. Write down what is not known.
 
@@ -188,9 +205,6 @@ from the files above.
 - Core registers only `local-docker-browser` under the
   `kestrel_sovereign.environment_providers` and
   `kestrel_sovereign.computer_drivers` entry points (`pyproject.toml`).
-- The remote browser worker profile (`remote-pinned-browser-v1`,
-  `kestrel_sovereign/visual_computer/worker_profile.py`) stays unregistered
-  until #4078 closes its startup publication races.
 - `kestrel-cloud-runpod` declares no environment provider entry point.
   Runpod's environment adapter and visual-session conformance are Runpod #43.
 - No fixture drives a remote environment yet.
@@ -199,24 +213,26 @@ What run 2 needs once a remote environment exists:
 
 - **Approval** of the concrete remote resource, region and spend bound.
 - **A local vision model** that the host's discovery shows accepts images,
-  served from a machine where local inference is allowed. Not this Mac while
-  LoRA training runs.
+  served from a machine where local inference is allowed. Not the operator's
+  development Mac while LoRA training runs.
 - **Configuration:** `[features.visual_computer]` names the remote provider
   and driver and lists `remote` in `permitted_locations`. `visual_model` names
-  the local model. The agent's processing must be `cloud`, because the
-  feature refuses a remote environment otherwise (the destination check in
+  the local model. `max_hourly_cost_usd` and `max_total_cost_usd` carry the
+  approved spend bound: both default to `0`, which refuses every paid quote.
+  The agent's processing must be `cloud`, because the feature refuses a
+  remote environment otherwise (the destination check in
   `kestrel_sovereign/features/visual_computer/feature.py`).
 - **What to cite:** the same items as run 1, with `attribution.locality` set to
-  `local`. Also cite the destination refusal: with processing `local`,
-  admitting the remote environment is refused before anything is created.
+  `local`.
 - **Its fixture:** the shared run body, with the environment remote and the
   inference local. Writing it belongs with the remote provider's conformance
   work.
 
 ## After the runs
 
-- Post the evidence on #3712: the commit, the cited files and the rows. Name
-  any gap plainly.
+- Post the evidence on #3712: the commit and the cited field values, not the
+  files. `proposal.json` holds the model's `answer` and the action's text,
+  and a row's `record_labels` are private metadata. Name any gap plainly.
 - The closing comment on #3712 cites #4738 and says that native vendor tools
   are not used (rv-3712-4).
 - Do not publish screenshots, prompts, model responses or credentials. The

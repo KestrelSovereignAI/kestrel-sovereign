@@ -1841,8 +1841,9 @@
     {
       "existing_code_refs": [
         "kestrel_sovereign/features/visual_computer/feature.py",
-        "kestrel_sovereign/visual_computer/worker_profile.py",
         "pyproject.toml",
+        "scripts/verify_visual_browser_sandbox.py",
+        "tests/integration/test_visual_computer_product.py",
         "tests/integration/test_visual_computer_remote_inference.py",
         "tests/integration/visual_product_run.py",
         "tests/integration/visual_remote_checks.py"
