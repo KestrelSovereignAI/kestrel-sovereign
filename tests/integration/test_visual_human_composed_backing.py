@@ -124,7 +124,7 @@ async def test_genuine_current_step_native_writer_cannot_borrow_human_late(step_
 
     monkeypatch.setattr(backend, '_commit_current_visual_step', exact_step_writer)
     async def plan(owner):
-        return {'action_request': None, 'answer': 'Done', 'attribution': ATTRIBUTION}
+        return {'action_request': None, 'answer': 'Done', 'attribution': ATTRIBUTION, 'attribution_state': 'first_call'}
     with h.bind():
         result = await invoke(h, plan)
         assert result['state'] == 'finished' and result['receipt'] is None
