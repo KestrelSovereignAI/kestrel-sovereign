@@ -11,7 +11,9 @@ import random
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable, Iterable, Optional, Sequence, TypeVar
 
+import anthropic
 import httpx
+import openai
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError, await_execution_work, is_execution_control_error
 
 from kestrel_sovereign.llm.generation_gate import first_unfinished_attempt
@@ -121,6 +123,11 @@ RETRYABLE_PATTERNS = [
 #
 # Matched against the message BEFORE the status-code short-circuit, and kept
 # narrow on purpose: a genuine malformed-request 400 must stay permanent.
+#
+# A match also keeps the 400 out of ``is_provider_bad_request``, so it falls
+# through to the next route instead of ending the walk (#4722, rv-4722-2).
+# Every pattern added here therefore widens fall-through as well as retry, and
+# needs its own measured example.
 PLAN_LIMIT_PATTERNS = [
     "out of extra usage",
 ]
@@ -354,15 +361,40 @@ def routes_spent(error: BaseException) -> bool:
 REQUEST_REJECTED_ATTR = "request_rejected"
 
 
+#: The client libraries whose HTTP 400 is a provider's rejection of the
+#: request itself (#4722, rv-4722-1). A library joins only with a test that
+#: constructs its real 400 exception and shows it ends the walk.
+_PROVIDER_BAD_REQUEST_TYPES = (openai.BadRequestError, anthropic.BadRequestError)
+
+
+def is_provider_bad_request(error: BaseException) -> bool:
+    """Whether ``error`` is a provider's HTTP 400 answer to the request
+    (#4722, ruling rv-4722-1).
+
+    True for an exception of a member client library's bad-request type whose
+    own ``status_code`` is exactly 400, unless :func:`is_plan_limit_error`
+    recognises it: a subscription's plan-limit window wears a 400 though the
+    request was fine, so it keeps falling through (rv-4722-2). That existing
+    classifier is the only reading of the message; any other status, type or
+    wrapper is not one, and stays an ordinary route failure. Adapters raise
+    their library's exception unchanged, so this is the one place that names
+    those types.
+    """
+    return (
+        isinstance(error, _PROVIDER_BAD_REQUEST_TYPES)
+        and error.status_code == 400
+        and not is_plan_limit_error(error)
+    )
+
+
 def mark_request_rejected(error: BaseException) -> BaseException:
     """Mark ``error`` as a provider's rejection of the request itself (#4714).
 
     Called at the one raise of the non-streaming ``generate_with_messages``
     that reports a provider's 400 at once, without trying another route: an
-    ``openai.BadRequestError`` from a route on the OpenAI client library. The
-    request was sent and the provider answered it, so the plan observed its
-    own end. Another client library's 400 is a route failure in the walk and
-    is not marked here. Returns ``error``.
+    error :func:`is_provider_bad_request` recognises (#4722). The request was
+    sent and the provider answered it, so the plan observed its own end.
+    Returns ``error``.
     """
     setattr(error, REQUEST_REJECTED_ATTR, True)
     return error
