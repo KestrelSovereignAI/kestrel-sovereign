@@ -20,7 +20,8 @@ from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError, bind_native_execution_admission, is_execution_control_error,
 )
 from kestrel_sovereign.llm.image_transport import (
-    ADAPTER_ATTACH, ATTRIBUTION_STORE_FAILING, ATTRIBUTION_STORE_UNAVAILABLE, CODEX_CATALOG, IMAGE_TRANSPORTS, LEASE_MODEL_EVIDENCE, MODEL_DISCOVERED,
+    ADAPTER_ATTACH, ATTRIBUTION_FIRST_CALL, ATTRIBUTION_METADATA_WITHHELD, ATTRIBUTION_NOT_RECORDED,
+    ATTRIBUTION_STORE_FAILING, ATTRIBUTION_STORE_UNAVAILABLE, CODEX_CATALOG, IMAGE_TRANSPORTS, LEASE_MODEL_EVIDENCE, MODEL_DISCOVERED,
     PAYLOAD_CARRIES_IMAGE, ROUTE_DECLARED, TRANSPORT_FORMAT, UNKNOWN, VISION_CHECKS,
 )
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
@@ -97,13 +98,13 @@ class VisualRecordRefusedAfterSend(VisualRecordRefused):
     The walk stopped before the next route because the model-call store
     could not take that attempt's row. The screenshot had left the host, so
     the refusal says so: ``attribution`` names the last route that received
-    it, in the shape a plan returns, and ``attribution_state`` says whether
-    the plan's rows were all written (``first_call``) or one was not
-    (``not_recorded``).
+    it, in the shape a plan returns, and ``attribution_state`` says what the
+    plan's rows hold, as for a plan that answered.
     """
 
     def __init__(self, reason, *, attribution, attribution_state):
-        if attribution_state not in ("first_call", "not_recorded"):
+        if attribution_state not in (ATTRIBUTION_FIRST_CALL, ATTRIBUTION_NOT_RECORDED,
+                                     ATTRIBUTION_METADATA_WITHHELD):
             raise ValueError(f"unknown attribution state: {attribution_state!r}")
         self.attribution = attribution
         self.attribution_state = attribution_state
@@ -301,10 +302,10 @@ class VisualInference:
                         "action_request":request.model_dump(mode="json") if request is not None else None,
                         "answer":proposal.answer,
                         "attribution":_attribution(result, correlation_id),
-                        # The attribution stays true when its row failed to
-                        # write; only the record is missing (rv-4699-1 Q2).
-                        "attribution_state": "first_call"
-                            if self.llm_service.correlation_recorded(correlation_id) else "not_recorded"}
+                        # The attribution stays true when a row failed to
+                        # write (rv-4699-1 Q2) or was written without its
+                        # identifiers (rv-4699-2); the state says which.
+                        "attribution_state": self.llm_service.correlation_record_state(correlation_id)}
             except BaseException as error:
                 if isinstance(error, (asyncio.CancelledError, ExecutionAuthorityError)) or is_execution_control_error(error):
                     raise
@@ -320,8 +321,7 @@ class VisualInference:
                         error.reason,
                         attribution={**error.sent, "image_transport": UNKNOWN,
                                      "vision_admission": UNKNOWN, "correlation_id": correlation_id},
-                        attribution_state="first_call"
-                            if self.llm_service.correlation_recorded(correlation_id) else "not_recorded",
+                        attribution_state=self.llm_service.correlation_record_state(correlation_id),
                     ) from None
 
                 if isinstance(error, VisionAdmissionRefused) and error.check in _VISION_REFUSALS:

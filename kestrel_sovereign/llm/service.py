@@ -86,6 +86,9 @@ from .constitutional_awareness import ConstitutionalAwarenessMixin
 from .remote_backend import REMOTE_ROUTE_NAME, BackendType, RemoteBackendMixin
 from .image_transport import (
     ADAPTER_ATTACH,
+    ATTRIBUTION_FIRST_CALL,
+    ATTRIBUTION_METADATA_WITHHELD,
+    ATTRIBUTION_NOT_RECORDED,
     ATTRIBUTION_STORE_FAILING,
     ATTRIBUTION_STORE_UNAVAILABLE,
     ATTACHABLE_FORMATS,
@@ -4827,10 +4830,15 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self._observability_store = store
         logger.info("LLM observability enabled")
 
-    #: How many attributed correlation IDs whose row failed are remembered
-    #: until their caller asks. A caller asks right after its own call, so
-    #: this bounds only callers that never ask.
-    _UNRECORDED_CORRELATIONS_KEPT = 1024
+    #: How many correlation IDs of record-requiring calls whose rows fell
+    #: short are remembered until their caller asks. A caller asks right
+    #: after its own call, so this bounds only callers that never ask.
+    _CORRELATION_SHORTFALLS_KEPT = 1024
+
+    #: The identifiers a record-requiring call's row is joined by (#4699,
+    #: rv-4699-2). The row counts as kept only when the store persisted each
+    #: of them exactly as it was sent.
+    _RECORD_IDENTITY_KEYS = ("correlation_id", "attempt_id", "locality", "record_labels")
 
     def _llm_call_ledger(self):
         # Built on first use: tests build services with ``__new__``.
@@ -4850,25 +4858,43 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         failure."""
         return self._llm_call_ledger().health
 
-    def _note_unrecorded_correlation(self, correlation_id: str) -> None:
-        unrecorded = getattr(self, "_unrecorded_correlations", None)
-        if unrecorded is None:
-            unrecorded = self._unrecorded_correlations = OrderedDict()
-        unrecorded[correlation_id] = None
-        unrecorded.move_to_end(correlation_id)
-        while len(unrecorded) > self._UNRECORDED_CORRELATIONS_KEPT:
-            unrecorded.popitem(last=False)
+    def _note_correlation_shortfall(self, correlation_id: str, state: str) -> None:
+        """Remember that a row of this correlation fell short: ``not_recorded``
+        when it failed to write, ``metadata_withheld`` when it was written
+        without its identifiers. ``not_recorded`` is never downgraded."""
+        shortfalls = getattr(self, "_correlation_shortfalls", None)
+        if shortfalls is None:
+            shortfalls = self._correlation_shortfalls = OrderedDict()
+        if shortfalls.get(correlation_id) != ATTRIBUTION_NOT_RECORDED:
+            shortfalls[correlation_id] = state
+        shortfalls.move_to_end(correlation_id)
+        while len(shortfalls) > self._CORRELATION_SHORTFALLS_KEPT:
+            shortfalls.popitem(last=False)
 
-    def correlation_recorded(self, correlation_id: str) -> bool:
-        """Whether every row of this correlation's attempts was written.
+    def correlation_record_state(self, correlation_id: str) -> str:
+        """What the rows of this correlation's attempts hold (#4699).
 
-        ``False`` once any of them failed to write; asking forgets the ID.
+        ``first_call`` when every row was written with its identifiers as
+        sent; ``not_recorded`` once any failed to write (rv-4699-1), which
+        wins; otherwise ``metadata_withheld`` once any was written without
+        them (rv-4699-2). Asking forgets the ID.
         """
-        unrecorded = getattr(self, "_unrecorded_correlations", None)
-        if unrecorded is None or correlation_id not in unrecorded:
-            return True
-        del unrecorded[correlation_id]
-        return False
+        shortfalls = getattr(self, "_correlation_shortfalls", None)
+        if shortfalls is None or correlation_id not in shortfalls:
+            return ATTRIBUTION_FIRST_CALL
+        return shortfalls.pop(correlation_id)
+
+    def _row_kept_identity(self, sent: Mapping[str, Any], written: Any) -> bool:
+        """Whether the store persisted each identifier as it was sent.
+
+        A store that does not report what it persisted proves nothing, so
+        its row is not counted as kept (rv-4699-2).
+        """
+        from kestrel_sovereign.a2a.stores.unified.observability_store import LoggedLLMCall
+
+        if type(written) is not LoggedLLMCall or not isinstance(written.metadata, dict):
+            return False
+        return all(written.metadata.get(key) == sent.get(key) for key in self._RECORD_IDENTITY_KEYS)
 
     def _require_record_writable(self, context: LLMInvocationContext) -> None:
         """Refuse an attempt that requires its row while it cannot be written.
@@ -4876,12 +4902,14 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         The latch is shared by every call, so another call's row can clear it
         between two attempts of this one. A row of this call's own that failed
         still refuses the next attempt (rv-4699-1a): the ID stays noted until
-        the caller asks :meth:`correlation_recorded`.
+        the caller asks :meth:`correlation_record_state`.
         """
         if getattr(context, "require_record", False):
             reason = self.attribution_record_refusal()
-            unrecorded = getattr(self, "_unrecorded_correlations", None) or ()
-            if reason is None and context.correlation_id in unrecorded:
+            shortfalls = getattr(self, "_correlation_shortfalls", None) or {}
+            if reason is None and shortfalls.get(context.correlation_id) == ATTRIBUTION_NOT_RECORDED:
+                # A row written without its identifiers is a successful
+                # write and refuses nothing (rv-4699-2).
                 reason = ATTRIBUTION_STORE_FAILING
             if reason is not None:
                 raise AttributionRecordRefused(reason)
@@ -5701,7 +5729,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         observability_store = getattr(self, "_observability_store", None)
         if observability_store:
             try:
-                await observability_store.log_llm_call(
+                written = await observability_store.log_llm_call(
                     provider=provider,
                     model=model,
                     duration_ms=duration_ms,
@@ -5735,7 +5763,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     # the failure is an ERROR, joined to the dispatch and
                     # usage lines. Every HTTP request carries a correlation
                     # ID, so that alone does not mark such a call.
-                    self._note_unrecorded_correlation(context.correlation_id)
+                    self._note_correlation_shortfall(context.correlation_id, ATTRIBUTION_NOT_RECORDED)
                     logger.error(
                         "Observability store failed for attributed LLM call "
                         "correlation_id=%s attempt_id=%s: %s",
@@ -5749,7 +5777,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                         type(exc).__name__ if withheld else exc,
                     )
             else:
+                # A row written without its identifiers still landed: it
+                # neither sets the latch nor counts as a failure (rv-4699-2).
                 self._llm_call_ledger().landed()
+                if (context.require_record and context.correlation_id
+                        and not self._row_kept_identity(record_metadata, written)):
+                    self._note_correlation_shortfall(context.correlation_id, ATTRIBUTION_METADATA_WITHHELD)
 
         # Prometheus metrics (no-op when prometheus-client not installed)
         try:

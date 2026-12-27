@@ -39,6 +39,16 @@ VISION_REFUSAL_TEXT = "selected route cannot transport this visual observation"
 ATTRIBUTION_STORE_UNAVAILABLE = "visual_attribution_store_unavailable"
 ATTRIBUTION_STORE_FAILING = "visual_attribution_store_failing"
 
+# What a visual plan's ``attribution_state`` says about its model-call rows
+# (#4699): every row written with its identifiers as sent; a row failed to
+# write (rv-4699-1); a row written without them, as the store's privacy mode
+# requires (rv-4699-2). A repeated step reports ``not_retained`` instead,
+# because step records do not keep the attribution.
+ATTRIBUTION_FIRST_CALL = "first_call"
+ATTRIBUTION_NOT_RECORDED = "not_recorded"
+ATTRIBUTION_METADATA_WITHHELD = "metadata_withheld"
+ATTRIBUTION_NOT_RETAINED = "not_retained"
+
 # The formats an adapter's ``attach_images_to_last_user_message`` builds.
 ATTACHABLE_FORMATS = frozenset({
     OPENAI_IMAGE_URL, ANTHROPIC_CONTENT_BLOCK, GEMINI_INLINE_DATA, OLLAMA_IMAGES,
