@@ -816,9 +816,17 @@ async def invoke_agent(request: Request, http_response: Response):
         if is_execution_control_error(exc):
             raise
         from kestrel_sovereign.api_errors import tool_effect_api_error
+        from kestrel_sovereign.tools.effect_failures import describe_tool_effect_causes
 
         effect_error = tool_effect_api_error(exc)
         if effect_error is not None:
+            # The response is content-free by design, so this line is the one
+            # record of which effect ended the turn and why (#4712): classes,
+            # raise sites and the journal's own identifiers, never content.
+            logger.error(
+                "Agent invocation ended %s: %s",
+                effect_error.code, describe_tool_effect_causes(exc),
+            )
             raise effect_error from exc
         # A retry loop that declined a server-advised wait is not an internal
         # error: the route is rate limited until a known time, and the caller
