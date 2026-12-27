@@ -1,8 +1,11 @@
-"""Releasing a live RunPod Pod does not depend on privacy processing (#3712, rv-3712-5).
+"""Releasing a live RunPod Pod depends on no location check (#3712, rv-3712-5, rv-3712-6).
 
 Stop, takeover and release never check the destination: each only reduces
 what the remote machine receives, and refusing a release would leave a paid
-Pod running. A RunPod release goes through its own activation class, not the
+Pod running. That holds whether processing no longer permits a remote
+environment or the operator has withdrawn ``remote`` from
+``permitted_locations``: a grant governs admission and new data going out,
+not teardown. A RunPod release goes through its own activation class, not the
 generic release the other tests reach, so it is pinned here on that class.
 
 The RunPod lifecycle integration suite needs the canonical acquisition
@@ -10,9 +13,6 @@ producer from kestrel-cloud-runpod, which no released version provides yet, so
 it skips everywhere. These tests call the real release activation's
 currentness check directly, with only its collaborators stood in.
 
-Whether withdrawing ``remote`` from ``permitted_locations`` may block a
-release is a separate question, not settled here: these tests keep ``remote``
-permitted.
 """
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -43,11 +43,14 @@ def release_activation(runtime):
     return call
 
 
+def permit(runtime, monkeypatch, locations):
+    monkeypatch.setattr(runtime, "policy", replace(runtime.policy, permitted_locations=frozenset(locations)))
+
+
 @pytest.fixture
 def remote_permitted(harness, monkeypatch):
-    runtime = harness.runtime
-    monkeypatch.setattr(runtime, "policy", replace(runtime.policy, permitted_locations=frozenset({"local", "remote"})))
-    return runtime
+    permit(harness.runtime, monkeypatch, {"local", "remote"})
+    return harness.runtime
 
 
 def processing_refuses(location):
@@ -55,8 +58,15 @@ def processing_refuses(location):
 
 
 @pytest.mark.asyncio
-async def test_a_pod_release_does_not_check_privacy_processing(remote_permitted, monkeypatch):
-    monkeypatch.setattr(remote_permitted, "check_destination", processing_refuses)
+@pytest.mark.parametrize("grant_withdrawn,processing_local", [
+    pytest.param(False, True, id="processing-local-only"),
+    pytest.param(True, False, id="grant-withdrawn"),
+    pytest.param(True, True, id="both"),
+])
+async def test_a_pod_release_checks_no_location(remote_permitted, monkeypatch, grant_withdrawn, processing_local):
+    if grant_withdrawn:
+        permit(remote_permitted, monkeypatch, {"local"})
+    monkeypatch.setattr(remote_permitted, "check_destination", processing_refuses if processing_local else lambda location: None)
     release_activation(remote_permitted)._check_original()
 
 
