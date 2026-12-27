@@ -14,6 +14,7 @@ from uuid import uuid4
 import httpx
 import openai
 import pytest
+from unittest.mock import AsyncMock
 import pytest_asyncio
 from kestrel_sdk.computer_use import ActionRequest, ControlRequest, ScreenFrame, ScreenObservation
 from kestrel_sdk.resources import ResourceConflict, ResourceUnsupported
@@ -46,6 +47,9 @@ async def inference(harness, monkeypatch, tmp_path):
     monkeypatch.setattr(service_module, "load_config", lambda _: {})
     monkeypatch.setattr(service_module.ProviderRegistry, "initialize_providers", lambda _: [])
     service = service_module.LLMService(agent_data_dir=tmp_path)
+    # A visual plan refuses with no model-call store attached (rv-4699-1).
+    # Tests that read the rows attach their own.
+    service.set_observability_store(AsyncMock())
     cache = get_shared_model_cache()
     cache.clear()
     # Scripted discovery evidence, separate from the actual image wire proof.

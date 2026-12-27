@@ -121,6 +121,8 @@ async def test_a_lease_plan_over_http_is_visual_unsupported(visual_host, harness
     lease_service.service._remote_adapter = adapter
     agent = agents["kite"]
     agent.llm_service = lease_service.service
+    # Without a model-call store the plan is refused before the gate (rv-4699-1).
+    lease_service.service.set_observability_store(AsyncMock())
     agent.privacy_config.processing = "cloud"  # a lease is never selected for a local-only call
     _screen(harness)
     admitted = await client.post(path() + "/requests", headers=AUTH, json=intent())

@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Dict, FrozenSet, List, Optional, Tuple
 from kestrel_sdk.signals import ResourceLock
 from kestrel_sovereign._async_ownership import create_owned_task, gather_owned
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.llm.image_transport import ATTRIBUTION_STORE_UNAVAILABLE
 from kestrel_sovereign.features.storage_access import (
     resolve_conversation_store,
     resolve_feature_database,
@@ -2098,10 +2099,6 @@ async def check_tool_dispatch_audit(agent) -> Dict[str, Any]:
 
     details["last_failed_at"] = health.last_failure_at.isoformat()
     details["last_error"] = health.last_error
-    latest_failed = (
-        health.last_success_at is None
-        or health.last_failure_at >= health.last_success_at
-    )
     return {
         "name": "tool_dispatch_audit",
         "status": "warn",
@@ -2109,7 +2106,86 @@ async def check_tool_dispatch_audit(agent) -> Dict[str, Any]:
             f"{health.failures} tool dispatch audit write(s) failed since start"
             + (
                 "; the most recent write failed"
-                if latest_failed
+                if health.failing
+                else f"; the last row landed at {last_success}"
+            )
+        ),
+        "duration_ms": _elapsed(start),
+        "details": details,
+    }
+
+
+async def check_llm_call_record(agent) -> Dict[str, Any]:
+    """Report whether this agent's model-call rows are being written (#4699).
+
+    The ``llm_calls`` row is the only durable record of which provider saw a
+    visual observation, so a visual plan is refused while no store is
+    attached, or while the last write failed and none has landed since
+    (rv-4699-1). Health used to read failed rows only, which a dead store
+    never writes, so it could not see either.
+
+    ``warn`` with no store attached, or once any write failed; like
+    ``tool_dispatch_audit`` the count does not reset when a later write lands.
+    ``details.visual_planning`` says whether a visual plan would be refused
+    now, and why.
+    """
+    from kestrel_sovereign.a2a.stores.unified.observability_store import (
+        StoreWriteHealth,
+    )
+    from kestrel_sovereign.llm.service import LLMService
+
+    start = time.monotonic()
+    service = getattr(agent, "llm_service", None)
+    if not isinstance(service, LLMService):
+        return {
+            "name": "llm_call_record",
+            "status": "pass",
+            "message": "No LLM service on this agent",
+            "duration_ms": _elapsed(start),
+        }
+    refusal = service.attribution_record_refusal()
+    details: Dict[str, Any] = {
+        "visual_planning": "available" if refusal is None else f"refused: {refusal}",
+    }
+    if refusal == ATTRIBUTION_STORE_UNAVAILABLE:
+        return {
+            "name": "llm_call_record",
+            "status": "warn",
+            "message": (
+                "No model-call store is attached to the LLM service: model calls "
+                "are not recorded and visual planning is unavailable"
+            ),
+            "duration_ms": _elapsed(start),
+            "details": details,
+        }
+    health: StoreWriteHealth = service.llm_call_record_health
+    last_success = (
+        health.last_success_at.isoformat() if health.last_success_at else None
+    )
+    details.update(last_success_at=last_success, failures=health.failures)
+    if health.failures == 0:
+        return {
+            "name": "llm_call_record",
+            "status": "pass",
+            "message": (
+                f"Last model-call row written at {last_success}"
+                if last_success
+                else "No model call recorded since start"
+            ),
+            "duration_ms": _elapsed(start),
+            "details": details,
+        }
+    details["last_failed_at"] = health.last_failure_at.isoformat()
+    details["last_error"] = health.last_error
+    return {
+        "name": "llm_call_record",
+        "status": "warn",
+        "message": (
+            f"{health.failures} model-call row write(s) failed since start"
+            + (
+                "; the most recent write failed, so visual planning is refused "
+                "until one lands"
+                if health.failing
                 else f"; the last row landed at {last_success}"
             )
         ),
@@ -2704,6 +2780,7 @@ async def run_standard_checks(agent, db) -> List[Dict[str, Any]]:
         ),
         ("signal_audit_log", check_signal_audit_log(agent)),
         ("tool_dispatch_audit", check_tool_dispatch_audit(agent)),
+        ("llm_call_record", check_llm_call_record(agent)),
         ("conversation_embeddings", check_conversation_embeddings(agent)),
         ("birth_record", check_birth_record(agent)),
         ("model_discovery", check_model_discovery(agent)),

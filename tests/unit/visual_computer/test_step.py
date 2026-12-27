@@ -3,6 +3,7 @@
 import pytest
 from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown
 
+from kestrel_sovereign.visual_computer.inference import require_record_writable
 from kestrel_sovereign.visual_computer.step import PlanningRecord, run_step
 from tests.unit.visual_computer.test_inference import (
     inference as inference,  # noqa: PLC0414 - explicit pytest fixture reexport
@@ -56,7 +57,7 @@ async def test_current_native_claim_queued_before_later_stream_consumer_checks_i
     async def original_step():
         with h.bind(ctx):
             return await run_step(h.runtime, ctx, x.session.session_id, 'queued-original-step', 'Task',
-                planner=plan, configuration={}, configuration_current=lambda: None)
+                admit_plan=lambda: None, planner=plan, configuration={}, configuration_current=lambda: None)
     async def source():
         child = create_owned_task(original_step(), retain_originals=True)
         children.append(child)
@@ -104,6 +105,9 @@ async def step(
         sid,
         identifier,
         prompt,
+        # As the feature does: refuse before the claim while no row can be
+        # written (#4699).
+        admit_plan=lambda: require_record_writable(x.planner.llm_service),
         planner=plan,
         configuration={"model": "scripted-unit-only"},
         configuration_current=lambda: None,
@@ -193,7 +197,7 @@ async def test_failed_planning_stays_charged_no_replan_or_generic_abandon(infere
                 session.session_id,
                 "stable-step",
                 "Click once",
-                planner=fail,
+                admit_plan=lambda: None, planner=fail,
                 configuration={},
                 configuration_current=lambda: None,
             )
@@ -283,7 +287,7 @@ async def test_configuration_withdrawal_after_dispatch_cas_before_effect(
                 x.session.session_id,
                 "config-action",
                 "Click once",
-                planner=plan,
+                admit_plan=lambda: None, planner=plan,
                 configuration={},
                 configuration_current=current,
             )
@@ -303,7 +307,7 @@ async def test_copied_step_owner_cannot_close_original_intent(inference):
     async def plan(owner):
         with pytest.raises(ExecutionAuthorityError):
             copy.copy(owner).close()
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind(ctx):
         assert (
@@ -313,7 +317,7 @@ async def test_copied_step_owner_cannot_close_original_intent(inference):
                 x.session.session_id,
                 "copy-root",
                 "Task",
-                planner=plan,
+                admit_plan=lambda: None, planner=plan,
                 configuration={},
                 configuration_current=lambda: None,
             )
@@ -343,7 +347,7 @@ async def test_copied_current_writer_cannot_release_original_physical_hold(
     monkeypatch.setattr(_CurrentVisualStepMutation, "commit_step", capture)
 
     async def plan(owner):
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind(ctx):
         assert (
@@ -353,7 +357,7 @@ async def test_copied_current_writer_cannot_release_original_physical_hold(
                 x.session.session_id,
                 "copy-writer",
                 "Task",
-                planner=plan,
+                admit_plan=lambda: None, planner=plan,
                 configuration={},
                 configuration_current=lambda: None,
             )
@@ -400,7 +404,7 @@ async def test_failed_original_claim_task_admission_never_arms_model(inference, 
 
     async def plan(owner):
         calls.append(owner)
-        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "Done", "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind(ctx):
         try:
@@ -412,7 +416,7 @@ async def test_failed_original_claim_task_admission_never_arms_model(inference, 
                     x.session.session_id,
                     "factory-claim",
                     "Task",
-                    planner=plan,
+                    admit_plan=lambda: None, planner=plan,
                     configuration={},
                     configuration_current=lambda: None,
                 )
@@ -435,7 +439,7 @@ async def test_failed_original_claim_task_admission_never_arms_model(inference, 
                 x.session.session_id,
                 "factory-claim",
                 "Task",
-                planner=plan,
+                admit_plan=lambda: None, planner=plan,
                 configuration={},
                 configuration_current=lambda: None,
             )
@@ -495,7 +499,7 @@ async def test_step_promotes_only_original_current_frame_deadline_epoch(
             x.session.session_id,
             "original-current",
             "Click once",
-            planner=plan,
+            admit_plan=lambda: None, planner=plan,
             configuration={},
             configuration_current=lambda: None,
         )
@@ -507,7 +511,7 @@ async def test_step_promotes_only_original_current_frame_deadline_epoch(
             x.session.session_id,
             "original-current",
             "Click once",
-            planner=plan,
+            admit_plan=lambda: None, planner=plan,
             configuration={},
             configuration_current=lambda: None,
         )
@@ -522,7 +526,7 @@ async def test_no_action_answer_bounds_preserve_original_planning_debt(inference
     h = x.h
 
     async def plan(owner):
-        return {"action_request": None, "answer": "x" * 2001, "attribution": ATTRIBUTION}
+        return {"action_request": None, "answer": "x" * 2001, "attribution": ATTRIBUTION, "attribution_state": "first_call"}
 
     with h.bind(x.ctx):
         with pytest.raises(ValidationError):
@@ -532,7 +536,7 @@ async def test_no_action_answer_bounds_preserve_original_planning_debt(inference
                 x.session.session_id,
                 "oversized-answer",
                 "Done?",
-                planner=plan,
+                admit_plan=lambda: None, planner=plan,
                 configuration={},
                 configuration_current=lambda: None,
             )

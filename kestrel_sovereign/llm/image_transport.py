@@ -32,6 +32,13 @@ UNKNOWN = "unknown"
 # reason travels separately, as an enumerated check.
 VISION_REFUSAL_TEXT = "selected route cannot transport this visual observation"
 
+# Why a visual plan is refused before it observes, when the model-call row
+# that would record which provider saw the screen cannot be written (#4699,
+# rv-4699-1): no store is attached, or the last write failed and none has
+# landed since.
+ATTRIBUTION_STORE_UNAVAILABLE = "visual_attribution_store_unavailable"
+ATTRIBUTION_STORE_FAILING = "visual_attribution_store_failing"
+
 # The formats an adapter's ``attach_images_to_last_user_message`` builds.
 ATTACHABLE_FORMATS = frozenset({
     OPENAI_IMAGE_URL, ANTHROPIC_CONTENT_BLOCK, GEMINI_INLINE_DATA, OLLAMA_IMAGES,

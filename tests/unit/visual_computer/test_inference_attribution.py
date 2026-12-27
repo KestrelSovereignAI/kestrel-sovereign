@@ -66,6 +66,16 @@ def _digest(x, kind, identifier):
     return digest
 
 
+class _RecordingService:
+    """A stand-in LLM service whose model-call rows are written."""
+
+    def attribution_record_refusal(self):
+        return None
+
+    def correlation_recorded(self, correlation_id):
+        return True
+
+
 def _store(x):
     store = AsyncMock()
     x.service.set_observability_store(store)
@@ -256,7 +266,7 @@ async def test_unstamped_response_is_unknown_never_the_requested_model(inference
     # rv-3712-1 condition 1: never filled from model_override or configuration.
     x = inference
 
-    class Unstamped:
+    class Unstamped(_RecordingService):
         async def generate_with_messages(self, **kwargs):
             return SimpleNamespace(content=json.dumps({"action": None, "answer": "done"}))
 
@@ -280,7 +290,7 @@ async def test_an_image_stamp_outside_the_closed_sets_is_unknown(inference, stam
     # rv-3712-2 condition 6: enumerated values only, never passed through.
     x = inference
 
-    class Stamped:
+    class Stamped(_RecordingService):
         async def generate_with_messages(self, **kwargs):
             return SimpleNamespace(content=json.dumps({"action": None, "answer": "done"}),
                                    provider="openai:first", model="gpt-4o", locality="local", **stamp)
@@ -465,7 +475,11 @@ async def _gated_store(x, tmp_path, privacy_mode, failure):
     """A real SQLite observability store under ``privacy_mode``'s own gate.
 
     ``None`` binds no privacy provider, the store's legacy pass-through. Its
-    first write raises ``failure``; every later write goes through.
+    second write, the answering attempt's after a failed first route, raises
+    ``failure``; every other write goes through. A failure on the first write
+    would latch the store as failing and refuse the fallback route its
+    screenshot (#4699), so the answer whose row fails is the one that proceeds.
+    ``failure=None`` fails no write.
     """
     from kestrel_sovereign.a2a.stores.unified.observability_store import (
         ObservabilityStore,
@@ -480,11 +494,12 @@ async def _gated_store(x, tmp_path, privacy_mode, failure):
     if privacy_mode is not None:
         store.set_privacy_config_provider(lambda: get_privacy_preset(privacy_mode))
     write = store.log_llm_call
-    pending = [failure]
+    writes = []
 
     async def log_llm_call(**row):
-        if pending:
-            raise pending.pop()
+        writes.append(row)
+        if failure is not None and len(writes) == 2:
+            raise failure
         return await write(**row)
 
     store.log_llm_call = log_llm_call
@@ -498,7 +513,7 @@ async def _gated_store(x, tmp_path, privacy_mode, failure):
 async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inference, caplog, tmp_path, privacy_mode):
     # rv-3712-1c conditions 1, 3 and 5: computer IDs are private metadata.
     # Every log record of a labelled visual step, including a failed attempt
-    # and a store that fails to write the row, omits both label values. Each
+    # and a store that fails to write the answer's row, omits both label values. Each
     # mode runs both of its privacy inputs: the LLM layer's local-only rule
     # and a real store's own gate, which decides what the persisted row keeps.
     x = inference
@@ -521,7 +536,8 @@ async def test_no_log_output_carries_a_visual_label_in_any_privacy_mode(inferenc
     assert result["attribution"]["provider"] == "openai:second"
     assert len(_dispatch_lines(caplog)) == 2 and len(_usage_lines(caplog)) == 2
     assert any("Observability store failed" in record.getMessage() for record in caplog.records)
-    # The first attempt's row failed to write; the second persisted as the
+    assert result["attribution_state"] == "not_recorded"
+    # The answering attempt's row failed to write; the failed one persisted as the
     # mode allows: digests kept in NORMAL, PUBLIC and with no provider bound,
     # passed through the anonymizer in ANONYMOUS, the whole metadata elided
     # where no raw content persists. No mode stores either ID (rv-3712-1d).
@@ -557,11 +573,11 @@ async def test_a_known_session_finds_its_rows_through_the_digest_helper(inferenc
     # rv-3712-1d: rows hold digests, so an operator who knows a session ID
     # finds that session's attempts by computing its digest, and nothing else.
     x = inference
-    backend, store = await _gated_store(x, tmp_path, "normal", RuntimeError("first write fails"))
+    backend, store = await _gated_store(x, tmp_path, "normal", None)
     client = _failing_first_route(x)
     try:
         with x.h.bind(x.ctx):
-            await x.planner.plan(x.ctx, x.session.session_id, "inspect")  # its first row fails to write
+            await x.planner.plan(x.ctx, x.session.session_id, "inspect")
             await x.planner.plan(x.ctx, x.session.session_id, "inspect")
         rows = [json.loads(metadata) for (metadata,) in
                 await backend.fetch_all("SELECT metadata FROM a2a_llm_calls")]
@@ -570,9 +586,9 @@ async def test_a_known_session_finds_its_rows_through_the_digest_helper(inferenc
         await store.close()
     wanted = x.h.runtime.repository.attribution_label("visual_session_id", x.session.session_id)
     found = [row for row in rows if row["record_labels"]["visual_session_id"] == wanted]
-    # Three attempts (a failed and an answered one, then an answer); the
-    # first attempt's row failed to write.
-    assert len(found) == len(rows) == 2
+    # Three attempts, each with its row: a failed and an answered one, then
+    # an answer.
+    assert len(found) == len(rows) == 3
     assert x.h.runtime.repository.attribution_label("visual_session_id", "another-session") != wanted
     assert x.h.runtime.repository.attribution_label("visual_action_id", x.session.session_id) != wanted
 

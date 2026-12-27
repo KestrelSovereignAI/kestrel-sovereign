@@ -20,7 +20,7 @@ from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError, bind_native_execution_admission, is_execution_control_error,
 )
 from kestrel_sovereign.llm.image_transport import (
-    ADAPTER_ATTACH, CODEX_CATALOG, IMAGE_TRANSPORTS, LEASE_MODEL_EVIDENCE, MODEL_DISCOVERED,
+    ADAPTER_ATTACH, ATTRIBUTION_STORE_FAILING, ATTRIBUTION_STORE_UNAVAILABLE, CODEX_CATALOG, IMAGE_TRANSPORTS, LEASE_MODEL_EVIDENCE, MODEL_DISCOVERED,
     PAYLOAD_CARRIES_IMAGE, ROUTE_DECLARED, TRANSPORT_FORMAT, UNKNOWN, VISION_CHECKS,
 )
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
@@ -58,6 +58,75 @@ _LOCALITIES = frozenset({"local", "remote", "unknown"})
 # (#3712, rv-3712-3 condition 3, rv-3712-3a Q2), keyed by the check that
 # failed. Fixed text, never built from the exception: nothing was sent, so
 # there is no provider text to carry, and none may be.
+#: Why a visual plan is refused before it observes (#4699, rv-4699-1). The
+#: model-call row is the only durable record of which provider saw a
+#: screenshot, so no screenshot leaves while no row can be written.
+_RECORD_REFUSALS = {
+    ATTRIBUTION_STORE_UNAVAILABLE: (
+        "visual inference refused (visual_attribution_store_unavailable): no model-call store is "
+        "attached to the LLM service, so no record of which provider saw the screen could be kept. "
+        "An agent attaches its observability store at boot; a standalone service needs "
+        "LLMService.set_observability_store. Nothing was sent"
+    ),
+    ATTRIBUTION_STORE_FAILING: (
+        "visual inference refused (visual_attribution_store_failing): the last model-call record "
+        "write failed and none has landed since. The next model call whose record is written "
+        "clears this. Nothing was sent"
+    ),
+}
+
+
+class VisualRecordRefused(ResourceUnsupported):
+    """A visual plan refused because its model-call row cannot be written
+    (#4699, rv-4699-1). ``reason`` names why, so every surface can say it:
+    ``visual_attribution_store_unavailable`` or
+    ``visual_attribution_store_failing``.
+    """
+
+    def __init__(self, reason, message=None):
+        if reason not in _RECORD_REFUSALS:
+            raise ValueError(f"unknown record refusal: {reason!r}")
+        self.reason = reason
+        super().__init__(message or _RECORD_REFUSALS[reason])
+
+
+class VisualRecordRefusedAfterSend(VisualRecordRefused):
+    """A record refusal after one of the plan's routes had received the
+    screenshot (#4699, rv-4699-1a).
+
+    The walk stopped before the next route because the model-call store
+    could not take that attempt's row. The screenshot had left the host, so
+    the refusal says so: ``attribution`` names the last route that received
+    it, in the shape a plan returns, and ``attribution_state`` says whether
+    the plan's rows were all written (``first_call``) or one was not
+    (``not_recorded``).
+    """
+
+    def __init__(self, reason, *, attribution, attribution_state):
+        if attribution_state not in ("first_call", "not_recorded"):
+            raise ValueError(f"unknown attribution state: {attribution_state!r}")
+        self.attribution = attribution
+        self.attribution_state = attribution_state
+        super().__init__(
+            reason,
+            _RECORD_REFUSALS[reason].removesuffix("Nothing was sent")
+            + f"The screenshot had already been sent to route {attribution['provider']} "
+            f"(model {attribution['model']}, {attribution['locality']}); attribution_state "
+            f"{attribution_state}, correlation_id {attribution['correlation_id']}. No other route was tried",
+        )
+
+
+def require_record_writable(llm_service):
+    """Refuse a new visual plan while its model-call row cannot be written.
+
+    Called before anything is observed, and by a step before it claims its
+    planning record, so a refusal leaves no record to reconcile (#4699).
+    """
+    refusal = llm_service.attribution_record_refusal()
+    if refusal is not None:
+        raise VisualRecordRefused(refusal)
+
+
 _VISION_REFUSALS = {
     ROUTE_DECLARED: "visual inference refused: the selected route does not declare image input; nothing was sent",
     TRANSPORT_FORMAT: "visual inference refused: the selected route uses no image format this runtime attaches; nothing was sent",
@@ -122,6 +191,7 @@ class VisualInference:
             if type(_step_owner) is not _OriginalVisualStep:
                 raise ExecutionAuthorityError("Exact original visual step owner required")
             _step_owner.require_plan(self.runtime, context, session_id, prompt)
+        require_record_writable(self.llm_service)
         observation = await self.runtime.observe(context, session_id)
         frame, pixels = _bounded_observation(observation)
         async with self.runtime.session_operation(context, session_id, VisualAction.OBSERVE) as (session, _, check):
@@ -185,7 +255,11 @@ class VisualInference:
                             images=[pixels], response_format=VisualProposal,
                             model_override=model_override, force_local_only=force_local_only,
                             invocation_context=LLMInvocationContext(
-                                redact_content=True, correlation_id=correlation_id, record_labels=labels),
+                                redact_content=True, correlation_id=correlation_id, record_labels=labels,
+                                # Every attempt re-checks the record store just
+                                # before dispatch: no fallback route takes the
+                                # screenshot once a row failed (rv-4699-1).
+                                require_record=True),
                             **({"request_options":self.request_options} if self.request_options is not None else {}),
                         )
                 current()
@@ -226,11 +300,29 @@ class VisualInference:
                         "model_frame":frame.model_dump(mode="json"),
                         "action_request":request.model_dump(mode="json") if request is not None else None,
                         "answer":proposal.answer,
-                        "attribution":_attribution(result, correlation_id)}
+                        "attribution":_attribution(result, correlation_id),
+                        # The attribution stays true when its row failed to
+                        # write; only the record is missing (rv-4699-1 Q2).
+                        "attribution_state": "first_call"
+                            if self.llm_service.correlation_recorded(correlation_id) else "not_recorded"}
             except BaseException as error:
                 if isinstance(error, (asyncio.CancelledError, ExecutionAuthorityError)) or is_execution_control_error(error):
                     raise
-                from kestrel_sovereign.llm.service import VisionAdmissionRefused
+                from kestrel_sovereign.llm.service import AttributionRecordRefused, VisionAdmissionRefused
+
+                if isinstance(error, AttributionRecordRefused):
+                    # Refused before dispatch: nothing more was sent. When an
+                    # earlier route had received the screenshot, say which
+                    # (rv-4699-1a).
+                    if error.sent is None:
+                        raise VisualRecordRefused(error.reason) from None
+                    raise VisualRecordRefusedAfterSend(
+                        error.reason,
+                        attribution={**error.sent, "image_transport": UNKNOWN,
+                                     "vision_admission": UNKNOWN, "correlation_id": correlation_id},
+                        attribution_state="first_call"
+                            if self.llm_service.correlation_recorded(correlation_id) else "not_recorded",
+                    ) from None
 
                 if isinstance(error, VisionAdmissionRefused) and error.check in _VISION_REFUSALS:
                     # The route was refused before anything was sent. Say

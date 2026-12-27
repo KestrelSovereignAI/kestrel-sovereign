@@ -53,6 +53,13 @@ class LLMInvocationContext:
     can ride in one. The caller that owns the identifier computes the digest.
     Like ``budgeted_plan_model`` they belong to the explicit invocation;
     ambient state never supplies them.
+
+    ``require_record`` says this invocation may dispatch only while its
+    ``llm_calls`` row can be written (#4699, rv-4699-1): the row is the only
+    durable record of which provider saw what the caller sent, such as a
+    screenshot. Every attempt checks it just before dispatch, so a fallback
+    route never receives the request once a row has failed to write. It
+    belongs to the explicit invocation; ambient state never supplies it.
     """
 
     session_id: Optional[str] = None
@@ -62,6 +69,7 @@ class LLMInvocationContext:
     redact_content: bool = False
     budgeted_plan_model: Optional[str] = None
     record_labels: tuple[tuple[str, str], ...] = ()
+    require_record: bool = False
 
     def __post_init__(self) -> None:
         labels = self.record_labels
@@ -350,4 +358,6 @@ def resolve_invocation_context(
         # Labels name the explicit invocation's own subject (#3712); an
         # ambient context from another call must never relabel this one.
         record_labels=explicit.record_labels,
+        # Only the explicit invocation may require its own record (#4699).
+        require_record=explicit.require_record,
     )
