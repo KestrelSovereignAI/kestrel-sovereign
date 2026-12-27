@@ -265,12 +265,20 @@ is one of six values:
   `llm/retry.py`), and only when at least one route was tried. A route
   refused inside the walk counts as tried, whether the vision gate refused it
   or its catalog lacks the model.
-- `request_rejected`: a provider answered the request with a 400 (#4714).
-  The service raises that at once without trying another route, whether the
-  route was walked or pinned, and marks exactly that error
-  (`mark_request_rejected` in `llm/retry.py`). Only the non-streaming
-  `generate_with_messages` marks it; the streaming walks do not, and visual
-  planning does not stream.
+- `request_rejected`: a route on the OpenAI client library answered the
+  request with a 400 (`openai.BadRequestError`, #4714). The service raises
+  that at once without trying another route, whether the route was walked or
+  pinned, and marks exactly that error (`mark_request_rejected` in
+  `llm/retry.py`). Only the non-streaming `generate_with_messages` marks it;
+  the streaming walks do not, and visual planning does not stream. Other
+  client libraries raise their own 400 errors (Anthropic's
+  `anthropic.BadRequestError` is not an `openai.BadRequestError`), and the
+  walk treats those as a route failure: a walked route falls through to the
+  next route, which then receives the screenshot, and a pinned route ends
+  `provider_failed`. The managed lease route turns every failure, a 400
+  included, into one unmarked error raised at once, so its 400 would leave
+  the step planning; visual calls cannot reach that route until #4698, and
+  the change that admits them must decide whether its 400 is marked.
 - `proposal_rejected`: a model answered, but its output was not a valid
   proposal (over 64 KiB, or not the required JSON object), it proposed an
   action the session does not offer or a click outside the screen, or the

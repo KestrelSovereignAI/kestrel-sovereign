@@ -358,9 +358,11 @@ def mark_request_rejected(error: BaseException) -> BaseException:
     """Mark ``error`` as a provider's rejection of the request itself (#4714).
 
     Called at the one raise of the non-streaming ``generate_with_messages``
-    that reports a provider's 400 at once, without trying another route: the
+    that reports a provider's 400 at once, without trying another route: an
+    ``openai.BadRequestError`` from a route on the OpenAI client library. The
     request was sent and the provider answered it, so the plan observed its
-    own end. Returns ``error``.
+    own end. Another client library's 400 is a route failure in the walk and
+    is not marked here. Returns ``error``.
     """
     setattr(error, REQUEST_REJECTED_ATTR, True)
     return error
