@@ -94,8 +94,8 @@ So a run that uses this module does these things:
   ``Deleted:`` lines for this: on the classic store they also name layers. An
   image removed beyond the proof, or a proven one left behind, is recorded
   and raised, and nothing is repaired. This catches the tag moving, between
-  the inspection and the removal, to an image whose last tag it was: Docker
-  then deletes that image. A tag moved to an image that keeps another tag
+  the inspection and the removal, to an image whose last tag it was and on
+  which no image depends: Docker then deletes that image. A tag moved to an image that keeps another tag
   deletes nothing; the run's own image then stays and is refused as left
   behind.
 * When a removal deletes nothing while the run's tag goes and its image
@@ -122,7 +122,9 @@ So a run that uses this module does these things:
 Labels prove less than they appear to. Docker copies an image's labels into
 every container run from it, and into every image built ``FROM`` it. So a
 container, or a derived image, that another client creates from the run's
-image passes the label checks. That, and the tag race above, are why both
+image passes the label checks. If such an image takes the run's tag before
+the run inspects the tag, it is recorded and removed as the run's image, and
+cleanup can be confirmed. That, and the tag race above, are why both
 runs require an isolated, disposable daemon that no other client changes
 during the run.
 

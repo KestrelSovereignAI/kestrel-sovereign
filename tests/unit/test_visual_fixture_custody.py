@@ -962,3 +962,17 @@ async def test_a_timeout_while_explaining_a_kept_image_keeps_the_record_of_what_
     assert custody["owned_images_left"] == [final] and custody["owned_containers_left"] == []
     assert custody["build_orphan_candidates"] == {step: "RUN step"} and custody["build_end_observed"] is True
     assert custody["cleanup_refusals"] == [f"the removal left images proven to be the run's: {sorted([final, step])}"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_image_kept_for_a_digest_names_the_digest():
+    """A digest is a reference too (measured on the classic store, rv-4674-1): it keeps the image as a tag does."""
+    daemon, window, _step, final = _built()
+    digest = "kestrel-visual-host-proof@sha256:" + "d" * 64
+    daemon.before_removal = lambda: daemon.images[final]["digests"].append(digest)
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["image_removal"]["kept"] == {"references": [digest], "children": []}
+    assert f"the daemon kept it for its other references {[digest]}" in custody["cleanup_refusals"][-1]
