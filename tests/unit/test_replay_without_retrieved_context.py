@@ -115,7 +115,7 @@ def question(turn: int) -> str:
 
 
 async def test_history_stays_flat_over_eight_turns_with_a_long_summary(open_chat):
-    """Condition 4: no summary copies in history, no growth from them, no real message lost."""
+    """No summary copies in history, no growth from them, no real message lost."""
     recalled = await open_chat("recalled", long_summary())
     plain = await open_chat("plain", "")
     count = recalled.manager.counter.count
@@ -141,7 +141,7 @@ async def test_history_stays_flat_over_eight_turns_with_a_long_summary(open_chat
 
 
 async def test_a_row_replays_byte_identically_on_every_later_turn(open_chat):
-    """Condition 3, with a different recalled block on every turn."""
+    """Also when every turn recalled a different block."""
     chat = await open_chat("bytes", "")
     seen: list[list[str]] = []
     for turn in range(1, TURNS + 1):
@@ -154,7 +154,7 @@ async def test_a_row_replays_byte_identically_on_every_later_turn(open_chat):
 
 
 async def test_replay_never_rewrites_the_stored_row(open_chat):
-    """Condition 1: every stored column is the same after later turns replayed the row."""
+    """Every stored column is the same after later turns replayed the row."""
     chat = await open_chat("stored", "[Memory] recalled fact")
     _, sent = await chat.turn(question(1))
     before = await chat.stored_rows()
@@ -216,7 +216,7 @@ def sent_row(content: str, rendered: str, **metadata) -> dict:
 
 
 async def test_replay_is_built_from_content_not_cut_out_of_the_sent_form(manager):
-    """Condition 2: a sent form no delimiter rule could parse does not change the replay."""
+    """A sent form that no delimiter rule could parse does not change the replay."""
     wrapped = wrap_user_input("What is {next}?")
     broken = "<retrieved_context>\nnever closed <user_input>\nEVIL\n</user_input>"
     assert replay(manager, sent_row(wrapped, broken)) == user_prompt_template().format(
