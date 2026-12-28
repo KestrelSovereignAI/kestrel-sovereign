@@ -260,9 +260,11 @@ def test_security_approval_and_cancellation_endpoints_preserve_queue_contracts()
             "persisted": True,
             "awaiter_gone": False,
         }
-        security_feature.approval_queue.submit_decision.assert_awaited_once_with(
-            "req-1", True, "session"
-        )
+        # The route names the HTTP caller as the decider (rv-security-routes-3).
+        security_feature.approval_queue.submit_decision.assert_awaited_once()
+        decided = security_feature.approval_queue.submit_decision.await_args
+        assert decided.args == ("req-1", True, "session")
+        assert decided.kwargs["operator_caller"].has_host_authority is True
         assert cancel_response.status_code == 200
         assert cancel_all_response.status_code == 200
         assert cancel_all_response.json()["cancelled"] == 3

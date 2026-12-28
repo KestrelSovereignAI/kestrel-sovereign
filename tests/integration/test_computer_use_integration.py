@@ -36,6 +36,7 @@ from kestrel_sovereign.features.computer_use.path_safety import PathSafetyError
 from kestrel_sovereign.features.security import SecurityFeature
 from kestrel_sovereign.hooks import HooksManager
 from kestrel_sovereign.privacy import PrivacyConfig
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 
 # =============================================================================
@@ -113,7 +114,7 @@ class _ApprovalResponder:
                     continue
                 self._seen.add(req.id)
                 await self._security.approval_queue.submit_decision(
-                    req.id, self._decision, self._scope
+                    req.id, self._decision, self._scope, operator_caller=SOVEREIGN_DECIDER
                 )
                 self.responded_count += 1
             try:
@@ -489,7 +490,7 @@ async def test_symlink_resolves_to_realpath_for_human_approver(
                     self._seen.add(req.id)
                     captured_args.update(req.tool_args)
                     await self._security.approval_queue.submit_decision(
-                        req.id, self._decision, self._scope
+                        req.id, self._decision, self._scope, operator_caller=SOVEREIGN_DECIDER
                     )
                     self.responded_count += 1
                 try:
@@ -1308,7 +1309,7 @@ async def test_fs_edit_diff_preview_present_in_approval_payload(
                     self._seen.add(req.id)
                     captured.update(req.tool_args)
                     await self._security.approval_queue.submit_decision(
-                        req.id, self._decision, self._scope
+                        req.id, self._decision, self._scope, operator_caller=SOVEREIGN_DECIDER
                     )
                     self.responded_count += 1
                 try:
@@ -1481,7 +1482,7 @@ async def test_v2_write_rechecks_workspace_grant_after_real_approval(
         request, = queue.pending_requests
         if narrow_during_approval:
             monkeypatch.setenv(ENVIRONMENT_KEY, "filesystem_write")
-        await queue.submit_decision(request.id, True, "once")
+        await queue.submit_decision(request.id, True, "once", operator_caller=SOVEREIGN_DECIDER)
 
     result, _ = await asyncio.wait_for(
         asyncio.gather(feature.fs_write(path=str(target), content="ordinary note"), accept()),
@@ -1590,7 +1591,7 @@ async def test_v2_host_write_requires_the_approved_record_at_execution(workspace
         request, = queue.pending_requests
         if mode == "baseline-replaced":
             agent._constitution_host_grant_baseline = replace(baseline, baseline_sha256="b" * 64)
-        await queue.submit_decision(request.id, True, "once")
+        await queue.submit_decision(request.id, True, "once", operator_caller=SOVEREIGN_DECIDER)
         result = await task
     assert result.status is not ToolResultStatus.OK
     assert not file.exists()
@@ -1735,7 +1736,7 @@ async def test_v2_workspace_disposition_rechecks_deny_after_queue_wait(workspace
             await asyncio.sleep(0.01)
         request, = queue.pending_requests
         feature._path_policy.deny.append(str(target))
-        await queue.submit_decision(request.id, True, "once")
+        await queue.submit_decision(request.id, True, "once", operator_caller=SOVEREIGN_DECIDER)
 
     result, _ = await asyncio.wait_for(
         asyncio.gather(feature.fs_write(path=str(target), content="ordinary note"), approve_after_narrowing()),

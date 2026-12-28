@@ -26,6 +26,7 @@ from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
 from kestrel_sovereign.features.security.hooks import SecurityHook
 from kestrel_sovereign.features.security.permissions import PermissionLevel, PermissionStore
 from kestrel_sovereign.kestrel_agent import KestrelAgent
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 
 pytestmark = [pytest.mark.mcp_integration, pytest.mark.timeout(120)]
@@ -374,15 +375,15 @@ async def test_one_shot_approval_cannot_be_replayed_for_an_external_call(mcp_bou
     assert (request.feature_name, request.tool_name) == (peer.owner, peer.handle)
     assert request.tool_args == {'marker': 'approved-once'}
     assert await peer.witness() == []
-    assert await peer.queue.submit_decision(request.id, True, scope='once')
+    assert await peer.queue.submit_decision(request.id, True, scope='once', operator_caller=SOVEREIGN_DECIDER)
     result = await peer.result_with_witness(asyncio.wait_for(first, approved_timeout), ['approved-once'])
     assert result['status'] == 'ok'
-    assert not await peer.queue.submit_decision(request.id, True, scope='once')
+    assert not await peer.queue.submit_decision(request.id, True, scope='once', operator_caller=SOVEREIGN_DECIDER)
     second = peer.invoke('not-approved-again')
     following = await asyncio.wait_for(peer.requests.get(), 5)
     assert following.id != request.id and not second.done()
     assert await peer.witness() == ['approved-once']
-    assert await peer.queue.submit_decision(following.id, False)
+    assert await peer.queue.submit_decision(following.id, False, operator_caller=SOVEREIGN_DECIDER)
     result = await peer.result_with_witness(asyncio.wait_for(second, 5), ['approved-once'])
     assert result['success'] is False
     decisions = [row['decision'] for row in await peer.store.get_audit_log()
@@ -401,11 +402,11 @@ async def test_pending_approval_cannot_execute_against_a_replacement_connection(
     assert reloaded.status.value == 'ok', reloaded.to_dict()
     current = peer.current_connection()
     assert current is not original and not original.is_connected
-    assert await peer.queue.submit_decision(request.id, True, scope='once')
+    assert await peer.queue.submit_decision(request.id, True, scope='once', operator_caller=SOVEREIGN_DECIDER)
     await peer.registration_refused_with_witness(asyncio.wait_for(pending, 5))
     fresh = peer.invoke('approved-for-new-connection')
     following = await asyncio.wait_for(peer.requests.get(), 5)
-    assert await peer.queue.submit_decision(following.id, True, scope='once')
+    assert await peer.queue.submit_decision(following.id, True, scope='once', operator_caller=SOVEREIGN_DECIDER)
     result = await peer.result_with_witness(asyncio.wait_for(fresh, approved_timeout), ['approved-for-new-connection'])
     assert result['status'] == 'ok'
 
@@ -430,12 +431,12 @@ async def test_same_instance_disable_enable_restores_the_governed_connection(mcp
     if peer.peer.kind == "container":
         assert peer.feature.manager is not original_manager
     assert peer.current_connection() is not original_connection
-    assert await peer.queue.submit_decision(request.id, True, scope="once")
+    assert await peer.queue.submit_decision(request.id, True, scope="once", operator_caller=SOVEREIGN_DECIDER)
     await peer.registration_refused_with_witness(asyncio.wait_for(pending, 5))
 
     fresh = peer.invoke("approved-after-reenable")
     following = await asyncio.wait_for(peer.requests.get(), 5)
-    assert await peer.queue.submit_decision(following.id, True, scope="once")
+    assert await peer.queue.submit_decision(following.id, True, scope="once", operator_caller=SOVEREIGN_DECIDER)
     result = await peer.result_with_witness(
         asyncio.wait_for(fresh, 5), ["approved-after-reenable"],
     )
@@ -513,7 +514,7 @@ async def test_pending_approval_cannot_execute_while_remote_unload_waits_on_stor
     unloading = asyncio.create_task(peer.feature.unload_tool(peer.selector))
     try:
         await asyncio.wait_for(entered.wait(), 5)
-        assert await peer.queue.submit_decision(request.id, True, scope="once")
+        assert await peer.queue.submit_decision(request.id, True, scope="once", operator_caller=SOVEREIGN_DECIDER)
         await peer.registration_refused_with_witness(asyncio.wait_for(pending, 5))
     finally:
         release.set()
@@ -652,7 +653,7 @@ async def test_post_persistence_disable_reports_the_real_saved_connection_and_re
         assert peer.owner in peer.agent._tool_to_feature.values()
         fresh = peer.invoke("saved-after-aborted-load")
         approval = await asyncio.wait_for(peer.requests.get(), 5)
-        assert await peer.queue.submit_decision(approval.id, True, scope="once")
+        assert await peer.queue.submit_decision(approval.id, True, scope="once", operator_caller=SOVEREIGN_DECIDER)
         restored_result = await peer.result_with_witness(
             asyncio.wait_for(fresh, 5), ["saved-after-aborted-load"],
         )

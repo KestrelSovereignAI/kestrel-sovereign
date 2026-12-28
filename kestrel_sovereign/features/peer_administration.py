@@ -42,12 +42,12 @@ from kestrel_sovereign.features.security.args_summary import (
 from kestrel_sovereign.features.security.feature import permission_tool_names
 from kestrel_sovereign.features.security.permissions import PermissionChangeRefused
 from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence
+from kestrel_sovereign.features.security.policy_authority import SOVEREIGN_APPROVAL_SECONDS
 from kestrel_sovereign.security.host_authority import (
     HostAuthorityError,
     require_sovereign_caller,
 )
 
-_APPROVAL_SECONDS = 300
 # Emma's turn owns its own conversation lock. Bound only admission to the
 # peer's locks, so a peer that is waiting on Emma cannot deadlock this turn.
 _ADMISSION_SECONDS = 5
@@ -460,7 +460,7 @@ async def request_peer_feature_change(
             admin.name,
             tool_name,
             details,
-            timeout=_APPROVAL_SECONDS,
+            timeout=SOVEREIGN_APPROVAL_SECONDS,
             sovereign_once=True,
             audit_action=PEER_PERMISSION_ACTION if plan else "peer_feature_change",
             audit_evidence=evidence,
