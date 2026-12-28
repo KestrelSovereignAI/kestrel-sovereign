@@ -866,28 +866,15 @@ async def test_an_unreadable_strategy_file_is_reported_without_its_text(tmp_path
     assert "RAW-LINE" not in text
 
 
-async def test_the_index_shows_a_read_errors_first_line_only(tmp_path, monkeypatch):
-    """The error above names the file by its full path, so under a long
-    temporary directory the 200-character cap alone can cut the quoted line
-    off. A controlled error pins the rule whatever the path."""
-    (tmp_path / STRATEGY).write_text("vision: v\n", encoding="utf-8")
-
-    def refuse(raw, path):
-        raise strategic_feature_module._StrategyFileConflict(
-            "/a/STRATEGY.yaml could not be parsed as YAML: mapping values are "
-            'not allowed here\n  in "<unicode string>", line 2, column 25:\n'
-            "      - decision: SECRET_PLAN_TEXT keep: going\n"
-            "                            ^"
-        )
-
-    monkeypatch.setattr(strategic_feature_module, "_parse_strategy", refuse)
+async def test_strategy_error_details_stay_in_the_log(tmp_path, caplog):
+    (tmp_path / STRATEGY).write_text("vision: !!int PRIVATEVALUE\n", encoding="utf-8")
     strategic = StrategicMemoryFeature(_agent(None, tmp_path))
     await strategic.initialize()
 
+    assert "PRIVATEVALUE" in caplog.text
     assert strategic.decision_index(6000) == (
         "Decision index unavailable: strategic memory holds no copy of "
-        'STRATEGY.yaml it could read: "/a/STRATEGY.yaml could not be parsed '
-        'as YAML: mapping values are not allowed here"'
+        'STRATEGY.yaml it could read: "ValueError"'
     )
 
 
@@ -1059,7 +1046,7 @@ async def test_rendered_index_reports_cached_path_when_fallback_file_appears(tmp
 
 
 @pytest.mark.asyncio
-async def test_strategy_read_refuses_retargeted_source(tmp_path, monkeypatch):
+async def test_strategy_read_refuses_retargeted_source(tmp_path, monkeypatch, caplog):
     first = tmp_path / "first.yaml"
     second = tmp_path / "second.yaml"
     first.write_text("vision: original\n")
@@ -1080,5 +1067,6 @@ async def test_strategy_read_refuses_retargeted_source(tmp_path, monkeypatch):
 
     await feature.initialize()
 
-    assert "source changed while reading" in feature._load_error
+    assert "source changed while reading" in caplog.text
+    assert feature._load_error == "OSError"
     assert feature._strategy_source_target is None

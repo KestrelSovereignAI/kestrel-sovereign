@@ -333,6 +333,21 @@ class _StrategyFileConflict(Exception):
     """
 
 
+def _prompt_read_error(error: Exception) -> str:
+    """Only structured diagnostics may reach the two strategy prompts (#4422).
+
+    The wrapped parser exception can quote file data on its very first
+    line. Keep the original exception for logs and deliberate tool reads.
+    """
+    if isinstance(error, _StrategyFileConflict) and error.__cause__ is not None:
+        error = error.__cause__
+    name = type(error).__name__
+    mark = getattr(error, "problem_mark", None)
+    if mark is None:
+        return name
+    return f"{name} at line {mark.line + 1}, column {mark.column + 1}"
+
+
 def _parse_strategy(raw: bytes, path: Path) -> Dict[str, Any]:
     """Parse STRATEGY.yaml's bytes, refusing anything that is not a mapping.
 
@@ -533,7 +548,7 @@ class StrategicMemoryFeature(Feature):
                 logger.debug("No agent_data_dir available -- strategic memory not active")
 
         except Exception as e:
-            self._load_error = str(e)
+            self._load_error = _prompt_read_error(e)
             logger.error(f"Failed to load strategic memory: {e}")
 
         # The ledger is loaded even when STRATEGY.yaml failed above: the two
@@ -1358,7 +1373,7 @@ class StrategicMemoryFeature(Feature):
         try:
             raw = await asyncio.to_thread(_read_strategy_bytes, path)
         except OSError as e:
-            return RecentDecisions(error=f"{path.name} could not be read: {e}")
+            return RecentDecisions(error=_prompt_read_error(e))
         if raw is None:
             return RecentDecisions()
         digest = _strategy_digest(raw)
@@ -1368,7 +1383,7 @@ class StrategicMemoryFeature(Feature):
             try:
                 data = await asyncio.to_thread(_parse_strategy, raw, path)
             except _StrategyFileConflict as e:
-                return RecentDecisions(error=str(e))
+                return RecentDecisions(error=_prompt_read_error(e))
             entries = decision_entries(data)
             self._turn_decisions = (digest, entries)
         return RecentDecisions(decisions=decisions_since(entries, earliest))
