@@ -22,7 +22,7 @@ from kestrel_sdk.computer_use import ActionRequest, Click, ControlRequest, Envir
 from kestrel_sdk.resources import ResourceConflict, ResourceNotFound, ResourceOutcomeUnknown, ResourceScope, ResourceUnsupported
 from kestrel_sovereign.visual_computer.docker import DockerComputerDriver, DockerEnvironmentProvider, PROVIDER
 from kestrel_sovereign.visual_computer.docker_egress import DockerEgressPolicy, OwnedTestServer, OWNED_SERVER_LABEL
-from scripts.verify_visual_docker_adapters import run
+from scripts.verify_visual_docker_adapters import require, run
 
 
 # Static synthetic content only: URLs/requests never pass through application
@@ -113,7 +113,7 @@ class OriginalCall:
             return await driver.act(session, request)
         finally:
             self.active = None
-            assert not self.tasks
+            require(not self.tasks, "no task kept the original caller's authority after its action ended")
 
 
 def owned_server_arguments(image_id, label, program, *arguments):
@@ -179,7 +179,7 @@ async def scenario(boundary, image, identity, output):
             session = await driver.open(SessionRequest(session_id="http-"+identity+suffix, scope=scope,
                 lease_id=lease.lease_id, surface="browser", required_capabilities=request.required_capabilities,
                 expires_at=lease.expires_at), await provider.connect(scope,lease))
-            assert (await provider.inspect(scope,lease)).state == "ready"
+            require((await provider.inspect(scope,lease)).state == "ready", "the provider reports the lease ready once a session is open")
             return session,lease
         async def request(session,effect):
             observation = await driver.observe(session)
@@ -192,19 +192,19 @@ async def scenario(boundary, image, identity, output):
             if receipt.outcome != "completed":
                 (output/"http-failure.private.json").write_text(json.dumps({"allowed":await stats(allowed),
                     "forbidden":await stats(forbidden),"receipt":receipt.model_dump(mode="json")},indent=2)+"\n")
-            assert receipt.outcome == "completed", receipt
+            require(receipt.outcome == "completed", f"the action completed: {receipt}")
             return action,receipt
         session,lease = await new_session("-journey")
         navigation,receipt = await act(session,Navigate(url=base+"/editor"))
         # The delayed timer has no autonomous authority after the original RPC.
         await asyncio.sleep(5.2)
         state = await stats(allowed)
-        assert "/editor" in state["paths"] and "/subresource.js" in state["paths"]
-        assert not any(path in state["paths"] for path in ("/background","/post","/credentialed","/service-worker.js"))
-        assert (await stats(forbidden))["paths"] == []
+        require("/editor" in state["paths"] and "/subresource.js" in state["paths"], "navigation loaded the editor and its same-origin subresource")
+        require(not any(path in state["paths"] for path in ("/background","/post","/credentialed","/service-worker.js")), "no background, POST, credentialed or service-worker request reached the allowed server")
+        require((await stats(forbidden))["paths"] == [], "nothing reached the forbidden server")
         await act(session,Click(x=300,y=30))
         typed,typed_receipt = await act(session,TypeText(text="PINNED HTTP DRAFT"))
-        assert await driver.action_status(session,typed.action_id) == typed_receipt
+        require(await driver.action_status(session,typed.action_id) == typed_receipt, "action status returns the typed action's receipt")
         pixels = (await driver.observe(session)).image.get_secret_value()
         (output/"http-browser.png").write_bytes(pixels)
         paused = await driver.control(session,ControlRequest(request_id="export-pause",session_id=session.session_id,
@@ -218,7 +218,7 @@ async def scenario(boundary, image, identity, output):
         document = (await transfer.read_export(paused,snapshot.snapshot_id,"document.html")).get_secret_value()
         (output/"http-document.html").write_bytes(document)
         channels = re.search(rb'<div id="channels">([^<]*)</div>',document).group(1)
-        assert b"PINNED HTTP DRAFT" in document and b"rtc-refused" in channels and b"rtc-UNEXPECTED" not in channels
+        require(b"PINNED HTTP DRAFT" in document and b"rtc-refused" in channels and b"rtc-UNEXPECTED" not in channels, "the export holds the typed draft, and WebRTC was refused")
         await transfer.release_export(paused,snapshot.snapshot_id)
         session = await driver.control(paused,ControlRequest(request_id="export-resume",session_id=paused.session_id,
             expected_control_epoch=paused.control_epoch,operation="resume"))
@@ -238,12 +238,12 @@ async def scenario(boundary, image, identity, output):
             cutover = asyncio.get_running_loop().time()-started
             cutovers[operation] = cutover
             result = await asyncio.gather(pending,return_exceptions=True)
-            assert isinstance(result[0],(ResourceOutcomeUnknown,ResourceConflict,asyncio.CancelledError)), result
-            assert taken.state == "paused" and taken.controller == ("human" if operation == "takeover" else "none") and cutover < 5
-            assert not authority.tasks and not driver._pumps and not driver._borrowers
-            assert (await stats(allowed))["slow_closed"] == count
+            require(isinstance(result[0],(ResourceOutcomeUnknown,ResourceConflict,asyncio.CancelledError)), f"the pending action ended unknown, conflicted or cancelled: {result}")
+            require(taken.state == "paused" and taken.controller == ("human" if operation == "takeover" else "none") and cutover < 5, "the cutover paused the session for the right controller within 5 seconds")
+            require(not authority.tasks and not driver._pumps and not driver._borrowers, "no authority task, pump or borrower outlived the cutover")
+            require((await stats(allowed))["slow_closed"] == count, "the cutover closed the accepted slow socket")
             slow_receipt = await driver.action_status(taken,slow.action_id)
-            assert slow_receipt.outcome == "unknown"
+            require(slow_receipt.outcome == "unknown", "the cut-over action's receipt is unknown")
             if operation == "pause":
                 session = await driver.control(taken,ControlRequest(request_id="stop-resume",session_id=taken.session_id,
                     expected_control_epoch=taken.control_epoch,operation="resume"))
@@ -258,10 +258,10 @@ async def scenario(boundary, image, identity, output):
         escaped = await request(escape,Navigate(url=base+"/escape"))
         try:
             refused_receipt = await authority.invoke(driver,escape,escaped)
-            assert refused_receipt.outcome == "unknown"
+            require(refused_receipt.outcome == "unknown", "a redirect off the exact origin ended unknown")
         except (ResourceNotFound,ResourceOutcomeUnknown):
             pass  # Browser retirement can close IPC before the unknown reply.
-        assert (await stats(forbidden))["paths"] == []
+        require((await stats(forbidden))["paths"] == [], "nothing reached the forbidden server after the redirect")
         manifest["result"] = {"normal_loopback_profile_refused":True,"direct_navigation_and_same_origin_subresource":True,
             "no_background_post_credentials_service_worker_or_forbidden_server":True,"websocket_rtc_refused":True,
             "useful_browser_edit_and_export":True,"png_sha256":hashlib.sha256(pixels).hexdigest(),
@@ -276,7 +276,7 @@ async def scenario(boundary, image, identity, output):
         manifest["released_leases"] = []
         for provider,lease in reversed(leases):
             released = await provider.release(lease.scope,lease)
-            assert released.state == "released"
+            require(released.state == "released", "each lease is released")
             manifest["released_leases"].append(released.model_dump(mode="json"));record()
         for cid,label in reversed(servers):
             inspected = await boundary.inspect(cid)
