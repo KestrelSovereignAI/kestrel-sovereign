@@ -108,15 +108,17 @@ So a run that uses this module does these things:
   The checks have three known limits. Another client deleting its own image
   between the two listings looks like a deletion beyond the run, a false
   refusal. An image deleted and recreated with the same ID between them is
-  not seen. A moved tag is reported, but the image that lost it cannot be
-  named. The run reads where its tag points once, at the ownership
-  inspection; the tag can move at any time after that, before the first
-  listing included, and the removal takes it from wherever it then points.
-  Docker reports that by the tag alone (``Untagged: <tag>``, on both stores),
+  not seen. A moved tag is reported, but the run does not name the image
+  that lost it. The ownership inspection is the run's last read of the tag
+  before the removal; the tag can move at any time after it, before the
+  first listing included, and the removal takes it from wherever it then
+  points. ``image rm`` prints that by the tag alone (``Untagged: <tag>``),
   and the listings record image IDs, which losing a tag does not change
-  (#4670). Reading the tag again before the removal would narrow the window,
-  not close it. That limit would be lifted by a Docker API that removes a tag
-  only while it still names a given image.
+  (#4670). The daemon's event stream does record it: the ``untag`` event
+  carries the ID of the image the tag left, on both stores (#4759); the run
+  does not read events. Reading the tag again before the removal would
+  narrow the window, not close it. A Docker API that removes a tag only
+  while it still names a given image would prevent the loss outright.
 * Before each removal, once custody names what it will remove, it calls the
   run's ``before_removal``, which writes custody down. A removal cannot be
   undone, so one that custody could not name is not made.
@@ -242,7 +244,8 @@ async def _explain_a_removal_that_deleted_nothing(boundary, *, tag, image_id, re
     that keeps another tag, when the run's image carries another reference,
     and, on the classic store, when an image built from it depends on it. The
     last two leave evidence on the run's image (its references) or on the
-    daemon (an image whose ``Parent`` it is); a moved tag leaves none. The
+    daemon (an image whose ``Parent`` it is); a moved tag leaves none there,
+    only an ``untag`` event, which the run does not read (#4759). The
     refusal names whichever evidence it finds, read after the removal, as able
     to keep the image, and lists a move as possible; with neither, it calls the
     observation consistent with a move. It asserts no cause. Nothing is

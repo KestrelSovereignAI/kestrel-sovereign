@@ -856,21 +856,27 @@ async def test_a_tag_moved_to_an_image_that_keeps_another_tag_is_reported_as_pos
 async def test_a_tag_moved_before_the_first_listing_is_reported_the_same_and_its_loser_is_unnamed():
     """#4759: the move need not fall between the two listings. Moved from the
     run's own ``before_removal``, after the ownership inspection and before
-    anything is listed, it is refused alike, and nothing the run records names
-    the image that lost the tag: Docker reports the untag by the tag alone."""
+    the removal's first listing of every image, it is refused alike, and
+    nothing the run records names the image that lost the tag. The removal's
+    record keeps what ``image rm`` printed, which (as measured on both stores,
+    #4670, and modelled by the fake) is the tag alone. This pins the
+    documented limit: a change that lifts it updates both."""
     daemon, window, step, final = _built()
     other = daemon.image("other", tags=["other:keep"])
     custody = _custody()
-    listings_when_moved = []
+    moved_at = []
 
     def before_removal(resource):
         if resource == "image":
-            listings_when_moved.append(daemon.commands.count(["image", "ls", "-aq", "--no-trunc"]))
+            moved_at.append(len(daemon.commands))
             _move_tag(daemon, final, other)
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window, before_removal=before_removal)
-    assert listings_when_moved == [0]  # Moved before any image was listed.
+    removal = daemon.commands.index(["image", "rm", TAG])
+    unfiltered = [index for index, command in enumerate(daemon.commands[:removal])
+                  if command[:2] == ["image", "ls"] and "--filter" not in command]
+    assert len(moved_at) == 1 and unfiltered and min(unfiltered) >= moved_at[0]
     observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
     assert custody["cleanup_refusals"] == [
         f"the removal left images proven to be the run's: {sorted([final, step])}",
