@@ -8,6 +8,7 @@ from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.features.save.feature import SaveFeature
 from kestrel_sovereign.features.strategic_memory.feature import StrategicMemoryFeature
 from kestrel_sovereign.privacy import PrivacyMode
+from kestrel_sovereign.storage.async_graph_store import record_graph_node_owner
 from tests.utils.recall_storage import governed_storage
 
 
@@ -35,8 +36,10 @@ async def test_search_references_round_trip_without_expanding_scope(tmp_path, ow
         assert result.status is ToolResultStatus.OK
         assert result.data["count"] == 2
         hits = {item["kind"]: item for item in result.data["matches"]}
-        async with governed_storage(str(tmp_path / "other.db"), "did:test:other") as (other, _):
-            _, foreign = await _features(tmp_path / "other", "did:test:other", other)
+        # Bind both identities to the same database, so the refused node exists.
+        other_id = "did:test:other"
+        async with governed_storage(str(tmp_path / "owner.db"), other_id) as (other, raw):
+            _, foreign = await _features(tmp_path / "other", other_id, other)
             for kind, added, expected in (
                 ("pattern", pattern, "review the evidence"),
                 ("blocker", blocker, "review the hold"),
@@ -55,6 +58,13 @@ async def test_search_references_round_trip_without_expanding_scope(tmp_path, ow
                 refused = await foreign.recall_get(**args)
                 assert refused.status is ToolResultStatus.ERROR
                 assert "not found" in refused.error
+                assert refused.data["missing"] == "not_found"
+                # Even a shared graph node still belongs to the writer's scope.
+                await record_graph_node_owner(raw.db, args["item_id"], other_id)
+                assert await raw.graph.get_node(args["item_id"]) is not None
+                refused = await foreign.recall_get(**args)
+                assert refused.status is ToolResultStatus.ERROR
+                assert refused.data["missing"] == "foreign"
 
 
 async def test_retired_search_hit_does_not_grant_historical_access(tmp_path):
@@ -113,6 +123,8 @@ async def test_only_confirmed_unique_rows_offer_recall(tmp_path):
     strategy, _ = await _features(tmp_path, "did:test:partial", None)
     ledger = strategy._ledger
     unchanged = ledger.add_pattern("review confirmed")
+    blank = ledger.add_pattern("")
+    blank["id"] = unchanged["id"]
     edited = ledger.add_pattern("review old")
     duplicate = ledger.add_pattern("review duplicate")
     alias = ledger.add_pattern("unrelated text outside the search results")

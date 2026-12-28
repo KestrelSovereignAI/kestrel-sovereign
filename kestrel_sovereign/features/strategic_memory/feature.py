@@ -2084,7 +2084,7 @@ class StrategicMemoryFeature(Feature):
         by_id: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {}
         for kind in {match["kind"] for match in matches}:
             section = sections[kind]
-            for row in section.rows(saved):
+            for row in section.expected_rows(saved, include_retired=True):
                 key = (kind, section.row_id(row))
                 by_id[key] = None if key in by_id else row
 
