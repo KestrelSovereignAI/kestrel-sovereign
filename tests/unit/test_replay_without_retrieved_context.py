@@ -21,6 +21,7 @@ from kestrel_sovereign.features.privacy.feature import PrivacyAgent
 from kestrel_sovereign.privacy import PrivacyMode
 from kestrel_sovereign.prompt_templates import user_prompt_template
 from kestrel_sovereign.security.input_guardrails import wrap_user_input
+from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
 from tests.utils.recall_storage import open_governed_storage
 
 AGENT_DID = "did:web:agents.kestrel-sovereign.test:replay-synthetic"
@@ -159,6 +160,39 @@ async def test_replay_never_rewrites_the_stored_row(open_chat):
     for turn in range(2, 5):
         await chat.turn(question(turn))
     assert (await chat.stored_rows())[:len(before)] == before
+
+
+async def test_a_fresh_codex_thread_is_reseeded_with_only_the_live_retrieved_context(open_chat):
+    """The Codex reseed sends the whole history as text, so old copies would return there.
+
+    A reused thread gets the live message alone. After a thread reset the
+    adapter sends the history it was given, in front of the live message.
+    """
+    chat = await open_chat("codex", "")
+    adapter = _adapter_with(_TEXT_TURN)
+
+    async def send(turn: int) -> str:
+        chat.manager.memory_manager.block = f"[Memory] recalled fact for turn {turn}"
+        assembly, sent = await chat.turn(question(turn))
+        await adapter.get_response(
+            client="x", model="auto", session_id=chat.session_id,
+            messages=[{"role": "system", "content": "Synthetic instructions."},
+                      *assembly.formatted_history, {"role": "user", "content": sent}],
+        )
+        method, params = [r for r in adapter._client.requests if r[0] == "turn/start"][-1]
+        return "".join(part["text"] for part in params["input"])
+
+    for turn in range(1, TURNS):
+        text = await send(turn)
+    assert question(TURNS - 1) in text and question(1) not in text, "the thread was not reused"
+
+    adapter.reset_thread(chat.session_id)
+    text = await send(TURNS)
+
+    assert all(question(turn) in text for turn in range(1, TURNS + 1)), "history was not reseeded"
+    assert text.count("<retrieved_context>") == text.count("</retrieved_context>") == 1
+    live = text.rindex(f"[Memory] recalled fact for turn {TURNS}")
+    assert text.count("[Memory] recalled fact") == 1 and live > text.index("Current message:")
 
 
 def replay(chat_manager: ContextManager, row: dict) -> str:
