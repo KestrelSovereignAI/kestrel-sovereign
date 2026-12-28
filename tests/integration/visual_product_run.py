@@ -31,7 +31,7 @@ from cryptography.fernet import Fernet
 from tests.integration.visual_fixture_custody import (
     BuildWindow,
     build_arguments,
-    require_containerd_image_store,
+    image_store,
     retire_keeping_primary_failure,
 )
 
@@ -101,7 +101,7 @@ async def run_visual_product(tmp_path: Path, monkeypatch, *, inference: Inferenc
     sock=None
     window=None
     try:
-        await require_containerd_image_store(boundary)
+        custody["image_store"]=await image_store(boundary);record()
         window=await BuildWindow.open(boundary)
         # Write ahead what existed before the build, so that a hard kill (whose
         # cleanup never runs) still leaves what tells the build's images apart.

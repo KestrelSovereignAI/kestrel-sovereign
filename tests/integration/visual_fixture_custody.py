@@ -19,7 +19,9 @@ on 2026-12-26:
 * The daemon uses the containerd image store. ``image inspect`` reports
   ``RepoTags: []`` for a build intermediate. A base image pulled by
   ``name:tag@digest`` during the build keeps ``name:tag@digest`` in its
-  ``RepoTags``.
+  ``RepoTags``. On the classic store (measured 2026-12-27) the same pull
+  leaves ``RepoTags: []`` and only ``RepoDigests``, and ``image rm`` stops
+  pruning at it all the same: a digest is a reference too.
 * ``image rm <tag>`` prunes the image's untagged parents. When the build
   reused a cached step that predated the run, that older image was deleted
   too. With ``--no-cache`` the build reused nothing, the older image
@@ -27,6 +29,16 @@ on 2026-12-26:
 * ``image inspect`` gives each build image's ``Parent``. ``image rm <tag>``
   prints ``Untagged: <tag>`` and then one ``Deleted: <id>`` line for the image
   and for each parent it pruned, stopping at the tagged base image.
+
+Measured on fresh 29.10.2 daemons on 2026-12-27 (kestrel-sovereign#4674):
+
+* On the classic image store (overlay2), ``image rm <tag>`` also prints a
+  ``Deleted:`` line for each layer it frees: five lines for three images.
+  On the containerd store the lines name exactly the images removed.
+* On both stores, the images that leave ``image ls -aq`` across the removal
+  are exactly the images it removed.
+* On the classic store too, removing the tag pruned a cached parent that
+  predated the build.
 
 Nothing observes when a legacy build ends once its client is gone. A step or
 the tag could land after any snapshot this module takes. A build whose end was
@@ -43,21 +55,32 @@ So the fixture does these things:
   here, because its behaviour with shared references and retags is unproven.
   Any such image leaves cleanup unconfirmed, so an operator must check it
   with ``docker image history <id>`` before removing it.
-* It records, but does not remove, tagged images that arrived during the build.
-  These are the base image it pulled, or another client's images. Confirmed
-  cleanup means nothing this run *built* remains. A pulled base is an input,
-  and on the required disposable daemon it goes with the daemon.
+* It records, but does not remove, images that arrived during the build
+  with a tag or a digest. These are the base image it pulled, or another
+  client's images. Confirmed cleanup means nothing this run *built* remains.
+  A pulled base is an input, and on the required disposable daemon it goes
+  with the daemon.
 
-* Before it removes the image through its tag, it proves that every untagged
-  parent the removal could prune appeared during the run's build. If any
-  parent fails that proof, it removes the image with ``--no-prune`` and leaves
-  cleanup unconfirmed.
-* After the removal, it checks what Docker reports it deleted against what
-  was proven, and records what it untagged. This catches the tag moving,
-  between the inspection and the removal, to an image whose last tag it was:
-  Docker then deletes that image. A tag moved to an image that keeps another
-  tag deletes nothing and is not caught. Anything outside the proof is
-  recorded and raised.
+* Before it removes the image through its tag, it proves that every
+  unreferenced parent the removal could prune appeared during the run's
+  build. If any parent fails that proof, it removes the image with
+  ``--no-prune`` and leaves cleanup unconfirmed.
+* It lists every image immediately before and immediately after the
+  removal, and checks that the images that disappeared are exactly the ones
+  proven to be the run's (ruling rv-4674-1). It does not read the
+  ``Deleted:`` lines for this: on the classic store they also name layers. An
+  image removed beyond the proof, or a proven one left behind, is recorded
+  and raised, and nothing is repaired. This catches the tag moving, between
+  the inspection and the removal, to an image whose last tag it was: Docker
+  then deletes that image. A tag moved to an image that keeps another tag
+  deletes nothing; the run's own image then stays and is refused as left
+  behind, but the other image's lost tag is neither named nor repaired
+  (#4670).
+
+  The check has two known limits. Another client deleting its own image
+  between the two listings looks like a deletion beyond the run, a false
+  refusal. An image deleted and recreated with the same ID between them is
+  not seen.
 
 Labels prove less than they appear to. Docker copies an image's labels into
 every container run from it, and into every image built ``FROM`` it. So a
@@ -71,20 +94,15 @@ import json
 
 from kestrel_sdk.resources import ResourceNotFound
 
-CONTAINERD_IMAGE_STORE = ["driver-type", "io.containerd.snapshotter.v1"]
 
+async def image_store(boundary):
+    """The daemon's storage driver and its status, as ``docker info`` reports them.
 
-async def require_containerd_image_store(boundary):
-    """Refuse a daemon on the classic image store before anything is built.
-
-    Every measurement above was taken on the containerd image store, where
-    ``image rm`` reports only image IDs. The classic store also reports each
-    layer it frees as ``Deleted:``. None of those IDs is in the proof, so a
-    correct removal would be refused as reaching beyond the run.
+    Recorded in the run's evidence, so each result names the image store it
+    was measured on. The cleanup below is the same on every store.
     """
-    status = json.loads(await boundary.invoke(["info", "--format", "{{json .DriverStatus}}"]))
-    if CONTAINERD_IMAGE_STORE not in (status or []):
-        raise RuntimeError(f"the fixture needs Docker's containerd image store; the daemon reports {status!r}")
+    info = json.loads(await boundary.invoke(["info", "--format", "{{json .}}"]))
+    return {"driver": info["Driver"], "driver_status": info["DriverStatus"]}
 
 
 def build_arguments(label, identity, tag, context):
@@ -108,12 +126,17 @@ async def _image(boundary, reference):
         return None
 
 
+def _referenced(image):
+    """Whether a tag or a digest refers to ``image``: either stops ``image rm`` from pruning it."""
+    return bool(image.get("RepoTags") or image.get("RepoDigests"))
+
+
 async def _prunable_parents(boundary, image):
-    """The untagged ancestors ``image rm`` may prune: the ``Parent`` chain up to the first tagged image."""
+    """The unreferenced ancestors ``image rm`` may prune: the ``Parent`` chain up to the first referenced image."""
     chain, parent = [], image.get("Parent")
     while parent:
         ancestor = await _image(boundary, parent)
-        if ancestor is None or ancestor.get("RepoTags"):
+        if ancestor is None or _referenced(ancestor):
             break
         chain.append(parent)
         parent = ancestor.get("Parent")
@@ -128,16 +151,38 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     custody["prunable_parents"] = parents
     custody["unproven_parents"] = unproven
     removal = ["image", "rm", tag] if not unproven else ["image", "rm", "--no-prune", tag]
+    proven = {image["Id"], *(() if unproven else parents)}
+    custody["image_removal"] = await remove_and_compare(boundary, removal, proven, refusals)
+
+
+async def remove_and_compare(boundary, removal, proven, refusals):
+    """Run ``removal`` and require the images it took to be exactly ``proven`` (rv-4674-1).
+
+    Every image is listed immediately before and immediately after the
+    removal; the printed ``Deleted:`` lines are kept as evidence only. An image
+    removed beyond ``proven``, or one in it left behind, is appended to
+    ``refusals``; nothing is repaired. Returns the record of the removal.
+    """
+    before = await _all_images(boundary)
     lines = (await boundary.invoke(removal)).decode().splitlines()
-    untagged = [line.removeprefix("Untagged: ") for line in lines if line.startswith("Untagged: ")]
-    deleted = [line.removeprefix("Deleted: ") for line in lines if line.startswith("Deleted: ")]
-    custody["image_removal"] = {"command": removal, "untagged": untagged, "deleted": deleted}
-    allowed = {image["Id"], *(() if unproven else parents)}
+    removed = before - await _all_images(boundary)
+    record = {
+        "command": removal,
+        "untagged": [line.removeprefix("Untagged: ") for line in lines if line.startswith("Untagged: ")],
+        # As printed: evidence only. On the classic store these also name layers.
+        "reported_deleted": [line.removeprefix("Deleted: ") for line in lines if line.startswith("Deleted: ")],
+        "removed": sorted(removed),
+        "proven": sorted(proven),
+    }
     # A tag moved to another image shows here: Docker deletes that image when
-    # the tag was its last. Its untagged references are reported only with it.
-    outside = [image_id for image_id in deleted if image_id not in allowed]
-    if outside:
-        refusals.append(f"the removal reached beyond the run: deleted {outside}")
+    # the tag was its last.
+    beyond = sorted(removed - proven)
+    if beyond:
+        refusals.append(f"the removal reached beyond the run: removed {beyond}")
+    left = sorted(proven - removed)
+    if left:
+        refusals.append(f"the removal left images proven to be the run's: {left}")
+    return record
 
 
 class BuildWindow:
@@ -221,14 +266,14 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
             inspected = await _image(boundary, candidate)
             if inspected is None:
                 continue
-            if inspected.get("RepoTags"):
-                arrived[candidate] = inspected["RepoTags"]
+            if _referenced(inspected):
+                arrived[candidate] = [*(inspected.get("RepoTags") or ()), *(inspected.get("RepoDigests") or ())]
                 continue
             history = (await boundary.invoke(["image", "history", "--no-trunc", "--format", "{{.CreatedBy}}",
                                               candidate])).decode().splitlines()
             orphans[candidate] = history[0] if history else ""
     custody["build_orphan_candidates"] = orphans
-    custody["tagged_images_arrived_during_build"] = arrived
+    custody["referenced_images_arrived_during_build"] = arrived
     custody["build_end_observed"] = window is None or window.after is not None
     if refusals:
         raise RuntimeError("refusing cleanup: " + "; ".join(refusals))
