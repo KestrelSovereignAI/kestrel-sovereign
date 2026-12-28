@@ -408,8 +408,11 @@ async def run(output, socket, *, scenario=None, capture=False):
         await window.close(boundary)
         (output / "build.log").write_bytes(build)
         image = json.loads(await boundary.invoke(["image", "inspect", tag]))[0]
-        # Custody names only an image proven to be the run's: once the build
-        # returns, its tag may already name another client's image.
+        # Once the build returns, its tag may already name another client's
+        # image, so custody names the image only if it carries the run's
+        # label. That is all the label proves: an image built FROM the run's
+        # image carries it too, which is one reason the daemon must be
+        # isolated (see scripts/visual_build_custody.py).
         if image["Config"].get("Labels", {}).get(LABEL + ".proof") != identity:
             raise RuntimeError("image ownership mismatch")
         custody["image_id"] = image["Id"]

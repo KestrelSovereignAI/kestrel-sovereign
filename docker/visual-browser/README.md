@@ -280,7 +280,11 @@ which the visual product fixture also uses:
   and digests), untagged images that appeared with the step that created
   each, the untagged parents a removal could prune and those not proven the
   run's, any image a removal took beyond the run, and the first 12 characters
-  of the ID of each container it refused.
+  of the ID of each container it refused. Its `owned_images_found`,
+  `owned_images_left` and `owned_containers_left` list, by full ID, every
+  image and container that carries the run's label. Docker copies that label
+  into containers run from the run's image and images built from it, so these
+  lists also name any that another client made that way.
 - It builds with `--force-rm --no-cache`.
 - It finds the run's image and containers by the run's label, tagged or not.
 - It removes the image through its tag. Untagged parents are pruned only when
@@ -306,7 +310,10 @@ which the visual product fixture also uses:
 Run it only on an isolated, disposable daemon. If the run's tag is moved to an
 image that keeps another tag, the run's image is left and cleanup fails, but
 the moved tag is neither named nor repaired (#4670). Another client deleting
-its own image during the removal also fails cleanup.
+its own image during the removal also fails cleanup. A container or image
+another client makes from the run's image carries the run's label and passes
+the label checks: if it takes the run's tag before the run inspects the
+image, it can be recorded and removed as the run's image.
 
 An interruption during finalization is not survived. The interrupted Docker
 call is reaped, but the remaining cleanup steps and the final snapshot do not
