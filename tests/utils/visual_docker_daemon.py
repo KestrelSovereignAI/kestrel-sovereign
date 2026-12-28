@@ -7,7 +7,7 @@ tests expect.
 """
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from kestrel_sdk.resources import ResourceNotFound
 
@@ -16,13 +16,23 @@ CLOCK_START = datetime(2026, 12, 28, tzinfo=UTC)
 _START_NS = int(CLOCK_START.timestamp()) * 10**9
 
 
+def rfc3339_nano(nanoseconds, zone=UTC):
+    """``nanoseconds`` since the epoch as Docker prints ``SystemTime``: Go's RFC 3339 with nanoseconds.
+
+    Go drops a fraction's trailing zeros, and the point when none is left, and prints the clock's zone, as
+    ``Z`` when it is UTC (#4777).
+    """
+    seconds, fraction = divmod(nanoseconds, 10**9)
+    moment = datetime.fromtimestamp(seconds, zone)
+    digits = f"{fraction:09d}".rstrip("0")
+    offset = moment.strftime("%z")
+    printed_zone = "Z" if moment.utcoffset() == timedelta(0) else f"{offset[:3]}:{offset[3:]}"
+    return f"{moment:%Y-%m-%dT%H:%M:%S}" + (f".{digits}" if digits else "") + printed_zone
+
+
 def daemon_time(tick):
-    """The fake clock at ``tick``, as the daemon prints ``SystemTime`` (RFC 3339, nanoseconds)."""
-    return f"{CLOCK_START:%Y-%m-%dT%H:%M:%S}.{tick:09d}Z"
-
-
-def _tick(time):
-    return 0 if time == "0" else int(time.rpartition(".")[2].removesuffix("Z"))
+    """The fake clock at ``tick``, as the daemon prints it, with its default one nanosecond a tick and UTC."""
+    return rfc3339_nano(_START_NS + tick)
 
 
 def fake_id(name):
@@ -51,12 +61,16 @@ class Daemon:
         self.build_base = None
         self.build_steps = ["built-step"]
         self.build_failure = None
-        # The daemon's clock ticks once per command. Its events, as
+        # The daemon's clock ticks once per command, ``tick_ns`` a tick, and
+        # prints in ``zone``. Its events, as
         # ``docker events --format '{{json .}}'`` prints them, keep only the
         # last ``event_buffer`` of every type (measured 256), whatever window
         # is read. ``clock_failure`` and ``events_failure``, when set, are
         # raised by those reads; ``clock_output`` and ``events_output`` replace what they print.
         self.clock = 0
+        self.tick_ns = 1
+        self.zone = UTC
+        self.printed = {}
         self.events = []
         self.event_buffer = 256
         self.clock_failure = None
@@ -67,9 +81,13 @@ class Daemon:
     def containerd(self):
         return dict(self.driver_status).get("driver-type") == "io.containerd.snapshotter.v1"
 
+    def now(self):
+        """The daemon's time, in nanoseconds since the epoch."""
+        return _START_NS + self.clock * self.tick_ns
+
     def emit(self, action, image_id, name):
         """An image event at the daemon's current time, as another client's command makes."""
-        self.events.append({"Type": "image", "Action": action, "timeNano": _START_NS + self.clock,
+        self.events.append({"Type": "image", "Action": action, "timeNano": self.now(),
                             "Actor": {"ID": image_id, "Attributes": {"name": name}}})
         del self.events[:-self.event_buffer]
 
@@ -78,8 +96,9 @@ class Daemon:
             raise self.events_failure
         if self.events_output is not None:
             return self.events_output
-        window = [event for event in self.events
-                  if _tick(since) <= event["timeNano"] - _START_NS <= _tick(until)]
+        # Bounded by the times this daemon printed, not by parsing them: the run's parser is what is tested.
+        start = 0 if since == "0" else self.printed[since]
+        window = [event for event in self.events if start <= event["timeNano"] <= self.printed[until]]
         return "".join(json.dumps(event) + "\n" for event in window).encode()
 
     def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step", digests=()):
@@ -138,7 +157,9 @@ class Daemon:
                 raise self.clock_failure
             if self.clock_output is not None:
                 return self.clock_output
-            return f"{daemon_time(self.clock)}\n".encode()
+            printed = rfc3339_nano(self.now(), self.zone)
+            self.printed[printed] = self.now()
+            return f"{printed}\n".encode()
         if arguments[0] == "events":
             assert arguments[1::2][:3] == ["--since", "--until", "--format"] and arguments[-1] == "{{json .}}"
             return self._events(arguments[2], arguments[4])
