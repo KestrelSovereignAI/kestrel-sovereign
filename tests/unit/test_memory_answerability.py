@@ -16,11 +16,12 @@ from kestrel_sovereign.storage import memory_system as memory_system_module
 
 
 @pytest.mark.asyncio
-async def test_gate_batches_candidates_and_maps_only_known_opaque_ids(caplog):
+@pytest.mark.parametrize("labels", [["c1"], []], ids=["one-kept", "none-kept"])
+async def test_gate_batches_candidates_and_maps_only_known_opaque_ids(caplog, labels):
     caplog.set_level("INFO", logger=LLMAnswerabilityGate.__module__)
     service = MagicMock()
     service.generate = AsyncMock(
-        return_value=json.dumps({"answerable_ids": ["c1"]})
+        return_value=json.dumps({"answerable_ids": labels})
     )
     gate = LLMAnswerabilityGate(
         service, force_local_only_provider=lambda: True
@@ -36,8 +37,8 @@ async def test_gate_batches_candidates_and_maps_only_known_opaque_ids(caplog):
     )
 
     assert decision.completed is True
-    assert decision.answerable_ids == {"planet"}
-    assert "eligible=61 selected=8 truncated=6 scored=8 kept=1" in caplog.text
+    assert decision.answerable_ids == ({"planet"} if labels else set())
+    assert f"eligible=61 selected=8 truncated=6 scored=8 kept={len(labels)}" in caplog.text
     assert "unscored=53 over_cap=53 no_verdict=0" in caplog.text
     assert "Saturn" not in caplog.text and "favorite planet" not in caplog.text
     kwargs = service.generate.await_args.kwargs
@@ -182,7 +183,7 @@ async def test_reply_without_a_final_verdict_fails_closed_naming_the_cause(reply
 async def test_empty_reply_fails_closed_with_its_tokens_and_stop_reason(content, caplog):
     """A reply with no text still fails closed, and says what the route
     reported: the tokens it billed and why it stopped, not a JSON error."""
-    with caplog.at_level("WARNING", logger="kestrel_sovereign.storage.memory_answerability"):
+    with caplog.at_level("INFO", logger=LLMAnswerabilityGate.__module__):
         decision, _ = await _judge(content, output_tokens=17)
 
     expected = (
@@ -192,6 +193,8 @@ async def test_empty_reply_fails_closed_with_its_tokens_and_stop_reason(content,
     assert decision.answerable_ids == set()
     assert decision.reason == expected
     assert expected in caplog.text
+    assert "eligible=3 selected=3 truncated=0 scored=0 kept=0" in caplog.text
+    assert "unscored=3 over_cap=0 no_verdict=3" in caplog.text
     assert "invalid JSON" not in caplog.text
 
 

@@ -182,7 +182,7 @@ NON_ANSWER_MODEL_CALLS = {
     "kestrel_sovereign.features.memory.reflection_hook:"
     "ReflectionSleepHook._attest_application":
         "a sleep-time attestation over retrieved memories",
-    "kestrel_sovereign.storage.memory_answerability:LLMAnswerabilityGate.filter":
+    "kestrel_sovereign.storage.memory_answerability:LLMAnswerabilityGate._judge":
         "a retrieval filter's decision",
 }
 
