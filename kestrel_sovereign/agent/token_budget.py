@@ -661,6 +661,26 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
             )
         return slack
 
+    def fund(self, target: str, tokens: int, *, source: str) -> bool:
+        """Give ``target`` more budget: released slack first, then ``source``'s.
+
+        For a cost that must not come out of what ``target`` already has.
+        Returns False, and moves nothing, when slack and the unused budget of
+        ``source`` cannot cover ``tokens`` together.
+
+        Raises:
+            ValueError: If ``tokens`` is negative (caller bug).
+        """
+        if tokens < 0:
+            raise ValueError(f"tokens must be non-negative (got {tokens})")
+        slack = min(tokens, self._elastic_pool)
+        if tokens - slack > self.allocations[source].remaining:
+            return False
+        self._elastic_pool -= slack
+        self.allocations[source].budget -= tokens - slack
+        self.allocations[target].budget += tokens
+        return True
+
     def effective_budget(self, source: str) -> int:
         """Spend-ceiling for ``source`` including the elastic pool.
 

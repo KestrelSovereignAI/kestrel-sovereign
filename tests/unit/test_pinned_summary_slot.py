@@ -11,9 +11,11 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
+from kestrel_sovereign.agent import context_manager as planner
 from kestrel_sovereign.agent.context_manager import (
     CONTEXT_HISTORY_LIMIT, ContextManager, ContextResult,
 )
@@ -22,18 +24,25 @@ from kestrel_sovereign.agent.context_stages import (
 )
 from kestrel_sovereign.agent.orchestrator_engine import OrchestratorEngineMixin
 from kestrel_sovereign.agent.pinned_summary import (
-    PINNED_SUMMARY_KEY, pinned_summary_id, pinned_summary_metadata, render_pinned_summary,
+    PINNED_SUMMARY_KEY, PINNED_SUMMARY_SENT_KEY, PINNED_SUMMARY_SHARE,
+    pinned_summary_metadata, render_pinned_summary, served_pinned_summary_metadata,
 )
-from kestrel_sovereign.agent.token_budget import create_budget
-from kestrel_sovereign.llm.adapter import LLMResponse
+from kestrel_sovereign.agent.streaming import TurnPrompt
+from kestrel_sovereign.agent.system_prompt_assembler import PromptPreamble
+from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE, create_budget
+from kestrel_sovereign.agent.token_counter import _discovered_context_limits, get_token_counter
+from kestrel_sovereign.features.memory.feature import MemoryFeature
+from kestrel_sovereign.llm.adapter import LLMResponse, ToolCall
 from kestrel_sovereign.llm.output_ceiling import attach_stop_reason
+from kestrel_sovereign.llm.streaming import PromptAttempt
+from kestrel_sovereign.security.input_guardrails import append_security_addendum
 from tests.shared.booted_agent import booted_agent
 from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
 from tests.unit.test_continuity_sent_form_follow_ups import (
     CODES, SUMMARY, asks_for, booted, compacted,  # noqa: F401 (fixture)
 )
 from tests.unit.test_replay_without_retrieved_context import (
-    REPLY, SUMMARY_CHARS, TURNS, long_summary, question,
+    AGENT_DID, REPLY, SUMMARY_CHARS, TURNS, long_summary, question,
 )
 
 HEAD = "--- PINNED SUMMARY (from an earlier session) ---"
@@ -66,6 +75,11 @@ async def patch_row(chat, row_id: int, **metadata) -> None:
     await chat.raw.conversation.update_messages_metadata([row_id], metadata)
 
 
+async def set_column(chat, row_id: int, column: str, value: str) -> None:
+    await chat.raw.db.execute_commit(
+        f"UPDATE conversation_history SET {column} = ? WHERE id = ?", (value, row_id))
+
+
 # --- Filling the slot -------------------------------------------------------
 
 
@@ -81,7 +95,10 @@ async def test_the_first_summary_recall_surfaces_is_pinned_from_the_next_turn(ch
     assert "AMB-4417" not in sent and "AMB-4417" in second.pinned_summary["content"]
     assert second.messages[0] is second.pinned_summary
     assert await recorded_pins(chat) == [pin, pin]
-    assert (await chat.stored_rows())[:1] == before, "the summary's own row never changes"
+    rows = await chat.stored_rows()
+    assert rows[:1] == before, "the summary's own row never changes"
+    assert "AMB-4417" not in str([row[3] for row in rows]), "only the id is recorded"
+    assert "AMB-4417" not in str(rows[3:]), "the turn that sent the slot stores no copy of it"
 
 
 async def test_the_pin_survives_a_restart(compacted):  # noqa: F811
@@ -91,6 +108,68 @@ async def test_the_pin_survives_a_restart(compacted):  # noqa: F811
         await chat.turn(asks_for("amber"))
     async with booted(path, session_id) as chat:
         assert await chat.codes_seen(FOLLOW_UP) == set(CODES.values())
+
+
+@pytest.mark.parametrize("preserve_recent", [10, 2, 1, 0])
+@pytest.mark.parametrize("compact", ["session", "every_session", "hierarchical"])
+async def test_the_pin_survives_a_compaction_and_a_restart(tmp_path, compact, preserve_recent):
+    """Also when no user turn that recorded it is left in the session's context.
+
+    Compacting one session leaves the pinned row alone. The other two forms
+    compact every session, so they fold the pinned row into a marker that this
+    session's history then holds, and no slot is due.
+    """
+    path, session_id = tmp_path / "kestrel.db", str(uuid.uuid4())
+
+    class Summarizer:
+        async def generate(self, **_kwargs):
+            return "Synthetic digest of earlier turns. " + ("" if compact == "session" else FACT)
+
+    async with booted(path, session_id) as chat:
+        pin = await add_summary(chat, FACT)
+        await chat.turn(asks_for("amber"))
+        for turn in range(2, TURNS + 1):
+            await chat.turn(question(turn))
+        if compact == "hierarchical":
+            result = await chat.manager.hierarchical_compact(
+                Summarizer(), chunk_size=200, preserve_recent=preserve_recent)
+        else:
+            result = await chat.manager.compact_session(
+                Summarizer(), preserve_recent=preserve_recent, force=True,
+                session_id=session_id if compact == "session" else None)
+        assert result["success"], result
+        marker = max(row[0] for row in await chat.stored_rows())
+        left = len(await recorded_pins(chat))
+        assert left == preserve_recent // 2, "the case must leave this many recording turns"
+
+    expected = pin if compact == "session" else marker
+    async with booted(path, session_id) as chat:
+        assembly, _ = await chat.turn(FOLLOW_UP)
+        assert (assembly.pinned_summary is not None) is (compact == "session")
+        assert str(assembly.messages).count("AMB-4417") == 1
+        assert (await recorded_pins(chat))[-1] == expected
+
+
+async def test_a_pin_belongs_to_one_session(chat):
+    await add_summary(chat, FACT)
+    await chat.turn(asks_for("amber"))
+    first = chat.session_id
+    for other in (str(uuid.uuid4()), None):
+        chat.session_id = other
+        assembly, _ = await chat.turn(FOLLOW_UP)
+        assert assembly.pinned_summary is None and chat.built.pinned_summary_id is None
+    chat.session_id = first
+    assembly, _ = await chat.turn(FOLLOW_UP)
+    assert "AMB-4417" in assembly.pinned_summary["content"]
+
+
+@pytest.mark.parametrize("column", ["deleted_at", "archived_at"])
+async def test_a_removed_turn_no_longer_names_a_pin(chat, column):
+    await add_summary(chat, FACT)
+    await chat.turn(asks_for("amber"))
+    recorder = (await chat.stored_rows())[1][0]
+    await set_column(chat, recorder, column, "2026-12-28 12:00:00")
+    assert (await chat.plan(FOLLOW_UP)).pinned_summary is None
 
 
 async def test_a_session_whose_recall_finds_no_summary_pins_none(chat):
@@ -168,11 +247,84 @@ async def test_a_summary_folded_into_a_later_one_is_replaced_by_it(chat, caplog)
     assert await recorded_pins(chat) == [old, new]
 
 
+@pytest.mark.parametrize("successor", ["withheld", "not_a_summary", "gone"])
+async def test_a_successor_recall_could_not_show_opens_the_slot(chat, successor):
+    old = await add_summary(chat, FACT)
+    await chat.turn(asks_for("amber"))
+    if successor == "not_a_summary":
+        await chat.privacy_agent.add_conversation("assistant", FACT, session_id=str(uuid.uuid4()))
+        new = (await chat.stored_rows())[-1][0]
+    else:
+        flags = {"operator_signal": True} if successor == "withheld" else {}
+        new = await add_summary(chat, FACT, **flags)
+    if successor == "gone":
+        await set_column(chat, new, "deleted_at", "2026-12-28 12:00:00")
+    await patch_row(chat, old, excluded_from_context=True, summarized_into=str(new))
+    assembly, _ = await chat.turn(FOLLOW_UP)
+    assert assembly.pinned_summary is None and "AMB-4417" not in str(assembly.messages)
+    assert await recorded_pins(chat) == [old, None]
+
+
+async def test_no_slot_when_the_history_already_holds_the_successor(chat):
+    old = await add_summary(chat, FACT)
+    await chat.turn(asks_for("amber"))
+    new = await add_summary(chat, FACT, session_id=chat.session_id)
+    await patch_row(chat, old, excluded_from_context=True, summarized_into=str(new))
+    for _ in range(2):
+        assembly, _ = await chat.turn(FOLLOW_UP)
+        assert assembly.pinned_summary is None and str(assembly.messages).count("AMB-4417") == 1
+    assert await recorded_pins(chat) == [old, new, new]
+
+
+async def test_a_replacement_changes_the_slot_once(chat):
+    """One prompt-cache miss: the slot's bytes change on one turn and then stay."""
+    old = await add_summary(chat, FACT)
+    await chat.turn(asks_for("amber"))
+    slots = [(await chat.turn(FOLLOW_UP))[0].pinned_summary["content"] for _ in range(2)]
+    new = await add_summary(chat, FACT + " The vault was moved in spring.")
+    await patch_row(chat, old, excluded_from_context=True, summarized_into=str(new))
+    slots += [(await chat.turn(FOLLOW_UP))[0].pinned_summary["content"] for _ in range(3)]
+    assert [a != b for a, b in zip(slots, slots[1:])] == [False, True, False, False]
+
+
 async def test_a_loop_of_folds_ends(chat):
     a, b = await add_summary(chat, "a"), await add_summary(chat, "b")
     await patch_row(chat, a, excluded_from_context=True, summarized_into=str(b))
     await patch_row(chat, b, excluded_from_context=True, summarized_into=str(a))
     assert await chat.manager.memory_retriever.load_recallable(a) is None
+
+
+@pytest.mark.parametrize("change, recalled, loads", [
+    ({}, True, True),
+    ({"excluded_from_context": True}, False, False),
+    ({"operator_signal": True}, False, False),
+    ({"signal_wake": True}, False, False),
+    ({"deleted_at": "2026-12-28 12:00:00"}, False, False),
+    ({"archived_at": "2026-12-28 12:00:00"}, False, False),
+    ({"agent_id": "did:web:agents.kestrel-sovereign.test:another"}, False, False),
+    ({"command": True}, False, False),
+    # Query recall leaves a superseded row out. The slot shows it, labelled.
+    ({"superseded_by": "4242"}, False, True),
+], ids=lambda value: next(iter(value), "plain") if isinstance(value, dict) else None)
+async def test_load_by_id_returns_no_row_that_query_recall_refuses(chat, change, recalled, loads):
+    role, text = ("user", f"!note {FACT}") if change == {"command": True} else ("system", FACT)
+    await chat.privacy_agent.add_conversation(
+        role, text, metadata={"type": "compaction"}, session_id=str(uuid.uuid4()))
+    row_id = (await chat.stored_rows())[-1][0]
+    for name, value in change.items():
+        if name.endswith(("_at", "_id")):
+            await set_column(chat, row_id, name, value)
+        elif name != "command":
+            await patch_row(chat, row_id, **{name: value})
+
+    retriever = chat.manager.memory_retriever
+    found = await retriever.retrieve(asks_for("amber"), AGENT_DID, read_only=True)
+    assert (row_id in {row["id"] for row in found}) is recalled
+    loaded = await retriever.load_recallable(row_id)
+    assert (loaded is not None) is loads
+    if loads and not recalled:
+        assert "NOTE: superseded by 4242.\n" in render_pinned_summary(
+            loaded, max_tokens=10_000, count_tokens=len)["content"]
 
 
 async def test_a_failed_read_keeps_the_pin(chat, monkeypatch):
@@ -276,6 +428,111 @@ async def test_the_slot_is_byte_identical_on_every_turn(chat, model, whole):
         assert later[:len(earlier)] == earlier, "the slot and history form one stable prefix"
 
 
+@pytest.mark.parametrize("summary_chars, whole", [(SUMMARY_CHARS, True), (60_000, False)])
+@pytest.mark.parametrize("system_share", [0.0, 0.35, 0.6])
+async def test_the_slot_keeps_its_size_however_little_slack_there_is(
+    chat, summary_chars, whole, system_share,
+):
+    """The limit is a fixed part of the whole budget, not of what is left of it.
+
+    A system prompt over its own share takes tokens from the memories slice
+    and leaves no slack, and the slices change again at ten messages.
+    """
+    await add_summary(chat, (FACT + long_summary() * 5)[:summary_chars])
+    await chat.turn(asks_for("amber"))
+    chat.constitution = words(chat, system_share)
+    slots = []
+    for turn in range(2, TURNS + 1):
+        assembly, _ = await chat.turn(question(turn))
+        slots.append(assembly.pinned_summary["content"])
+        assert chat.built.total_tokens <= chat.built.total_budget
+        assert len(assembly.formatted_history) == 2 * (turn - 1)
+    assert set(slots) == {slots[0]} and ("[cut:" not in slots[0]) is whole
+    limit = int(chat.built.total_budget * PINNED_SUMMARY_SHARE)
+    size = chat.manager.counter.count(slots[0])
+    assert size <= limit and (whole or size > 0.95 * limit)
+
+
+def words(chat, share: float) -> str:
+    """A constitution of about ``share`` of the payload budget."""
+    if not share:
+        return chat.constitution
+    count, sentence = chat.manager.counter.count, "Synthetic governing clause for this test agent. "
+    total = create_budget(chat.manager.model, elastic=True).total_budget
+    return sentence * int(total * share / (count(sentence * 100) / 100))
+
+
+async def test_a_slot_the_budget_cannot_pay_for_is_left_out_whole(chat):
+    """It is not cut further, and the pin stays for the next turn."""
+    pin = await add_summary(chat, (FACT + long_summary())[:SUMMARY_CHARS])
+    await chat.turn(asks_for("amber"))
+    usual, chat.constitution = chat.constitution, words(chat, 0.92)
+    assembly, _ = await chat.turn(FOLLOW_UP)
+    assert assembly.pinned_summary is None and not chat.built.degraded_mode
+    assert "The pinned summary did not fit the context budget" in assembly.warnings
+    chat.constitution = usual
+    assembly, _ = await chat.turn(FOLLOW_UP)
+    assert "[cut:" not in assembly.pinned_summary["content"]
+    assert set(await recorded_pins(chat)) == {pin}
+
+
+def test_funding_a_section_takes_slack_first_and_makes_no_budget():
+    budget = create_budget("gpt-4", elastic=True)
+    memories, history = budget.memories, budget.history
+    slack = budget.mark_section_finalized("episodes")
+    assert budget.fund("memories", slack - 1, source="history")
+    assert (budget.memories, budget.history, budget.elastic_pool) == (
+        memories + slack - 1, history, 1)
+    assert budget.fund("memories", 11, source="history")
+    assert (budget.memories, budget.history, budget.elastic_pool) == (
+        memories + slack + 10, history - 10, 0)
+    assert not budget.fund("memories", budget.history + 1, source="history")
+    assert (budget.memories, budget.history) == (memories + slack + 10, history - 10)
+    with pytest.raises(ValueError):
+        budget.fund("memories", -1, source="history")
+
+
+@pytest.mark.parametrize("system_share", [0.0, 0.15, 0.35])
+async def test_a_full_slot_takes_nothing_from_live_recall(chat, monkeypatch, system_share):
+    """Recall is offered the same tokens with the slot as without it."""
+    offered = []
+    real = chat.manager.memory_manager.retrieve_memories
+
+    async def retrieve(**kwargs):
+        offered.append(kwargs["max_tokens"])
+        return await real(**kwargs)
+
+    await add_summary(chat, FACT + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    chat.constitution = words(chat, system_share)
+    monkeypatch.setattr(chat.manager.memory_manager, "retrieve_memories", retrieve)
+    for turn in range(2, TURNS + 1):
+        with_slot = await chat.plan(question(turn))
+        assert "[cut:" in with_slot.pinned_summary["content"], "the slot must be full"
+        with monkeypatch.context() as patched:
+            patched.setattr(planner, "PINNED_SUMMARY_SHARE", 0.0)
+            assert (await chat.plan(question(turn))).pinned_summary is None
+        await chat.turn(question(turn))
+    beside, without = offered[0::3], offered[1::3]
+    assert beside == without and min(without) > 0, (beside, without)
+
+
+async def test_a_fact_the_cut_removed_is_found_by_search(chat):
+    late = "Synthetic vault jade uses code JAD-5581."
+    pin = await add_summary(chat, FACT + long_summary() * 5 + late)
+    await chat.turn(asks_for("amber"))
+    assembly, _ = await chat.turn(FOLLOW_UP)
+    assert "[cut:" in assembly.pinned_summary["content"] and "JAD-5581" not in str(assembly.messages)
+
+    memory = MemoryFeature(SimpleNamespace(
+        storage=chat.manager.storage, privacy_agent=chat.privacy_agent,
+        memory_system=chat.memory, context_manager=chat.manager, features={}, did=AGENT_DID))
+    await memory.initialize()
+    result = await memory.search_memory("vault jade")
+    assert [hit["message_id"] for hit in result.data["results"]] == [pin]
+    assert "JAD-5581" in result.data["results"][0]["snippet"]
+
+
 async def test_the_pinned_row_is_not_recalled_as_well(chat):
     await add_summary(chat, FACT)
     other = "Synthetic vault amber is opened with a code by two people."
@@ -356,9 +613,9 @@ def test_the_serving_prune_drops_the_slot_last(budget, kept):
 
 
 async def test_codex_gets_the_slot_on_a_fresh_thread_and_not_on_a_reused_one(chat):
-    """A reused thread is sent only the live message. It already holds the
-    summary from the turn that recalled it. After a reset the slot leads the
-    history the adapter sends as text."""
+    """A reused thread is sent only the live message. It holds what the turn that
+    recalled the summary showed of it. After a reset the slot leads the history
+    the adapter sends as text."""
     await add_summary(chat, FACT)
     adapter = _adapter_with(_TEXT_TURN)
 
@@ -380,45 +637,217 @@ async def test_codex_gets_the_slot_on_a_fresh_thread_and_not_on_a_reused_one(cha
     assert fresh.index(HEAD) < fresh.index(asks_for("amber")) < fresh.index("Current message:")
 
 
+#: Nine facts at the head of a long summary, as a summarizer that lists them writes it.
+VAULT_CODES = [f"SYN-{vault}{vault}{vault}{vault}" for vault in range(1, 10)]
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "the turn that surfaces the summary shows a 200-character clip of it, and a reused "
+    "thread is sent no slot, so the thread never holds the whole summary"))
+async def test_a_reused_codex_thread_holds_every_summary_fact_after_the_first_turn(chat):
+    """What the adapter put on one thread over two turns, without a reset."""
+    facts = "; ".join(f"synthetic vault {n} uses code {code}"
+                      for n, code in enumerate(VAULT_CODES, start=1))
+    await add_summary(chat, f"[COMPACTED CONTEXT] {facts}. {long_summary()}"[:SUMMARY_CHARS])
+    adapter = _adapter_with(_TEXT_TURN)
+    for query in ("What code does synthetic vault 1 use?", FOLLOW_UP):
+        assembly, sent = await chat.turn(query)
+        await adapter.get_response(
+            client="x", model="auto", session_id=chat.session_id,
+            messages=[{"role": "system", "content": "Synthetic instructions."},
+                      *assembly.messages, {"role": "user", "content": sent}])
+    calls = adapter._client.requests
+    if sum(method == "thread/start" for method, _ in calls) != 1:
+        pytest.fail("the second turn must reuse the thread", pytrace=False)
+    on_thread = str([params["input"] for method, params in calls if method == "turn/start"])
+    held = [code for code in VAULT_CODES if code in on_thread]
+    assert held == VAULT_CODES, f"the thread holds {len(held)} of {len(VAULT_CODES)}: {held}"
+
+
+# --- What the stored turn says was sent -------------------------------------
+
+
+def test_the_user_row_says_whether_the_plan_held_the_slot():
+    slot, history = slot_and_history()
+    def recorded(messages):
+        return pinned_summary_metadata(ContextResult("", messages, 0, {}, pinned_summary_id=1))
+    assert recorded([slot, *history]) == {PINNED_SUMMARY_KEY: 1, PINNED_SUMMARY_SENT_KEY: True}
+    assert recorded(history) == {PINNED_SUMMARY_KEY: 1, PINNED_SUMMARY_SENT_KEY: False}
+
+
+async def test_a_turn_that_keeps_the_pin_without_the_slot_says_so(chat, monkeypatch):
+    pin = await add_summary(chat, FACT)
+    await chat.turn(asks_for("amber"))
+    await chat.turn(FOLLOW_UP)
+    with monkeypatch.context() as patched:
+        patched.setattr(planner, "PINNED_SUMMARY_SHARE", 0.001)
+        assembly, _ = await chat.turn(FOLLOW_UP)
+        assert assembly.pinned_summary is None
+    await chat.turn(FOLLOW_UP)
+    history = await chat.privacy_agent.get_conversation_history(
+        limit=CONTEXT_HISTORY_LIMIT, session_id=chat.session_id)
+    turns = [row["metadata"] for row in history if row["role"] == "user"]
+    assert [turn[PINNED_SUMMARY_KEY] for turn in turns] == [pin] * 4
+    assert [turn[PINNED_SUMMARY_SENT_KEY] for turn in turns] == [False, True, False, True]
+
+
+def serving_turn(monkeypatch, attempt, window, *, slot, session_id="synthetic", history=()):
+    """A planned turn holding the slot, ready to be prepared for ``attempt``."""
+    monkeypatch.setitem(_discovered_context_limits, attempt.budget_model, window + RESPONSE_RESERVE)
+    agent = SimpleNamespace(_assemble_post_build_system_prompt=lambda text, _, **kwargs: text)
+    text = "Synthetic instructions."
+    messages = [slot, *history]
+    context = ContextResult(
+        text, messages, 0, {}, budget_model=attempt.budget_model, pinned_summary_id=1)
+    preamble = PromptPreamble.from_sections(text, [("constitution", text)])
+    prompt = TurnPrompt(agent, context, preamble, "", session_id, frozenset(map(id, messages)))
+    return context, prompt, [{"role": "system", "content": text}, *messages,
+                             {"role": "user", "content": "live"}]
+
+
+async def test_the_reply_row_says_whether_a_provider_was_sent_the_slot(monkeypatch):
+    """The serving prompt is fitted again, and a smaller window can drop the slot."""
+    slot, history = slot_and_history(2_000)
+    attempt = PromptAttempt("synthetic:api", "synthetic", "scripted")
+    context, prompt, messages = serving_turn(monkeypatch, attempt, 100, slot=slot, history=history)
+
+    async def prepare(window):
+        monkeypatch.setitem(
+            _discovered_context_limits, attempt.budget_model, window + RESPONSE_RESERVE)
+        return await prompt.prepare(
+            attempt, {"name": attempt.route, "adapter": object()}, messages, None)
+
+    assert served_pinned_summary_metadata(context) == {}, "nothing was accepted yet"
+    dropped = await prepare(100)
+    assert slot not in dropped.messages and served_pinned_summary_metadata(context) == {}
+    await dropped.accept()
+    assert served_pinned_summary_metadata(context) == {PINNED_SUMMARY_SENT_KEY: False}
+    await (await prepare(50_000)).accept()
+    assert served_pinned_summary_metadata(context) == {PINNED_SUMMARY_SENT_KEY: True}
+    await (await prepare(100)).accept()
+    assert served_pinned_summary_metadata(context) == {PINNED_SUMMARY_SENT_KEY: True}, (
+        "one request of the turn sent it")
+
+    context.pinned_summary_id = None
+    assert served_pinned_summary_metadata(context) == {}, "a turn without a pin records nothing"
+
+
+async def test_a_reused_codex_thread_is_recorded_as_not_sent_the_slot(monkeypatch):
+    slot, history = slot_and_history()
+    adapter = _adapter_with(_TEXT_TURN)
+    codex = await adapter.prepare_prompt_turn("gpt-5.5")
+    attempt = PromptAttempt("openai:plan", "openai", "gpt-5.5", codex)
+    served = []
+    for _ in range(2):
+        context, prompt, messages = serving_turn(
+            monkeypatch, attempt, 50_000, slot=slot, history=history)
+        prepared = await prompt.prepare(
+            attempt, {"name": "openai:plan", "adapter": adapter}, messages, None)
+        assert slot in prepared.messages, "the adapter decides, not the prompt"
+        await adapter.get_response(
+            "x", "gpt-5.5", prepared.messages, session_id="synthetic", codex_prompt_turn=codex)
+        await prepared.accept()
+        sent = [params for method, params in adapter._client.requests if method == "turn/start"][-1]
+        assert served_pinned_summary_metadata(context) == {
+            PINNED_SUMMARY_SENT_KEY: slot["content"] in str(sent["input"])}
+        served.append(context.pinned_summary_served)
+    assert served == [True, False]
+
+
 # --- The real turn writers --------------------------------------------------
 
 
 @pytest.mark.parametrize("value", [None, True, "7", object()])
-def test_only_a_row_id_is_recorded_or_read(value):
+def test_only_a_row_id_is_recorded(value):
     context = ContextResult("", [], 0, {}, pinned_summary_id=value)
     assert pinned_summary_metadata(context) == {} == pinned_summary_metadata(object())
-    assert pinned_summary_id([{"role": "user", "metadata": {PINNED_SUMMARY_KEY: value}}]) is None
 
 
-def test_the_newest_recorded_pin_wins_and_only_user_turns_record_one():
-    def row(role, pin):
-        return {"role": role, "metadata": {PINNED_SUMMARY_KEY: pin}}
-    history = [row("user", 1), row("user", 2), {"role": "user", "metadata": {}}, row("assistant", 3)]
-    assert pinned_summary_id(history) == 2
+@pytest.mark.parametrize("value", [None, True, "1"])
+async def test_only_a_row_id_is_read(chat, value):
+    await add_summary(chat, FACT)
+    await chat.privacy_agent.add_conversation(
+        "user", "x", metadata={PINNED_SUMMARY_KEY: value}, session_id=chat.session_id)
+    assert (await chat.plan(FOLLOW_UP)).pinned_summary is None
+    assert chat.built.pinned_summary_id is None
 
 
+async def test_the_stored_pin_is_the_newest_of_this_agents_session_and_of_user_rows(chat):
+    async def add(role, pin, **metadata) -> int:
+        await chat.privacy_agent.add_conversation(
+            role, "x", metadata={PINNED_SUMMARY_KEY: pin, **metadata}, session_id=chat.session_id)
+        return (await chat.stored_rows())[-1][0]
+
+    async def stored():
+        return await chat.raw.conversation.newest_user_metadata_value(
+            chat.session_id, PINNED_SUMMARY_KEY)
+
+    assert await stored() is None
+    await add("user", 101)
+    await add("user", 102, excluded_from_context=True)
+    await chat.turn(FOLLOW_UP)  # A user row that names no pin.
+    await add("assistant", 103)
+    await set_column(chat, await add("user", 104), "agent_id", "did:web:another.test")
+    assert await stored() == 102
+
+
+@pytest.mark.parametrize("serving", ["as_planned", "roomy", "tight"])
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_a_real_turn_records_the_pin_and_later_ones_send_it(tmp_path, monkeypatch, streaming):
-    """Through ``process_input`` and ``process_input_streaming``, model scripted."""
+async def test_a_real_turn_records_the_pin_and_later_ones_send_it(
+    tmp_path, monkeypatch, streaming, serving,
+):
+    """Through ``process_input`` and ``process_input_streaming``, model scripted.
+
+    A dispatcher that takes ``prepare_attempt`` has the prompt fitted again for
+    the model it serves. When that drops the slot, only the reply row can say so.
+    """
+    attempt = PromptAttempt("synthetic:api", "synthetic", "scripted")
+    sent: list[list[dict]] = []
+
+    async def serve(messages, prepare_attempt=None):
+        if prepare_attempt is not None:
+            room = 100_000
+            if serving == "tight":  # The system prompt, an operator notice and the live message.
+                system = append_security_addendum(messages[0]["content"])
+                room = 200 + get_token_counter(attempt.budget_model).count_rendered_messages(
+                    [{"role": "system", "content": system}, messages[-1]])
+            monkeypatch.setitem(
+                _discovered_context_limits, attempt.budget_model, room + RESPONSE_RESERVE)
+            prepared = await prepare_attempt(
+                attempt, {"name": attempt.route, "adapter": object()}, messages, None)
+            await prepared.accept()
+            messages = prepared.messages
+        sent.append(messages)
+        return attach_stop_reason(LLMResponse(content="Noted."), "stop")
+
+    async def generate(*, prepare_attempt, messages, **_kwargs):
+        return await serve(messages, prepare_attempt)
+
+    async def stream(*, prepare_attempt, messages, **_kwargs):
+        response = await serve(messages, prepare_attempt)
+        yield "Noted."
+        yield response
+
+    async def generate_as_planned(**kwargs):
+        return await serve(kwargs["messages"])
+
+    async def stream_as_planned(**kwargs):
+        response = await serve(kwargs["messages"])
+        yield "Noted."
+        yield response
+
     async with booted_agent(
         tmp_path, name="Kite", provenance="test:pinned-summary", features=frozenset(),
     ) as agent:
-        sent: list[list[dict]] = []
-
-        async def generate(**kwargs):
-            sent.append(kwargs["messages"])
-            return attach_stop_reason(LLMResponse(content="Noted."), "stop")
-
-        async def stream(**kwargs):
-            sent.append(kwargs["messages"])
-            yield "Noted."
-            yield attach_stop_reason(LLMResponse(content="Noted."), "stop")
-
-        monkeypatch.setattr(agent.llm_service, "generate_with_messages", generate)
-        monkeypatch.setattr(agent.llm_service, "stream_with_tool_detection", stream)
+        planned = serving == "as_planned"
+        monkeypatch.setattr(
+            agent.llm_service, "generate_with_messages", generate_as_planned if planned else generate)
+        for name in ("stream_with_tool_detection", "stream_with_messages"):
+            monkeypatch.setattr(agent.llm_service, name, stream_as_planned if planned else stream)
         session_id = str(uuid.uuid4())
         summary = await agent.privacy_agent.add_conversation(
-            "system", FACT, metadata={"type": "compaction"}, session_id=str(uuid.uuid4()))
+            "system", FACT + long_summary()[:3_000], metadata={"type": "compaction"},
+            session_id=str(uuid.uuid4()))
 
         async def turn(text: str) -> None:
             if streaming:
@@ -431,11 +860,68 @@ async def test_a_real_turn_records_the_pin_and_later_ones_send_it(tmp_path, monk
         await turn(FOLLOW_UP)
         rows = await agent._raw_storage.db.fetchall(
             "SELECT id, role, metadata FROM conversation_history WHERE session_id = ? "
-            "AND role = 'user' ORDER BY id", (session_id,))
+            "AND role IN ('user', 'assistant') ORDER BY id", (session_id,))
 
-    turns = [meta for meta in (json.loads(row[2]) for row in rows) if not meta.get("operator_signal")]
+    stored = [(row[1], json.loads(row[2] or "{}")) for row in rows]
+    turns = [meta for role, meta in stored if role == "user" and not meta.get("operator_signal")]
+    replies = [meta for role, meta in stored if role == "assistant"]
     assert [meta.get(PINNED_SUMMARY_KEY) for meta in turns] == [summary, summary]
+    assert [meta.get(PINNED_SUMMARY_SENT_KEY) for meta in turns] == [False, True]
+    assert [meta.get(PINNED_SUMMARY_SENT_KEY) for meta in replies] == {
+        "as_planned": [None, None], "roomy": [False, True], "tight": [False, False]}[serving]
     first, follow_up = sent[0], sent[-1]
     assert HEAD not in str(first) and str(first).count("AMB-4417") == 1
+    if serving == "tight":
+        assert "AMB-4417" not in str(follow_up)
+        return
     assert follow_up[1]["content"].count(HEAD) == 1 and "AMB-4417" in follow_up[1]["content"]
     assert "AMB-4417" not in str(follow_up[2:])
+
+
+@pytest.mark.parametrize("kind", ["tools", "inline_tools"])
+async def test_a_streamed_reply_that_used_tools_records_what_was_served(
+    tmp_path, monkeypatch, kind,
+):
+    """Such replies are stored by writers of their own."""
+    attempt = PromptAttempt("synthetic:api", "synthetic", "scripted")
+    monkeypatch.setitem(
+        _discovered_context_limits, attempt.budget_model, 100_000 + RESPONSE_RESERVE)
+    call = ToolCall(id="call-1", name="synthetic_lookup", arguments={})
+    requests = 0
+
+    async def stream(*, prepare_attempt, messages, **_kwargs):
+        nonlocal requests
+        requests += 1
+        prepared = await prepare_attempt(
+            attempt, {"name": attempt.route, "adapter": object()}, messages, None)
+        await prepared.accept()
+        if kind == "tools" and requests % 2:
+            yield attach_stop_reason(LLMResponse(content="", tool_calls=[call]), "tool_calls")
+            return
+        response = LLMResponse(content="Noted.")
+        if kind == "inline_tools":
+            response.executed_tool_calls = [{
+                "id": call.id, "name": call.name, "arguments": {}, "result": "{}"}]
+        yield "Noted."
+        yield attach_stop_reason(response, "stop")
+
+    async def generate(*, prepare_attempt, messages, **_kwargs):
+        raise AssertionError("a streamed turn must stream")
+
+    async with booted_agent(
+        tmp_path, name="Kite", provenance="test:pinned-summary", features=frozenset(),
+    ) as agent:
+        monkeypatch.setattr(agent.llm_service, "generate_with_messages", generate)
+        monkeypatch.setattr(agent.llm_service, "stream_with_tool_detection", stream)
+        session_id = str(uuid.uuid4())
+        await agent.privacy_agent.add_conversation(
+            "system", FACT, metadata={"type": "compaction"}, session_id=str(uuid.uuid4()))
+        for text in (asks_for("amber"), FOLLOW_UP):
+            async for _ in agent.process_input_streaming(text, session_id=session_id):
+                pass
+        rows = await agent._raw_storage.db.fetchall(
+            "SELECT metadata FROM conversation_history WHERE session_id = ? "
+            "AND role = 'assistant' ORDER BY id", (session_id,))
+    replies = [json.loads(row[0]) for row in rows]
+    assert all(reply["tool_results"] for reply in replies), "the turn must have used a tool"
+    assert [reply.get(PINNED_SUMMARY_SENT_KEY) for reply in replies] == [False, True]

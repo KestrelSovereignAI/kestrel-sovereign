@@ -9177,7 +9177,10 @@ Expected Duration: {expected_duration}
             # already done — ``conversation_history`` above is the session's.
             session_id=session_id,
         )
-        from kestrel_sovereign.agent.pinned_summary import pinned_summary_metadata
+        from kestrel_sovereign.agent.pinned_summary import (
+            pinned_summary_metadata,
+            served_pinned_summary_metadata,
+        )
         from kestrel_sovereign.agent.semantic_recall import (
             persistence_dependency_metadata,
         )
@@ -9574,6 +9577,7 @@ Expected Duration: {expected_duration}
             session_id=session_id,
             metadata={
                 **(semantic_recall_metadata or {}),
+                **served_pinned_summary_metadata(context_result),
                 **({"tool_results": stop_tool_results}
                    if stop_tool_results and not audit_enforcing else {}),
             } or None,

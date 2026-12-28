@@ -61,8 +61,8 @@ from .salvage import (
 )
 from .memory_manager import MemoryManager, _is_summary_row
 from .pinned_summary import (
+    PINNED_SUMMARY_KEY,
     PINNED_SUMMARY_SHARE,
-    pinned_summary_id,
     render_pinned_summary,
 )
 from .tool_context_manager import ToolContextManager
@@ -232,6 +232,9 @@ class ContextResult:
     # Summary row pinned for the session. The turn's stored user message
     # records it (``pinned_summary.pinned_summary_metadata``).
     pinned_summary_id: Optional[int] = None
+    # Whether a provider accepted a prompt that held it, once one accepted any
+    # (``pinned_summary.served_pinned_summary_metadata``).
+    pinned_summary_served: Optional[bool] = None
     budget_model: Optional[str] = None
     budgeted_plan_model: Optional[str] = None
     prompt_preamble: Optional[PromptPreamble] = None
@@ -929,12 +932,12 @@ class ContextManager:
             )
 
         # The summary pinned for this session, on every turn that has one. It
-        # is paid from the memories slice, then from slack that earlier
-        # sections released. Recall may use the slack that is left, up to the
-        # slice it has without a slot.
+        # is paid from slack that earlier sections released, then from the
+        # history slice, so recall has the same slice as without it.
         recall_slice = budget.memories
+        recorded_pin = await self._recorded_pin(session_id, include_memories=include_memories)
         pinned_id = await self._load_pinned_summary(
-            assembly, budget, history, sections, include_memories=include_memories)
+            recorded_pin, assembly, budget, history, sections)
 
         # 3. Emotionally-weighted memories (into dynamic user context, not
         # system, so the system prefix stays cacheable). Access rehearsal is
@@ -960,12 +963,7 @@ class ContextManager:
                     assembly, budget, history,
                     reserved_tokens=tools_tokens + recall_slice + budget.rag)
             memory_result = await recall(
-                max_tokens=(
-                    recall_slice if assembly.pinned_summary is None
-                    else min(recall_slice, budget.effective_budget("memories"))
-                ),
-                exclude_ids=estimated_rows,
-            )
+                max_tokens=recall_slice, exclude_ids=estimated_rows)
         self._commit_dynamic_section(assembly, budget, memory_result)
         memory_section = partial(
             self._memory_section, budget, include_memories=include_memories,
@@ -1126,7 +1124,7 @@ class ContextManager:
         )
         if pinned_id is None:
             pinned_id = self._pin_recalled_summary(
-                memory_result, session_id, replaces=pinned_summary_id(history))
+                memory_result, session_id, replaces=recorded_pin)
 
         raw_history_tokens = sum(
             self.counter.count(m.get("content", "") or "") for m in history
@@ -1801,29 +1799,43 @@ class ContextManager:
                 result.tokens,
             )
 
+    async def _recorded_pin(
+        self, session_id: Optional[str], *, include_memories: bool,
+    ) -> Optional[int]:
+        """The pin the session's newest recording user turn names, if any.
+
+        Read from the stored rows, not from the turn's history: a compaction
+        can take every turn that recorded it out of context.
+        """
+        from kestrel_sovereign.storage.memory_retriever import MemoryRetriever
+
+        retriever = self.memory_retriever
+        if not (include_memories and isinstance(retriever, MemoryRetriever)):
+            return None
+        stored = await retriever.conversations.newest_user_metadata_value(
+            session_id, PINNED_SUMMARY_KEY)
+        return stored if type(stored) is int else None
+
     async def _load_pinned_summary(
         self,
+        recorded: Optional[int],
         assembly: ContextAssembly,
         budget: TokenBudget,
         history: List[Dict],
         sections: Dict[str, ContextSectionPlan],
-        *,
-        include_memories: bool,
     ) -> Optional[int]:
-        """Fill the slot from the pin the session recorded.
+        """Fill the slot from the pin the session ``recorded``.
 
         Returns the row that stays pinned, which can be one this turn does not
         show, or None when the session has no pin or its row is gone.
         """
-        recorded = pinned_summary_id(history)
-        load = getattr(self.memory_retriever, "load_recallable", None)
-        if recorded is None or load is None or not include_memories:
-            return recorded
+        if recorded is None:
+            return None
         held = {row.get("id") for row in history}
         if recorded in held:
             return recorded
         try:
-            row = await load(recorded)
+            row = await self.memory_retriever.load_recallable(recorded)
         except Exception as e:
             if is_execution_control_error(e):
                 raise
@@ -1838,18 +1850,17 @@ class ContextManager:
                 "Pinned summary %s was folded into %s, which replaces it", recorded, row["id"])
             if row["id"] in held:
                 return row["id"]
-        assembly.pinned_summary = render_pinned_summary(
+        # A limit that followed what is left of the budget would move the cut.
+        pinned = render_pinned_summary(
             row, count_tokens=self.counter.count,
-            max_tokens=min(
-                int(budget.total_budget * PINNED_SUMMARY_SHARE),
-                budget.effective_budget("memories"),
-            ),
+            max_tokens=int(budget.total_budget * PINNED_SUMMARY_SHARE),
         )
-        if assembly.pinned_summary is None:
-            assembly.warnings.append("The pinned summary did not fit the context budget")
+        tokens = self.counter.count(pinned["content"]) if pinned is not None else 0
+        if pinned is not None and budget.fund("memories", tokens, source="history"):
+            budget.use("memories", tokens)
+            assembly.pinned_summary = pinned
         else:
-            budget.use(
-                "memories", self.counter.count(assembly.pinned_summary["content"]))
+            assembly.warnings.append("The pinned summary did not fit the context budget")
         sections["pinned_summary"] = self._pinned_summary_section(assembly, 0)
         return row["id"]
 

@@ -43,6 +43,7 @@ class RecallingChat(Chat):
 
     def __init__(self, storage, raw, memory: MemorySystem):
         super().__init__(storage, raw, "")
+        self.memory = memory
         self.manager = ContextManager(
             storage=storage, agent_id=AGENT_DID,
             consolidator=memory.consolidator, memory_retriever=memory.retriever,

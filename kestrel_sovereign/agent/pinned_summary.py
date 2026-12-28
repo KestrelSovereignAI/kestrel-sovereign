@@ -8,8 +8,17 @@ later turn sends it as one message ahead of the history.
 Sessions carry no link to the session they continue, so retrieval is what
 chooses the summary. The choice is recorded as a row id in the metadata of the
 user turn that made it and of each turn after it. That is stored data, so the
-pin survives a restart, and no existing row changes. The summary itself is
-always read from its own row, under the rules recall applies.
+pin survives a restart and the session's own compaction, and no existing row
+changes. The summary itself is always read from its own row, under the rules
+recall applies.
+
+A pinned summary is not always a sent one: a turn keeps its pin when the slot
+did not fit. ``pinned_summary_sent`` records which it was. The user row, stored
+before the model is called, says whether the turn's plan held the slot. The
+prompt is fitted again for the model that serves it, so the reply row says
+whether a prompt a provider accepted held it, and it overrides the user row.
+It is false for a reused Codex thread, which is sent only the live message. A
+reply stored without the key leaves the user row's answer standing.
 """
 
 from __future__ import annotations
@@ -24,27 +33,36 @@ from .token_budget import DEFAULT_ALLOCATION
 #: User-turn metadata key naming the summary row pinned for the session.
 PINNED_SUMMARY_KEY = "pinned_summary_id"
 
-#: Most of the payload budget the slot may take: the standard memories share.
-#: The slice itself changes with the conversation's length, and a limit that
-#: followed it would move the cut of a long summary as the session grows.
+#: Metadata key saying whether the turn sent it, on the user and the reply row.
+PINNED_SUMMARY_SENT_KEY = "pinned_summary_sent"
+
+#: Most of the whole payload budget the slot may take: the standard memories
+#: share. The slice itself changes with the conversation's length, and a limit
+#: that followed it would move the cut of a long summary as the session grows.
 PINNED_SUMMARY_SHARE = DEFAULT_ALLOCATION["memories"]
 
 
-def pinned_summary_id(history: List[Dict[str, Any]]) -> Optional[int]:
-    """The pin the session's newest recording user turn names, if any."""
-    for message in reversed(history):
-        metadata = message.get("metadata")
-        if message.get("role") == "user" and isinstance(metadata, dict):
-            row_id = metadata.get(PINNED_SUMMARY_KEY)
-            if type(row_id) is int:
-                return row_id
-    return None
+def holds_pinned_summary(messages: List[Dict[str, Any]]) -> bool:
+    return any(isinstance(message, PinnedSummary) for message in messages)
 
 
-def pinned_summary_metadata(context: Any) -> Dict[str, int]:
-    """What a stored user turn records about the pin of the context it was sent with."""
+def pinned_summary_metadata(context: Any) -> Dict[str, Any]:
+    """What a stored user turn records about the pin of the context planned for it."""
     row_id = getattr(context, "pinned_summary_id", None)
-    return {PINNED_SUMMARY_KEY: row_id} if type(row_id) is int else {}
+    if type(row_id) is not int:
+        return {}
+    return {
+        PINNED_SUMMARY_KEY: row_id,
+        PINNED_SUMMARY_SENT_KEY: holds_pinned_summary(context.messages),
+    }
+
+
+def served_pinned_summary_metadata(context: Any) -> Dict[str, bool]:
+    """What a stored reply records about the slot, once a provider accepted a prompt."""
+    served = getattr(context, "pinned_summary_served", None)
+    if type(served) is not bool or not pinned_summary_metadata(context):
+        return {}
+    return {PINNED_SUMMARY_SENT_KEY: served}
 
 
 def render_pinned_summary(

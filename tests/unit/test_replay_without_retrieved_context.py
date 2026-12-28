@@ -61,13 +61,14 @@ class Chat:
         )
         self.manager.memory_manager = OneBlockMemories(memories)
         self.session_id = str(uuid.uuid4())
+        self.constitution = "Synthetic constitution."
 
     async def plan(self, query: str):
         history = await self.privacy_agent.get_conversation_history(
             limit=CONTEXT_HISTORY_LIMIT, session_id=self.session_id,
         )
         plan = await self.manager.build_context_plan(
-            query=query, constitution="Synthetic constitution.", include_briefing=True,
+            query=query, constitution=self.constitution, include_briefing=True,
             include_memories=True, include_rag=False, privacy_mode="NORMAL",
             conversation_history=history, session_id=self.session_id,
             mode=ContextBuildMode.DRY_RUN,
@@ -83,7 +84,8 @@ class Chat:
             context=assembly.dynamic_user_context, query=wrapped)
         await self.privacy_agent.add_conversation(
             "user", wrapped,
-            metadata={"sent_form": True, **pinned_summary_metadata(self.built)},
+            metadata={"sent_form": True, **pinned_summary_metadata(
+                ContextManager._render_context_plan(self.built))},
             session_id=self.session_id, rendered_content=sent,
         )
         await self.privacy_agent.add_conversation("assistant", REPLY, session_id=self.session_id)

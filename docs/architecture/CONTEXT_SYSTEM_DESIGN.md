@@ -232,23 +232,40 @@ summary row of another session that a session's own recall shows is therefore
 ([`pinned_summary.py`](../../kestrel_sovereign/agent/pinned_summary.py)):
 
 - The turn that recalled it, and every turn after it, stores the row id as
-  `pinned_summary_id` in its user row's metadata. The pin is stored data, so it
-  survives a restart. Existing rows are not changed.
+  `pinned_summary_id` in its user row's metadata, never the text. The pin is
+  stored data, and it is read from the session's stored rows rather than its
+  history, so it survives a restart, and a compaction that takes every such turn
+  out of context. Existing rows are not changed.
+- A pinned summary is not always a sent one. `pinned_summary_sent` on the user
+  row says whether the turn's plan held the message. The prompt is fitted again
+  for the model that serves it, so `pinned_summary_sent` on the reply row says
+  whether a prompt a provider accepted held it. The reply row's value wins. A
+  reply without the key (a stopped turn, or a dispatcher that sends the plan
+  as it is) leaves the user row's value standing.
 - Each later turn reads the summary from its own row and sends it as one
   message ahead of the history, in the `<retrieved_context>` envelope, escaped.
   Only the row decides those bytes, so the message stays in the cached prefix.
-- It is shown whole up to the standard memories share of the payload budget,
-  and otherwise cut with a mark. A superseded row is shown with a label.
-- Pruning drops it only after every history message.
-- There is one slot. The pin is replaced only when its row was folded into a
-  later summary, or can no longer be recalled and another summary surfaces.
-  Both are logged.
+- It is shown whole up to 10% of the whole payload budget, and otherwise cut
+  with a mark. That limit does not follow the section slices, which change as
+  the conversation grows. `search_memory` still finds what a cut removed. A
+  superseded row is shown with a label.
+- It is paid from slack that earlier sections released, then from the history
+  slice, so live recall keeps its own slice. If those cannot pay for it, the
+  turn goes without it. Pruning drops it only after every history message, so
+  in a long session it can cost up to 10% of the payload budget in history.
+- There is one slot. When the pinned row was folded into a later summary, the
+  slot follows the stored `summarized_into` link to it, if recall could show
+  that summary. The next user row records the new id, and the prompt cache
+  misses once. If history already holds the later summary, no message is sent.
+  When the pinned row can no longer be recalled, the slot is open until recall
+  shows another session's summary.
 - A session whose recall never shows a summary has no pin. Sessions store no
   link to an earlier session, and the newest summary is never a default.
 
 A resumed Codex thread is sent only the live message, so it does not get this
-message again. It holds the summary from the turn that recalled it. A fresh
-thread is reseeded with the pinned summary and the history.
+message, and `pinned_summary_sent` is false. It holds only what the recalling
+turn showed, a 200-character excerpt of the summary. A fresh thread is reseeded
+with the pinned summary and the history.
 
 ### 6. Select cache-stable history with lumpy pruning
 

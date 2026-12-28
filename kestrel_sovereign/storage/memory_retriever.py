@@ -585,6 +585,11 @@ class MemoryRetriever:
         # prior !memory command), so fail closed here.
         return bool(metadata.get("operator_signal") or metadata.get("signal_wake"))
 
+    @staticmethod
+    def _is_user_command(role: Optional[str], raw_content: str) -> bool:
+        """Whether a row is a ``!command`` a person typed, which is not a memory."""
+        return role == "user" and raw_content.lstrip().startswith("!")
+
     async def load_recallable(self, message_id: int) -> Optional[Dict[str, Any]]:
         """Load one row by id, or None when recall could not show it.
 
@@ -598,9 +603,10 @@ class MemoryRetriever:
             rows = await self.conversations.get_messages_by_ids([message_id])
             if not rows:
                 return None
-            metadata = rows[0].get("metadata") or {}
+            row, metadata = rows[0], rows[0].get("metadata") or {}
             if not self._is_withheld(metadata):
-                return rows[0]
+                raw_content = extract_raw_user_content(row["content"])
+                return None if self._is_user_command(row["role"], raw_content) else row
             successor = str(metadata.get("summarized_into") or "")
             if not successor.isdigit():
                 return None
@@ -644,7 +650,7 @@ class MemoryRetriever:
                 extract_raw_user_content(content)
                 if msg.get("role") == "user" else content
             )
-            if msg.get("role") == "user" and raw_user_content.lstrip().startswith("!"):
+            if self._is_user_command(msg.get("role"), raw_user_content):
                 continue
 
             # Skip messages that are near-duplicates of the current query.

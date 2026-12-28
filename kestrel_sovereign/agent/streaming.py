@@ -52,7 +52,12 @@ from kestrel_sovereign.agent.token_counter import get_token_counter
 from kestrel_sovereign.llm.error_handling import LLMError
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.llm.streaming import PromptAttempt
-from kestrel_sovereign.agent.pinned_summary import pinned_summary_metadata
+from kestrel_sovereign.agent.context_stages import PinnedSummary
+from kestrel_sovereign.agent.pinned_summary import (
+    holds_pinned_summary,
+    pinned_summary_metadata,
+    served_pinned_summary_metadata,
+)
 from kestrel_sovereign.agent.semantic_recall import persistence_dependency_metadata
 from kestrel_sovereign.llm.adapter import LLMResponse, OperatorInstruction, ThinkingDelta, ToolInputSuspensionResponse
 from kestrel_sovereign.llm.generation_gate import judge_generation
@@ -93,6 +98,8 @@ class PreparedTurnAttempt:
     eager_image_message_end: int
     injected_clauses: list[str]
     dropped_clauses: list[str]
+    context: ContextResult
+    sends_pinned_summary: bool
     accepted: bool = False
 
     @property
@@ -103,6 +110,8 @@ class PreparedTurnAttempt:
         if self.accepted:
             return
         self.accepted = True
+        self.context.pinned_summary_served = (
+            self.sends_pinned_summary or bool(self.context.pinned_summary_served))
         from kestrel_sovereign.agent.context_manager import record_serving_prompt_clauses
 
         record_serving_prompt_clauses(self.injected_clauses, self.dropped_clauses)
@@ -203,15 +212,25 @@ class TurnPrompt:
             if not project_images_only:
                 rendered[human_end - 1] = image_message
 
-        def measure(payload):
-            if project_images_only:
-                payload = [image_message if message is human else message for message in payload]
+        def project(payload):
             if callable(project_prompt):
-                payload = project_prompt(
+                return project_prompt(
                     attempt.model, payload, keep_trailing_system=keep_trailing_system, tools=tools,
                     **projection_options,
                 )
-            return counter.count_rendered_messages(payload) + tools_tokens
+            return payload
+
+        def measure(payload):
+            if project_images_only:
+                payload = [image_message if message is human else message for message in payload]
+            return counter.count_rendered_messages(project(payload)) + tools_tokens
+
+        def sends_pinned_summary(payload):
+            """Whether the slot is in what the adapter sends, not only in the prompt."""
+            if not holds_pinned_summary(payload):
+                return False
+            without = [message for message in payload if not isinstance(message, PinnedSummary)]
+            return project(payload) != project(without)
 
         rendered[0] = {"role": "system", "content": self.extension_prefix + base}
         snapshot = replace(
@@ -321,6 +340,7 @@ class TurnPrompt:
         return PreparedTurnAttempt(
             rendered, system_prompt, notice, self.agent, self.session_id, human_end,
             injected, dropped + assembly.dropped_clauses,
+            context=self.context, sends_pinned_summary=sends_pinned_summary(rendered),
         )
 
 
@@ -1789,6 +1809,13 @@ class StreamingMixin:
             getattr(context_result, "semantic_recall_dependencies", ())
         )
 
+        def reply_metadata(metadata: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+            """``metadata`` for the reply row, plus what this turn's context records on it."""
+            return _with_semantic_recall_metadata(metadata, {
+                **semantic_recall_metadata,
+                **served_pinned_summary_metadata(context_result),
+            })
+
         # B / #1309 + C / #1311 degraded-mode fail-closed (streaming
         # path). When ``build_context`` returns ``degraded_mode=True``
         # (mandatory governance floor doesn't fit, or durable-salvage
@@ -2576,9 +2603,7 @@ class StreamingMixin:
                     meta = None
                 assistant_message_id = await self._persist_assistant_turn_safely(
                     tool_final_text,
-                    metadata=_with_semantic_recall_metadata(
-                        meta, semantic_recall_metadata
-                    ),
+                    metadata=reply_metadata(meta),
                     session_id=session_id,
                     request_id=request_id,
                     response=tool_response,
@@ -2791,9 +2816,7 @@ class StreamingMixin:
                 inline_meta = None
             assistant_message_id = await self._persist_assistant_turn_safely(
                 final_text,
-                metadata=_with_semantic_recall_metadata(
-                    inline_meta, semantic_recall_metadata
-                ),
+                metadata=reply_metadata(inline_meta),
                 session_id=session_id, request_id=request_id,
                 response=tool_response,
                 require_success=True,
@@ -2892,9 +2915,7 @@ class StreamingMixin:
                 _no_tool_meta = None
             assistant_message_id = await self._persist_assistant_turn_safely(
                 final_text,
-                metadata=_with_semantic_recall_metadata(
-                    _no_tool_meta, semantic_recall_metadata
-                ),
+                metadata=reply_metadata(_no_tool_meta),
                 session_id=session_id,
                 request_id=request_id,
                 response=tool_response,
