@@ -3,7 +3,7 @@ import hashlib
 import json
 
 import pytest
-from kestrel_sdk.resources import ResourceOutcomeUnknown
+from kestrel_sdk.resources import ResourceNotFound, ResourceOutcomeUnknown
 
 from kestrel_sovereign.visual_computer.docker import LABEL, DockerCommandError
 from scripts import verify_visual_docker_adapters as verifier
@@ -218,3 +218,29 @@ async def test_custody_never_names_an_image_it_has_not_proven_the_runs(tmp_path,
     assert custody["image_id"] is None
     assert custody["owned_images_left"] == [fake_id("built-final")]
     assert fake_id("foreign") in daemon.images
+
+
+@pytest.mark.asyncio
+async def test_a_tag_gone_as_the_build_returns_leaves_cleanup_unconfirmed(tmp_path, monkeypatch):
+    """#4671 follow-up: the tag vanishes before the verifier can read the image's ID."""
+    daemon = _daemon(monkeypatch)
+    output = tmp_path / "evidence"
+    build = daemon._build
+
+    def build_then_another_client_untags(arguments):
+        built = build(arguments)
+        daemon.images[fake_id("built-final")]["tags"].clear()
+        return built
+
+    daemon._build = build_then_another_client_untags
+    with pytest.raises(ExceptionGroup) as raised:
+        await verifier.run(output, "/fixture.sock", scenario=_passes)
+
+    primary, cleanup = raised.value.exceptions
+    assert isinstance(primary, ResourceNotFound)
+    assert str(cleanup) == "owned image cleanup unconfirmed; see custody.json"
+
+    custody = _custody(output)
+    assert custody["image_id"] is None
+    assert custody["owned_images_left"] == [fake_id("built-final")]
+    assert custody["cleanup_confirmed"] is False and custody["outcome"] == "failed"
