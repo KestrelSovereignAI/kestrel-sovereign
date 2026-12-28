@@ -153,18 +153,23 @@ Conversation rows have two different content contracts:
 | Field | Contract |
 |---|---|
 | `content` | Canonical conversation content used by search, recall, summarization, and user-facing history. For a user turn this is the clean input, normally in the standard user-input wrapper, without retrieved context injected into it. |
-| `rendered_content` with `metadata.sent_form=true` | Write-once transport form that was actually sent for that user/system turn, including any retrieval block. It is replayed byte-for-byte on later turns. |
+| `rendered_content` with `metadata.sent_form=true` | Write-once transport form that was actually sent for that user/system turn, including any retrieval block. It is the record of what was sent. System rows and operator notices replay it unchanged; past user turns do not. |
 
 The split prevents transient retrieval text from becoming the user's canonical
-utterance while preserving byte-stable replay for prompt caches. Both columns
-use the conversation store's configured encryption path. Legacy **user** rows
-with `sent_form` metadata that stored rendered bytes in `content` are split
-during read and opportunistically migrated.
+utterance, and from being sent again on later turns. Both columns use the
+conversation store's configured encryption path. Legacy **user** rows with
+`sent_form` metadata that stored rendered bytes in `content` are split during
+read and opportunistically migrated.
 
-`ContextBuilder.format_conversation_history()` replays rendered sent forms. A
-legacy user row without that marker is wrapped with the current anti-injection
-user wrapper. Canonical content, not injected transport text, is what manual
-compaction and conversation search consume.
+`ContextBuilder.format_conversation_history()` replays a past user turn without
+the memory and RAG text it was sent with: only the live turn carries retrieved
+context. The replayed form is rebuilt from `content` through the live user
+prompt template with an empty context. It is never cut out of
+`rendered_content`, and nothing is written back. A legacy user row without the
+`sent_form` marker is wrapped with the current anti-injection user wrapper.
+Canonical content, not injected transport text, is what manual compaction and
+conversation search consume. This governs history that Kestrel sends. A resumed
+Codex thread keeps its earlier turns on the provider's side, as they were sent.
 
 Before history rendering, microcompaction replaces older, unprotected tool
 result bodies in the in-memory history copy with compact JSON markers while
@@ -277,7 +282,9 @@ provider cache hit.
 **Shipped invariants:**
 
 - stable system/constitution bytes precede turn-dependent retrieval;
-- historical sent-form messages replay their original rendered bytes;
+- a stored message replays with the same bytes on every later turn. A user turn
+  that carried retrieved context changes once, when it goes from live to
+  history, so an automatic prefix cache misses from that turn on;
 - dynamic retrieval is attached to the current user turn;
 - the history suffix moves in chunks rather than one message at a time; and
 - provider adapters apply only the cache controls their route supports.

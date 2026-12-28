@@ -13,7 +13,7 @@ Covers:
   * migration idempotency
   * ``search_history`` does not false-match against stamped retrieved_context
   * no double-stamping across turns
-  * ``format_conversation_history`` replays rendered_content verbatim
+  * ``format_conversation_history`` replays user turns from ``content``
 """
 import json
 import tempfile
@@ -260,13 +260,11 @@ class TestSearchHistoryDoesNotMatchRetrieval:
         assert len(results) == 1
 
 
-class TestFormatConversationHistoryReplaysVerbatim:
+class TestFormatConversationHistoryReplay:
     """``ContextBuilder.format_conversation_history`` is the LLM-call path:
-    it must emit the rendered_content bytes verbatim for sent_form user
-    turns. That's the cache-prefix-stability contract.
-
-    We construct entries that mimic ``get_conversation_history`` output
-    and assert the emitter pulls from ``rendered_content``."""
+    a past user turn is rebuilt from ``content``, without the retrieved
+    context held in ``rendered_content``. More cases, on real storage, are in
+    :mod:`test_replay_without_retrieved_context`."""
 
     def _format(self, history):
         cb = ContextBuilder.__new__(ContextBuilder)
@@ -289,7 +287,7 @@ class TestFormatConversationHistoryReplaysVerbatim:
         cb._counter_model = "test-stub"
         return cb.format_conversation_history(history, max_tokens=10_000)
 
-    def test_sent_form_emits_rendered_content_verbatim(self):
+    def test_sent_form_replays_without_its_retrieved_context(self):
         history = [
             {
                 "role": "user",
@@ -300,7 +298,7 @@ class TestFormatConversationHistoryReplaysVerbatim:
         ]
         formatted = self._format(history)
         assert len(formatted) == 1
-        assert formatted[0]["content"] == RENDERED_FORM
+        assert formatted[0]["content"] == "\n<user_input>\nhello world\n</user_input>"
 
     def test_legacy_unwrapped_user_turn_gets_wrapped(self):
         history = [

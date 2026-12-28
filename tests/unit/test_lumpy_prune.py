@@ -242,25 +242,34 @@ class TestSentFormBytePreservation:
 
 class TestEmitByteCounting:
     """The anchor must count the bytes the LLM will actually see, not
-    raw ``content``. Without this, a sent_form user row whose
-    ``rendered_content`` is much larger than raw ``content`` would let
-    the anchor declare a fit while the formatter still has to truncate
-    inside the anchored slice — recreating the cache churn this fix is
-    meant to prevent (codex round-2 P1)."""
+    raw ``content``. Otherwise the anchor could declare a fit while the
+    formatter still has to truncate inside the anchored slice — recreating
+    the cache churn this fix is meant to prevent (codex round-2 P1). An
+    operator notice still replays ``rendered_content``; a past user turn
+    replays without it."""
 
-    def test_sent_form_uses_rendered_content_bytes(self):
+    def test_operator_notice_uses_rendered_content_bytes(self):
         cm = _make_manager()
-        # Two messages: one user with sent_form (rendered_content is
-        # much larger than content), one assistant.
         sent_form_msg = {
             "role": "user",
             "content": "hello",  # 5 chars
             "rendered_content": "x" * 4000,  # ~1000 tokens
-            "metadata": {"sent_form": True},
+            "metadata": {"sent_form": True, "operator_signal": True},
         }
         emit = cm._emit_content_for_msg(sent_form_msg)
         # The emitter picks rendered_content, NOT raw content.
         assert emit == "x" * 4000
+
+    def test_past_user_turn_does_not_count_its_retrieved_context(self):
+        """Counting it would drop real messages to make room for text that is not sent."""
+        cm = _make_manager()
+        history = [
+            {"role": "user", "content": "x", "rendered_content": "y " * 250,
+             "metadata": {"sent_form": True}}
+            for _ in range(10)
+        ]
+        assert "y" not in cm._emit_content_for_msg(history[0])
+        assert cm._lumpy_anchor(history, max_tokens=500) == 0
 
     def test_unsent_user_wraps_with_user_input_tags(self):
         cm = _make_manager()
@@ -283,7 +292,7 @@ class TestEmitByteCounting:
 
     def test_anchor_overflows_when_emit_bytes_exceed_raw(self):
         """Critical regression: if anchor only counted raw, a slice
-        with sent_form rows whose rendered_content blew up would pass
+        with operator notices whose rendered_content blew up would pass
         the anchor's fit check and overflow downstream."""
         cm = _make_manager()
         cm.PRUNE_TARGET_FRAC = 0.75
@@ -294,9 +303,9 @@ class TestEmitByteCounting:
                 {
                     "role": "user" if i % 2 == 0 else "assistant",
                     "content": "x",  # ~1 token raw
-                    # Sent-form on user rows blows up to ~250 tokens
+                    # The sent form of these rows blows up to ~250 tokens
                     "rendered_content": ("y " * 250) if i % 2 == 0 else None,
-                    "metadata": {"sent_form": True} if i % 2 == 0 else {},
+                    "metadata": {"sent_form": True, "operator_signal": True} if i % 2 == 0 else {},
                 }
             )
         # Small ceiling so emit-byte total clearly overflows but raw total fits.

@@ -1826,10 +1826,11 @@ class StreamingMixin:
 
         # Canonical/transport split (#1402): persist raw wrapped user turn
         # as ``content`` and the rendered prompt (memories + RAG baked in)
-        # as ``rendered_content``. History-load replays ``rendered_content``
-        # verbatim so Anthropic's cache_control marker at messages[-2]
-        # still compounds across turns, while every other consumer
-        # (search, audit, UI, memory ingestion) sees clean user speech.
+        # as ``rendered_content``, the record of what was sent. History
+        # rebuilds a past turn from ``content`` with an empty context
+        # (``project_conversation_message``), so recalled text is not sent
+        # again on every later turn. Search, audit, UI and memory ingestion
+        # read clean user speech from ``content`` too.
         # #1662: persist attachment refs on the user turn so the composer's
         # images/docs survive reload (and a later turn can resolve them). The
         # bytes live in the encrypted file store; only the refs ride here.

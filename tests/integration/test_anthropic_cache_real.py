@@ -193,9 +193,8 @@ async def test_anthropic_cache_compounds_across_three_turns_with_two_history_mar
     ``messages[-2]`` at T2. This test controls for that by constructing
     T3's messages as ``messages_t2 + [assistant_t2, user_t3]`` so the
     shared prefix is literally identical bytes. In the live application,
-    that invariant is upheld by the atomic-storage contract
-    (``metadata.sent_form=True`` on user rows —
-    see ``agent/context_builder.py`` and ``agent/streaming.py``).
+    both are history rows, which replay with the same bytes on every turn
+    (``conversation_speakers.project_conversation_message``).
 
     If T3 read == T2 read: either the [-4] marker is missing or the
     bytes at [-4] of T3 don't match [-2] of T2. Investigate prefix

@@ -6,7 +6,6 @@ import json
 import logging
 import math
 import os
-import re
 import sys
 import time
 import weakref
@@ -60,6 +59,11 @@ from kestrel_sovereign.llm.invocation_context import (
 )
 from kestrel_sovereign.llm.service import LLMService
 from kestrel_sovereign.privacy import PrivacyMode, privacy_mode_to_config
+from kestrel_sovereign.prompt_templates import (
+    PROMPTS_DIR,
+    load_prompt_file as _load_prompt_file,
+    user_prompt_template,
+)
 from kestrel_sovereign.security.assertion_tenant_resolver import (
     _resolve_authenticated_agent_assertion_capability,
 )
@@ -373,9 +377,7 @@ except ImportError:
     ollama = None
 
 # Prompt file locations
-PROMPTS_DIR = Path(__file__).parent / "prompts"
 SYSTEM_PROMPT_FILE = PROMPTS_DIR / "system_prompt.md"
-USER_PROMPT_FILE = PROMPTS_DIR / "user_prompt.md"
 
 # Maximum tool call iterations (configurable via environment variable)
 # Increased to 50 for long-running tasks like code analysis and multi-step operations
@@ -1205,21 +1207,6 @@ def _minimum_storage_potential_preclose_timeout(storage: Any) -> float:
 
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-
-
-def _load_prompt_file(filepath: Path, fallback: str = "") -> str:
-    """Load a prompt from file with fallback to embedded default."""
-    try:
-        if filepath.exists():
-            return filepath.read_text(encoding="utf-8").strip()
-        logging.warning(f"Prompt file not found: {filepath}, using fallback")
-        return fallback
-    except (OSError, UnicodeDecodeError) as e:
-        logging.error(f"Error loading prompt file {filepath}: {e}")
-        return fallback
-    except Exception as e:
-        logging.error(f"Error loading prompt file {filepath}: {e}", exc_info=True)
-        return fallback
 
 
 def _resolve_sync_enabled(explicit: Optional[bool] = None) -> bool:
@@ -4355,15 +4342,7 @@ class KestrelAgent(
             SYSTEM_PROMPT_FILE,
             fallback=self._get_default_system_prompt()
         )
-        self.user_prompt_template = _load_prompt_file(
-            USER_PROMPT_FILE,
-            fallback=self._get_default_user_prompt()
-        )
-        # Extract just the template portion from user prompt file
-        if "```" in self.user_prompt_template:
-            match = re.search(r'```\s*(.*?)\s*```', self.user_prompt_template, re.DOTALL)
-            if match:
-                self.user_prompt_template = match.group(1).strip()
+        self.user_prompt_template = user_prompt_template()
 
         # Check if this is a test instance and load disclosure if so
         self._is_test_instance = agent_node.properties.get("is_test_instance", False)
@@ -8047,18 +8026,6 @@ Your core duties:
 
 Use `!constitution` to consult the full text. Use `!help` for available commands."""
 
-    def _get_default_user_prompt(self) -> str:
-        """Fallback user prompt template if file not found."""
-        return """
---- SITUATIONAL CONTEXT ---
-{context}
---- END CONTEXT ---
-
-Based on the instructions, documents, and context above, answer the following query.
-
-Query: {query}
-"""
-
     def _load_test_disclosure(self, agent_properties: dict) -> None:
         """Load test instance disclosure and prepend to system prompt.
 
@@ -9280,11 +9247,11 @@ Expected Duration: {expected_duration}
 
         # Canonical/transport split (#1402): persist the raw wrapped user
         # turn as ``content`` and the rendered prompt (memories + RAG
-        # baked in) as ``rendered_content``. History-load at turn N+1
-        # replays ``rendered_content`` verbatim so Anthropic's
-        # cache_control marker at messages[-2] still compounds across
-        # turns, while every other consumer (search, audit, UI, memory
-        # ingestion) reads clean user speech from ``content``.
+        # baked in) as ``rendered_content``, the record of what was sent.
+        # History rebuilds a past turn from ``content`` with an empty context
+        # (``project_conversation_message``), so recalled text is not sent
+        # again on every later turn. Search, audit, UI and memory ingestion
+        # read clean user speech from ``content`` too.
         # A COGNITION signal wake (e.g. the restart.completed post-restart
         # verification) arrives here with its rendered instruction template in
         # the user-prompt position, so it persists as a ``user`` turn. Tag it

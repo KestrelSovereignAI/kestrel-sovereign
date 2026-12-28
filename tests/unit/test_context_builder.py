@@ -311,15 +311,14 @@ class TestContextBuilder:
         result = context_builder.format_conversation_history(history)
         assert result[0]["content"] == wrap_user_input("q")
 
-    def test_format_conversation_history_sent_form_emitted_verbatim(
+    def test_format_conversation_history_sent_form_drops_retrieved_context(
         self, context_builder
     ):
         """After #1402 the canonical/transport split puts the rendered
         sent-form in ``rendered_content`` (memories + RAG + <user_input>
-        wrap) and the raw user turn in ``content``. ``format_conversation_history``
-        must emit ``rendered_content`` verbatim for ``sent_form`` user
-        turns so the history prefix byte-matches what the LLM saw at the
-        prior turn — that's the cache-stability invariant.
+        wrap) and the raw user turn in ``content``. A past turn replays from
+        ``content`` through the user prompt template with no context, so
+        recalled text is not sent again on every later turn.
         """
         rendered_form = (
             "<retrieved_context>\n<memories>\nM\n</memories>\n"
@@ -336,7 +335,7 @@ class TestContextBuilder:
         ]
         result = context_builder.format_conversation_history(history)
 
-        assert result[0]["content"] == rendered_form
+        assert result[0]["content"] == "\n<user_input>\nhello\n</user_input>"
         assert result[1]["content"] == "hi"
 
     def test_format_conversation_history_legacy_rows_still_wrapped(

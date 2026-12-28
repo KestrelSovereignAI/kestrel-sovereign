@@ -89,6 +89,15 @@ def wrap_user_input(user_message: str) -> str:
     return f"<user_input>\n{_neutralize_boundary_markers(user_message)}\n</user_input>"
 
 
+def strip_user_input_wrapper(content: str) -> str:
+    """Remove one outer ``wrap_user_input`` wrapper, if ``content`` has one."""
+    prefix = "<user_input>\n"
+    suffix = "\n</user_input>"
+    if content.startswith(prefix) and content.endswith(suffix):
+        return content[len(prefix):-len(suffix)]
+    return content
+
+
 def extract_raw_user_content(content: str) -> str:
     """Unwrap a stored user-turn sent-form back to the raw user text.
 
@@ -117,11 +126,7 @@ def extract_raw_user_content(content: str) -> str:
             s = s[end + len("</retrieved_context>"):]
             if s.startswith("\n"):
                 s = s[1:]
-    prefix = "<user_input>\n"
-    suffix = "\n</user_input>"
-    if s.startswith(prefix) and s.endswith(suffix):
-        s = s[len(prefix):-len(suffix)]
-    return s
+    return strip_user_input_wrapper(s)
 
 
 def check_prompt_injection(user_message: str) -> List[str]:

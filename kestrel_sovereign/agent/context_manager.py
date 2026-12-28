@@ -2612,8 +2612,8 @@ class ContextManager:
         history window (see :func:`context_stages.compute_lumpy_anchor`).
 
         Counts use ``_emit_content_for_msg`` to match the bytes
-        ``format_conversation_history`` will emit (including sent-form
-        rendered content and ``wrap_user_input`` expansion) so the
+        ``format_conversation_history`` will emit (past user turns without
+        their retrieved context, ``wrap_user_input`` expansion) so the
         formatter's just-enough skip path can't run inside the anchored
         slice and undo the hysteresis.
         """
