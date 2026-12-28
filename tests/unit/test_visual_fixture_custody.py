@@ -747,7 +747,7 @@ async def test_a_container_carrying_the_label_after_the_removals_leaves_cleanup_
     Every removal succeeds and every image is accounted for, so only the final
     listing of containers stands between this run and a confirmed cleanup.
     """
-    daemon, window, step, final = _built_with_a_worker()
+    daemon, window, step, _final = _built_with_a_worker()
     base = daemon.images[step]["parent"]
     daemon.after_removal = lambda: daemon.container("late", base, PROOF)
     custody = _custody()
@@ -821,7 +821,7 @@ def _built():
     step = daemon.image("step", parent=base)
     final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
     window.after = frozenset(daemon.images)
-    return daemon, window, base, step, final
+    return daemon, window, step, final
 
 
 def _move_tag(daemon, source, target):
@@ -833,7 +833,7 @@ def _move_tag(daemon, source, target):
 @pytest.mark.asyncio
 async def test_a_tag_moved_to_an_image_that_keeps_another_tag_is_reported_as_possibly_moved():
     """rv-4670-1: nothing is deleted and the run's image stays; with no other cause shown, the move is named."""
-    daemon, window, base, step, final = _built()
+    daemon, window, step, final = _built()
     other = daemon.image("other", tags=["other:keep"])
     daemon.before_removal = lambda: _move_tag(daemon, final, other)
     custody = _custody()
@@ -843,8 +843,8 @@ async def test_a_tag_moved_to_an_image_that_keeps_another_tag_is_reported_as_pos
     observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
     assert custody["cleanup_refusals"] == [
         f"the removal left images proven to be the run's: {sorted([final, step])}",
-        f"{observed}: consistent with the tag having moved to another image, which lost it;"
-        " that image cannot be named (#4670)",
+        (f"{observed}: consistent with the tag having moved to another image, which lost it;"
+         " that image cannot be named (#4670)"),
     ]
     assert custody["image_removal"]["removed"] == []
     assert custody["image_removal"]["kept"] == {"references": [], "children": []}
@@ -854,7 +854,7 @@ async def test_a_tag_moved_to_an_image_that_keeps_another_tag_is_reported_as_pos
 
 @pytest.mark.asyncio
 async def test_a_tag_moved_to_an_image_with_no_other_tag_is_caught_by_the_list_check_alone():
-    daemon, window, base, step, final = _built()
+    daemon, window, step, final = _built()
     other = daemon.image("other")
     daemon.before_removal = lambda: _move_tag(daemon, final, other)
     custody = _custody()
@@ -870,7 +870,7 @@ async def test_a_tag_moved_to_an_image_with_no_other_tag_is_caught_by_the_list_c
 
 @pytest.mark.asyncio
 async def test_a_run_image_kept_for_another_reference_names_it_and_lists_the_move_as_possible():
-    daemon, window, base, step, final = _built()
+    daemon, window, _step, final = _built()
     daemon.before_removal = lambda: daemon.images[final]["tags"].append("other:ref")
     custody = _custody()
 
@@ -886,7 +886,7 @@ async def test_a_run_image_kept_for_another_reference_names_it_and_lists_the_mov
 @pytest.mark.asyncio
 async def test_a_run_image_kept_for_an_image_built_from_it_names_that_image():
     """Measured on the classic store: removing the tag of an image with a child untags it and deletes nothing."""
-    daemon, window, base, step, final = _built()
+    daemon, window, _step, final = _built()
     child = daemon.image("child", tags=["child:1"], labels=PROOF, parent=final)
     custody = _custody()
 
@@ -902,7 +902,7 @@ async def test_a_run_image_kept_for_an_image_built_from_it_names_that_image():
 
 @pytest.mark.asyncio
 async def test_a_correct_removal_reports_no_kept_image():
-    daemon, window, base, step, final = _built()
+    daemon, window, step, final = _built()
     custody = _custody()
 
     assert await _retire(daemon, custody, window) is True
@@ -913,7 +913,7 @@ async def test_a_correct_removal_reports_no_kept_image():
 
 @pytest.mark.asyncio
 async def test_a_run_image_kept_for_both_causes_names_both():
-    daemon, window, base, step, final = _built()
+    daemon, window, _step, final = _built()
     child = daemon.image("child", tags=["child:1"], labels=PROOF, parent=final)
     daemon.before_removal = lambda: daemon.images[final]["tags"].append("other:ref")
     custody = _custody()
@@ -930,7 +930,7 @@ async def test_a_run_image_kept_for_both_causes_names_both():
 @pytest.mark.asyncio
 async def test_a_tag_back_on_the_run_image_after_the_removal_is_not_reported_as_gone():
     """Another client tags the run's image again as the removal returns: the tag is not gone, so no cause is claimed."""
-    daemon, window, base, step, final = _built()
+    daemon, window, step, final = _built()
     daemon.before_removal = lambda: daemon.images[final]["tags"].append("other:ref")
     daemon.after_removal = lambda: daemon.images[final]["tags"].append(TAG)
     custody = _custody()

@@ -43,6 +43,23 @@ Measured on fresh 29.10.2 daemons on 2026-12-27 (kestrel-sovereign#4674):
 * On the classic store too, removing the tag pruned a cached parent that
   predated the build.
 
+Measured on fresh 29.10.2 daemons on 2026-12-28, on both stores
+(kestrel-sovereign#4670):
+
+* When the run's tag has moved to an image that keeps another tag, removing
+  it deletes nothing and leaves the run's image, with no tag, digest or
+  child. When the tag has moved to an image with no other tag, that image is
+  deleted.
+* When the run's image carries another tag, removing the run's tag deletes
+  nothing, and the run's image keeps that tag.
+* When an image was built ``FROM`` the run's image, the classic store deletes
+  nothing and keeps the run's image. The containerd store also keeps it, and
+  ``image inspect`` still finds it, although it prints ``Deleted:`` for it;
+  it deletes the image's parent step. On both, the child names the run's
+  image as its ``Parent``.
+* On the containerd store, ``image ls -aq`` prints an image once per tag, so
+  a listing must be read as a set.
+
 Nothing observes when a legacy build ends once its client is gone. A step or
 the tag could land after any snapshot this module takes. A build whose end was
 not observed is therefore never confirmed clean, whatever the snapshots show.
@@ -80,13 +97,20 @@ So a run that uses this module does these things:
   the inspection and the removal, to an image whose last tag it was: Docker
   then deletes that image. A tag moved to an image that keeps another tag
   deletes nothing; the run's own image then stays and is refused as left
-  behind, but the other image's lost tag is neither named nor repaired
-  (#4670).
+  behind.
+* When a removal deletes nothing while the run's tag goes and its image
+  stays, it is refused with the cause the daemon shows (ruling rv-4670-1):
+  the image's other references, images whose ``Parent`` it is, or, with
+  neither, the tag having moved to another image, which lost it. With a
+  cause shown, the move is listed as possible only. Nothing is repaired.
 
-  The check has two known limits. Another client deleting its own image
+  The checks have three known limits. Another client deleting its own image
   between the two listings looks like a deletion beyond the run, a false
   refusal. An image deleted and recreated with the same ID between them is
-  not seen.
+  not seen. A moved tag is reported, but the image that lost it cannot be
+  named: the tag arrived and left between the two listings (#4670). That
+  limit would be lifted by a Docker API that removes a tag only while it
+  still names a given image.
 * Before each removal, once custody names what it will remove, it calls the
   run's ``before_removal``, which writes custody down. A removal cannot be
   undone, so one that custody could not name is not made.
@@ -115,7 +139,8 @@ adapters verifier, which is not a private file):
   forces.
 * ``image_id`` once the label proves it, ``prunable_parents``,
   ``unproven_parents``, and ``image_removal``: the command, Docker's report,
-  and the images removed and proven.
+  the images removed and proven, and, for a removal that deleted nothing,
+  ``kept``: the run's image's other references and the images built from it.
 * ``referenced_images_arrived_during_build``: images that appeared during the
   build with a tag or a digest, with those references; the pulled base, or
   another client's images.
