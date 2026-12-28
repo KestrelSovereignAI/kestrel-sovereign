@@ -350,9 +350,13 @@ async def run(output, socket, *, scenario=None, capture=False):
     async def remove_image():
         """Retire the run's image and its build's leftovers.
 
-        ``scripts/visual_build_custody.py`` decides what the run can prove it
-        built, removes only that, and records the rest. Custody is written
-        before each removal, once it names what that removal will remove.
+        ``scripts/visual_build_custody.py`` removes the image the run's tag
+        names once it carries the run's label, prunes only parents that
+        appeared during the build, and records the rest. Images built from the
+        run's image carry its label too, so this proves the run built the image
+        only on an isolated daemon (see that module's docstring). Custody is
+        written before each removal, once it names what that removal will
+        remove.
         Containers are removed only by the steps that made them (the release,
         the network peers and a scenario's own servers), whose proofs are
         stronger than the label a container copies from its image: one still

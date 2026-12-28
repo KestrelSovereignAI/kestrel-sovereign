@@ -271,7 +271,9 @@ which the visual product fixture also uses:
 
 - It records which image store the daemon uses in `custody.json`
   (`image_store`: the storage driver and the snapshotter it reports), so each
-  result names the store it was measured on. No other storage detail is kept.
+  result names the store it was measured on. `custody.json` keeps no other
+  storage detail; with `--conformance-capture`, the
+  `conformance/daemon-*-info.private.json` files keep the full `docker info`.
 - Before the build it writes every image ID on the daemon to
   `images-before-build.private.txt`, so a run killed before cleanup still
   leaves what tells its build's images apart. To account for its removal,
