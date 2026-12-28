@@ -506,7 +506,13 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
             # Before old's finishing transaction begins, so the second
             # runtime takes the writer slot once old's claim commits (#4742).
             if owner._mode == "update":
-                await asyncio.wait_for(new_settled.wait(), 3)
+                # A deadlock guard only: the passing path settles in
+                # milliseconds, and a short bound would fail under a stall.
+                try:
+                    await asyncio.wait_for(new_settled.wait(), 30)
+                except TimeoutError:
+                    finish_held.append((owner._mode, False))
+                    raise
                 finish_held.append((owner._mode, new_settled.is_set()))
             return await finish(owner)
 
@@ -587,7 +593,8 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
             if serialized_at_begin:
                 # Without the hold the second runtime's read is a race again.
                 assert finish_held == [("update", True)], (
-                    "old's finish did not wait for the second runtime"
+                    "old's finish did not wait for the second runtime: "
+                    f"held={finish_held} results={results}"
                 )
                 old_result, new_result = results
                 assert type(old_result) is dict and old_result["answer"] == "old"
