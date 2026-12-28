@@ -19,6 +19,9 @@ from kestrel_sovereign.security.crypto_suite import (
     ALG_ECDSA_SECP256K1_SHA256,
     get_suite,
 )
+from kestrel_sovereign.security.signature_verification import (
+    policy_for_trusted_methods,
+)
 from kestrel_sovereign.security.verify_policy import VerifyPolicy
 
 
@@ -224,13 +227,21 @@ def verify_detached_signature(
 ) -> tuple[bool, str]:
     """Verify ``artifact``'s detached signature over ``data``.
 
-    The one signature check for every Sovereign-signed constitution artifact
-    (reanchor artifacts and constitution source descriptors). A hybrid
-    ``signatures`` list must satisfy ``HYBRID_REQUIRED`` against the trusted
-    document's ``verificationMethod`` entries; otherwise a legacy secp256k1
+    The one signature check for every Sovereign-signed constitution artifact:
+    reanchor artifacts, constitution source descriptors, corpus exclusion
+    manifests and workspace dispositions. A hybrid ``signatures`` list must
+    satisfy ``HYBRID_REQUIRED`` against the trusted document's
+    ``verificationMethod`` entries. Otherwise a legacy secp256k1
     ``signature`` must verify against the ``publicKey`` entry its ``kid``
-    names. Returns ``(ok, reason)``; never raises for malformed material.
+    names. That legacy path is open only when the TRUSTED document allows
+    it (:func:`policy_for_trusted_methods`). Once the trust root holds a
+    post-quantum key, an artifact cannot choose the classical half by
+    leaving its ``signatures`` out. Returns ``(ok, reason)``; never raises
+    for malformed material.
     """
+    trusted_policy = policy_for_trusted_methods(
+        trusted_did_document.get("verificationMethod") or []
+    )
     signatures = artifact.get("signatures")
     if signatures:
         if not isinstance(signatures, list):
@@ -248,6 +259,12 @@ def verify_detached_signature(
             else f"hybrid signature check failed: {result.reason}",
         )
 
+    if trusted_policy is not VerifyPolicy.LEGACY_ALLOWED:
+        return False, (
+            "the trusted DID document holds a post-quantum key, or a key "
+            "this verifier cannot read, so it requires hybrid signatures; "
+            "the artifact carries none, and a legacy-only signature is refused"
+        )
     signature = artifact.get("signature")
     if not isinstance(signature, Mapping):
         return False, "artifact has no signature"

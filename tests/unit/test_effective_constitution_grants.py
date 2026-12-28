@@ -562,6 +562,73 @@ def test_same_hash_edition_2_repair_still_requires_prior_baseline():
         )
 
 
+def _edition_two_adopter():
+    """An agent that adopted edition two, before any Sovereign signed it."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from importlib.resources import files
+    from kestrel_sovereign.constitution.grants import (
+        build_grant_baseline, resolve_legacy_grants,
+    )
+    from kestrel_sovereign.constitution.publisher import verify_packaged_publisher
+    from kestrel_sovereign.inception_service import public_key_to_ethereum_address
+
+    genesis_key = ec.generate_private_key(ec.SECP256K1())
+    target = "did:pkh:eip155:1:" + public_key_to_ethereum_address(genesis_key.public_key())
+    data = files("kestrel_sovereign").joinpath("data")
+    prior_bytes = data.joinpath("KESTREL_CONSTITUTION.md").read_bytes()
+    source = data.joinpath("constitutions", "v2", "KESTREL_CONSTITUTION.md").read_bytes()
+    digest = hashlib.sha256(source).hexdigest()
+    return SimpleNamespace(
+        genesis_key=genesis_key, target=target,
+        prior_bytes=prior_bytes, prior_digest=hashlib.sha256(prior_bytes).hexdigest(),
+        source=source, digest=digest, publisher=verify_packaged_publisher(digest),
+        baseline=build_grant_baseline(target, resolve_legacy_grants(SimpleNamespace(
+            granted_capabilities={"filesystem_read"},
+        ))),
+    )
+
+
+def _first_adoption(agent, sovereign_did):
+    from datetime import datetime, timezone
+
+    from kestrel_sovereign.constitution.transition import (
+        TRANSITION_PURPOSE, build_transition, publisher_source_url,
+    )
+
+    return build_transition({
+        "purpose": TRANSITION_PURPOSE, "target_did": agent.target, "sovereign_did": sovereign_did,
+        "prior_sha256": agent.prior_digest, "constitution_sha256": agent.digest,
+        "source_sha256": agent.digest,
+        "publisher_commit": agent.publisher["publisher_commit"],
+        "publisher_source_url": publisher_source_url(agent.publisher["publisher_commit"]),
+        "admission_at": datetime.now(timezone.utc).isoformat(),
+    }, genesis_private_key=agent.genesis_key)
+
+
+def _baseline_artifact(agent, signer_did, key, *, reason="preserve decision", transition=None):
+    from kestrel_sovereign.constitution.amendment_artifact import (
+        build_legacy_signed_reanchor_artifact,
+    )
+
+    return build_legacy_signed_reanchor_artifact(
+        signer_did=signer_did, constitution_sha256=agent.digest, private_key=key,
+        grant_baseline=agent.baseline, reason=reason, publisher_release=agent.publisher,
+        transition=transition,
+    )
+
+
+async def _store_receipt(storage, agent, value, *, previous=None):
+    import json
+
+    artifact_hash = await storage.store_file(json.dumps(value).encode(), "artifact.json")
+    return {
+        "source_content_sha256": agent.digest, "old_hash": previous or agent.digest,
+        "new_hash": agent.digest, "signed_artifact_hash": artifact_hash,
+        "signed_artifact_signer": value["signer"], "timestamp": value["created_at"],
+    }
+
+
 @pytest.mark.asyncio
 async def test_only_independently_pinned_admitted_grant_artifacts_survive_root_rotation(
     tmp_path, monkeypatch,
@@ -571,55 +638,23 @@ async def test_only_independently_pinned_admitted_grant_artifacts_survive_root_r
     from cryptography.hazmat.primitives.asymmetric import ec
 
     from kestrel_sovereign.constitution.amendment_artifact import (
-        AmendmentArtifactError, build_legacy_signed_reanchor_artifact,
-        did_document_from_legacy_public_key, verify_reanchor_artifact,
+        AmendmentArtifactError, did_document_from_legacy_public_key, verify_reanchor_artifact,
     )
     from kestrel_sovereign.constitution.grants import (
-        HISTORY_PIN_ENV, build_grant_baseline, load_anchored_grant_baseline,
-        resolve_legacy_grants, sovereign_document_fingerprint,
+        HISTORY_PIN_ENV, load_anchored_grant_baseline, sovereign_document_fingerprint,
     )
 
     old_key, new_key, unrelated_key = (ec.generate_private_key(ec.SECP256K1()) for _ in range(3))
     old = did_document_from_legacy_public_key("did:test:old-root", old_key.public_key())
     new = did_document_from_legacy_public_key("did:test:new-root", new_key.public_key())
     unrelated = did_document_from_legacy_public_key("did:test:new-root", unrelated_key.public_key())
-    from datetime import datetime, timezone
-    from importlib.resources import files
-    from kestrel_sovereign.constitution.publisher import verify_packaged_publisher
+    agent = _edition_two_adopter()
+    target, digest = agent.target, agent.digest
 
-    from kestrel_sovereign.constitution.transition import (
-        TRANSITION_PURPOSE, build_transition, publisher_source_url,
+    historic = _baseline_artifact(
+        agent, old["id"], old_key, transition=_first_adoption(agent, old["id"]),
     )
-    from kestrel_sovereign.inception_service import public_key_to_ethereum_address
-
-    genesis_key = ec.generate_private_key(ec.SECP256K1())
-    target = "did:pkh:eip155:1:" + public_key_to_ethereum_address(genesis_key.public_key())
-    data = files("kestrel_sovereign").joinpath("data")
-    prior_bytes = data.joinpath("KESTREL_CONSTITUTION.md").read_bytes()
-    prior_digest = hashlib.sha256(prior_bytes).hexdigest()
-    source = data.joinpath("constitutions", "v2", "KESTREL_CONSTITUTION.md").read_bytes()
-    digest = hashlib.sha256(source).hexdigest()
-    publisher = verify_packaged_publisher(digest)
-    baseline = build_grant_baseline(target, resolve_legacy_grants(SimpleNamespace(
-        granted_capabilities={"filesystem_read"},
-    )))
-
-    first_adoption = build_transition({
-        "purpose": TRANSITION_PURPOSE, "target_did": target, "sovereign_did": old["id"],
-        "prior_sha256": prior_digest, "constitution_sha256": digest, "source_sha256": digest,
-        "publisher_commit": publisher["publisher_commit"],
-        "publisher_source_url": publisher_source_url(publisher["publisher_commit"]),
-        "admission_at": datetime.now(timezone.utc).isoformat(),
-    }, genesis_private_key=genesis_key)
-
-    def artifact(signer, key, *, reason="preserve decision", transition=None):
-        return build_legacy_signed_reanchor_artifact(
-            signer_did=signer["id"], constitution_sha256=digest, private_key=key,
-            grant_baseline=baseline, reason=reason, publisher_release=publisher, transition=transition,
-        )
-
-    historic = artifact(old, old_key, transition=first_adoption)
-    latest = artifact(new, new_key)
+    latest = _baseline_artifact(agent, new["id"], new_key)
     assert not verify_reanchor_artifact(
         historic, trusted_did_document=new, expected_constitution_sha256=digest,
     ).ok
@@ -627,19 +662,11 @@ async def test_only_independently_pinned_admitted_grant_artifacts_survive_root_r
     env = {HISTORY_PIN_ENV: str(pin_path)}
 
     async with AsyncStorage(str(tmp_path / "history.db"), agent_id=target) as storage:
-        await storage.store_file(prior_bytes, "prior-governing.md")
-        await storage.store_file(source, "governing.md")
+        await storage.store_file(agent.prior_bytes, "prior-governing.md")
+        await storage.store_file(agent.source, "governing.md")
 
-        async def receipt(value, *, previous=digest):
-            artifact_hash = await storage.store_file(json.dumps(value).encode(), "artifact.json")
-            return {
-                "source_content_sha256": digest, "old_hash": previous, "new_hash": digest,
-                "signed_artifact_hash": artifact_hash, "signed_artifact_signer": value["signer"],
-                "timestamp": value["created_at"],
-            }
-
-        prior = await receipt(historic, previous=prior_digest)
-        current = await receipt(latest)
+        prior = await _store_receipt(storage, agent, historic, previous=agent.prior_digest)
+        current = await _store_receipt(storage, agent, latest)
         properties = {
             "constitution_hash": digest,
             "constitution_reanchor": current,
@@ -672,9 +699,88 @@ async def test_only_independently_pinned_admitted_grant_artifacts_survive_root_r
             await load(unrelated, old_current)
 
         # An archived public key alone cannot authorize a different artifact.
-        unadmitted = await receipt(artifact(old, old_key, reason="another signed artifact"))
+        unadmitted = await _store_receipt(
+            storage, agent, _baseline_artifact(agent, old["id"], old_key, reason="another signed artifact"),
+        )
         with pytest.raises(AmendmentArtifactError, match="signature verification"):
             await load(new, {"constitution_hash": digest, "constitution_reanchor": unadmitted})
+
+
+@pytest.mark.asyncio
+async def test_a_hybrid_pin_admits_legacy_signed_grant_artifacts_only_by_pinned_hash(tmp_path):
+    """The hybrid-migration order: once the pin holds a post-quantum key, a
+    legacy-signed baseline verifies only through its exact hash in the
+    history pin. Its signed date admits nothing."""
+    import json
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from kestrel_sovereign.constitution.amendment_artifact import (
+        AmendmentArtifactError, did_document_from_legacy_public_key,
+    )
+    from kestrel_sovereign.constitution.grants import (
+        HISTORY_PIN_ENV, load_anchored_grant_baseline, sovereign_document_fingerprint,
+    )
+    from kestrel_sovereign.identity.inception_did_web import create_did_web_identity
+
+    hybrid = create_did_web_identity("sovereign.example", "root")
+    legacy_key = ec.generate_private_key(ec.SECP256K1())
+    legacy = did_document_from_legacy_public_key(hybrid.did, legacy_key.public_key())
+    # The same Sovereign DID, migrated in place: hybrid keys added, the old
+    # classical key still listed.
+    migrated = {**hybrid.did_document, "publicKey": legacy["publicKey"]}
+    agent = _edition_two_adopter()
+
+    pin_path = tmp_path / "archived-grant-credentials.json"
+    env = {HISTORY_PIN_ENV: str(pin_path)}
+
+    async with AsyncStorage(str(tmp_path / "history.db"), agent_id=agent.target) as storage:
+        await storage.store_file(agent.prior_bytes, "prior-governing.md")
+        await storage.store_file(agent.source, "governing.md")
+        adoption = await _store_receipt(storage, agent, _baseline_artifact(
+            agent, hybrid.did, legacy_key, transition=_first_adoption(agent, hybrid.did),
+        ), previous=agent.prior_digest)
+        repair = await _store_receipt(storage, agent, _baseline_artifact(agent, hybrid.did, legacy_key))
+        properties = {
+            "constitution_hash": agent.digest,
+            "constitution_reanchor": repair,
+            "constitution_reanchor_history": [{
+                "receipt": adoption, "superseded_by_constitution_hash": agent.digest,
+                "superseded_by_artifact_hash": repair["signed_artifact_hash"],
+            }],
+        }
+
+        async def load(root, environ=env):
+            return await load_anchored_grant_baseline(
+                storage.db, target_did=agent.target, properties=properties,
+                trusted_did_document=root, environ=environ,
+            )
+
+        def pin(*admitted):
+            pin_path.write_text(json.dumps({
+                "active_document_sha256": sovereign_document_fingerprint(migrated),
+                "admitted_artifacts": {receipt["signed_artifact_hash"]: legacy for receipt in admitted},
+            }))
+
+        # Before the migration the legacy root verifies both artifacts.
+        assert (await load(legacy, environ={})).grants == frozenset({"filesystem_read"})
+
+        with pytest.raises(AmendmentArtifactError, match="legacy-only signature is refused") as refused:
+            await load(migrated, environ={})
+        assert HISTORY_PIN_ENV in str(refused.value)
+
+        # Every admitted artifact needs its entry: current and history alike.
+        pin(repair)
+        with pytest.raises(AmendmentArtifactError, match="legacy-only signature is refused"):
+            await load(migrated)
+        pin(adoption)
+        with pytest.raises(AmendmentArtifactError, match="legacy-only signature is refused"):
+            await load(migrated)
+
+        pin(repair, adoption)
+        loaded = await load(migrated)
+        assert loaded.grants == frozenset({"filesystem_read"})
+        assert loaded.baseline_signer == hybrid.did
 
 
 @pytest.mark.parametrize(

@@ -606,6 +606,46 @@ current-credential descriptor selecting the same governing bytes before
 boot. If trustworthy historical admission evidence is unavailable, restore
 the earlier pin through the recovery ceremony before attempting rotation.
 
+### Moving the pin to hybrid keys
+
+The keys in the pinned document decide which signatures verify. Once its
+`verificationMethod` holds a post-quantum key, every Sovereign-signed
+artifact must carry a hybrid `signatures` list. A legacy-only `signature` is
+refused, even when the document still lists the classical `publicKey`. The
+same holds when a method cannot be decoded: the verifier then requires hybrid
+signatures. Artifacts signed before the change are admitted by exact hash,
+never by their signed date. The rule covers reanchor artifacts, source
+descriptors, corpus exclusion manifests and workspace dispositions.
+
+Do these steps in order, with the agents stopped as in the ceremony above:
+
+1. Record every admitted grant artifact in the history pin, for every
+   agent: the current reanchor artifact and each history entry. Map each
+   exact SHA-256 to the legacy document that verified it, as described in
+   the previous section. An entry missing for any one artifact fails that
+   agent's grant audit, which puts it in Safe Mode.
+2. Re-sign the source descriptor and the corpus exclusion manifest with the
+   hybrid keys, selecting the same bytes as before.
+3. Replace the pin with the hybrid document, and install the re-signed
+   descriptor and manifest with it.
+
+Before deploying a release that changes how the pin is read, run the
+verifier's policy check against the production pin and record what it
+returns:
+
+```bash
+python -c 'import json, sys
+from kestrel_sovereign.security.signature_verification import policy_for_trusted_methods
+doc = json.load(open(sys.argv[1]))
+print(policy_for_trusted_methods(doc.get("verificationMethod") or []).name)' \
+  "$KESTREL_SOVEREIGN_TRUST_ROOT_PATH"
+```
+
+`LEGACY_ALLOWED` means legacy-signed artifacts still verify. A pin the check
+reads as `HYBRID_REQUIRED` before step 1 is done puts every edition-two agent
+into Safe Mode at its next audit. Rolling back the release does not clear
+Safe Mode.
+
 ## Recovery
 
 If the pin is lost or corrupted, leave the agent in Safe Mode. Restore the

@@ -32,7 +32,7 @@ from kestrel_sovereign.inception_service import (
     public_key_to_ethereum_address,
 )
 from kestrel_sovereign.security.crypto_suite import (
-    Secp256k1Suite, SLHDSASHA2128sSuite,
+    MLDSA65Suite, Secp256k1Suite, SLHDSASHA2128sSuite,
 )
 from kestrel_sovereign.security.key_storage import SecureKeyStorage
 
@@ -460,3 +460,227 @@ def test_corrupt_succession_state_does_not_silently_downgrade(
     # Either RuntimeIdentityError directly or wrapped in SigningError —
     # the important property is "did not silently downgrade"
     assert "hybrid" in msg.lower() or "succession" in msg.lower() or "missing" in msg.lower()
+
+
+# ---------------------------------------------------------------------------
+# A legacy-only signature cannot downgrade a hybrid identity
+# ---------------------------------------------------------------------------
+#
+# The holder of a pre-rotation classical key can still produce a valid
+# legacy signature. Which policy applies must come from the keys the
+# receiver trusts, never from the package's choice to leave out its
+# ``signatures``.
+
+def _legacy_signed(package: AgentIdentityPackage, keypair) -> AgentIdentityPackage:
+    package.content_hash = package.compute_content_hash()
+    package.signature = Secp256k1Suite().sign(
+        package.content_hash.encode("utf-8"), keypair.private_key,
+    ).hex()
+    return package
+
+
+def test_legacy_only_package_refused_by_a_hybrid_local_anchor(
+    post_ceremony_agent_dir,
+):
+    storage_dir, _, legacy_did, legacy_kp, _ = post_ceremony_agent_dir
+    forged = _legacy_signed(_make_package(legacy_did), legacy_kp)
+
+    ok, msg = verify_package_signature(forged, storage_dir=storage_dir)
+
+    assert not ok
+    assert "legacy-only signature is refused" in msg
+    assert "re-export it from the live agent" in msg
+
+
+def _did_document_with(legacy_did, legacy_kp, extra_vms):
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding, PublicFormat,
+    )
+    return {
+        "id": legacy_did,
+        "publicKey": [{
+            "id": f"{legacy_did}#keys-1",
+            "type": "EcdsaSecp256k1VerificationKey2019",
+            "controller": legacy_did,
+            "publicKeyHex": legacy_kp.public_key.public_bytes(
+                encoding=Encoding.X962, format=PublicFormat.UncompressedPoint,
+            ).hex(),
+        }],
+        "verificationMethod": extra_vms,
+    }
+
+
+def test_legacy_only_package_refused_by_a_hybrid_did_document(
+    legacy_agent_dir, tmp_path,
+):
+    """A receiver that imported the agent's post-rotation DID document holds
+    its post-quantum key; the document's classical ``publicKey`` alone is
+    not enough."""
+    _, key_id, legacy_did, legacy_kp = legacy_agent_dir
+    target = tmp_path / "receiver"
+    target.mkdir()
+    pq = MLDSA65Suite()
+    (target / f"{key_id}.json").write_text(json.dumps(_did_document_with(
+        legacy_did, legacy_kp,
+        build_verification_methods(
+            legacy_did, [(pq, pq.generate_keypair().public_key)],
+        ),
+    )))
+    forged = _legacy_signed(_make_package(legacy_did), legacy_kp)
+
+    ok, msg = verify_package_signature(forged, storage_dir=target)
+
+    assert not ok
+    assert "legacy-only signature is refused" in msg
+    assert "re-export it from the live agent" in msg
+
+
+def test_legacy_only_package_still_verifies_against_a_legacy_did_document(
+    legacy_agent_dir, tmp_path,
+):
+    _, key_id, legacy_did, legacy_kp = legacy_agent_dir
+    target = tmp_path / "receiver"
+    target.mkdir()
+    (target / f"{key_id}.json").write_text(json.dumps(
+        _did_document_with(legacy_did, legacy_kp, []),
+    ))
+    package = _legacy_signed(_make_package(legacy_did), legacy_kp)
+
+    ok, msg = verify_package_signature(package, storage_dir=target)
+
+    assert ok, msg
+    assert "DID document" in msg
+
+
+def _backdated_forgery(post_ceremony_agent_dir, extra_signatures=()):
+    """A package dated before the rotation and signed by the old classical
+    key alone, naming that key as the production ceremony does (``key-1``)
+    in a ``signatures`` entry."""
+    from kestrel_sovereign.identity.portable_trust import (
+        build_identity_trust_bundle,
+    )
+    from kestrel_sovereign.identity.signing import _load_local_identity_for_did
+
+    storage_dir, _, legacy_did, legacy_kp, _ = post_ceremony_agent_dir
+    bundle = build_identity_trust_bundle(
+        _load_local_identity_for_did(legacy_did, storage_dir)
+    )
+    assert bundle["successions"], "the fixture identity must be rotated"
+    rotated_at = bundle["successions"][-1]["effective_from"]
+    package = _make_package(legacy_did)
+    package.export_timestamp = "1999-06-01T00:00:00+00:00"
+    assert package.export_timestamp < rotated_at
+    package.verification_methods = bundle["root_verification_methods"]
+    package.identity_trust = bundle
+    forged = _legacy_signed(package, legacy_kp)
+    # Name the root's classical key as the production ceremony does
+    # (``key-1``), in a ``signatures`` entry with no hybrid algorithm.
+    root_kid = bundle["root_verification_methods"][0]["id"].rsplit("#", 1)[-1]
+    forged.signatures = [{
+        "alg": "ecdsa-secp256k1-sha256", "kid": root_kid, "sig": forged.signature,
+    }, *extra_signatures]
+    return forged
+
+
+def test_backdated_legacy_package_refused_when_the_chain_head_is_hybrid(
+    post_ceremony_agent_dir, tmp_path,
+):
+    """``export_timestamp`` is chosen by the signer. Dated before the
+    rotation, the package resolves to the legacy root as its active
+    identity. The policy comes from the chain's head, so that backdating
+    gains nothing."""
+    forged = _backdated_forgery(post_ceremony_agent_dir)
+    fresh = tmp_path / "fresh-target"
+    fresh.mkdir()
+
+    ok, msg = verify_package_signature(forged, storage_dir=fresh)
+
+    assert not ok, msg
+    assert "legacy-only signature is refused" in msg
+    assert "re-export it from the live agent" in msg
+
+
+def test_backdated_package_with_a_junk_post_quantum_entry_is_refused(
+    post_ceremony_agent_dir, tmp_path,
+):
+    """A junk post-quantum entry beside the classical signature gets the
+    package past the classical-only check. The verifier must still apply
+    the head's policy and discard the junk."""
+    forged = _backdated_forgery(
+        post_ceremony_agent_dir,
+        extra_signatures=[{"alg": "ml-dsa-65", "kid": "key-2", "sig": "00"}],
+    )
+    fresh = tmp_path / "fresh-target"
+    fresh.mkdir()
+
+    ok, msg = verify_package_signature(forged, storage_dir=fresh)
+
+    assert not ok, msg
+    assert "Portable trust verification failed" in msg
+
+
+def _chainless_forgery_for_a_hybrid_stored_document(legacy_agent_dir, tmp_path):
+    """A legacy-signed package carrying a portable bundle with no chain,
+    sent to a receiver whose stored DID document holds a post-quantum key
+    and which has no local identity."""
+    from kestrel_sovereign.identity.portable_trust import (
+        build_identity_trust_bundle,
+    )
+    from kestrel_sovereign.identity.signing import _load_local_identity_for_did
+
+    storage_dir, key_id, legacy_did, legacy_kp = legacy_agent_dir
+    bundle = build_identity_trust_bundle(
+        _load_local_identity_for_did(legacy_did, storage_dir)
+    )
+    assert bundle["successions"] == []
+    target = tmp_path / "receiver"
+    target.mkdir()
+    pq = MLDSA65Suite()
+    (target / f"{key_id}.json").write_text(json.dumps(_did_document_with(
+        legacy_did, legacy_kp,
+        build_verification_methods(
+            legacy_did, [(pq, pq.generate_keypair().public_key)],
+        ),
+    )))
+    package = _make_package(legacy_did)
+    package.verification_methods = bundle["root_verification_methods"]
+    package.identity_trust = bundle
+    return _legacy_signed(package, legacy_kp), target
+
+
+def test_a_hybrid_stored_did_document_is_final_for_a_portable_legacy_package(
+    legacy_agent_dir, tmp_path,
+):
+    """A refusal from the receiver's own evidence is final. The package's
+    portable bundle, whose self-certifying root would accept it, is never
+    consulted."""
+    forged, target = _chainless_forgery_for_a_hybrid_stored_document(
+        legacy_agent_dir, tmp_path,
+    )
+
+    ok, msg = verify_package_signature(forged, storage_dir=target)
+
+    assert not ok, msg
+    assert "legacy-only signature is refused" in msg
+    assert "stored DID document" in msg
+
+
+def test_a_hybrid_stored_did_document_sets_the_portable_floor(
+    legacy_agent_dir, tmp_path,
+):
+    """A junk post-quantum entry routes the same forgery to the hybrid path,
+    which falls back to the portable verifier. The stored document's policy
+    still applies there, so the junk is discarded and the classical
+    signature alone is not enough."""
+    forged, target = _chainless_forgery_for_a_hybrid_stored_document(
+        legacy_agent_dir, tmp_path,
+    )
+    forged.signatures = [
+        {"alg": "ecdsa-secp256k1-sha256", "kid": "keys-1", "sig": forged.signature},
+        {"alg": "ml-dsa-65", "kid": "keys-2", "sig": "00"},
+    ]
+
+    ok, msg = verify_package_signature(forged, storage_dir=target)
+
+    assert not ok, msg
+    assert "Portable trust verification failed" in msg
