@@ -8,8 +8,10 @@ of the history.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
+import re
 import uuid
 from types import SimpleNamespace
 
@@ -970,6 +972,62 @@ def test_the_serving_prune_drops_the_slot_before_the_latest_exchange(
         message_budget=budget)
     assert pruned[0] is messages[0] and pruned[-1] is messages[-1]
     assert pruned[1:-1] == [slot] * slot_kept + history[4 - kept:]
+
+
+@pytest.mark.parametrize("roles, slot_size, budget, slot_kept, kept", [
+    (["system", "user", "assistant"], 300, 500, False, 3),
+    (["system", "user", "assistant"], 300, 300, False, 2),
+    (["system", "user", "assistant"], 100, 400, True, 2),
+    # With no user message, the newest one is the latest exchange.
+    (["system", "assistant"], 100, 300, False, 2),
+    ([], 300, 300, False, 0),
+], ids=["only the slot goes", "the slot and an older message go", "an older message goes",
+        "no user message", "no history"])
+def test_the_serving_prune_moves_to_a_user_message_only_after_it_drops_history(
+    caplog, roles, slot_size, budget, slot_kept, kept,
+):
+    """The history may open on the session's own summary, which is a system row."""
+    slot, _ = slot_and_history(slot_size)
+    history = [{"role": role, "content": "h" * 100} for role in roles]
+    messages = [{"role": "system", "content": "s" * 40}, slot, *history,
+                {"role": "user", "content": "u" * 40}]
+    pruned = OrchestratorEngineMixin._prune_orchestrator_messages(
+        None, messages, [], protected_prefix=len(messages), history_len=len(history) + 1,
+        measure_messages=lambda sent: sum(len(m["content"]) for m in sent),
+        message_budget=budget)
+    assert pruned[1:-1] == [slot] * slot_kept + history[len(history) - kept:]
+    dropped = re.findall(r"dropped (\d+)/(\d+) oldest", caplog.text)
+    lost = len(history) - kept
+    assert dropped == [(str(lost), str(len(history)))] * bool(lost)
+    assert ("left the pinned summary out" in caplog.text) is not slot_kept
+
+
+def test_a_serving_prune_drops_the_slot_as_if_there_were_none_or_keeps_the_exchange():
+    """For every order of three messages. A user message opens the latest exchange."""
+    outcomes = set()
+    for roles, slot_size, budget in itertools.product(
+        itertools.product(("system", "user", "assistant"), repeat=3), (50, 100, 300),
+        range(80, 700, 50),
+    ):
+        slot, _ = slot_and_history(slot_size)
+        history = [{"role": role, "content": "h" * 100} for role in roles]
+
+        def pruned(replayed):
+            messages = [{"role": "system", "content": "s" * 40}, *replayed,
+                        {"role": "user", "content": "u" * 40}]
+            return OrchestratorEngineMixin._prune_orchestrator_messages(
+                None, messages, [], protected_prefix=len(messages), history_len=len(replayed),
+                measure_messages=lambda sent: sum(len(m["content"]) for m in sent),
+                message_budget=budget)[1:-1]
+
+        sent = pruned([slot, *history])
+        if slot in sent:
+            exchange = latest_exchange(history, lambda message: message["role"] == "user")
+            assert sent[0] is slot and sent[-len(exchange):] == exchange
+        else:
+            assert sent == pruned(history)
+        outcomes.add((slot in sent, len(sent)))
+    assert {(True, 4), (True, 2), (False, 3), (False, 0)} <= outcomes
 
 
 def test_the_serving_prune_does_not_take_a_notice_for_the_latest_exchange():

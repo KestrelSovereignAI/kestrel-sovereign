@@ -4849,44 +4849,51 @@ class OrchestratorEngineMixin:
         # ``protected``) are structural and never dropped.
         if history_len and measure_messages(protected + middle) > message_budget:
             head = protected[:1]
-            replayed = list(protected[1:1 + history_len])
+            replayed = protected[1:1 + history_len]
             # The pinned summary stands for a whole earlier session, so older
             # messages go before it. It goes before the latest exchange, and
             # then the older messages it would have cost stay.
             pinned = replayed[:1] if isinstance(replayed[0], PinnedSummary) else []
             replayed = replayed[len(pinned):]
-            tail = list(protected[1 + history_len:])
+            tail = protected[1 + history_len:]
 
-            def over() -> bool:
+            def over(history) -> bool:
                 return measure_messages(
                     head + pinned + history + tail + middle) > message_budget
 
-            history = list(replayed)
-            if pinned:
-                kept = len(latest_exchange(history, lambda message: getattr(
-                    message, "opens_exchange", message.get("role") == "user")))
-                while len(history) > kept and over():
+            def newest_that_fit() -> list:
+                history = list(replayed)
+                while history and over(history):
                     history.pop(0)
-                if over():
-                    pinned, history = [], list(replayed)
-            while history and over():
-                history.pop(0)
-            shed = history_len - len(pinned) - len(history)
-            if shed:
                 # A shed cuts mid-exchange: dropping a user row while keeping
                 # its assistant reply leaves the replayed span opening on a
                 # detached answer with no question. Anthropic's conversion path
                 # does not repair that, and providers reject a leading
                 # assistant turn outright. Advance to the next user boundary
-                # (codex review, #2841).
-                while history and history[0].get("role") != "user":
-                    history.pop(0)
-                    shed += 1
+                # (codex review, #2841). A history that lost nothing opens as
+                # it was planned, for example on the session's own summary.
+                if len(history) < len(replayed):
+                    while history and history[0].get("role") != "user":
+                        history.pop(0)
+                return history
+
+            history = newest_that_fit()
+            if pinned:
+                exchange = latest_exchange(replayed, lambda message: getattr(
+                    message, "opens_exchange", message.get("role") == "user"))
+                if len(history) < len(exchange) or over(history):
+                    logging.warning(
+                        "[ORCHESTRATOR] Context pressure — left the pinned summary "
+                        "out of the continuation.")
+                    pinned = []
+                    history = newest_that_fit()
+            shed = len(replayed) - len(history)
+            if shed:
                 logging.warning(
                     "[ORCHESTRATOR] Context pressure — dropped %d/%d oldest "
                     "replayed history message(s) from the continuation.",
                     shed,
-                    history_len,
+                    len(replayed),
                 )
             protected = head + pinned + history + tail
 
