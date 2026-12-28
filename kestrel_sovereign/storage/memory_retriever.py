@@ -703,14 +703,6 @@ class MemoryRetriever:
         )
         self.answerability_stats["calls"] += 1
         self.answerability_stats["total_latency_ms"] += decision.latency_ms
-        logger.info(
-            "Memory answerability gate completed=%s kept=%d/%d latency_ms=%.3f reason=%s",
-            decision.completed,
-            len(decision.answerable_ids),
-            len(semantic_order),
-            decision.latency_ms,
-            decision.reason,
-        )
         if not decision.completed:
             self.answerability_stats["failures"] += 1
             logger.warning(

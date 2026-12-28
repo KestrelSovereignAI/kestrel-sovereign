@@ -16,7 +16,8 @@ from kestrel_sovereign.storage import memory_system as memory_system_module
 
 
 @pytest.mark.asyncio
-async def test_gate_batches_candidates_and_maps_only_known_opaque_ids():
+async def test_gate_batches_candidates_and_maps_only_known_opaque_ids(caplog):
+    caplog.set_level("INFO", logger=LLMAnswerabilityGate.__module__)
     service = MagicMock()
     service.generate = AsyncMock(
         return_value=json.dumps({"answerable_ids": ["c1"]})
@@ -30,12 +31,17 @@ async def test_gate_batches_candidates_and_maps_only_known_opaque_ids():
         [
             AnswerabilityCandidate("breakfast", "My favorite breakfast is oats."),
             AnswerabilityCandidate("planet", "My favorite planet is Saturn."),
+            *[AnswerabilityCandidate(str(i), "x" * 1201) for i in range(59)],
         ],
     )
 
     assert decision.completed is True
     assert decision.answerable_ids == {"planet"}
+    assert "eligible=61 selected=8 truncated=6 scored=8 kept=1" in caplog.text
+    assert "unscored=53 over_cap=53 no_verdict=0" in caplog.text
+    assert "Saturn" not in caplog.text and "favorite planet" not in caplog.text
     kwargs = service.generate.await_args.kwargs
+    assert len(json.loads(kwargs["user_prompt"])["candidates"]) == 8
     assert kwargs["force_local_only"] is True
     assert kwargs["model_override"] is None
     assert "favorite breakfast" in kwargs["user_prompt"]
@@ -483,12 +489,19 @@ async def test_decision_gate_applies_per_question_thresholds():
 
 
 @pytest.mark.asyncio
-async def test_decision_gate_bounds_candidates_and_fails_closed():
+async def test_decision_gate_bounds_candidates_and_fails_closed(caplog):
+    caplog.set_level("INFO", logger=DecisionAnswerabilityGate.__module__)
     service = _decision_service([0.9] * MAX_ANSWERABILITY_CANDIDATES)
-    candidates = [AnswerabilityCandidate(str(i), f"text {i}") for i in range(12)]
+    candidates = [
+        AnswerabilityCandidate(str(i), "x" * (MAX_ANSWERABILITY_CONTENT_CHARS + i))
+        for i in range(12)
+    ]
     decision = await DecisionAnswerabilityGate(service).filter("q", candidates)
     assert service.decide.await_count == MAX_ANSWERABILITY_CANDIDATES
     assert decision.answerable_ids == {str(i) for i in range(MAX_ANSWERABILITY_CANDIDATES)}
+    assert "eligible=12 selected=8 truncated=7 scored=8 kept=8" in caplog.text
+    assert "unscored=4 over_cap=4 no_verdict=0" in caplog.text
+    caplog.clear()
 
     # All-or-nothing: one failed candidate fails the gate, like the chat backend.
     partial = await DecisionAnswerabilityGate(
@@ -496,6 +509,8 @@ async def test_decision_gate_bounds_candidates_and_fails_closed():
     ).filter("q", [AnswerabilityCandidate("a", "x"), AnswerabilityCandidate("b", "y")])
     assert partial.completed is False and partial.answerable_ids == set()
     assert partial.reason == "decision_error:DecisionTimeout"
+    assert "eligible=2 selected=2 truncated=0 scored=1 kept=0" in caplog.text
+    assert "unscored=1 over_cap=0 no_verdict=1" in caplog.text
 
     with pytest.raises(RuntimeError, match="bug"):
         await DecisionAnswerabilityGate(
@@ -511,6 +526,7 @@ async def test_decision_gate_bounds_candidates_and_fails_closed():
 
     empty = await DecisionAnswerabilityGate(_decision_service([])).filter("q", [])
     assert empty.completed is True and empty.answerable_ids == set()
+    assert "eligible=0 selected=0 truncated=0 scored=0 kept=0" in caplog.text
 
 
 @pytest.mark.asyncio

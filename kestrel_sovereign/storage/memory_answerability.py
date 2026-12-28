@@ -151,6 +151,8 @@ class AnswerabilityDecision:
     completed: bool
     latency_ms: float
     reason: str = ""
+    #: Valid individual verdicts, including ones discarded on batch failure.
+    scored: int = 0
 
 
 def has_exact_lexical_evidence(
@@ -275,23 +277,56 @@ class AnswerabilityGate:
         *,
         session_id: Optional[str] = None,
     ) -> AnswerabilityDecision:
+        """Measure the same bounded batch both judge backends receive.
+
+        A valid individual score can be discarded if its batch failed.
+        Counts describe the judge only, before any lexical evidence check.
+        Never log the query, identifiers, candidate text or provider output.
+        """
+        selected = candidates[:MAX_ANSWERABILITY_CANDIDATES]
+        truncated = sum(
+            len(candidate.content) > MAX_ANSWERABILITY_CONTENT_CHARS
+            for candidate in selected
+        )
+        result = (
+            await self._judge(query, selected, session_id=session_id)
+            if selected else AnswerabilityDecision(frozenset(), True, 0.0)
+        )
+        logger.info(
+            "Memory answerability gate completed=%s eligible=%d selected=%d "
+            "truncated=%d scored=%d kept=%d unscored=%d over_cap=%d "
+            "no_verdict=%d latency_ms=%.3f",
+            result.completed, len(candidates), len(selected), truncated,
+            result.scored, len(result.answerable_ids), len(candidates) - result.scored,
+            len(candidates) - len(selected), len(selected) - result.scored,
+            result.latency_ms,
+        )
+        return result
+
+    async def _judge(
+        self,
+        query: str,
+        selected: Sequence[AnswerabilityCandidate],
+        *,
+        session_id: Optional[str],
+    ) -> AnswerabilityDecision:
         raise NotImplementedError
 
     @staticmethod
-    def _failed(started: float, reason: str) -> AnswerabilityDecision:
+    def _failed(started: float, reason: str, *, scored: int = 0) -> AnswerabilityDecision:
         latency_ms = (asyncio.get_running_loop().time() - started) * 1000.0
         return AnswerabilityDecision(
-            frozenset(), False, round(latency_ms, 3), reason=reason
+            frozenset(), False, round(latency_ms, 3), reason=reason, scored=scored
         )
 
 
 class LLMAnswerabilityGate(AnswerabilityGate):
     """Batch candidates through the agent's existing privacy-aware chat lane."""
 
-    async def filter(
+    async def _judge(
         self,
         query: str,
-        candidates: Sequence[AnswerabilityCandidate],
+        selected: Sequence[AnswerabilityCandidate],
         *,
         session_id: Optional[str] = None,
     ) -> AnswerabilityDecision:
@@ -307,10 +342,6 @@ class LLMAnswerabilityGate(AnswerabilityGate):
         """
         loop = asyncio.get_running_loop()
         started = loop.time()
-        selected = list(candidates[:MAX_ANSWERABILITY_CANDIDATES])
-        if not selected:
-            return AnswerabilityDecision(frozenset(), True, 0.0)
-
         labels = {f"c{index}": candidate.memory_id for index, candidate in enumerate(selected)}
         payload = {
             "question": query,
@@ -353,6 +384,7 @@ class LLMAnswerabilityGate(AnswerabilityGate):
             frozenset(labels[label] for label in parsed),
             True,
             round(latency_ms, 3),
+            scored=len(selected),
         )
 
     def _rejected_reply(self, started: float, reason: str) -> AnswerabilityDecision:
@@ -393,19 +425,15 @@ class DecisionAnswerabilityGate(AnswerabilityGate):
     privacy provider, so it can only ever be stricter.
     """
 
-    async def filter(
+    async def _judge(
         self,
         query: str,
-        candidates: Sequence[AnswerabilityCandidate],
+        selected: Sequence[AnswerabilityCandidate],
         *,
         session_id: Optional[str] = None,
     ) -> AnswerabilityDecision:
         loop = asyncio.get_running_loop()
         started = loop.time()
-        selected = list(candidates[:MAX_ANSWERABILITY_CANDIDATES])
-        if not selected:
-            return AnswerabilityDecision(frozenset(), True, 0.0)
-
         requests, keys = answerability_decision_requests(
             query, [candidate.content for candidate in selected]
         )
@@ -437,7 +465,9 @@ class DecisionAnswerabilityGate(AnswerabilityGate):
         if failed:
             name = type(failed[0]).__name__
             logger.warning("Memory answerability decision failed: %s", name)
-            return self._failed(started, f"decision_error:{name}")
+            return self._failed(
+                started, f"decision_error:{name}", scored=len(outcomes) - len(failed)
+            )
 
         answerable = frozenset(
             candidate.memory_id
@@ -445,7 +475,9 @@ class DecisionAnswerabilityGate(AnswerabilityGate):
             if result.answers[label].p_true >= result.thresholds[label]
         )
         latency_ms = (loop.time() - started) * 1000.0
-        return AnswerabilityDecision(answerable, True, round(latency_ms, 3))
+        return AnswerabilityDecision(
+            answerable, True, round(latency_ms, 3), scored=len(selected)
+        )
 
 
 def answerability_eval_sample(raw: Mapping[str, Any], source: str) -> "Sample":
