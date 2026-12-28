@@ -968,7 +968,7 @@ class ContextManager:
                     assembly, budget, history,
                     reserved_tokens=tools_tokens + recall_slice + budget.rag)
             memory_result = await recall(
-                max_tokens=recall_slice, exclude_ids=estimated_rows)
+                max_tokens=recall_slice, **self._left_out_of_recall(assembly, estimated_rows))
         self._commit_dynamic_section(assembly, budget, memory_result)
         memory_section = partial(
             self._memory_section, budget, include_memories=include_memories,
@@ -1119,7 +1119,10 @@ class ContextManager:
             sent_rows = estimated_rows if defer_history_budget else assembly.sent_row_ids
             shown = memory_result.message_ids if (
                 memory_result is not None and memory_result.committed) else ()
-            if not (estimated_rows <= sent_rows and sent_rows.isdisjoint(shown)):
+            slot = assembly.pinned_summary
+            # Beside its own message, the pinned row is recalled only as a clip.
+            twice = sent_rows.intersection(shown) - {slot.row_id if slot else None}
+            if twice or not estimated_rows <= sent_rows:
                 memory_result = await self._recall_again(
                     recall, assembly, budget, memory_result, sent_rows,
                     slice_tokens=recall_slice,
@@ -2058,15 +2061,19 @@ class ContextManager:
         max_tokens: int,
         session_id: Optional[str] = None,
         exclude_ids: Collection[int] = (),
+        pinned_row_id: Optional[int] = None,
     ) -> Optional[SectionResult]:
         """Retrieve emotionally-weighted memories for dynamic user context.
 
-        ``exclude_ids`` are the rows this turn already shows elsewhere. It is
-        forwarded only when there are any, like ``min_score``.
+        ``exclude_ids`` are the rows this turn already shows elsewhere, and
+        ``pinned_row_id`` the one of them that may still show as a clip. Both
+        are forwarded only when there are any, like ``min_score``.
         """
         if not (include_memories and self.memory_retriever and not trivial_turn):
             return None
         exclusion: Dict[str, Any] = {"exclude_ids": exclude_ids} if exclude_ids else {}
+        if pinned_row_id is not None:
+            exclusion["pinned_row_id"] = pinned_row_id
         try:
             memories = await self.memory_manager.retrieve_memories(
                 query=query,
@@ -2277,6 +2284,19 @@ class ContextManager:
                 )
         assembly.formatted_history = formatted_history
 
+    @staticmethod
+    def _left_out_of_recall(
+        assembly: ContextAssembly, rows: Collection[int],
+    ) -> Dict[str, Any]:
+        """What recall is told about ``rows``, which this turn shows elsewhere.
+
+        The summary's own message does not reach the model on every route, so
+        a question that matches its row still gets a clip of it.
+        """
+        slot = assembly.pinned_summary
+        return {"exclude_ids": rows} if slot is None else {
+            "exclude_ids": rows, "pinned_row_id": slot.row_id}
+
     def _estimate_sent_rows(
         self,
         assembly: ContextAssembly,
@@ -2331,7 +2351,7 @@ class ContextManager:
         used = first.tokens if replaces else 0
         room = used + max(0, spare_tokens - self.RECALL_WRAPPER_TOKENS)
         again = await recall(
-            max_tokens=min(slice_tokens, room), exclude_ids=sent_rows)
+            max_tokens=min(slice_tokens, room), **self._left_out_of_recall(assembly, sent_rows))
         if again is not None and again.warning is not None:
             assembly.warnings.append(again.warning)
             if replaces:

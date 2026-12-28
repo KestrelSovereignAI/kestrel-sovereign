@@ -211,7 +211,8 @@ Production applies these gates:
   history.
 
 Recall leaves out the rows this turn already shows: those the history window
-holds whole, and the pinned summary. A row that was pruned, or cut to fit, can
+holds whole, and the pinned summary, which it may still repeat as a clip (see
+below). A row that was pruned, or cut to fit, can
 still be recalled. History is fitted after recall, so its window is estimated
 first and checked once it is final; if the estimate was wrong in a way that
 matters, recall runs a second time inside the space the first block used. When
@@ -255,6 +256,17 @@ summary row of another session that a session's own recall shows is therefore
   history. The latest exchange (the user's newest stored message and all that
   follows it) and the live message never pay for it. If they would have to, the
   turn goes without the summary and is planned as if there were none.
+- A question that matches the summary also gets a clip of it from recall: the
+  row's first 200 characters, marked `[clip of pinned summary <row id>]`, with
+  the row's own time. The summary's message does not reach the model on every
+  route: a reused Codex thread is sent only the live message, and a smaller
+  serving window can drop it. The clip shows only when recall would have
+  returned the row had it not been left out, after the same withheld and
+  superseded checks. It has a place on top of the usual five memories and comes
+  last, so those stay byte for byte as they are without it, and when recall's
+  tokens run out the clip is what is left out. It costs about 90 tokens for
+  English prose, and one more call of the answerability judge when an embedding
+  service is configured. A question that does not match gets no clip.
 - There is one slot. When the pinned row was folded into a later summary, the
   slot follows the stored `summarized_into` link to it, if recall could show
   that summary. The next user row records the new id, and the prompt cache

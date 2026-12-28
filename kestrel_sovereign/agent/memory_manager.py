@@ -23,6 +23,7 @@ from kestrel_sovereign.features.storage_access import (
     resolve_feature_database,
 )
 from kestrel_sovereign.security.input_guardrails import extract_raw_user_content
+from kestrel_sovereign.storage.memory_retriever import EXTRA_PLACE
 from kestrel_sovereign.storage.session_grouping import shared_session_id
 
 if TYPE_CHECKING:
@@ -222,6 +223,7 @@ class MemoryManager:
         return_details: bool = False,
         session_id: Optional[str] = None,
         exclude_ids: Collection[int] = (),
+        pinned_row_id: Optional[int] = None,
     ) -> Optional[str | RetrievedMemoryBlock]:
         """
         Retrieve emotionally-weighted memories.
@@ -253,6 +255,10 @@ class MemoryManager:
                 without the parameter is unaffected on the sessionless path.
             exclude_ids: Rows the turn already shows elsewhere, left out of
                 the retrieval. Forwarded only when there are any.
+            pinned_row_id: The summary the turn carries as a message of its
+                own. When the retrieval would return its row, the block ends
+                with a marked clip of it, on top of the usual memories and
+                within ``max_tokens``.
         """
         if not self.memory_retriever:
             return None
@@ -286,6 +292,8 @@ class MemoryManager:
                 retrieve_kwargs["session_id"] = session_id
             if exclude_ids:
                 retrieve_kwargs["exclude_ids"] = exclude_ids
+            if pinned_row_id is not None:
+                retrieve_kwargs["extra_id"] = pinned_row_id
             # Selection happens below, after formatting and token accounting.
             # Suppress the retriever's eager rehearsal writes so over-budget
             # rows do not gain strength merely for being candidates.
@@ -373,6 +381,10 @@ class MemoryManager:
                 # has had a NOT NULL role since the initial schema).
                 role_prefix = ("External assistant: " if role == EXTERNAL_ASSISTANT_ROLE
                     else f"{role.capitalize()}: " if role else "")
+                # The retriever returns this row last, so a full block leaves
+                # out the clip, and the other rows are as they are without it.
+                if mem.get(EXTRA_PLACE):
+                    role_prefix = f"[clip of pinned summary {mem['id']}] {role_prefix}"
 
                 display_index = len(parts) - len(header) + 1
                 rendered = (

@@ -775,14 +775,15 @@ async def test_a_fact_the_cut_removed_is_found_by_search(chat):
     assert "JAD-5581" in result.data["results"][0]["snippet"]
 
 
-async def test_the_pinned_row_is_not_recalled_as_well(chat):
+async def test_recall_repeats_the_pinned_row_only_as_a_marked_clip(chat):
     await add_summary(chat, FACT)
     other = "Synthetic vault amber is opened with a code by two people."
     await chat.privacy_agent.add_conversation("assistant", other, session_id=str(uuid.uuid4()))
     await chat.turn(asks_for("amber"))
     assembly, sent = await chat.turn(asks_for("amber"))
     assert other in sent, "other rows are still recalled"
-    assert "AMB-4417" not in sent and str(assembly.messages).count("AMB-4417") == 1
+    assert sent.count("AMB-4417") == sent.count("[clip of pinned summary ") == 1
+    assert str(assembly.messages).count("AMB-4417") == 1
 
 
 async def test_a_long_summary_costs_no_history_over_eight_turns(chat):
@@ -1067,18 +1068,20 @@ async def test_a_turn_that_keeps_the_pin_without_the_slot_says_so(chat, monkeypa
     assert [turn[PINNED_SUMMARY_SENT_KEY] for turn in turns] == [False, True, False, True]
 
 
-def serving_turn(monkeypatch, attempt, window, *, slot, session_id="synthetic", history=()):
-    """A planned turn holding the slot, ready to be prepared for ``attempt``."""
+def serving_turn(
+    monkeypatch, attempt, window, *, slot, session_id="synthetic", history=(), live="live",
+):
+    """A planned turn, holding the slot if there is one, ready to be prepared for ``attempt``."""
     monkeypatch.setitem(_discovered_context_limits, attempt.budget_model, window + RESPONSE_RESERVE)
     agent = SimpleNamespace(_assemble_post_build_system_prompt=lambda text, _, **kwargs: text)
     text = "Synthetic instructions."
-    messages = [slot, *history]
+    messages = [*([] if slot is None else [slot]), *history]
     context = ContextResult(
         text, messages, 0, {}, budget_model=attempt.budget_model, pinned_summary_id=1)
     preamble = PromptPreamble.from_sections(text, [("constitution", text)])
     prompt = TurnPrompt(agent, context, preamble, "", session_id, frozenset(map(id, messages)))
     return context, prompt, [{"role": "system", "content": text}, *messages,
-                             {"role": "user", "content": "live"}]
+                             {"role": "user", "content": live}]
 
 
 async def test_the_reply_row_says_whether_a_provider_was_sent_the_slot(monkeypatch):

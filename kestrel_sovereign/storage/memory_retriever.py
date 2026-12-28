@@ -72,6 +72,7 @@ from .async_conversation_store import (
 )
 from .associative_linker import AssociativeLinker
 from .memory_answerability import (
+    MAX_ANSWERABILITY_CANDIDATES,
     AnswerabilityCandidate,
     AnswerabilityGate,
     has_exact_lexical_evidence,
@@ -79,6 +80,16 @@ from .memory_answerability import (
 from kestrel_sovereign.security.input_guardrails import extract_raw_user_content
 
 logger = logging.getLogger(__name__)
+
+#: Set on the row :meth:`MemoryRetriever.retrieve` returned for ``extra_id``.
+EXTRA_PLACE = "extra_place"
+
+#: A candidate row, its total score and the components of that score.
+_Scored = Tuple[Dict[str, Any], float, Dict[str, float]]
+
+
+def _semantic_order(scored: List[_Scored]) -> List[_Scored]:
+    return sorted(scored, key=lambda item: item[2]["semantic"], reverse=True)
 
 
 _ECHO_EDGE_PUNCT = ".,;:!?\"'()[]{}"
@@ -291,6 +302,7 @@ class MemoryRetriever:
         read_only: bool = False,
         session_id: Optional[str] = None,
         exclude_ids: Collection[int] = (),
+        extra_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Retrieve memories with human-like weighting.
@@ -313,6 +325,11 @@ class MemoryRetriever:
             exclude_ids: Row ids the caller already shows. They are left out
                 before scoring, so they neither take a result slot nor raise
                 the relevance other rows are compared with.
+            extra_id: One row, excluded or not, that may be returned on top of
+                ``limit``. It comes last, marked :data:`EXTRA_PLACE`, and only
+                if it would be among the results were it an ordinary
+                candidate. The other results are those of a call that
+                excludes it.
 
         Returns:
             List of message dicts with 'score' field added,
@@ -390,7 +407,7 @@ class MemoryRetriever:
                 raise
             logger.warning("Lexical memory candidate generation unavailable: %s", exc)
             lexical = []
-        excluded = {str(row_id) for row_id in exclude_ids}
+        excluded = {str(row_id) for row_id in exclude_ids} - {str(extra_id)}
         by_id = {
             str(row.get("id")): row
             for row in [*history, *salient, *lexical]
@@ -515,6 +532,12 @@ class MemoryRetriever:
             min_score=min_score,
         ))
 
+        extra = next((
+            item for item in scored
+            if extra_id is not None and str(item[0].get("id")) == str(extra_id)
+        ), None)
+        candidates, scored = scored, [item for item in scored if item is not extra]
+
         # Salience reranks genuinely competitive memories; it must not let a
         # merely-above-threshold fresh/important row outrank the query's much
         # stronger semantic match. The relative gate adapts to each query and
@@ -522,15 +545,7 @@ class MemoryRetriever:
         # provides abstention. Empirical suite v1 selected 0.75: all 15
         # answerable Qwen-8B and Nomic cases remained recallable/top-1 while
         # high-salience distractors stopped winning.
-        if scored:
-            strongest_relevance = max(item[2]["semantic"] for item in scored)
-            competitive_floor = (
-                strongest_relevance * self.RELATIVE_RELEVANCE_RATIO
-            )
-            scored = [
-                item for item in scored
-                if item[2]["semantic"] >= competitive_floor
-            ]
+        scored = self._competitive(scored)
 
         # Some embedding models form useful topical neighborhoods but cannot
         # reliably tell whether a candidate contains the requested attribute.
@@ -538,23 +553,39 @@ class MemoryRetriever:
         # Lexical-only operation deliberately bypasses this gate; if the judge
         # fails, retain only canonical lexical evidence rather than inventing
         # an answer or making exact offline recall unavailable.
-        if (
-            scored
-            and query_embedding is not None
+        judging = (
+            query_embedding is not None
             and self.answerability_enabled
             and self._answerability_required()
-        ):
-            scored = await self._filter_answerable(
+        )
+        judge_failed = False
+        if scored and judging:
+            answered = await self._judge_answerable(
                 retrieval_query, scored, session_id=session_id
+            )
+            judge_failed = answered is None
+            scored = (
+                await self._lexical_evidence(retrieval_query, scored)
+                if judge_failed else answered
             )
 
         # Sort competitive candidates by human-like salience score.
         scored.sort(key=lambda x: x[1], reverse=True)
 
+        chosen = scored[:limit]
+        if extra is not None:
+            chosen += await self._extra_place(
+                retrieval_query, extra, candidates, scored, limit=limit,
+                judging=judging, judge_failed=judge_failed, session_id=session_id,
+            )
+
         # Return top results with scores
         results = []
-        for msg, score, components in scored[:limit]:
+        for item in chosen:
+            msg, score, components = item
             result = dict(msg)
+            if item is extra:
+                result[EXTRA_PLACE] = True
             result["retrieval_score"] = round(score, 4)
             result["relevance_score"] = round(components["semantic"], 4)
             result["retrieval_components"] = {
@@ -705,6 +736,51 @@ class MemoryRetriever:
 
         return scored
 
+    def _competitive(self, scored: List[_Scored]) -> List[_Scored]:
+        """The candidates close enough in relevance to the strongest one."""
+        if not scored:
+            return []
+        strongest_relevance = max(item[2]["semantic"] for item in scored)
+        competitive_floor = strongest_relevance * self.RELATIVE_RELEVANCE_RATIO
+        return [item for item in scored if item[2]["semantic"] >= competitive_floor]
+
+    async def _extra_place(
+        self,
+        query: _RetrievalQuery,
+        extra: _Scored,
+        candidates: List[_Scored],
+        kept: List[_Scored],
+        *,
+        limit: int,
+        judging: bool,
+        judge_failed: bool,
+        session_id: Optional[str],
+    ) -> List[_Scored]:
+        """The extra row, alone, if it would rank among the first ``limit``.
+
+        ``candidates`` are all scored rows, the extra one included, and
+        ``kept`` those of the others that passed every gate. The row faces the
+        same relevance floor and rank. The answerability judge is asked about
+        it in a call of its own: beside the others it could change the judge's
+        answer on them, or crowd one out of the judge's candidate limit.
+        """
+        rivals = self._competitive(candidates)
+        passed = {id(item) for item in [*kept, extra]}
+        ranked = sorted(
+            (item for item in rivals if id(item) in passed),
+            key=lambda item: item[1], reverse=True,
+        )
+        if not any(item is extra for item in ranked[:limit]):
+            return []
+        if not judging:
+            return [extra]
+        if judge_failed:
+            return await self._lexical_evidence(query, [extra])
+        ahead = sum(item[2]["semantic"] > extra[2]["semantic"] for item in rivals)
+        if ahead >= MAX_ANSWERABILITY_CANDIDATES:
+            return []
+        return await self._filter_answerable(query, [extra], session_id=session_id)
+
     def _answerability_required(self) -> bool:
         service = getattr(self.conversations, "embedding_service", None)
         required = getattr(type(service), "requires_answerability_gate", None)
@@ -713,23 +789,39 @@ class MemoryRetriever:
     async def _filter_answerable(
         self,
         query: Union[str, _RetrievalQuery],
-        scored: List[Tuple[Dict[str, Any], float, Dict[str, float]]],
+        scored: List[_Scored],
         *,
         session_id: Optional[str] = None,
-    ) -> List[Tuple[Dict[str, Any], float, Dict[str, float]]]:
+    ) -> List[_Scored]:
+        """The candidates the judge says answer, or exact evidence if it failed."""
         query = _RetrievalQuery.of(query)
-        semantic_order = sorted(
-            scored, key=lambda item: item[2]["semantic"], reverse=True
+        answered = await self._judge_answerable(query, scored, session_id=session_id)
+        return await self._lexical_evidence(query, scored) if answered is None else answered
+
+    async def _lexical_evidence(
+        self, query: _RetrievalQuery, scored: List[_Scored]
+    ) -> List[_Scored]:
+        """The candidates holding every query token, most relevant first."""
+        return await run_blocking_operation(
+            self._lexically_supported, query, _semantic_order(scored)
         )
+
+    async def _judge_answerable(
+        self,
+        query: _RetrievalQuery,
+        scored: List[_Scored],
+        *,
+        session_id: Optional[str] = None,
+    ) -> Optional[List[_Scored]]:
+        """The candidates the judge says answer, or None when it gave no verdict."""
+        semantic_order = _semantic_order(scored)
         if self.answerability_gate is None:
             self.answerability_stats["failures"] += 1
             logger.warning(
                 "Embedding model requires answerability filtering but no judge "
                 "is configured; retaining lexical evidence only"
             )
-            return await run_blocking_operation(
-                self._lexically_supported, query, semantic_order
-            )
+            return None
         decision = await self.answerability_gate.filter(
             query.text,
             [
@@ -757,9 +849,7 @@ class MemoryRetriever:
                 "Memory answerability degraded to exact lexical evidence: %s",
                 decision.reason,
             )
-            return await run_blocking_operation(
-                self._lexically_supported, query, semantic_order
-            )
+            return None
         return [
             item for item in semantic_order
             if str(item[0].get("id")) in decision.answerable_ids
