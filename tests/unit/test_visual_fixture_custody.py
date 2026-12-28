@@ -853,6 +853,37 @@ async def test_a_tag_moved_to_an_image_that_keeps_another_tag_is_reported_as_pos
 
 
 @pytest.mark.asyncio
+async def test_a_tag_moved_before_the_first_listing_is_reported_the_same_and_its_loser_is_unnamed():
+    """#4759: the move need not fall between the two listings. Moved from the
+    run's own ``before_removal``, after the ownership inspection and before
+    anything is listed, it is refused alike, and nothing the run records names
+    the image that lost the tag: Docker reports the untag by the tag alone."""
+    daemon, window, step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    custody = _custody()
+    listings_when_moved = []
+
+    def before_removal(resource):
+        if resource == "image":
+            listings_when_moved.append(daemon.commands.count(["image", "ls", "-aq", "--no-trunc"]))
+            _move_tag(daemon, final, other)
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window, before_removal=before_removal)
+    assert listings_when_moved == [0]  # Moved before any image was listed.
+    observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
+    assert custody["cleanup_refusals"] == [
+        f"the removal left images proven to be the run's: {sorted([final, step])}",
+        (f"{observed}: consistent with the tag having moved to another image, which lost it;"
+         " that image cannot be named (#4670)"),
+    ]
+    assert custody["image_removal"]["untagged"] == [TAG]
+    assert custody["image_removal"]["removed"] == []
+    assert other not in repr(custody)
+    assert daemon.images[other]["tags"] == ["other:keep"]
+
+
+@pytest.mark.asyncio
 async def test_a_tag_moved_to_an_image_with_no_other_tag_is_caught_by_the_list_check_alone():
     daemon, window, step, final = _built()
     other = daemon.image("other")

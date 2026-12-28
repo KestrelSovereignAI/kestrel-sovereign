@@ -109,9 +109,14 @@ So a run that uses this module does these things:
   between the two listings looks like a deletion beyond the run, a false
   refusal. An image deleted and recreated with the same ID between them is
   not seen. A moved tag is reported, but the image that lost it cannot be
-  named: the tag arrived and left between the two listings (#4670). That
-  limit would be lifted by a Docker API that removes a tag only while it
-  still names a given image.
+  named. The run reads where its tag points once, at the ownership
+  inspection; the tag can move at any time after that, before the first
+  listing included, and the removal takes it from wherever it then points.
+  Docker reports that by the tag alone (``Untagged: <tag>``, on both stores),
+  and the listings record image IDs, which losing a tag does not change
+  (#4670). Reading the tag again before the removal would narrow the window,
+  not close it. That limit would be lifted by a Docker API that removes a tag
+  only while it still names a given image.
 * Before each removal, once custody names what it will remove, it calls the
   run's ``before_removal``, which writes custody down. A removal cannot be
   undone, so one that custody could not name is not made.
