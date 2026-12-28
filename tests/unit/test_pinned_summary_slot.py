@@ -21,7 +21,7 @@ from kestrel_sovereign.agent.context_manager import (
 )
 from kestrel_sovereign.agent.context_stages import (
     ContextAssembly, ContextBuildMode, PinnedSummary, ReplayedMessage, build_memory_section,
-    latest_exchange, opens_exchange,
+    build_rag_section, latest_exchange, opens_exchange,
 )
 from kestrel_sovereign.agent.orchestrator_engine import OrchestratorEngineMixin
 from kestrel_sovereign.agent.pinned_summary import (
@@ -593,6 +593,79 @@ def words(chat, share: float) -> str:
     count, sentence = chat.manager.counter.count, "Synthetic governing clause for this test agent. "
     total = create_budget(chat.manager.model, elastic=True).total_budget
     return sentence * int(total * share / (count(sentence * 100) / 100))
+
+
+def fill_sections(chat, monkeypatch, *, episodes: float) -> dict:
+    """Episodes of a fixed share of the budget, and recall and documents that fill
+    the ``share`` of their slices the returned dict says."""
+    count, filled = chat.manager.counter.count, {"share": 0.0}
+
+    def text(tokens: int) -> str:
+        return " a" * (tokens - 60) if tokens > 60 else ""
+
+    async def stored(**_options):
+        return [{"id": 1}]
+
+    async def recall(_budget, *_args, max_tokens, **_options):
+        block = text(int(max_tokens * filled["share"]))
+        return build_memory_section(block, count) if block else None
+
+    async def documents(budget, *_args, **_options):
+        block = text(int(budget.rag * filled["share"]))
+        return build_rag_section(block, count) if block else None
+
+    builder = chat.manager.context_builder
+    monkeypatch.setattr(builder, "get_episodes_for_context", stored)
+    monkeypatch.setattr(builder, "format_episodes_for_context", lambda _rows: words(chat, episodes))
+    monkeypatch.setattr(chat.manager, "_produce_memories", recall)
+    monkeypatch.setattr(chat.manager, "_produce_rag", documents)
+    return filled
+
+
+async def test_what_recall_leaves_unused_never_moves_the_history_beside_the_slot(chat, monkeypatch):
+    """Also when released slack does not cover the slot and history pays the rest.
+
+    Slack released before the slot depends only on text sent ahead of the
+    history. Slack released after it changes with every query.
+    """
+    await add_summary(chat, FACT + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    await add_messages(chat, [f"message {n} " + words(chat, 0.011) for n in range(38)])
+    chat.constitution = words(chat, 0.12)
+    filled = fill_sections(chat, monkeypatch, episodes=0.33)
+    sent, paid, totals = [], set(), []
+    for turn in range(2, 7):  # Two turns more, and the history outgrows its slice by a chunk.
+        filled["share"] = (0.0, 1.0, 0.5)[turn % 3]
+        assembly, _ = await chat.turn(question(turn))
+        sent.append(assembly.messages)
+        paid.add((assembly.pinned_summary.from_history, assembly.system_prompt))
+        totals.append(chat.built.total_tokens)
+        assert len(assembly.formatted_history) < 40, "the history must be over its slice"
+    ((from_history, _),) = paid
+    assert 0 < from_history < sent[0][0].tokens, "history must pay a part of the slot"
+    assert max(totals) - min(totals) > 5_000, "what recall leaves must vary"
+    for earlier, later in zip(sent, sent[1:]):
+        assert later[:len(earlier)] == earlier, "the slot and history form one stable prefix"
+
+
+async def test_the_history_beside_the_slot_moves_only_with_the_text_ahead_of_it(chat, monkeypatch):
+    """A larger system prompt leaves less slack, so history pays more of the slot.
+
+    The changed prompt has already ended the cached prefix ahead of the slot.
+    The earlier prompt brings the earlier messages back, byte for byte.
+    """
+    await add_summary(chat, FACT + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    await add_messages(chat, [f"message {n} " + words(chat, 0.011) for n in range(38)])
+    fill_sections(chat, monkeypatch, episodes=0.14)
+    plans = []
+    for system_share in (0.3, 0.6, 0.3):
+        chat.constitution = words(chat, system_share)
+        plans.append(await chat.plan(FOLLOW_UP))
+    usual, larger, again = plans
+    assert len(larger.formatted_history) < len(usual.formatted_history)
+    assert larger.system_prompt != usual.system_prompt
+    assert (again.system_prompt, again.messages) == (usual.system_prompt, usual.messages)
 
 
 async def test_a_slot_the_budget_cannot_pay_for_is_left_out_whole(chat, monkeypatch):

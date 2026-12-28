@@ -2196,10 +2196,16 @@ class ContextManager:
 
         Sizes against the elastic *effective* ceiling (own remaining + pool)
         so released slack from finalized sections grows the slice (codex
-        round 1 #2). The lumpy anchor (#1430) uses the STATIC ``budget.history``
-        ceiling so per-turn RAG/memory/episode slack variance doesn't disturb
-        the anchor position (codex round 2 P2), keeping the ``messages[-2]`` /
-        ``messages[-4]`` cache markers byte-stable. Then it pre-trims
+        round 1 #2). The lumpy anchor (#1430) uses the ``budget.history``
+        ceiling, which no slack is added to, so per-turn RAG/memory slack
+        variance doesn't disturb the anchor position (codex round 2 P2),
+        keeping the ``messages[-2]`` / ``messages[-4]`` cache markers
+        byte-stable. What a pinned summary took from that slice is already
+        gone from it. That part depends on the tool schemas, the system prompt
+        and its episodes, all sent ahead of the history, so when it changes
+        the cached prefix has already ended. A ceiling that ignored it would
+        promise history more than is left, and the cut would then follow what
+        recall leaves unused. Then it pre-trims
         wrap-overhead overshoot (codex round 2 P1) and applies the lumpy prune
         safety net.
         """

@@ -276,9 +276,12 @@ with the pinned summary and the history.
 Within that at-most-50-entry production preload, history is not continuously
 squeezed by a few messages on every turn.
 `compute_lumpy_anchor()` selects a suffix that fits a stable target. The anchor
-uses the section's **static history allocation**, rather than the turn's
-temporary elastic slack, so a small change in retrieved material does not move
-the history boundary.
+uses the section's **history allocation**, rather than the turn's temporary
+elastic slack, so a small change in retrieved material does not move the
+history boundary. The part of a pinned summary that history pays for comes off
+that allocation first. It depends only on the tool schemas and the system
+prompt with its episodes. Those are sent ahead of the history, so a change in
+them has already ended the cached prefix.
 
 When the window must shrink, Kestrel drops an older chunk and targets 75% of
 the available budget by default. `KESTREL_PRUNE_TARGET_FRAC` can configure that
