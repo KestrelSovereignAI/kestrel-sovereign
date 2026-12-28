@@ -1117,7 +1117,8 @@ async def test_the_window_starts_where_the_daemon_s_clock_says_in_every_shape_it
     other = daemon.image("other", tags=["other:keep"])
     theirs = daemon.image("theirs", tags=["theirs:a", "theirs:b"])
     daemon.images[theirs]["tags"].remove("theirs:b")
-    daemon.emit("untag", theirs, theirs)  # A tick or more before the run reads the window's start.
+    daemon.clock += 10  # The daemon has run a while, so a start misread as earlier would reach back past this:
+    daemon.emit("untag", theirs, theirs)  # a few ticks before the run reads the window's start.
     daemon.before_removal = lambda: _move_tag(daemon, final, other)
     custody = _custody()
 
