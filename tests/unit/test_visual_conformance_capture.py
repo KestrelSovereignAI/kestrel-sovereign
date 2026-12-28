@@ -26,6 +26,8 @@ OWNER = "d" * 64
 NAME = "kestrel-visual-" + OWNER
 INFO_ARGS = ("info", "--format", "{{json .}}")
 VERSION_ARGS = ("version", "--format", "{{json .}}")
+# The daemon's clock, which build custody reads just before removing the run's image (rv-4770-1).
+CLOCK_ARGS = ("info", "--format", "{{.SystemTime}}")
 INFO = {
     "ID": "fixture-daemon",
     "ServerVersion": "29.8.2",
@@ -630,6 +632,8 @@ class ScriptedDaemon:
             return cli(current)
         if tuple(arguments) == VERSION_ARGS:
             return cli(self.version)
+        if tuple(arguments) == CLOCK_ARGS:
+            return b"2026-12-28T00:00:00.000000000Z\n"
         if arguments[0] == "build":
             self.identity = arguments[arguments.index("--label") + 1].partition("=")[2]
             self.tag = arguments[arguments.index("--tag") + 1]

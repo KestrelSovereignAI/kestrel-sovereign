@@ -1074,15 +1074,16 @@ async def test_two_untag_events_naming_the_run_s_tag_leave_the_move_unsettled():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ResourceOutcomeUnknown("docker_transport_outcome_unknown"),
-                                     ValueError("not one event per line")], ids=["unreadable", "malformed"])
+@pytest.mark.parametrize("failure", [ResourceOutcomeUnknown("docker_transport_outcome_unknown"), b"not json\n",
+                                     b'"an event"\n', b'{"Type": "image", "Action": "untag"}\n'],
+                         ids=["unreadable", "not-json", "not-an-object", "untag-without-actor"])
 async def test_events_that_cannot_be_read_keep_today_s_possible_wording_and_the_same_outcome(failure):
     """rv-4770-1 conditions 1 and 7: a failed or malformed read settles nothing and changes nothing else."""
     daemon, window, step, final = _built()
     other = daemon.image("other", tags=["other:keep"])
     daemon.before_removal = lambda: _move_tag(daemon, final, other)
-    if isinstance(failure, ValueError):
-        daemon.events_output = b"not json\n"
+    if isinstance(failure, bytes):
+        daemon.events_output = failure
     else:
         daemon.events_failure = failure
     custody = _custody()
