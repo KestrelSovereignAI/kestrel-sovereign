@@ -2072,12 +2072,66 @@ class StrategicMemoryFeature(Feature):
             await self._reindex_ledger(snapshot)
         return result
 
+    def _search_matches(self, matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Keep live search results, but only address unique, persisted rows.
+
+        A failed save may leave edits in memory. Check the full saved section
+        once, since a duplicate ID may live outside the query or its limit.
+        """
+        snapshot = self._ledger.persisted_snapshot
+        saved = dict(snapshot.data) if snapshot and snapshot.confirmed_persisted else {}
+        sections = {"pattern": PATTERN_SECTION, "blocker": BLOCKER_SECTION}
+        by_id: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {}
+        for kind in {match["kind"] for match in matches}:
+            section = sections[kind]
+            for row in section.rows(saved):
+                key = (kind, section.row_id(row))
+                by_id[key] = None if key in by_id else row
+
+        results = []
+        agent_id = self._projection_agent_id()
+        for match in matches:
+            kind, row = match["kind"], match["row"]
+            section = sections[kind]
+            key = (kind, section.row_id(row))
+            result = {
+                "id": match["id"],
+                "kind": kind,
+                "score": match["score"],
+                "row": row,
+                "retired": not match["active"],
+            }
+            if not agent_id:
+                reason = "no_agent_identity"
+            elif not section.is_projectable(row):
+                reason = "empty_text"
+            elif key in by_id and by_id[key] is None:
+                reason = "ambiguous_id"
+            elif not match["id"].strip() or by_id.get(key) != row:
+                reason = "unconfirmed_row"
+            else:
+                result.update(
+                    projection_status="unchecked",
+                    recall_get={
+                        "node_type": section.node_type,
+                        "item_id": section.node_id(agent_id, row),
+                    },
+                )
+                results.append(result)
+                continue
+            result.update(
+                recall_get=None, projection_status="unavailable", projection_reason=reason
+            )
+            results.append(result)
+        return results
+
     @tool(
         name="strategy_search",
         description=(
             "Search the strategy ledger (learned patterns and blockers) by "
-            "keyword. This is the query path that replaced dumping the whole "
-            "log into the system prompt."
+            "keyword. A match's recall_get arguments request a scoped read, "
+            "subject to projection and permissions. Use its row id for edits. "
+            "Retired reads need include_retired."
         ),
         category=ToolCategory.MEMORY,
         command_prefix="!strategy-search",
@@ -2161,15 +2215,7 @@ class StrategicMemoryFeature(Feature):
                 "query": query,
                 "kind": kind,
                 "count": len(matches),
-                "matches": [
-                    {
-                        "id": m["id"],
-                        "kind": m["kind"],
-                        "score": m["score"],
-                        "row": m["row"],
-                    }
-                    for m in matches
-                ],
+                "matches": self._search_matches(matches),
             },
         )
 
