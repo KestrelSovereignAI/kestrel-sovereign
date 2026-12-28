@@ -600,9 +600,10 @@ def words(chat, share: float) -> str:
     return sentence * int(total * share / (count(sentence * 100) / 100))
 
 
-def fill_sections(chat, monkeypatch, *, episodes: float) -> dict:
+def fill_sections(chat, monkeypatch, *, episodes: float, vary_documents: bool = True) -> dict:
     """Episodes of a fixed share of the budget, and recall and documents that fill
-    the ``share`` of their slices the returned dict says."""
+    the ``share`` of their slices the returned dict says. Documents fill half of
+    theirs on every turn unless they are to vary."""
     count, filled = chat.manager.counter.count, {"share": 0.0}
 
     def text(tokens: int) -> str:
@@ -616,7 +617,7 @@ def fill_sections(chat, monkeypatch, *, episodes: float) -> dict:
         return build_memory_section(block, count) if block else None
 
     async def documents(budget, *_args, **_options):
-        block = text(int(budget.rag * filled["share"]))
+        block = text(int(budget.rag * (filled["share"] if vary_documents else 0.5)))
         return build_rag_section(block, count) if block else None
 
     builder = chat.manager.context_builder
@@ -627,7 +628,10 @@ def fill_sections(chat, monkeypatch, *, episodes: float) -> dict:
     return filled
 
 
-async def test_what_recall_leaves_unused_never_moves_the_history_beside_the_slot(chat, monkeypatch):
+@pytest.mark.parametrize("varies", ["recall alone", "recall and documents"])
+async def test_what_recall_leaves_unused_never_moves_the_history_beside_the_slot(
+    chat, monkeypatch, varies,
+):
     """Also when released slack does not cover the slot and history pays the rest.
 
     Slack released before the slot depends only on text sent ahead of the
@@ -637,7 +641,8 @@ async def test_what_recall_leaves_unused_never_moves_the_history_beside_the_slot
     await chat.turn(asks_for("amber"))
     await add_messages(chat, [f"message {n} " + words(chat, 0.011) for n in range(38)])
     chat.constitution = words(chat, 0.12)
-    filled = fill_sections(chat, monkeypatch, episodes=0.33)
+    filled = fill_sections(
+        chat, monkeypatch, episodes=0.33, vary_documents=varies == "recall and documents")
     sent, paid, totals = [], set(), []
     for turn in range(2, 7):  # Two turns more, and the history outgrows its slice by a chunk.
         filled["share"] = (0.0, 1.0, 0.5)[turn % 3]
@@ -648,7 +653,8 @@ async def test_what_recall_leaves_unused_never_moves_the_history_beside_the_slot
         assert len(assembly.formatted_history) < 40, "the history must be over its slice"
     ((from_history, _),) = paid
     assert 0 < from_history < sent[0][0].tokens, "history must pay a part of the slot"
-    assert max(totals) - min(totals) > 5_000, "what recall leaves must vary"
+    assert max(totals) - min(totals) > (5_000 if "documents" in varies else 2_000), (
+        "what recall leaves must vary")
     for earlier, later in zip(sent, sent[1:]):
         assert later[:len(earlier)] == earlier, "the slot and history form one stable prefix"
 
