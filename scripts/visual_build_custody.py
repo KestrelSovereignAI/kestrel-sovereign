@@ -43,6 +43,23 @@ Measured on fresh 29.10.2 daemons on 2026-12-27 (kestrel-sovereign#4674):
 * On the classic store too, removing the tag pruned a cached parent that
   predated the build.
 
+Measured on fresh 29.10.2 daemons on 2026-12-28, on both stores
+(kestrel-sovereign#4670):
+
+* When the run's tag has moved to an image that keeps another tag, removing
+  it deletes nothing and leaves the run's image, with no tag, digest or
+  child. When the tag has moved to an image with no other tag, that image is
+  deleted.
+* When the run's image carries another tag, removing the run's tag deletes
+  nothing, and the run's image keeps that tag.
+* When an image was built ``FROM`` the run's image, the classic store deletes
+  nothing and keeps the run's image. The containerd store also keeps it, and
+  ``image inspect`` still finds it, although it prints ``Deleted:`` for it;
+  it deletes the image's parent step. On both, the child names the run's
+  image as its ``Parent``.
+* On the containerd store, ``image ls -aq`` prints an image once per tag, so
+  a listing must be read as a set.
+
 Nothing observes when a legacy build ends once its client is gone. A step or
 the tag could land after any snapshot this module takes. A build whose end was
 not observed is therefore never confirmed clean, whatever the snapshots show.
@@ -53,11 +70,13 @@ So a run that uses this module does these things:
 * It finds the images and containers that carry the run's label, listing
   with ``-a``, whether or not the image is still tagged. An image ID would only be
   recorded after the build succeeds.
-* It records the untagged images that appeared while an unfinished build ran.
-  Their only removal would be by ID, and removing images by ID is not done
-  here, because its behaviour with shared references and retags is unproven.
-  Any such image leaves cleanup unconfirmed, so an operator must check it
-  with ``docker image history <id>`` before removing it.
+* After the removal, it records each untagged image that appeared during the
+  build and is still there. If an unfinished build tagged its final image,
+  removing that tag prunes the parents that appeared since the build started;
+  any other untagged image could only be removed by ID. Removing images by ID
+  is not done here, because its behaviour with shared references and retags
+  is unproven. Any such image leaves cleanup unconfirmed, so an operator must
+  check it with ``docker image history <id>`` before removing it.
 * It records, but does not remove, images that arrived during the build
   with a tag or a digest. These are the base image it pulled, or another
   client's images. Confirmed cleanup means nothing this run *built* remains.
@@ -75,16 +94,24 @@ So a run that uses this module does these things:
   ``Deleted:`` lines for this: on the classic store they also name layers. An
   image removed beyond the proof, or a proven one left behind, is recorded
   and raised, and nothing is repaired. This catches the tag moving, between
-  the inspection and the removal, to an image whose last tag it was: Docker
-  then deletes that image. A tag moved to an image that keeps another tag
+  the inspection and the removal, to an image whose last tag it was and on
+  which no image depends: Docker then deletes that image. A tag moved to an image that keeps another tag
   deletes nothing; the run's own image then stays and is refused as left
-  behind, but the other image's lost tag is neither named nor repaired
-  (#4670).
+  behind.
+* When a removal deletes nothing while the run's tag goes and its image
+  stays, it is refused naming what the daemon shows (ruling rv-4670-1): the
+  image's other references and the images whose ``Parent`` it is, either of
+  which can keep it. With neither, the observation is called consistent with
+  the tag having moved to another image, which lost it; with either, the move
+  is listed as possible only. Nothing is repaired.
 
-  The check has two known limits. Another client deleting its own image
+  The checks have three known limits. Another client deleting its own image
   between the two listings looks like a deletion beyond the run, a false
   refusal. An image deleted and recreated with the same ID between them is
-  not seen.
+  not seen. A moved tag is reported, but the image that lost it cannot be
+  named: the tag arrived and left between the two listings (#4670). That
+  limit would be lifted by a Docker API that removes a tag only while it
+  still names a given image.
 * Before each removal, once custody names what it will remove, it calls the
   run's ``before_removal``, which writes custody down. A removal cannot be
   undone, so one that custody could not name is not made.
@@ -96,9 +123,38 @@ So a run that uses this module does these things:
 Labels prove less than they appear to. Docker copies an image's labels into
 every container run from it, and into every image built ``FROM`` it. So a
 container, or a derived image, that another client creates from the run's
-image passes the label checks. That, and the tag race above, are why both
+image passes the label checks. If such an image takes the run's tag before
+the run inspects the tag, it is recorded and removed as the run's image, and
+cleanup can be confirmed. That, and the tag race above, are why both
 runs require an isolated, disposable daemon that no other client changes
 during the run.
+
+What a run's custody records from this module (``custody.json`` for the
+adapters verifier, which is not a private file):
+
+* ``image_store``: the storage driver and the snapshotter the daemon reports,
+  and nothing else about its storage.
+* ``owned_images_found``, ``owned_images_left`` and ``owned_containers_left``:
+  by full ID, every image and container carrying the run's label. As above,
+  these can include ones another client made from the run's image.
+* ``cleanup_refusals``, naming each refused container by the first 12
+  characters of its ID; ``forced_cleanup_containers``, by full ID, when the run
+  forces.
+* ``image_id`` once the label proves it, ``prunable_parents``,
+  ``unproven_parents``, and ``image_removal``: the command, Docker's report,
+  the images removed and proven, and, for a removal that deleted nothing
+  after which the tag is gone and the run's image remains, ``kept``: that
+  image's other references and the images built from it.
+* ``referenced_images_arrived_during_build``: images that appeared during the
+  build with a tag or a digest, with those references; the pulled base, or
+  another client's images.
+* ``build_orphan_candidates``: untagged images that appeared during the build
+  and remain, each with the step that created it (its ``CreatedBy`` text).
+* ``build_end_observed``.
+
+``referenced_images_arrived_during_build`` and ``build_orphan_candidates``
+can name another client's images and their step text; on the required
+isolated daemon there are none.
 """
 
 import json
@@ -171,6 +227,42 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     proven = {image["Id"], *(() if unproven else parents)}
     before_removal("image")
     custody["image_removal"] = await remove_and_compare(boundary, removal, proven, refusals)
+
+
+async def _explain_a_removal_that_deleted_nothing(boundary, *, tag, image_id, record, refusals):
+    """Say what the daemon shows when the run's tag went and its image stayed (ruling rv-4670-1).
+
+    Measured on both stores on 29.10.2 (#4670): removing the run's tag deletes
+    nothing, and leaves the run's image, when the tag had moved to an image
+    that keeps another tag, when the run's image carries another reference,
+    and, on the classic store, when an image built from it depends on it. The
+    last two leave evidence on the run's image (its references) or on the
+    daemon (an image whose ``Parent`` it is); a moved tag leaves none. The
+    refusal names whichever evidence it finds, read after the removal, as able
+    to keep the image, and lists a move as possible; with neither, it calls the
+    observation consistent with a move. It asserts no cause. Nothing is
+    repaired.
+    """
+    if await _image(boundary, tag) is not None:
+        return
+    kept = await _image(boundary, image_id)
+    if kept is None:
+        return
+    references = [*(kept.get("RepoTags") or ()), *(kept.get("RepoDigests") or ())]
+    children = []
+    for candidate in sorted(await _all_images(boundary)):
+        inspected = await _image(boundary, candidate)
+        if inspected is not None and inspected.get("Parent") == image_id:
+            children.append(candidate)
+    record["kept"] = {"references": references, "children": children}
+    observed = f"the run's tag is gone, its image {image_id} is still present, and nothing was deleted"
+    moved = "the tag having moved to another image, which lost it; that image cannot be named (#4670)"
+    causes = [*([f"other references {references}"] if references else ()),
+              *([f"images built from it {children}"] if children else ())]
+    if causes:
+        refusals.append(f"{observed}: it has {' and '.join(causes)}, which can keep it; also possible: {moved}")
+    else:
+        refusals.append(f"{observed}: consistent with {moved}")
 
 
 async def remove_and_compare(boundary, removal, proven, refusals):
@@ -314,6 +406,12 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     custody["build_orphan_candidates"] = orphans
     custody["referenced_images_arrived_during_build"] = arrived
     custody["build_end_observed"] = window is None or window.after is not None
+    removal = custody.get("image_removal")
+    if removal is not None and not removal["removed"]:
+        # Last, once what was left is recorded: it inspects every image, and a
+        # failure there must not lose that record.
+        await _explain_a_removal_that_deleted_nothing(boundary, tag=tag, image_id=custody["image_id"],
+                                                      record=removal, refusals=refusals)
     if refusals:
         raise RuntimeError("refusing cleanup: " + "; ".join(refusals))
     return custody["build_end_observed"] and not (

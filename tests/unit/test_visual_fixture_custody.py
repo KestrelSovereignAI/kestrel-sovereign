@@ -740,6 +740,24 @@ async def test_custody_names_each_removal_before_it_happens():
     assert done_after == [["container", "rm", "--force", "worker".ljust(64, "c")]]
 
 
+@pytest.mark.asyncio
+async def test_a_container_carrying_the_label_after_the_removals_leaves_cleanup_unconfirmed():
+    """A container that appears after the scan, carrying the run's label, is recorded as left.
+
+    Every removal succeeds and every image is accounted for, so only the final
+    listing of containers stands between this run and a confirmed cleanup.
+    """
+    daemon, window, step, _final = _built_with_a_worker()
+    base = daemon.images[step]["parent"]
+    daemon.after_removal = lambda: daemon.container("late", base, PROOF)
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is False
+    assert custody["owned_containers_left"] == ["late".ljust(64, "c")]
+    assert custody["owned_images_left"] == [] and custody["build_orphan_candidates"] == {}
+    assert custody["unproven_parents"] == [] and custody["build_end_observed"] is True
+
+
 @pytest.mark.parametrize("refused", ["container", "image"])
 @pytest.mark.asyncio
 async def test_a_removal_custody_cannot_name_is_not_made(refused):
@@ -793,3 +811,192 @@ async def test_a_run_that_forces_no_containers_leaves_one_on_its_image_and_the_i
     assert not any(command[:2] in (["container", "rm"], ["image", "rm"]) for command in daemon.commands)
     assert custody["forced_cleanup_containers"] == []
     assert custody["owned_containers_left"] == ["worker".ljust(64, "c")]
+
+
+def _built():
+    """A completed build of the run's image on a tagged base, with no container left on it."""
+    daemon = Daemon()
+    base = daemon.image("base", tags=["alpine:3.19"])
+    window = BuildWindow(frozenset(daemon.images))
+    step = daemon.image("step", parent=base)
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
+    window.after = frozenset(daemon.images)
+    return daemon, window, step, final
+
+
+def _move_tag(daemon, source, target):
+    """Another client moves the run's tag between the inspection and the removal."""
+    daemon.images[source]["tags"].remove(TAG)
+    daemon.images[target]["tags"].append(TAG)
+
+
+@pytest.mark.asyncio
+async def test_a_tag_moved_to_an_image_that_keeps_another_tag_is_reported_as_possibly_moved():
+    """rv-4670-1: nothing is deleted and the run's image stays; with no other cause shown, the move is named."""
+    daemon, window, step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
+    assert custody["cleanup_refusals"] == [
+        f"the removal left images proven to be the run's: {sorted([final, step])}",
+        (f"{observed}: consistent with the tag having moved to another image, which lost it;"
+         " that image cannot be named (#4670)"),
+    ]
+    assert custody["image_removal"]["removed"] == []
+    assert custody["image_removal"]["kept"] == {"references": [], "children": []}
+    assert custody["owned_images_left"] == [final]
+    assert daemon.images[other]["tags"] == ["other:keep"]
+
+
+@pytest.mark.asyncio
+async def test_a_tag_moved_to_an_image_with_no_other_tag_is_caught_by_the_list_check_alone():
+    daemon, window, step, final = _built()
+    other = daemon.image("other")
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"] == [
+        f"the removal reached beyond the run: removed {[other]}",
+        f"the removal left images proven to be the run's: {sorted([final, step])}",
+    ]
+    assert "kept" not in custody["image_removal"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_image_kept_for_another_reference_names_it_and_lists_the_move_as_possible():
+    daemon, window, _step, final = _built()
+    daemon.before_removal = lambda: daemon.images[final]["tags"].append("other:ref")
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
+    assert custody["cleanup_refusals"][-1] == (
+        f"{observed}: it has other references ['other:ref'], which can keep it;"
+        " also possible: the tag having moved to another image, which lost it; that image cannot be named (#4670)")
+    assert custody["image_removal"]["kept"] == {"references": ["other:ref"], "children": []}
+
+
+@pytest.mark.asyncio
+async def test_a_run_image_kept_for_an_image_built_from_it_names_that_image():
+    """Measured on the classic store: removing the tag of an image with a child untags it and deletes nothing."""
+    daemon, window, _step, final = _built()
+    child = daemon.image("child", tags=["child:1"], labels=PROOF, parent=final)
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
+    assert custody["cleanup_refusals"][-1] == (
+        f"{observed}: it has images built from it {[child]}, which can keep it;"
+        " also possible: the tag having moved to another image, which lost it; that image cannot be named (#4670)")
+    assert custody["image_removal"]["kept"] == {"references": [], "children": [child]}
+    assert custody["owned_images_left"] == sorted([final, child])
+
+
+@pytest.mark.asyncio
+async def test_a_correct_removal_reports_no_kept_image():
+    daemon, window, step, final = _built()
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is True
+    assert custody["cleanup_refusals"] == []
+    assert custody["image_removal"]["removed"] == sorted([final, step])
+    assert "kept" not in custody["image_removal"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_image_kept_for_both_causes_names_both():
+    daemon, window, _step, final = _built()
+    child = daemon.image("child", tags=["child:1"], labels=PROOF, parent=final)
+    daemon.before_removal = lambda: daemon.images[final]["tags"].append("other:ref")
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
+    assert custody["cleanup_refusals"][-1] == (
+        f"{observed}: it has other references ['other:ref'] and images built from it"
+        f" {[child]}, which can keep it; also possible: the tag having moved to another image, which lost it;"
+        " that image cannot be named (#4670)")
+
+
+@pytest.mark.asyncio
+async def test_a_tag_back_on_the_run_image_after_the_removal_is_not_reported_as_gone():
+    """Another client tags the run's image again as the removal returns: the tag is not gone, so no cause is claimed."""
+    daemon, window, step, final = _built()
+    daemon.before_removal = lambda: daemon.images[final]["tags"].append("other:ref")
+    daemon.after_removal = lambda: daemon.images[final]["tags"].append(TAG)
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"] == [f"the removal left images proven to be the run's: {sorted([final, step])}"]
+    assert "kept" not in custody["image_removal"]
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_while_explaining_a_kept_image_keeps_the_record_of_what_was_left():
+    """Review P3: the explanation inspects every image, so it runs after what was left is recorded."""
+    daemon, window, step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    answer = daemon.invoke
+
+    async def invoke(arguments, **options):
+        if arguments == ["image", "inspect", other]:
+            raise TimeoutError("inspect timed out")
+        return await answer(arguments, **options)
+
+    daemon.invoke = invoke
+    custody = _custody()
+
+    with pytest.raises(TimeoutError):
+        await _retire(daemon, custody, window)
+    assert custody["owned_images_left"] == [final] and custody["owned_containers_left"] == []
+    assert custody["build_orphan_candidates"] == {step: "RUN step"} and custody["build_end_observed"] is True
+    assert custody["cleanup_refusals"] == [f"the removal left images proven to be the run's: {sorted([final, step])}"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_image_kept_for_a_digest_names_the_digest():
+    """A digest in another repository is a reference too (measured on the classic store, rv-4674-1)."""
+    daemon, window, _step, final = _built()
+    digest = "registry.example/other@sha256:" + "d" * 64
+    daemon.before_removal = lambda: daemon.images[final]["digests"].append(digest)
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["image_removal"]["kept"] == {"references": [digest], "children": []}
+    assert f"it has other references {[digest]}, which can keep it" in custody["cleanup_refusals"][-1]
+
+
+@pytest.mark.asyncio
+async def test_a_run_image_gone_before_it_is_explained_is_not_explained():
+    """Another client deletes the run's image after the removal's last listing: nothing is claimed about it."""
+    daemon, window, step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    removed = []
+    daemon.after_removal = lambda: removed.append(True)
+    answer = daemon.invoke
+
+    async def invoke(arguments, **options):
+        if removed and arguments == ["image", "inspect", TAG] and final in daemon.images:
+            daemon.images.pop(final)
+        return await answer(arguments, **options)
+
+    daemon.invoke = invoke
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"] == [f"the removal left images proven to be the run's: {sorted([final, step])}"]
+    assert "kept" not in custody["image_removal"]
