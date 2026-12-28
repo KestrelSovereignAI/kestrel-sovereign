@@ -162,6 +162,11 @@ async def test_a_pin_belongs_to_one_session(chat):
         chat.session_id = other
         assembly, _ = await chat.turn(FOLLOW_UP)
         assert assembly.pinned_summary is None and chat.built.pinned_summary_id is None
+    plan = await chat.manager.build_context_plan(
+        query=asks_for("amber"), constitution=chat.constitution, conversation_history=[],
+        include_rag=False)
+    assert "AMB-4417" in plan.assembly.dynamic_user_context
+    assert plan.pinned_summary_id is None, "there is no session to pin it for"
     chat.session_id = first
     assembly, _ = await chat.turn(FOLLOW_UP)
     assert "AMB-4417" in assembly.pinned_summary["content"]
