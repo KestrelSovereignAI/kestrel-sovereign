@@ -1153,8 +1153,8 @@ async def test_a_clock_that_cannot_be_read_after_the_removal_leaves_the_move_uns
     assert not any(command[0] == "events" for command in daemon.commands)
 
 
-def _incomplete(daemon):
-    return (f"the daemon holds {daemon.event_buffer} events and none from before the window's start,"
+def _incomplete(held):
+    return (f"none of the {held} events the daemon still held up to the window's end is from before its start,"
             " so the window's oldest may be lost")
 
 
@@ -1174,7 +1174,7 @@ async def test_a_window_that_fills_the_event_buffer_leaves_the_move_unsettled():
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
-    assert custody["cleanup_refusals"][-1] == _unsettled(final, _incomplete(daemon))
+    assert custody["cleanup_refusals"][-1] == _unsettled(final, _incomplete(daemon.event_buffer))
 
 
 @pytest.mark.asyncio
@@ -1195,8 +1195,9 @@ async def test_events_after_the_window_that_push_the_run_s_untag_out_leave_the_m
 
     async def invoke(arguments, **options):
         if arguments[0] == "events":
+            daemon.clock += 1  # Strictly after the window's end, before the read.
             while the_run_s_untag():
-                daemon.emit("tag", other, "later")  # After the window's end, before the read.
+                daemon.emit("tag", other, "later")
         return await answer(arguments, **options)
 
     daemon.invoke = invoke
@@ -1207,9 +1208,26 @@ async def test_events_after_the_window_that_push_the_run_s_untag_out_leave_the_m
     events = custody["image_removal"]["kept"]["events"]
     assert events["untag"] == [{"id": theirs, "name": theirs}]  # All the window still held of untags.
     assert events["attributed"] is None
-    assert custody["cleanup_refusals"][-1] == _unsettled(
-        final, "the daemon holds 256 events and none from before the window's start, so the window's oldest"
-        " may be lost")
+    assert daemon.commands.count(["events", "--since", "0", "--until", events["until"], "--format", "{{json .}}"]) == 1
+    assert custody["cleanup_refusals"][-1] == _unsettled(final, _incomplete(1))
+
+
+@pytest.mark.asyncio
+async def test_an_untag_from_before_the_window_is_not_counted_in_it():
+    """The read takes every event the daemon holds; only those from the window's start count. On the
+    classic store an older ID-named untag would otherwise leave the run's untag not the only one."""
+    daemon, window, _step, final = _built()
+    _on(daemon, "classic")
+    other = daemon.image("other", tags=["other:keep"])
+    earlier = daemon.image("earlier", tags=["earlier:a"])
+    daemon.emit("untag", earlier, earlier)  # Another client's, before the run's clock read.
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"][-1] == _moved(final, other)
+    assert custody["image_removal"]["kept"]["events"]["untag"] == [{"id": other, "name": other}]
 
 
 @pytest.mark.asyncio

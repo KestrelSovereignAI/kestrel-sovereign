@@ -342,8 +342,8 @@ async def _untag_events(boundary, since):
     evidence["untag"] = [{"id": event["Actor"]["ID"], "name": event["Actor"]["Attributes"].get("name")}
                          for event in window if event.get("Type") == "image" and event.get("Action") == "untag"]
     if not any(time < start for time, _ in held):
-        evidence["unsettled"] = (f"the daemon holds {len(held)} events and none from before the window's start,"
-                                 " so the window's oldest may be lost")
+        evidence["unsettled"] = (f"none of the {len(held)} events the daemon still held up to the window's end is"
+                                 " from before its start, so the window's oldest may be lost")
         return evidence, None
     return evidence, [(untag["id"], untag["name"]) for untag in evidence["untag"]]
 
