@@ -144,10 +144,11 @@ async def _build_run(boundary, context):
     return identity, tag, window
 
 
-async def _retire_refused(boundary, identity, tag, window, as_the_removal_starts, record):
+async def _retire_refused(boundary, identity, tag, window, as_the_removal_starts, record, custody):
+    """Retire into ``custody``, already in the evidence, so each write while it runs records it."""
     from kestrel_sovereign.visual_computer.docker import LABEL
 
-    custody = {"image_id": None, "forced_cleanup_containers": []}
+    custody.update({"image_id": None, "forced_cleanup_containers": []})
 
     def before_removal(resource):
         record()
@@ -160,7 +161,6 @@ async def _retire_refused(boundary, identity, tag, window, as_the_removal_starts
                                            window=window, before_removal=before_removal, force_containers=True)
     finally:
         record()
-    return custody
 
 
 @pytest.mark.asyncio
@@ -192,8 +192,8 @@ async def test_a_moved_tag_on_a_real_daemon(tmp_path):
     keep = "kestrel-custody-keep:" + identity
     _another_client(socket, config, "tag", BASE, keep)
     custody = evidence["moved_to_an_image_that_keeps_another_tag"] = {}
-    custody.update(await _retire_refused(boundary, identity, tag, window,
-                                         lambda: _another_client(socket, config, "tag", keep, tag), record))
+    await _retire_refused(boundary, identity, tag, window, lambda: _another_client(socket, config, "tag", keep, tag),
+                          record, custody)
     record()
     assert custody["image_removal"]["removed"] == []
     assert custody["image_removal"]["kept"] == {"references": [], "children": []}
@@ -215,7 +215,7 @@ async def test_a_moved_tag_on_a_real_daemon(tmp_path):
         _another_client(socket, config, "image", "rm", only)
 
     custody = evidence["moved_to_an_image_with_no_other_tag"] = {}
-    custody.update(await _retire_refused(boundary, identity, tag, window, move_to_its_last_tag, record))
+    await _retire_refused(boundary, identity, tag, window, move_to_its_last_tag, record, custody)
     record()
     assert custody["image_removal"]["removed"] == [other]
     assert custody["cleanup_refusals"][0] == f"the removal reached beyond the run: removed {[other]}"
@@ -225,8 +225,8 @@ async def test_a_moved_tag_on_a_real_daemon(tmp_path):
     identity, tag, window = await _build_run(boundary, context)
     extra = "kestrel-custody-extra:" + identity
     custody = evidence["run_image_with_another_reference"] = {}
-    custody.update(await _retire_refused(boundary, identity, tag, window,
-                                         lambda: _another_client(socket, config, "tag", tag, extra), record))
+    await _retire_refused(boundary, identity, tag, window, lambda: _another_client(socket, config, "tag", tag, extra),
+                          record, custody)
     record()
     assert custody["image_removal"]["removed"] == []
     assert extra in custody["image_removal"]["kept"]["references"]
@@ -243,7 +243,7 @@ async def test_a_moved_tag_on_a_real_daemon(tmp_path):
                           timeout=600)
     child = (await _inspect(boundary, child_tag))["Id"]
     custody = evidence["run_image_with_a_child"] = {}
-    custody.update(await _retire_refused(boundary, identity, tag, window, lambda: None, record))
+    await _retire_refused(boundary, identity, tag, window, lambda: None, record, custody)
     record()
     assert sorted(custody["owned_images_left"]) == sorted([custody["image_id"], child])
     if evidence["image_store"]["driver_type"] == "io.containerd.snapshotter.v1":

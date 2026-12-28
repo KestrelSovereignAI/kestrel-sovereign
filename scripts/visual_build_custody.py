@@ -139,8 +139,9 @@ adapters verifier, which is not a private file):
   forces.
 * ``image_id`` once the label proves it, ``prunable_parents``,
   ``unproven_parents``, and ``image_removal``: the command, Docker's report,
-  the images removed and proven, and, for a removal that deleted nothing,
-  ``kept``: the run's image's other references and the images built from it.
+  the images removed and proven, and, for a removal that deleted nothing
+  after which the tag is gone and the run's image remains, ``kept``: that
+  image's other references and the images built from it.
 * ``referenced_images_arrived_during_build``: images that appeared during the
   build with a tag or a digest, with those references; the pulled base, or
   another client's images.
@@ -148,8 +149,9 @@ adapters verifier, which is not a private file):
   and remain, each with the step that created it (its ``CreatedBy`` text).
 * ``build_end_observed``.
 
-The last two can name another client's images and their step text; on the
-required isolated daemon there are none.
+``referenced_images_arrived_during_build`` and ``build_orphan_candidates``
+can name another client's images and their step text; on the required
+isolated daemon there are none.
 """
 
 import json
@@ -221,10 +223,7 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     removal = ["image", "rm", tag] if not unproven else ["image", "rm", "--no-prune", tag]
     proven = {image["Id"], *(() if unproven else parents)}
     before_removal("image")
-    custody["image_removal"] = record = await remove_and_compare(boundary, removal, proven, refusals)
-    if not record["removed"]:
-        await _explain_a_removal_that_deleted_nothing(boundary, tag=tag, image_id=image["Id"], record=record,
-                                                      refusals=refusals)
+    custody["image_removal"] = await remove_and_compare(boundary, removal, proven, refusals)
 
 
 async def _explain_a_removal_that_deleted_nothing(boundary, *, tag, image_id, record, refusals):
@@ -402,6 +401,12 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     custody["build_orphan_candidates"] = orphans
     custody["referenced_images_arrived_during_build"] = arrived
     custody["build_end_observed"] = window is None or window.after is not None
+    removal = custody.get("image_removal")
+    if removal is not None and not removal["removed"]:
+        # Last, once what was left is recorded: it inspects every image, and a
+        # failure there must not lose that record.
+        await _explain_a_removal_that_deleted_nothing(boundary, tag=tag, image_id=custody["image_id"],
+                                                      record=removal, refusals=refusals)
     if refusals:
         raise RuntimeError("refusing cleanup: " + "; ".join(refusals))
     return custody["build_end_observed"] and not (

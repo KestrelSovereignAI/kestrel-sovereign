@@ -276,8 +276,9 @@ what it records; this section does not repeat it. For an operator:
   labels prove less than they appear to: Docker copies them into every
   container run from the image and every image built from it. On a shared
   daemon, another client's resources can pass those checks, and a moved tag
-  can cost another image that tag: the refusal says so but cannot name that
-  image (#4670).
+  can cost another image: that image is deleted if the tag was its last
+  (cleanup is refused, naming it), and otherwise only loses the tag (the
+  refusal says so but cannot name it, #4670).
 - Nothing is removed by image ID, and nothing is repaired. When cleanup is not
   confirmed, `custody.json` says why. Check what it names before removing
   anything by hand; for an untagged image, `docker image history <id>` shows

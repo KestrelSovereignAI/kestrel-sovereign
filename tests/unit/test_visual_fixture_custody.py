@@ -939,3 +939,26 @@ async def test_a_tag_back_on_the_run_image_after_the_removal_is_not_reported_as_
         await _retire(daemon, custody, window)
     assert custody["cleanup_refusals"] == [f"the removal left images proven to be the run's: {sorted([final, step])}"]
     assert "kept" not in custody["image_removal"]
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_while_explaining_a_kept_image_keeps_the_record_of_what_was_left():
+    """Review P3: the explanation inspects every image, so it runs after what was left is recorded."""
+    daemon, window, step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    answer = daemon.invoke
+
+    async def invoke(arguments, **options):
+        if arguments == ["image", "inspect", other]:
+            raise TimeoutError("inspect timed out")
+        return await answer(arguments, **options)
+
+    daemon.invoke = invoke
+    custody = _custody()
+
+    with pytest.raises(TimeoutError):
+        await _retire(daemon, custody, window)
+    assert custody["owned_images_left"] == [final] and custody["owned_containers_left"] == []
+    assert custody["build_orphan_candidates"] == {step: "RUN step"} and custody["build_end_observed"] is True
+    assert custody["cleanup_refusals"] == [f"the removal left images proven to be the run's: {sorted([final, step])}"]
