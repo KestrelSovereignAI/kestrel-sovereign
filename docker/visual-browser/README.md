@@ -293,14 +293,16 @@ which the visual product fixture also uses:
   have appeared during the build; for a build whose end was not observed,
   that means between its start and the cleanup.
 - It then checks the images that disappeared from `docker image ls -aq`
-  against the ones it proved: that image and the parents it may prune. An image removed beyond those, or
-  a proven one left behind, fails cleanup and is not repaired. This works the
-  same on the classic and containerd image stores (ruling rv-4674-1).
-- Untagged images that an unfinished build committed are recorded, never
-  removed: removal by image ID is not done (#4670). If the build got as far
+  against the ones it proved: that image and the parents it may prune. An
+  image removed beyond those, or a proven one left behind, fails cleanup and
+  is not repaired. This works the same on the classic and containerd image
+  stores (ruling rv-4674-1).
+- Removal by image ID is not done (#4670). If an unfinished build got as far
   as tagging its final image, that image is removed through its tag as
-  above. A build whose end was not observed,
-  such as one with an unknown outcome, never confirms cleanup.
+  above, which prunes the parents that appeared since the build started.
+  Any other untagged image the build committed is recorded, never removed.
+  A build whose end was not observed, such as one with an unknown outcome,
+  never confirms cleanup.
 - The image step forces no container. Containers are removed by the steps
   that made them: the release, the network peers, and a scenario's own
   servers, each with its own ownership proof. A container still on an image
