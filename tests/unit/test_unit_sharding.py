@@ -186,8 +186,9 @@ def _integration_trial(tmp_path, *, extra=(), conftest=''):
         (cwd / 'test_three.py').write_text("""import pytest
 
 @pytest.mark.parametrize('value', [1, 2])
-def test_group(value):
-    assert value > 0
+def test_group(value, subtests):
+    with subtests.test(value=value):
+        assert value > 0
 
 @pytest.mark.skip(reason="fixture absent")
 def test_skipped():

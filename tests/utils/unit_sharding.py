@@ -100,7 +100,15 @@ class _Shard:
 
     def pytest_runtest_logreport(self, report):
         # A setup skip has no call phase. Failures already fail the job.
-        if self.by_file and (report.when == 'call' or (report.when == 'setup' and report.skipped)):
+        if not self.by_file:
+            return
+        import pytest
+
+        # Subtests have their own reports for the same parent node. Only
+        # the parent result represents execution of the collected item.
+        if isinstance(report, pytest.SubtestReport):
+            return
+        if report.when == 'call' or (report.when == 'setup' and report.skipped):
             self.outcomes.append([report.nodeid, report.outcome])
 
     def pytest_runtestloop(self, session):
