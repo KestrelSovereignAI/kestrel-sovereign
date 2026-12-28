@@ -133,6 +133,131 @@ async def test_github_repos_endpoint_returns_plain_slug_list(monkeypatch):
     assert response.json() == ["KestrelSovereignAI/kestrel-sovereign"]
 
 
+def _configure(monkeypatch, github_section):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test")
+    monkeypatch.setattr(
+        github_endpoints, "load_section", lambda section: github_section, raising=False
+    )
+
+
+def _recording_handler(seen_urls):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(200, json=[])
+
+    return handler
+
+
+OUTSIDE_THE_CONFIGURED_ORGS = [
+    "other-org",
+    "../user/repos#",
+    "../users/octocat/repos#",
+    "KestrelSovereignAI/../../user",
+    "KestrelSovereignAI%2F..%2F..%2Fuser",
+    "KestrelSovereignAI#",
+    "KestrelSovereignAI?type=all",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("org", OUTSIDE_THE_CONFIGURED_ORGS)
+async def test_the_server_token_lists_no_org_outside_the_configured_orgs(
+    monkeypatch, org
+):
+    _configure(monkeypatch, {"orgs": ["KestrelSovereignAI"]})
+    seen_urls = []
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_recording_handler(seen_urls))
+    ) as client:
+        with pytest.raises(github_endpoints.HTTPException) as refused:
+            await github_endpoints.discover_accessible_repos(org=org, client=client)
+
+    assert refused.value.status_code == 403
+    assert seen_urls == []
+
+
+@pytest.mark.asyncio
+async def test_without_configured_orgs_only_the_default_org_may_be_named(monkeypatch):
+    _configure(monkeypatch, {})
+    seen_urls = []
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_recording_handler(seen_urls))
+    ) as client:
+        with pytest.raises(github_endpoints.HTTPException) as refused:
+            await github_endpoints.discover_accessible_repos(org="other-org", client=client)
+        await github_endpoints.discover_accessible_repos(client=client)
+
+    assert refused.value.status_code == 403
+    assert seen_urls == [
+        "https://api.github.com/orgs/KestrelSovereignAI/repos?type=all&per_page=100&page=1"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_configured_org_named_in_any_case_is_listed_in_its_configured_spelling(
+    monkeypatch,
+):
+    _configure(monkeypatch, {"orgs": ["KestrelSovereignAI", "OtherConfigured"]})
+    seen_urls = []
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_recording_handler(seen_urls))
+    ) as client:
+        await github_endpoints.discover_accessible_repos(
+            org="kestrelsovereignai", client=client
+        )
+
+    assert seen_urls == [
+        "https://api.github.com/orgs/KestrelSovereignAI/repos?type=all&per_page=100&page=1"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_configured_org_name_stays_one_path_segment(monkeypatch):
+    _configure(monkeypatch, {"orgs": ["odd#org"]})
+    seen_urls = []
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_recording_handler(seen_urls))
+    ) as client:
+        await github_endpoints.discover_accessible_repos(client=client)
+
+    assert seen_urls == [
+        "https://api.github.com/orgs/odd%23org/repos?type=all&per_page=100&page=1"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_repos_route_refuses_an_org_outside_the_configured_orgs(monkeypatch):
+    _configure(monkeypatch, {"orgs": ["KestrelSovereignAI"]})
+    seen_urls = []
+    real_client = httpx.AsyncClient
+
+    def upstream_client(*args, **kwargs):
+        return real_client(transport=httpx.MockTransport(_recording_handler(seen_urls)))
+
+    app = FastAPI()
+    app.include_router(github_endpoints.router)
+    async with real_client(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        monkeypatch.setattr(github_endpoints.httpx, "AsyncClient", upstream_client)
+        refused = await client.get(
+            "/api/github/repos", params={"org": "../users/octocat/repos#"}
+        )
+        allowed = await client.get(
+            "/api/github/repos", params={"org": "KestrelSovereignAI"}
+        )
+
+    assert refused.status_code == 403
+    assert allowed.status_code == 200
+    assert seen_urls == [
+        "https://api.github.com/orgs/KestrelSovereignAI/repos?type=all&per_page=100&page=1"
+    ]
+
+
 @pytest.mark.parametrize(
     "path,expected_slug",
     [

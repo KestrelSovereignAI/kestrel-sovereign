@@ -70,6 +70,37 @@ def _github_config() -> dict[str, Any]:
     return config if isinstance(config, dict) else {}
 
 
+# The org repository discovery lists when ``[github].orgs`` is not set.
+_DEFAULT_ORGS = ("KestrelSovereignAI",)
+
+
+def _configured_orgs(config: dict[str, Any]) -> list[str]:
+    """Return the orgs repository discovery may list with the server token.
+
+    This is ``[github].orgs``, or ``_DEFAULT_ORGS`` when that is not set. It
+    bounds both the default listing and any org a caller names.
+    """
+    return _list_config(config.get("orgs")) or list(_DEFAULT_ORGS)
+
+
+def _allowed_org(org: str, allowed: list[str]) -> str:
+    """Return the configured spelling of a caller-named org, or refuse it.
+
+    GitHub org names are case-insensitive, so the match is too. Anything
+    else is refused before a request is built, because the server token
+    would otherwise list whatever the caller names, or follow a path the
+    value smuggles in.
+    """
+    if _REPO_SEGMENT_RE.fullmatch(org):
+        for name in allowed:
+            if name.casefold() == org.casefold():
+                return name
+    raise HTTPException(
+        status_code=403,
+        detail="The requested organization is not in [github].orgs",
+    )
+
+
 def _repo_slug(repo: dict[str, Any]) -> str | None:
     full_name = repo.get("full_name")
     if isinstance(full_name, str) and "/" in full_name:
@@ -128,7 +159,8 @@ async def _list_org_repos(
     while True:
         data = await _get_json(
             client,
-            f"https://api.github.com/orgs/{org}/repos?type={repo_type}&per_page=100&page={page}",
+            f"https://api.github.com/orgs/{quote(org, safe='')}/repos"
+            f"?type={repo_type}&per_page=100&page={page}",
             token,
         )
         if not isinstance(data, list):
@@ -155,15 +187,18 @@ async def discover_accessible_repos(
     include_private: bool = True,
     client: httpx.AsyncClient | None = None,
 ) -> list[str]:
-    """Discover GitHub repositories visible to the configured server token."""
+    """Discover GitHub repositories visible to the configured server token.
+
+    ``org`` narrows the listing to one of the configured orgs; an org outside
+    them is refused with 403 before any request is made.
+    """
     token = _github_token()
     if not token:
         raise HTTPException(status_code=503, detail="No GITHUB_TOKEN configured")
 
     config = _github_config()
-    orgs = [org] if org else _list_config(config.get("orgs"))
-    if not orgs:
-        orgs = ["KestrelSovereignAI"]
+    allowed_orgs = _configured_orgs(config)
+    orgs = [_allowed_org(org, allowed_orgs)] if org else allowed_orgs
 
     include_repos = _list_config(config.get("include_repos"))
     exclude_repos = set(_list_config(config.get("exclude_repos")))
