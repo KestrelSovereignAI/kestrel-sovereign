@@ -40,6 +40,44 @@ When using Kestrel:
 4. Regularly rotate cryptographic keys
 5. Review agent permissions before deployment
 
+## Feature Trust Model
+
+Kestrel features are **trusted, in-process extensions** — not a sandbox.
+
+A feature is loaded either from the in-tree `kestrel_sovereign/features/`
+directory or from any pip package registered under the
+`kestrel_sovereign.features` entry-point group. **Every loaded feature receives
+the full, unrestricted agent object** and through it can reach:
+
+- the LLM service (spend tokens, drive the model),
+- the agent's storage and a shared, unscoped database handle,
+- sibling features — including `keys` (i.e. `get_key()` for stored credentials),
+- the hooks manager and identity.
+
+There is **no capability scoping, signing requirement, or sandbox** between a
+feature and the agent. A typo-squatted or compromised dependency registered under
+that entry-point group is therefore equivalent to full agent compromise.
+
+**This is an accepted v1 trade-off, stated explicitly here so it is not a
+surprise:** installing a feature is a trust decision on par with installing any
+other Python dependency that runs in your process.
+
+**Operator guidance:**
+
+1. Treat `pip install`-ing a `kestrel-feature-*` (or anything that registers a
+   `kestrel_sovereign.features` entry point) as granting it full agent access.
+   Vet the source and pin versions, exactly as you would any dependency with
+   access to your secrets.
+2. Prefer in-tree / first-party features and audited packages.
+3. Run agents with the least-privileged host credentials that still let them do
+   their job, so a compromised feature's blast radius is bounded by the process,
+   not the host.
+4. Disable features you don't use (`KESTREL_DISABLED_FEATURES`) to shrink the
+   loaded surface.
+
+Tightening this — per-feature capability scoping, signed/allowlisted entry-point
+features, and per-feature database namespacing — is tracked as future hardening.
+
 ## Responsible Disclosure
 
 We follow responsible disclosure practices. After a fix is released,
@@ -68,48 +106,9 @@ We're looking for security researchers with:
 - Verifiable track record in application security or cryptography
 - Experience with Python security audits
 
-### Bug Bounty Program (Beta)
-
-We're an early-stage project building in public. We pay for validated security findings:
-
-**Bounty Tiers:**
-- **Critical** (auth bypass, RCE, data breach): $250 - $500
-- **High** (privilege escalation, sensitive data leak): $100 - $250
-- **Medium** (DoS, information disclosure): $50 - $100
-- **Low** (minor issues, edge cases): Acknowledgment in release notes
-
-**In Scope:**
-- DID verification and agent identity system
-- Constitutional audit bypasses
-- Privacy mode enforcement violations
-- Agent wallet security
-- A2A protocol vulnerabilities
-- Authentication and authorization flaws
-
-**Out of Scope:**
-- Issues in third-party dependencies (report to upstream)
-- Social engineering attacks
-- Rate limiting on public endpoints
-- Theoretical attacks without proof-of-concept
-- Self-XSS (user attacking themselves)
-- Issues requiring physical access to infrastructure
-
-**Payment Options:**
-- USDC (Polygon network - low fees)
-- Venmo/Zelle (US researchers)
-- GitHub Sponsors
-
-**Reporting Process:**
-1. Email security@kestrelsovereign.com with vulnerability details
-2. Include: description, steps to reproduce, impact assessment, PoC if applicable
-3. We'll respond within 48 hours with validation and severity assessment
-4. Payment processed after fix is deployed (or 30 days, whichever comes first)
-
----
-
 ### Paid Security Audits
 
-For experienced security researchers interested in comprehensive audits (not individual bounties):
+For experienced security researchers interested in comprehensive audits:
 
 Email security@kestrelsovereign.com with:
 1. Brief background (CVEs, publications, previous audits)
