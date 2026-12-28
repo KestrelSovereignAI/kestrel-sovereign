@@ -447,9 +447,13 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
 
     On SQLite every transaction begins IMMEDIATE (#4040, the P2-2 ruling), so
     with old's INSERT uncommitted the second runtime's claim waits for the
-    writer slot and never reads the action's absence. Once old commits, it
-    meets the finished record exactly as a sequential call does: old's result
-    back, no planner call of its own, still one row.
+    writer slot and never reads the action's absence. Old's claim and the
+    write that finishes its plan are separate transactions, so once the claim
+    commits the second runtime may meet the record still planning or already
+    finished, as timing decides (#4742). The test holds old's finish until the
+    second runtime has settled, so it always meets the record planning. It
+    then refuses exactly as a sequential call during old's plan does (never
+    replan): no planner call of its own, old still finishes, still one row.
     """
     from contextlib import asynccontextmanager
 
@@ -468,6 +472,8 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
     entered, resume = asyncio.Event(), asyncio.Event()
     calls = []
     new_absent = asyncio.Event()
+    new_settled = asyncio.Event()
+    finish_held = []
     backend = h.store.db.backend
     if at == "before-insert":
         original = backend._commit_current_visual_step
@@ -494,6 +500,23 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
             return await original(fn, *args, **kwargs)
 
         monkeypatch.setattr(backend._connection, "_execute", hold)
+        finish = backend._commit_current_visual_step
+
+        async def finish_after_new(owner):
+            # Before old's finishing transaction begins, so the second
+            # runtime takes the writer slot once old's claim commits (#4742).
+            if owner._mode == "update":
+                # A deadlock guard only: the passing path settles in
+                # milliseconds, and a short bound would fail under a stall.
+                try:
+                    await asyncio.wait_for(new_settled.wait(), 30)
+                except TimeoutError:
+                    finish_held.append((owner._mode, False))
+                    raise
+                finish_held.append((owner._mode, new_settled.is_set()))
+            return await finish(owner)
+
+        monkeypatch.setattr(backend, "_commit_current_visual_step", finish_after_new)
     else:
         original = backend._tracked_native_transaction
 
@@ -548,6 +571,7 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
                 )
             )
             tasks.append(new)
+            new.add_done_callback(lambda _: new_settled.set())
             serialized_at_begin = (
                 at == "before-commit" and h.store.db.backend_type == "sqlite"
             )
@@ -567,10 +591,16 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
             resume.set()
             results = await asyncio.gather(*tasks, return_exceptions=True)
             if serialized_at_begin:
-                assert [
-                    result.get("answer") if type(result) is dict else result
-                    for result in results
-                ] == ["old", "old"]
+                # Without the hold the second runtime's read is a race again.
+                assert finish_held == [("update", True)], (
+                    "old's finish did not wait for the second runtime: "
+                    f"held={finish_held} results={results}"
+                )
+                old_result, new_result = results
+                assert type(old_result) is dict and old_result["answer"] == "old"
+                assert type(new_result) is ResourceOutcomeUnknown
+                assert "never replan" in str(new_result)
+                assert not new_absent.is_set()
             else:
                 assert sum(type(result) is dict for result in results) == 1
             assert calls == (["new"] if at == "before-insert" else ["old"])

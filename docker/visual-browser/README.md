@@ -212,8 +212,8 @@ name, immutable ID), at each lifecycle stage observed, before any policy check
 reads it. Only inspections made through the boundaries the verifier attaches
 are kept: its own, the provider's and its drivers'. The driver that the
 provider builds inside its own `inspect` is not attached, so its inspections
-are not kept. Apart from those daemon-wide snapshots, nothing about any other
-resource is written. A daemon whose identity or isolation configuration changes
+are not kept. Apart from those daemon-wide snapshots and the build custody described
+below, nothing about any other resource is written. A daemon whose identity or isolation configuration changes
 before the final snapshot fails the run. The comparison covers its ID, version,
 OS, architecture, kernel, runtimes and default runtime, security options,
 cgroup version and driver, and live-restore setting. Only the start and final
@@ -266,12 +266,39 @@ primary one and cleanup closes them. A failure in cleanup's own attempt leaves
 cleanup unconfirmed. A run refused before any Docker operation (no Docker CLI,
 or a socket path that is not absolute) writes no custody at all.
 
+The worker image is built and retired by `scripts/visual_build_custody.py`,
+which the visual product fixture also uses. That module's docstring is the one
+statement of how it builds, what it treats as the run's, what it removes and
+what it records; this section does not repeat it. For an operator:
+
+- Run it only on an isolated, disposable daemon that no other client changes
+  during the run. Ownership rests on the run's unique tag and label, and
+  labels prove less than they appear to: Docker copies them into every
+  container run from the image and every image built from it. On a shared
+  daemon, another client's resources can pass those checks, and a moved tag
+  can cost another image its tag, or the image itself. Which of these cleanup
+  catches, and which it cannot, is listed in the docstring (#4670).
+- Nothing is removed by image ID, and nothing is repaired. When cleanup is not
+  confirmed, `custody.json` says why. Check what it names before removing
+  anything by hand; for an untagged image, `docker image history <id>` shows
+  the step that created it.
+- Before the build, the run writes every image ID on the daemon to
+  `images-before-build.private.txt`, so a run killed before cleanup still
+  leaves what tells its build's images apart.
+- `custody.json` is not a private file. It records the image store (the
+  driver and snapshotter only; with `--conformance-capture`, the
+  `conformance/daemon-*-info.private.json` files keep the full `docker info`)
+  and can name images and containers that are not the run's, as the
+  docstring lists.
+
 An interruption during finalization is not survived. The interrupted Docker
 call is reaped, but the remaining cleanup steps and the final snapshot do not
-run, owned resources can remain (they carry this run's owner label), and
-custody stays provisional. The same holds while finalization is joining a body
-call. The body's own failure then survives only as the interruption's
-implicit context and is not written to custody. A provisional record is an
+run, owned resources can remain, and custody stays provisional. The
+provisional custody and `images-before-build.private.txt` are what identify
+them: steps an interrupted build committed carry no label at all. The same
+holds while finalization is joining a body call. The body's own failure then
+survives only as the interruption's implicit context and is not written to
+custody. A provisional record is an
 unfinished run, never a verdict.
 
 These behaviours are shown only by synthetic tests; no daemon has exercised
@@ -415,9 +442,11 @@ real proof if runtime libc DNS is called.
 Actual Chromium navigates, fetches a subresource, edits pixels, exports its DOM,
 refuses forbidden/background channels and redirects, and closes accepted slow
 HTTP sockets before both pause and takeover acknowledgements. Original unknown
-action IDs remain reconcilable; stale epochs fail. All owned containers and the
-image are removed by exact identity. This proves local controlled HTTP; it does
-not establish a public HTTPS interoperability, remote platform, cookie login,
+action IDs remain reconcilable; stale epochs fail. Owned containers are
+removed by the steps that made them, by exact ID, and the image is retired as
+for the adapters proof, whose run this proof shares, isolated-daemon
+requirement included. This proves local controlled HTTP; it does not
+establish a public HTTPS interoperability, remote platform, cookie login,
 redirect, manual human-input or general browsing capability.
 
 The separate owned TLS proof runs with:
@@ -438,4 +467,5 @@ socket and join owned child borrowers before acknowledgement. The test-only TLS
 origin derives from its unique Docker ownership label and cannot be configured
 through normal settings. Production code has no TLS bypass, custom trust or
 certificate option. This measures owned HTTPS behavior, not public HTTPS
-interoperability.
+interoperability. Like the egress proof, it runs through the adapters
+verifier's run and cleanup, and needs the same isolated, disposable daemon.

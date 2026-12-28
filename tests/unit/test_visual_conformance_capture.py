@@ -21,6 +21,7 @@ from scripts.visual_conformance_capture import CaptureError, ConformanceCapture
 from tests.unit.test_visual_docker_adapters import CID, SCOPE, provider, record, request
 
 IMAGE_ID = "sha256:" + "a" * 64
+FOREIGN_IMAGE_ID = "sha256:" + "f" * 64
 OWNER = "d" * 64
 NAME = "kestrel-visual-" + OWNER
 INFO_ARGS = ("info", "--format", "{{json .}}")
@@ -32,6 +33,8 @@ INFO = {
     "Architecture": "aarch64",
     "DefaultRuntime": "runc",
     "KernelVersion": "fixture-kernel",
+    "Driver": "overlayfs",
+    "DriverStatus": [["driver-type", "io.containerd.snapshotter.v1"]],
 }
 VERSION = {
     "Client": {"Version": "29.8.2"},
@@ -572,6 +575,7 @@ class ScriptedDaemon:
         self.hold_when, self.interrupted_effect = hold_when, interrupted_effect
         self.held, self.interrupted = Held(), []
         self.calls, self.identity, self.owner, self.created_raw = [], None, None, None
+        self.tag = None
         self.labels = None
         self.image_present = self.container_present = self.refused = self.cleaned = (
             False
@@ -586,6 +590,22 @@ class ScriptedDaemon:
 
     def argv(self):
         return [arguments for arguments, _ in self.calls]
+
+    def _images(self):
+        """Each image present, by ID: its proof label and its tags.
+
+        "foreign" moves the run's tag to another run's image, which has its
+        own ID; the run's image stays, untagged. "gone" removes both.
+        """
+        if not self.image_present or (self.refused and self.at_cleanup == "gone"):
+            return {}
+        proof = docker.LABEL + ".proof"
+        if self.refused and self.at_cleanup == "foreign":
+            return {
+                IMAGE_ID: ({proof: self.identity}, []),
+                FOREIGN_IMAGE_ID: ({proof: "another-run"}, [self.tag]),
+            }
+        return {IMAGE_ID: ({proof: self.identity}, [self.tag])}
 
     async def invoke(self, boundary, arguments, **options):
         self.calls.append((list(arguments), self._custody()))
@@ -611,26 +631,39 @@ class ScriptedDaemon:
         if tuple(arguments) == VERSION_ARGS:
             return cli(self.version)
         if arguments[0] == "build":
-            self.identity = arguments[2].partition("=")[2]
+            self.identity = arguments[arguments.index("--label") + 1].partition("=")[2]
+            self.tag = arguments[arguments.index("--tag") + 1]
             if self.build_error is not None:
                 raise self.build_error
             self.image_present = True
             return b"built\n"
         if arguments[:2] == ["image", "inspect"]:
-            if not self.image_present or (self.refused and self.at_cleanup == "gone"):
+            found = [
+                (image_id, labels, tags)
+                for image_id, (labels, tags) in self._images().items()
+                if arguments[2] == image_id or arguments[2] in tags
+            ]
+            if not found:
                 raise ResourceNotFound("docker_resource_absent")
-            foreign = self.refused and self.at_cleanup == "foreign"
-            return cli(
-                [
-                    worker_image(
-                        **{
-                            docker.LABEL + ".proof": "another-run"
-                            if foreign
-                            else self.identity
-                        }
-                    )
-                ]
-            )
+            ((image_id, labels, tags),) = found
+            return cli([{**worker_image(**labels), "Id": image_id, "RepoTags": tags}])
+        if arguments[:4] == ["image", "ls", "-aq", "--no-trunc"]:
+            images, filters = self._images(), arguments[4:]
+            if filters:
+                assert filters[0] == "--filter" and len(filters) == 2, arguments
+                key, value = filters[1].removeprefix("label=").split("=", 1)
+                images = {i: m for i, m in images.items() if m[0].get(key) == value}
+            return "".join(image_id + "\n" for image_id in images).encode()
+        if arguments[:4] == ["ps", "-aq", "--no-trunc", "--filter"]:
+            kind, value = arguments[4].split("=", 1)
+            if not self.container_present or (self.refused and self.at_cleanup):
+                # "gone" and "foreign" both took the run's container away; the
+                # foreign one is on another image and carries another proof.
+                return b""
+            if kind == "ancestor":
+                return (CID + "\n").encode() if value == IMAGE_ID and value in self._images() else b""
+            key, wanted = value.split("=", 1)
+            return (CID + "\n").encode() if (self.labels or {}).get(key) == wanted else b""
         if arguments[:2] == ["image", "rm"]:
             if self.image_rm_error is not None:
                 raise self.image_rm_error
@@ -648,7 +681,11 @@ class ScriptedDaemon:
                 for index, value in enumerate(arguments)
                 if value == "--label"
             )
-            self.owner, self.labels = labels[docker.LABEL], labels
+            self.owner = labels[docker.LABEL]
+            # Docker copies the image's labels into the container, the run's
+            # proof label among them.
+            image_labels, _ = self._images()[IMAGE_ID]
+            self.labels = labels = {**worker_image(**image_labels)["Config"]["Labels"], **labels}
             created = container(self.owner, "created", labels=labels)
             if self.refuse_created:
                 created["HostConfig"]["NetworkMode"] = (
@@ -665,11 +702,20 @@ class ScriptedDaemon:
             ):
                 raise ResourceNotFound("docker_resource_absent")
             if self.refused and self.at_cleanup == "foreign":
-                # The owned name now holds another run's container.
+                # The owned name now holds another run's container, on that
+                # run's image and carrying the labels it copied from it.
+                foreign_labels, _ = self._images()[FOREIGN_IMAGE_ID]
+                foreign = container(
+                    "f" * 64,
+                    "created",
+                    cid="1" * 64,
+                    labels=worker_image(**foreign_labels)["Config"]["Labels"],
+                )
                 return cli(
                     [
                         {
-                            **container("f" * 64, "created", cid="1" * 64),
+                            **foreign,
+                            "Image": FOREIGN_IMAGE_ID,
                             "Name": "/kestrel-visual-" + self.owner,
                         }
                     ]
@@ -924,21 +970,23 @@ async def test_cleanup_failure_is_kept_beside_the_primary_failure(
     assert isinstance(error.exceptions[0], RuntimeError) and "isolated" in str(
         error.exceptions[0]
     )
-    # The image step still ran: one failed step never stops the next. Docker
-    # refuses to remove an image the remaining container still uses.
-    conflict = error.exceptions[2]
+    # The image step still ran: one failed step never stops the next. It
+    # found the container the failed release left on the image, forced
+    # nothing, and left both.
+    refusal = error.exceptions[2]
     assert error.exceptions[1] is rm_error and len(error.exceptions) == 3
-    assert isinstance(conflict, docker.DockerCommandError)
-    assert ["image", "rm", custody["image_tag"]] in daemon.argv()
+    assert type(refusal) is RuntimeError and str(refusal) == f"refusing cleanup: container {CID[:12]}: still on an image carrying the run's label; not forced"
+    assert daemon.argv().count(["container", "rm", "--force", CID]) == 1  # The release's own.
+    assert not any(arguments[:2] == ["image", "rm"] for arguments in daemon.argv())
     assert daemon.container_present and daemon.image_present
+    assert custody["owned_containers_left"] == [CID]
     assert assert_final_snapshot_is_last(daemon) == ("provisional", False)
     assert custody["cleanup_confirmed"] is False and custody["outcome"] == "failed"
     assert [failure["type"] for failure in custody["failures"]["cleanup"]] == [
         "DockerCommandError",
-        "DockerCommandError",
+        "RuntimeError",
     ]
     assert "daemon-diagnostic-marker" not in json.dumps(custody)
-    assert "conflict" not in json.dumps(custody)
 
 
 @pytest.mark.asyncio
@@ -955,9 +1003,11 @@ async def test_resources_that_are_no_longer_provably_ours_are_never_removed(
     # Cleanup refuses both resources, and the capture separately refuses the foreign record it saw.
     assert [str(failure) for failure in error.exceptions[1:]] == [
         "refusing cleanup of unowned container",
-        "refusing cleanup of replaced image",
+        "refusing cleanup: the run's tag names an image without the run's label",
         "conformance capture refused: owned_inspection_not_exclusive",
     ]
+    # The run's own image, untagged by the move, is left and named.
+    assert custody["owned_images_left"] == [IMAGE_ID]
     assert not any(
         path.name.startswith("container-") and path.read_bytes() != daemon.created_raw
         for path in (tmp_path / "evidence" / "conformance").iterdir()
@@ -1040,10 +1090,12 @@ async def test_scenario_run_passes_only_after_confirmed_cleanup(tmp_path, monkey
     assert (
         custody["cleanup_confirmed"] is True and custody["failures"]["primary"] is None
     )
-    assert daemon.argv()[-2:] == [
-        ["image", "rm", custody["image_tag"]],
-        ["image", "inspect", IMAGE_ID],
-    ]
+    # Every image is listed immediately after the removal, and the images it
+    # took are exactly the run's (rv-4674-1).
+    removal = daemon.argv().index(["image", "rm", custody["image_tag"]])
+    assert daemon.argv()[removal + 1] == ["image", "ls", "-aq", "--no-trunc"]
+    assert custody["image_removal"]["removed"] == custody["image_removal"]["proven"] == [IMAGE_ID]
+    assert custody["image_store"] == {"driver": "overlayfs", "driver_type": "io.containerd.snapshotter.v1"}
     assert custody_of(tmp_path / "evidence") == custody
 
 
@@ -1373,14 +1425,26 @@ async def test_an_unknown_outcome_survives_a_failed_diagnostics_write(
         on_call=obstruct,
     )
     assert error.exceptions[0] is unknown
-    assert [type(failure) for failure in error.exceptions[1:]] == [IsADirectoryError]
+    assert [type(failure) for failure in error.exceptions[1:]] == [
+        RuntimeError,
+        IsADirectoryError,
+    ]
     assert custody["outcome_unknown"] is True and custody["cleanup_confirmed"] is False
     assert custody["outcome"] == "failed" and custody["custody_state"] == "final"
     assert custody["failures"]["primary"]["type"] == "DockerCommandError"
     assert [failure["type"] for failure in custody["failures"]["persistence"]] == [
         "IsADirectoryError"
     ]
-    assert custody["failures"]["cleanup"] == []
+    # The build's end was never seen: steps may still land, so nothing it
+    # left can be confirmed gone.
+    assert custody["build_end_observed"] is False
+    assert custody["failures"]["cleanup"] == [
+        {
+            "type": "RuntimeError",
+            "message": "owned image cleanup unconfirmed; see custody.json",
+            "cause": None,
+        }
+    ]
     other = ({"build.log", "operation.private.log"} - {obstructed}).pop()
     assert (output / other).read_bytes() == b"daemon-diagnostic-marker"
     assert "daemon-diagnostic-marker" not in json.dumps(custody)
@@ -1456,15 +1520,16 @@ async def test_a_removal_waits_until_custody_names_what_it_removes(
         monkeypatch, output, capture=True, error=ExceptionGroup, on_call=refuse
     )
     left = error.exceptions[1]
-    # A container left in place keeps its image: Docker refuses that removal.
     expected = 3 if resource == "container" else 2
     assert "isolated" in str(error.exceptions[0]) and len(error.exceptions) == expected
     assert type(left) is RuntimeError and left.__cause__ is writes.refused[0]
     assert str(left).startswith(f"owned {resource} left in place")
     assert not any(arguments[:2] == removal for arguments in daemon.argv())
     if resource == "container":
+        # The image step forces no container: it refused this one, and left
+        # it and the image.
+        assert str(error.exceptions[2]) == f"refusing cleanup: container {CID[:12]}: still on an image carrying the run's label; not forced"
         assert daemon.container_present and daemon.image_present
-        assert isinstance(error.exceptions[2], docker.DockerCommandError)
         assert custody["unknown_container_id"] == CID
     else:
         assert daemon.image_present and not daemon.container_present
@@ -1476,7 +1541,7 @@ async def test_a_removal_waits_until_custody_names_what_it_removes(
         "cause": "PermissionError",
     }
     assert [failure["type"] for failure in custody["failures"]["cleanup"][1:]] == (
-        ["DockerCommandError"] if resource == "container" else []
+        ["RuntimeError"] if resource == "container" else []
     )
     assert custody["failures"]["persistence"] == []
     assert_final_snapshot_is_last(daemon)
@@ -1578,7 +1643,8 @@ async def test_an_interrupted_docker_call_leaves_custody_uncertain_even_after_cl
 
     def landed(daemon, arguments):
         # The CLI died, but the daemon finished the build anyway.
-        daemon.identity = arguments[2].partition("=")[2]
+        daemon.identity = arguments[arguments.index("--label") + 1].partition("=")[2]
+        daemon.tag = arguments[arguments.index("--tag") + 1]
         daemon.image_present = True
 
     daemon = ScriptedDaemon(
@@ -1691,8 +1757,10 @@ async def test_a_lease_release_waits_until_custody_names_the_lease(
     assert primary is writes.refused[0]
     assert type(left) is RuntimeError and left.__cause__ is writes.refused[1]
     assert str(left).startswith("owned container left in place")
+    # The release never ran, and the image step forces no container.
     assert daemon.container_present
     assert ["container", "rm", "--force", CID] not in daemon.argv()
+    assert str(error.exceptions[2]) == f"refusing cleanup: container {CID[:12]}: still on an image carrying the run's label; not forced"
     assert custody["cleanup_confirmed"] is False
     assert custody["lease"]["state"] != "released"
     assert {"type": "RuntimeError", "message": str(left), "cause": "PermissionError"} in (
