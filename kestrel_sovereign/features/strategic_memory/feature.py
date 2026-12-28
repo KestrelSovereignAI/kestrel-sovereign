@@ -349,7 +349,9 @@ def _prompt_read_error(error: Exception) -> str:
     """Only structured diagnostics may reach the two strategy prompts (#4422).
 
     The wrapped parser exception can quote file data on its very first
-    line. Keep the original exception for logs and deliberate tool reads.
+    line. The boot log and write refusals retain their original diagnostics.
+    Some constructors raise built-in exceptions without a YAML problem
+    mark. Report only the type when the parser supplied no position.
     """
     if isinstance(error, _StrategySourceChanged):
         return "source changed while reading"

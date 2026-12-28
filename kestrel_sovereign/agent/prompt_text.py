@@ -46,9 +46,9 @@ def error_line(error: Any, max_len: int) -> str:
     :func:`inert_text` alone would only flatten that onto the line. Taking
     the first line drops the caret snippet.
 
-    This is a formatting bound, not redaction. A parser can name the
-    rejected value on its first line. The strategy readers supply just the
-    exception type and optional problem position (#4422).
+    A parser can name the rejected value on its first line. The strategy
+    readers supply a fixed diagnostic or the exception type and optional
+    problem position before this formatting step (#4422).
     """
     lines = str(error or "").strip().splitlines()
     return inert_text(lines[0] if lines else "", max_len, mark_truncation=True)
