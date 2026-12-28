@@ -53,11 +53,13 @@ So a run that uses this module does these things:
 * It finds the images and containers that carry the run's label, listing
   with ``-a``, whether or not the image is still tagged. An image ID would only be
   recorded after the build succeeds.
-* It records the untagged images that appeared while an unfinished build ran.
-  Their only removal would be by ID, and removing images by ID is not done
-  here, because its behaviour with shared references and retags is unproven.
-  Any such image leaves cleanup unconfirmed, so an operator must check it
-  with ``docker image history <id>`` before removing it.
+* After the removal, it records each untagged image that appeared during the
+  build and is still there. If an unfinished build tagged its final image,
+  removing that tag prunes the parents that appeared since the build started;
+  any other untagged image could only be removed by ID. Removing images by ID
+  is not done here, because its behaviour with shared references and retags
+  is unproven. Any such image leaves cleanup unconfirmed, so an operator must
+  check it with ``docker image history <id>`` before removing it.
 * It records, but does not remove, images that arrived during the build
   with a tag or a digest. These are the base image it pulled, or another
   client's images. Confirmed cleanup means nothing this run *built* remains.
@@ -99,6 +101,30 @@ container, or a derived image, that another client creates from the run's
 image passes the label checks. That, and the tag race above, are why both
 runs require an isolated, disposable daemon that no other client changes
 during the run.
+
+What a run's custody records from this module (``custody.json`` for the
+adapters verifier, which is not a private file):
+
+* ``image_store``: the storage driver and the snapshotter the daemon reports,
+  and nothing else about its storage.
+* ``owned_images_found``, ``owned_images_left`` and ``owned_containers_left``:
+  by full ID, every image and container carrying the run's label. As above,
+  these can include ones another client made from the run's image.
+* ``cleanup_refusals``, naming each refused container by the first 12
+  characters of its ID; ``forced_cleanup_containers``, by full ID, when the run
+  forces.
+* ``image_id`` once the label proves it, ``prunable_parents``,
+  ``unproven_parents``, and ``image_removal``: the command, Docker's report,
+  and the images removed and proven.
+* ``referenced_images_arrived_during_build``: images that appeared during the
+  build with a tag or a digest, with those references; the pulled base, or
+  another client's images.
+* ``build_orphan_candidates``: untagged images that appeared during the build
+  and remain, each with the step that created it (its ``CreatedBy`` text).
+* ``build_end_observed``.
+
+The last two can name another client's images and their step text; on the
+required isolated daemon there are none.
 """
 
 import json
