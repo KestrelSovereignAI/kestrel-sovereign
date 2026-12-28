@@ -60,7 +60,9 @@ from kestrel_sovereign.a2a.stores.unified.observability_store import (
     infer_tool_result_status,
     tool_result_size_bytes,
 )
-from kestrel_sovereign.agent.context_stages import PinnedSummary, latest_exchange
+from kestrel_sovereign.agent.context_stages import (
+    PinnedSummary, latest_exchange, prune_around_pinned_summary,
+)
 from kestrel_sovereign.agent.direct_tool_arguments import (
     ToolArgumentRewriteError,
     hook_rewrite_argument_error,
@@ -4310,9 +4312,9 @@ class OrchestratorEngineMixin:
 
         Returns ``(messages, history_ids)``. ``history_ids`` identifies the
         replayed rows by object identity so the prefix bounds can be
-        RE-derived on every pass (see :meth:`_prefix_bounds`) rather than
-        computed once here — a tool turn can prune between iterations, which
-        shifts every seed-time index.
+        RE-derived for every list (see :meth:`_prefix_bounds`) rather than
+        computed once here — a prune can shed some of them, which shifts
+        every seed-time index.
         """
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
@@ -4350,10 +4352,9 @@ class OrchestratorEngineMixin:
     ) -> tuple[int, int]:
         """Derive ``(protected_prefix, history_len)`` for the CURRENT array.
 
-        Must be recomputed before every prune, not cached from seed time. A
-        multi-iteration tool turn prunes between iterations, and a prune that
-        sheds replayed history shortens ``messages`` — so a seed-time
-        ``protected_prefix`` would, on the next pass, reach past the current
+        Must be recomputed for every list, not cached from seed time. A prune
+        that sheds replayed history returns a shorter list — so a seed-time
+        ``protected_prefix`` would, in that list, reach past the current
         user turn and misclassify this turn's own tool exchange as sheddable
         history. That could drop the live request or an assistant ``tool_use``
         while leaving its ``tool_result`` orphaned, which providers reject
@@ -4483,8 +4484,9 @@ class OrchestratorEngineMixin:
                 # helper appends another exchange and calls the provider WITHOUT
                 # pruning. Size it here or a near-budget turn overflows on the
                 # repair call (codex review r5).
+                sent = messages
                 if prepare_attempt is None:
-                    messages = OrchestratorEngineMixin._prune_repair_messages(
+                    sent = OrchestratorEngineMixin._prune_repair_messages(
                         self, messages, feature_tools, history_ids,
                         bool(continuation_user_content or user_message),
                         effective_model, invocation_context=invocation_context,
@@ -4492,7 +4494,7 @@ class OrchestratorEngineMixin:
                 response = await self._repair_premature_turn_yield(
                     response=response,
                     request=continuation_user_content or user_message,
-                    messages=messages,
+                    messages=sent,
                     tools=feature_tools,
                     force_local_only=force_local_only,
                     effective_model=effective_model,
@@ -4557,25 +4559,27 @@ class OrchestratorEngineMixin:
 
             # Continue conversation with tool results
             all_tools = self._build_all_tools()
-            # Re-derive on every pass: a prior iteration's prune may have
-            # shed replayed history, shifting all seed-time indexes (#2841).
+            # ``messages`` keeps the whole turn, and every pass is pruned from
+            # it. A later pass can drop the pinned summary, and then sends the
+            # older messages again that an earlier pass dropped for it.
+            sent = messages
             if prepare_attempt is None:
                 protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
                     messages, history_ids, bool(continuation_user_content or user_message)
                 )
-                messages = self._prune_orchestrator_messages(
+                sent = self._prune_orchestrator_messages(
                     messages, all_tools, protected_prefix=protected_prefix,
                     history_len=history_len, model=effective_model,
                 )
 
-            logging.info(f"[ORCHESTRATOR] Calling LLM with {len(messages)} messages, {len(all_tools)} tools")
+            logging.info(f"[ORCHESTRATOR] Calling LLM with {len(sent)} messages, {len(all_tools)} tools")
             # #2614: propagate the caller's explicit invocation_context (if
             # any) so each tool-loop continuation keeps the original turn's
             # correlation identity for metering/tracing.
             response = await OrchestratorEngineMixin._generate_with_messages_bounded(
                 self,
                 executor_session_id=session_id,
-                messages=messages,
+                messages=sent,
                 tools=all_tools or None,
                 force_local_only=force_local_only,
                 model_override=effective_model,
@@ -4600,7 +4604,7 @@ class OrchestratorEngineMixin:
                     response = await self._repair_premature_turn_yield(
                         response=response,
                         request=continuation_user_content or user_message,
-                        messages=messages,
+                        messages=sent,
                         tools=all_tools,
                         force_local_only=force_local_only,
                         effective_model=effective_model,
@@ -4850,20 +4854,19 @@ class OrchestratorEngineMixin:
         if history_len and measure_messages(protected + middle) > message_budget:
             head = protected[:1]
             replayed = protected[1:1 + history_len]
-            # The pinned summary stands for a whole earlier session, so older
-            # messages go before it. It goes before the latest exchange, and
-            # then the older messages it would have cost stay.
-            pinned = replayed[:1] if isinstance(replayed[0], PinnedSummary) else []
-            replayed = replayed[len(pinned):]
+            slot = replayed[0] if isinstance(replayed[0], PinnedSummary) else None
+            replayed = replayed[slot is not None:]
             tail = protected[1 + history_len:]
 
-            def over(history) -> bool:
-                return measure_messages(
-                    head + pinned + history + tail + middle) > message_budget
+            def newest_that_fit(pinned) -> tuple[list, bool]:
+                """The newest messages that fit beside ``pinned``, and whether all of it fits."""
+                lead = head + ([] if pinned is None else [pinned])
 
-            def newest_that_fit() -> list:
+                def fits(history) -> bool:
+                    return measure_messages(lead + history + tail + middle) <= message_budget
+
                 history = list(replayed)
-                while history and over(history):
+                while history and not fits(history):
                     history.pop(0)
                 # A shed cuts mid-exchange: dropping a user row while keeping
                 # its assistant reply leaves the replayed span opening on a
@@ -4875,18 +4878,15 @@ class OrchestratorEngineMixin:
                 if len(history) < len(replayed):
                     while history and history[0].get("role") != "user":
                         history.pop(0)
-                return history
+                return history, fits(history)
 
-            history = newest_that_fit()
-            if pinned:
-                exchange = latest_exchange(replayed, lambda message: getattr(
-                    message, "opens_exchange", message.get("role") == "user"))
-                if len(history) < len(exchange) or over(history):
-                    logging.warning(
-                        "[ORCHESTRATOR] Context pressure — left the pinned summary "
-                        "out of the continuation.")
-                    pinned = []
-                    history = newest_that_fit()
+            exchange = latest_exchange(replayed, lambda message: getattr(
+                message, "opens_exchange", message.get("role") == "user"))
+            kept, history = prune_around_pinned_summary(slot, exchange, newest_that_fit)
+            if kept is not slot:
+                logging.warning(
+                    "[ORCHESTRATOR] Context pressure — left the pinned summary "
+                    "out of the continuation.")
             shed = len(replayed) - len(history)
             if shed:
                 logging.warning(
@@ -4895,7 +4895,7 @@ class OrchestratorEngineMixin:
                     shed,
                     len(replayed),
                 )
-            protected = head + pinned + history + tail
+            protected = head + ([] if kept is None else [kept]) + history + tail
 
         if not prune_tool_results:
             return protected + middle
@@ -5007,8 +5007,9 @@ class OrchestratorEngineMixin:
             if (not tool_effect_input_waiting(self) and feature_tools
                     and OrchestratorEngineMixin._signals_unfinished_tool_work(response.content or "")):
                 # #2841: see the non-streaming site — prune before repairing.
+                sent = messages
                 if prepare_attempt is None:
-                    messages = OrchestratorEngineMixin._prune_repair_messages(
+                    sent = OrchestratorEngineMixin._prune_repair_messages(
                         self, messages, feature_tools, history_ids,
                         bool(continuation_user_content or user_message),
                         effective_model, invocation_context=invocation_context,
@@ -5016,7 +5017,7 @@ class OrchestratorEngineMixin:
                 response = await self._repair_premature_turn_yield(
                     response=response,
                     request=continuation_user_content or user_message,
-                    messages=messages,
+                    messages=sent,
                     tools=feature_tools,
                     force_local_only=force_local_only,
                     effective_model=effective_model,
@@ -5171,18 +5172,18 @@ class OrchestratorEngineMixin:
                 return
 
             all_tools = self._build_all_tools()
-            # Re-derive on every pass: a prior iteration's prune may have
-            # shed replayed history, shifting all seed-time indexes (#2841).
-            protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
-                messages, history_ids, bool(continuation_user_content or user_message)
-            )
+            # Pruned from the whole turn on every pass: see the non-streaming loop.
+            sent = messages
             if prepare_attempt is None:
-                messages = self._prune_orchestrator_messages(
+                protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
+                    messages, history_ids, bool(continuation_user_content or user_message)
+                )
+                sent = self._prune_orchestrator_messages(
                     messages, all_tools, protected_prefix=protected_prefix,
                     history_len=history_len, model=effective_model,
                 )
 
-            logging.info(f"[ORCHESTRATOR-STREAM] Checking for more tool calls with {len(messages)} messages, {len(all_tools)} tools")
+            logging.info(f"[ORCHESTRATOR-STREAM] Checking for more tool calls with {len(sent)} messages, {len(all_tools)} tools")
             # Replaced the prior generate_with_messages → stream_with_messages
             # ("double LLM call per iteration") pattern with a single
             # stream_with_tool_detection call. The old shape buffered the
@@ -5231,7 +5232,7 @@ class OrchestratorEngineMixin:
                     OrchestratorEngineMixin._stream_with_tool_detection_bounded(
                         self,
                         watchdog,
-                        messages=messages,
+                        messages=sent,
                         tools=all_tools or None,
                         force_local_only=force_local_only,
                         model_override=effective_model,
@@ -5355,7 +5356,7 @@ class OrchestratorEngineMixin:
                         response = await self._repair_premature_turn_yield(
                             response=response,
                             request=continuation_user_content or user_message,
-                            messages=messages,
+                            messages=sent,
                             tools=all_tools,
                             force_local_only=force_local_only,
                             effective_model=effective_model,

@@ -17,7 +17,7 @@ Refactored to serve as an orchestration layer that delegates to specialized mana
 import inspect
 import logging
 import os
-from copy import deepcopy
+from copy import copy, deepcopy
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
@@ -32,6 +32,8 @@ from .context_stages import (
     ContextBuildMode,
     ContextBuildPlan,
     ContextSectionPlan,
+    EPHEMERAL_NOTICE,
+    PinnedSummary,
     SectionDestination,
     SectionResult,
     SectionStatus,
@@ -46,7 +48,7 @@ from .context_stages import (
     latest_exchange,
     microcompact_tool_results,
     opens_exchange,
-    EPHEMERAL_NOTICE,
+    prune_around_pinned_summary,
 )
 from .token_counter import _MODEL_FOR_BUDGET, TokenCounter, get_token_counter
 from .token_budget import TokenBudget, create_budget, DegradedModeError
@@ -1901,21 +1903,33 @@ class ContextManager:
     ) -> None:
         """Older history pays for the pinned summary. The latest exchange never does.
 
-        Fits the history beside the slot on copies. When the payload is still
-        too large, or the latest exchange is no longer whole, the slot is left
-        out and its budget returned, so the turn is planned as without one.
+        Fits the history on copies, with the slot and without it, and applies
+        :func:`prune_around_pinned_summary`. A slot that goes returns its
+        budget, so the turn is planned as without one.
         """
         slot = assembly.pinned_summary
         if slot is None:
             return
-        trial, tokens = self._try_history(assembly, budget, history, extra_tokens=extra_tokens)
+
+        def prune(candidate: Optional[PinnedSummary]) -> Tuple[List[Dict[str, Any]], bool]:
+            trial, trial_budget = copy(assembly), deepcopy(budget)
+            if candidate is None:
+                self._release_slot(trial, trial_budget)
+            sent, tokens = self._try_history(
+                trial, trial_budget, history, extra_tokens=extra_tokens)
+            return sent.formatted_history, tokens <= budget.total_budget
+
         exchange = self.context_builder.format_conversation_history(
             history=latest_exchange(history, opens_exchange))
-        kept = trial.formatted_history[len(trial.formatted_history) - len(exchange):]
-        if tokens <= budget.total_budget and kept == exchange:
-            return
-        assembly.pinned_summary = None
-        assembly.warnings.append(self.PINNED_SUMMARY_LEFT_OUT)
+        kept, _ = prune_around_pinned_summary(slot, exchange, prune)
+        if kept is None:
+            self._release_slot(assembly, budget)
+            assembly.warnings.append(self.PINNED_SUMMARY_LEFT_OUT)
+
+    @staticmethod
+    def _release_slot(assembly: ContextAssembly, budget: TokenBudget) -> None:
+        """Take the pinned summary out of the plan and return what it was charged."""
+        slot, assembly.pinned_summary = assembly.pinned_summary, None
         allocation = budget.allocations["memories"]
         allocation.used -= slot.tokens
         allocation.items -= 1

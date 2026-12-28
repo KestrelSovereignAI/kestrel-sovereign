@@ -129,9 +129,9 @@ class PinnedSummary(ReplayedMessage):
     """The pinned summary's message, which leads the history of every turn.
 
     ``row_id`` is always set: the summary is shown here and nowhere else.
-    Pruning drops it after the older history messages and before the
-    :func:`latest_exchange`. ``tokens`` is what it was charged in the plan's
-    budget, and ``from_history`` the part of that the history slice paid.
+    :func:`prune_around_pinned_summary` says when pruning drops it. ``tokens``
+    is what it was charged in the plan's budget, and ``from_history`` the part
+    of that the history slice paid.
     """
 
     tokens: int = 0
@@ -155,6 +155,36 @@ def latest_exchange(
         if opens(messages[index]):
             return messages[index:]
     return messages[-1:]
+
+
+def prune_around_pinned_summary(
+    slot: Optional[PinnedSummary],
+    exchange: List[Dict[str, Any]],
+    prune: Callable[[Optional[PinnedSummary]], Tuple[List[Dict[str, Any]], bool]],
+) -> Tuple[Optional[PinnedSummary], List[Dict[str, Any]]]:
+    """The one rule on who pays for the pinned summary, for every stage that prunes.
+
+    Older history pays first, then the summary, and never the latest
+    ``exchange``. So the summary is dropped when that lets the whole exchange
+    be sent. When the exchange is not sent whole either way, dropping it would
+    protect nothing, and it stays if it fits.
+
+    ``prune`` is the stage's own. It returns the history it sends beside the
+    summary, or without one, and whether that payload fits. The rule compares
+    the two results, so it holds whatever the stage does to the history. Every
+    call must start from the whole history of the turn: one that starts from
+    what an earlier call kept cannot give the older messages back.
+    """
+    def whole(history: List[Dict[str, Any]]) -> bool:
+        return history[len(history) - len(exchange):] == exchange
+
+    history, fits = prune(slot)
+    if slot is None or (fits and whole(history)):
+        return slot, history
+    without, _ = prune(None)
+    if fits and not whole(without):
+        return slot, history
+    return None, without
 
 
 def is_cleared_tool_result(content: Any) -> bool:

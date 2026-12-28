@@ -255,7 +255,11 @@ summary row of another session that a session's own recall shows is therefore
   it, so in a long session it can cost up to 10% of the payload budget in
   history. The latest exchange (the user's newest stored message and all that
   follows it) and the live message never pay for it. If they would have to, the
-  turn goes without the summary and is planned as if there were none.
+  turn goes without the summary and is planned as if there were none. When the
+  exchange cannot be sent whole even then, dropping the summary would protect
+  nothing, so it stays if it fits. The plan and the prompt fitted for the
+  serving model both decide this with `prune_around_pinned_summary`, which
+  compares what is sent with the summary and without it.
 - A question that matches the summary also gets a clip of it from recall: the
   row's first 200 characters, marked `[clip of pinned summary <row id>]`, with
   the row's own time. The summary's message does not reach the model on every
