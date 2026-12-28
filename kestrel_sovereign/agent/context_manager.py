@@ -24,6 +24,7 @@ from functools import partial
 from typing import Awaitable, Callable, Collection, List, Dict, Any, Optional, Tuple, TYPE_CHECKING
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.storage.db.interface import DatabaseError
 
 from .context_builder import ContextBuilder, _count_tool_schema_tokens
 from .context_stages import (
@@ -938,7 +939,8 @@ class ContextManager:
         # is paid from slack that earlier sections released, then from the
         # history slice, so recall has the same slice as without it.
         recall_slice = budget.memories
-        recorded_pin = await self._recorded_pin(session_id, include_memories=include_memories)
+        pin_session, recorded_pin = await self._recorded_pin(
+            session_id, assembly, include_memories=include_memories)
         pinned_id = await self._load_pinned_summary(
             recorded_pin, assembly, budget, history, sections)
 
@@ -1130,7 +1132,7 @@ class ContextManager:
         )
         if pinned_id is None:
             pinned_id = self._pin_recalled_summary(
-                memory_result, session_id, replaces=recorded_pin)
+                memory_result, pin_session, replaces=recorded_pin)
 
         raw_history_tokens = sum(
             self.counter.count(m.get("content", "") or "") for m in history
@@ -1806,21 +1808,34 @@ class ContextManager:
             )
 
     async def _recorded_pin(
-        self, session_id: Optional[str], *, include_memories: bool,
-    ) -> Optional[int]:
-        """The pin the session's newest recording user turn names, if any.
+        self, session_id: Optional[str], assembly: ContextAssembly, *, include_memories: bool,
+    ) -> Tuple[Optional[str], Optional[int]]:
+        """The session this turn may pin a summary for, and the pin it has, if any.
 
-        Read from the stored rows, not from the turn's history: a compaction
-        can take every turn that recorded it out of context.
+        The session is the one its rows are filed under, which an older client
+        can name by a row id. The pin is what its newest recording user turn
+        names, read from the stored rows and not from the turn's history: a
+        compaction can take every turn that recorded it out of context.
+
+        When the pin cannot be read, the turn has no session to pin for. A new
+        choice would replace a pin the session may already have.
         """
         from kestrel_sovereign.storage.memory_retriever import MemoryRetriever
 
         retriever = self.memory_retriever
-        if not (include_memories and isinstance(retriever, MemoryRetriever)):
-            return None
-        stored = await retriever.conversations.newest_user_metadata_value(
-            session_id, PINNED_SUMMARY_KEY)
-        return stored if type(stored) is int else None
+        if not (session_id and include_memories and isinstance(retriever, MemoryRetriever)):
+            return None, None
+        try:
+            session_id = await retriever.conversations.resolve_session_id(session_id)
+            stored = await retriever.conversations.newest_user_metadata_value(
+                session_id, PINNED_SUMMARY_KEY)
+        except DatabaseError as e:
+            if is_execution_control_error(e):
+                raise
+            logger.warning("The pinned summary of session %s could not be read: %s", session_id, e)
+            assembly.warnings.append(f"Pinned summary unavailable: {e}")
+            return None, None
+        return session_id, stored if type(stored) is int else None
 
     async def _load_pinned_summary(
         self,

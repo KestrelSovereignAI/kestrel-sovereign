@@ -5844,13 +5844,18 @@ class AsyncConversationStore:
         there is no value, since no row's ``session_id`` equals NULL.
         """
         row = await self.db.fetchone(
-            "SELECT metadata FROM conversation_history "
+            "SELECT id, metadata FROM conversation_history "
             "WHERE agent_id = ? AND session_id = ? AND role = 'user' "
             "AND deleted_at IS NULL AND archived_at IS NULL "
             "AND metadata LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT 1",
             (self.agent_id, session_id, f'%"{_escape_like_session_value(key)}":%'),
         )
-        return json.loads(row[0]).get(key) if row else None
+        if row is None:
+            return None
+        metadata = parse_message_metadata(row[1])
+        if key not in metadata:
+            logger.warning("Message %s has %r in metadata that cannot be read", row[0], key)
+        return metadata.get(key)
 
     #: How many of the newest rows stamped with a wake's id are read back.
     #: One wake's turn writes one reply; a redelivered wake writes another

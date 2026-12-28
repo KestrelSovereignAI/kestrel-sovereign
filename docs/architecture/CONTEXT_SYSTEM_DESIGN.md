@@ -263,6 +263,8 @@ summary row of another session that a session's own recall shows is therefore
   shows another session's summary.
 - A session whose recall never shows a summary has no pin. Sessions store no
   link to an earlier session, and the newest summary is never a default.
+- When storage cannot say which row is pinned, the turn goes without the
+  summary, with a warning, and records no pin. The next turn reads it again.
 
 A resumed Codex thread is sent only the live message, so it does not get this
 message, and `pinned_summary_sent` is false. It holds only what the recalling

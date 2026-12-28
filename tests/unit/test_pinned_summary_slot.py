@@ -32,11 +32,13 @@ from kestrel_sovereign.agent.streaming import TurnPrompt
 from kestrel_sovereign.agent.system_prompt_assembler import PromptPreamble
 from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE, create_budget
 from kestrel_sovereign.agent.token_counter import _discovered_context_limits, get_token_counter
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.features.memory.feature import MemoryFeature
 from kestrel_sovereign.llm.adapter import LLMResponse, ToolCall
 from kestrel_sovereign.llm.output_ceiling import attach_stop_reason
 from kestrel_sovereign.llm.streaming import PromptAttempt
 from kestrel_sovereign.security.input_guardrails import append_security_addendum, wrap_user_input
+from kestrel_sovereign.storage.db import QueryError
 from kestrel_sovereign.storage.session_grouping import shared_session_id
 from tests.shared.booted_agent import booted_agent
 from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
@@ -274,6 +276,21 @@ def test_rows_share_a_session_only_when_every_one_names_it():
     assert shared_session_id([{}, {"metadata": None}]) is None and shared_session_id([]) is None
 
 
+async def test_the_pin_is_kept_for_a_client_that_names_the_session_by_a_row_id(chat):
+    """An older client sends the id of the session's first row. Rows are filed under its UUID."""
+    await chat.privacy_agent.add_conversation("system", "", metadata={"new_session": True})
+    row = (await chat.stored_rows())[-1]
+    session_id, chat.session_id = json.loads(row[3])["session_id"], str(row[0])
+    await add_summary(chat, "Synthetic vault cobalt uses code COB-9023.", session_id=session_id)
+
+    _, sent = await chat.turn(asks_for("cobalt"))
+    assert "COB-9023" in sent and chat.built.pinned_summary_id is None, "that summary is its own"
+    pin = await add_summary(chat, FACT)
+    await chat.turn(asks_for("amber"))
+    assembly, _ = await chat.turn(FOLLOW_UP)
+    assert assembly.pinned_summary.row_id == pin == chat.built.pinned_summary_id
+
+
 # --- One slot, one summary --------------------------------------------------
 
 
@@ -413,6 +430,51 @@ async def test_a_failed_read_keeps_the_pin(chat, monkeypatch):
     assert any("synthetic outage" in warning for warning in assembly.warnings)
     later, _ = await chat.turn(FOLLOW_UP)
     assert later.pinned_summary.row_id == pin
+
+
+async def test_a_turn_that_cannot_read_which_row_is_pinned_goes_without_the_slot(
+    chat, monkeypatch, caplog,
+):
+    """It also chooses no pin: the session may have one, which the choice would replace."""
+    pin = await add_summary(chat, FACT)
+    await chat.turn(asks_for("amber"))
+    await add_summary(chat, "Synthetic vault cobalt uses code COB-9023.")
+
+    def failing(error):
+        async def read(*_args):
+            raise error
+        return read
+
+    store = chat.manager.memory_retriever.conversations
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "newest_user_metadata_value", failing(QueryError("synthetic")))
+        assembly, sent = await chat.turn(asks_for("cobalt"))
+        assert assembly.pinned_summary is None and "COB-9023" in sent
+        assert "Pinned summary unavailable: synthetic" in assembly.warnings
+        assert "synthetic" in caplog.text
+        patched.setattr(store, "newest_user_metadata_value", failing(TypeError("a defect")))
+        with pytest.raises(TypeError):
+            await chat.plan(FOLLOW_UP)
+        control = QueryError("synthetic")
+        control.__cause__ = ExecutionAuthorityError("synthetic")
+        patched.setattr(store, "newest_user_metadata_value", failing(control))
+        with pytest.raises(QueryError):
+            await chat.plan(FOLLOW_UP)
+    assembly, _ = await chat.turn(FOLLOW_UP)
+    assert assembly.pinned_summary.row_id == pin
+    assert await recorded_pins(chat) == [pin, None, pin]
+
+
+@pytest.mark.parametrize("metadata", ['[{"pinned_summary_id": 1}]', '{"pinned_summary_id": 1'])
+async def test_a_user_row_with_unreadable_metadata_names_no_pin(chat, caplog, metadata):
+    pin = await add_summary(chat, FACT)
+    await chat.turn(asks_for("amber"))
+    recorder = (await chat.stored_rows())[1][0]
+    store = chat.raw.conversation
+    assert await store.newest_user_metadata_value(chat.session_id, PINNED_SUMMARY_KEY) == pin
+    await set_column(chat, recorder, "metadata", metadata)
+    assert await store.newest_user_metadata_value(chat.session_id, PINNED_SUMMARY_KEY) is None
+    assert f"Message {recorder} " in caplog.text
 
 
 async def test_no_slot_when_the_history_already_holds_the_row(chat):
