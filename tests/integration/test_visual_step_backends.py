@@ -507,7 +507,7 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
             # runtime takes the writer slot once old's claim commits (#4742).
             if owner._mode == "update":
                 await asyncio.wait_for(new_settled.wait(), 3)
-                finish_held.append(owner._mode)
+                finish_held.append((owner._mode, new_settled.is_set()))
             return await finish(owner)
 
         monkeypatch.setattr(backend, "_commit_current_visual_step", finish_after_new)
@@ -586,7 +586,9 @@ async def test_replacement_runtime_same_id_native_claim_serializes_old_writer(
             results = await asyncio.gather(*tasks, return_exceptions=True)
             if serialized_at_begin:
                 # Without the hold the second runtime's read is a race again.
-                assert finish_held == ["update"], "old's finish never passed the hold"
+                assert finish_held == [("update", True)], (
+                    "old's finish did not wait for the second runtime"
+                )
                 old_result, new_result = results
                 assert type(old_result) is dict and old_result["answer"] == "old"
                 assert type(new_result) is ResourceOutcomeUnknown
