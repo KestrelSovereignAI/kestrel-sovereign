@@ -55,11 +55,12 @@ class Daemon:
         # ``docker events --format '{{json .}}'`` prints them, keep only the
         # last ``event_buffer`` of every type (measured 256), whatever window
         # is read. ``clock_failure`` and ``events_failure``, when set, are
-        # raised by those reads; ``events_output`` replaces what is read.
+        # raised by those reads; ``clock_output`` and ``events_output`` replace what they print.
         self.clock = 0
         self.events = []
         self.event_buffer = 256
         self.clock_failure = None
+        self.clock_output = None
         self.events_failure = None
         self.events_output = None
 
@@ -135,6 +136,8 @@ class Daemon:
         if arguments == ["info", "--format", "{{.SystemTime}}"]:
             if self.clock_failure is not None:
                 raise self.clock_failure
+            if self.clock_output is not None:
+                return self.clock_output
             return f"{daemon_time(self.clock)}\n".encode()
         if arguments[0] == "events":
             assert arguments[1::2][:3] == ["--since", "--until", "--format"] and arguments[-1] == "{{json .}}"

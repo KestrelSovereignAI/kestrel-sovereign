@@ -104,9 +104,9 @@ So a run that uses this module does these things:
   it is, either of which can keep it, and which image the removal took the
   tag from, as the daemon's ``untag`` event for the removal names it. That
   event settles the case when it can be attributed: the tag still named the
-  run's image, or it had moved to another image, which is named. When it
-  cannot, a move is listed as possible, with why the events did not settle
-  it. The events change only the wording: the run refuses and confirms in
+  run's image, or it had moved to another image, which is named if the
+  listing after the removal still holds it. When it cannot, a move is
+  listed as possible, with why the events did not settle it. The events change only the wording: the run refuses and confirms in
   exactly the cases it would without them. Nothing is repaired; the tag is
   not put back.
 
@@ -123,7 +123,7 @@ So a run that uses this module does these things:
   image keeps another tag, nothing is deleted: ``image rm`` prints the tag
   alone (``Untagged: <tag>``), and the image IDs the listings record do not
   change. The image is then named only if the daemon's ``untag`` event for
-  the removal can be attributed (#4770): the run reads the daemon's events
+  the removal can be attributed and the image is still listed (#4770): the run reads the daemon's events
   for the window from just before the ownership inspection, by the
   daemon's clock, to the refusal, and the daemon keeps only its last 256
   events; a window it may have lost part of settles nothing. A Docker API
@@ -269,9 +269,15 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
 
 
 async def _daemon_time(boundary):
-    """The daemon's clock, to bound an event window (rv-4770-1): ``(time, None)``, or ``(None, why)``."""
+    """The daemon's clock, to bound an event window (rv-4770-1): ``(time, None)``, or ``(None, why)``.
+
+    The time is kept as the daemon printed it, for ``--until``, and only once it reads as a time, so every
+    time this returns can bound a window.
+    """
     try:
         time = (await boundary.invoke(["info", "--format", "{{.SystemTime}}"])).decode().strip()
+        if time:
+            _nanoseconds(time)
     except _READ_FAILURES as error:
         return None, f"the daemon's clock could not be read ({error!r})"
     return (time, None) if time else (None, "the daemon reported no clock")
@@ -327,12 +333,12 @@ async def _untag_events(boundary, since):
     """
     if not isinstance(since, str):
         return {"unsettled": f"the window's start was not read before the removal: {since['unread']}"}, None
+    start = _nanoseconds(since)
     until, unread = await _daemon_time(boundary)
     if until is None:
         return {"since": since, "unsettled": f"the window's end was not read: {unread}"}, None
     evidence = {"since": since, "until": until}
     try:
-        start = _nanoseconds(since)
         held = _events_in(await boundary.invoke(["events", "--since", "0", "--until", until,
                                                  "--format", "{{json .}}"]))
     except _READ_FAILURES as error:

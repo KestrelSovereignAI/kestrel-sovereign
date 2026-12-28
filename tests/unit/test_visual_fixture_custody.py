@@ -1055,6 +1055,33 @@ async def test_another_clients_untag_in_the_window_is_told_apart_by_name_on_the_
 
 
 @pytest.mark.asyncio
+async def test_an_untag_named_by_its_image_is_not_the_only_one_beside_an_untag_named_by_another_reference():
+    """rv-4770-1 condition 3: an untag named by its image ID is the run's only when no other untag fell in the
+    window, whatever names the others. The run's untag is named by ID (classic); another client's by its tag."""
+    daemon, window, step, final = _built()
+    _on(daemon, "classic")
+    other = daemon.image("other", tags=["other:keep"])
+    theirs = daemon.image("theirs", tags=["theirs:a", "theirs:b"])
+
+    def another_client():
+        _move_tag(daemon, final, other)
+        daemon.images[theirs]["tags"].remove("theirs:b")
+        daemon.emit("untag", theirs, "theirs:b")
+
+    daemon.before_removal = another_client
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    why = "no untag event named the run's tag, and 2 fell in the window, so none was the only one"
+    assert custody["cleanup_refusals"] == [
+        f"the removal left images proven to be the run's: {sorted([final, step])}",
+        _unsettled(final, f"{why}; candidates {[other]}"),
+    ]
+    assert custody["image_removal"]["kept"]["events"]["attributed"] is None
+
+
+@pytest.mark.asyncio
 async def test_two_untag_events_naming_the_run_s_tag_leave_the_move_unsettled():
     daemon, window, _step, final = _built()
     other = daemon.image("other", tags=["other:keep"])
@@ -1103,13 +1130,23 @@ async def test_events_that_cannot_be_read_keep_today_s_possible_wording_and_the_
     assert custody["owned_images_left"] == [final]
 
 
+def _fail_the_clock(daemon, failure):
+    """Make the daemon's clock fail with ``failure``, or print it when it is bytes; returns the error the run sees."""
+    if isinstance(failure, bytes):
+        daemon.clock_output = failure
+        return ValueError(f"not a daemon time: {failure.decode().strip()!r}")
+    daemon.clock_failure = failure
+    return failure
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [ResourceOutcomeUnknown("docker_transport_outcome_unknown"),
-                                     OSError(11, "Resource temporarily unavailable")], ids=["unknown", "not-launched"])
+                                     OSError(11, "Resource temporarily unavailable"), b"yesterday\n"],
+                         ids=["unknown", "not-launched", "not-a-time"])
 async def test_a_clock_that_cannot_be_read_before_a_correct_removal_changes_nothing(failure):
     """rv-4770-1 condition 1: the one read added to the passing path cannot change its outcome."""
     daemon, window, step, final = _built()
-    daemon.clock_failure = failure
+    failure = _fail_the_clock(daemon, failure)
     custody = _custody()
 
     assert await _retire(daemon, custody, window) is True
@@ -1118,12 +1155,13 @@ async def test_a_clock_that_cannot_be_read_before_a_correct_removal_changes_noth
 
 
 @pytest.mark.asyncio
-async def test_a_clock_that_cannot_be_read_before_the_removal_leaves_the_move_unsettled():
+@pytest.mark.parametrize("failure", [ResourceOutcomeUnknown("docker_transport_outcome_unknown"), b"yesterday\n"],
+                         ids=["unknown", "not-a-time"])
+async def test_a_clock_that_cannot_be_read_before_the_removal_leaves_the_move_unsettled(failure):
     daemon, window, _step, final = _built()
     other = daemon.image("other", tags=["other:keep"])
     daemon.before_removal = lambda: _move_tag(daemon, final, other)
-    failure = ResourceOutcomeUnknown("docker_transport_outcome_unknown")
-    daemon.clock_failure = failure
+    failure = _fail_the_clock(daemon, failure)
     custody = _custody()
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
