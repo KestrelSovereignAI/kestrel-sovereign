@@ -37,6 +37,33 @@ class Daemon:
         self.build_base = None
         self.build_steps = ["built-step"]
         self.build_failure = None
+        # The daemon's clock ticks once per command. Its events, as
+        # ``docker events --format '{{json .}}'`` prints them, keep only the
+        # last ``event_buffer`` (measured 256). ``clock_failure`` and
+        # ``events_failure``, when set, are raised by those reads.
+        self.clock = 0
+        self.events = []
+        self.event_buffer = 256
+        self.clock_failure = None
+        self.events_failure = None
+        self.events_output = None
+
+    def containerd(self):
+        return dict(self.driver_status).get("driver-type") == "io.containerd.snapshotter.v1"
+
+    def emit(self, action, image_id, name):
+        """An image event at the daemon's current time, as another client's command makes."""
+        self.events.append({"Type": "image", "Action": action, "time": self.clock,
+                            "Actor": {"ID": image_id, "Attributes": {"name": name}}})
+        del self.events[:-self.event_buffer]
+
+    def _events(self, since, until):
+        if self.events_failure is not None:
+            raise self.events_failure
+        if self.events_output is not None:
+            return self.events_output
+        window = [event for event in self.events if int(since) <= event["time"] <= int(until)]
+        return "".join(json.dumps(event) + "\n" for event in window).encode()
 
     def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step", digests=()):
         """An image. ``digests`` alone, with no tag, is how the classic store keeps a base pulled by digest."""
@@ -88,6 +115,14 @@ class Daemon:
 
     async def invoke(self, arguments, **_options):
         self.commands.append(list(arguments))
+        self.clock += 1
+        if arguments == ["info", "--format", "{{.SystemTime}}"]:
+            if self.clock_failure is not None:
+                raise self.clock_failure
+            return f"{self.clock}\n".encode()
+        if arguments[0] == "events":
+            assert arguments[1::2][:3] == ["--since", "--until", "--format"] and arguments[-1] == "{{json .}}"
+            return self._events(arguments[2], arguments[4])
         if arguments[0] == "build":
             return self._build(arguments)
         if arguments[:2] == ["image", "ls"]:
@@ -129,7 +164,13 @@ class Daemon:
             if any(self._descends(m["image"], image_id) for m in self.containers.values()):
                 raise RuntimeError("conflict: image is being used by a container")
             self.images[image_id]["tags"].remove(reference)
-            deleted = self._remove_untagged_chain(image_id, prune=prune) + self.reported_layers
+            # Measured (#4770): the untag event names the tag on the containerd
+            # store and the image's own ID on the classic store.
+            self.emit("untag", image_id, reference if self.containerd() else image_id)
+            removed = self._remove_untagged_chain(image_id, prune=prune)
+            for gone in removed:
+                self.emit("delete", gone, gone)
+            deleted = removed + self.reported_layers
             if self.after_removal is not None:
                 self.after_removal()
             return "\n".join([f"Untagged: {reference}", *(f"Deleted: {i}" for i in deleted)]).encode() + b"\n"

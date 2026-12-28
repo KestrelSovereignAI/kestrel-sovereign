@@ -99,26 +99,35 @@ So a run that uses this module does these things:
   deletes nothing; the run's own image then stays and is refused as left
   behind.
 * When a removal deletes nothing while the run's tag goes and its image
-  stays, it is refused naming what the daemon shows (ruling rv-4670-1): the
-  image's other references and the images whose ``Parent`` it is, either of
-  which can keep it. With neither, the observation is called consistent with
-  the tag having moved to another image, which lost it; with either, the move
-  is listed as possible only. Nothing is repaired.
+  stays, it is refused naming what the daemon shows (rulings rv-4670-1,
+  rv-4770-1): the image's other references and the images whose ``Parent``
+  it is, either of which can keep it, and which image the removal took the
+  tag from, as the daemon's ``untag`` event for the removal names it. That
+  event settles the case when it can be attributed: the tag still named the
+  run's image, or it had moved to another image, which is named. When it
+  cannot, a move is listed as possible, with why the events did not settle
+  it. The events change only the wording: the run refuses and confirms in
+  exactly the cases it would without them. Nothing is repaired; the tag is
+  not put back.
 
   The checks have three known limits. Another client deleting its own image
   between the two listings looks like a deletion beyond the run, a false
   refusal. An image deleted and recreated with the same ID between them is
-  not seen. A moved tag is reported, but the run does not name the image
-  that lost it. The ownership inspection is the run's last read of the tag
-  before the removal; the tag can move at any time after it, before the
-  first listing included, and the removal takes it from wherever it then
-  points. ``image rm`` prints that by the tag alone (``Untagged: <tag>``),
-  and the listings record image IDs, which losing a tag does not change
-  (#4670). The daemon's event stream does record it: the ``untag`` event
-  carries the ID of the image the tag left, on both stores (#4759); the run
-  does not read events. Reading the tag again before the removal would
-  narrow the window, not close it. A Docker API that removes a tag only
-  while it still names a given image would prevent the loss outright.
+  not seen. And the run cannot prevent a move from costing another image
+  its tag. The ownership inspection is the run's last read of the tag before
+  the removal; the tag can move at any time after it, before the first
+  listing included, and the removal takes it from wherever it then points.
+  Reading the tag again would narrow that window, not close it. When the
+  tag was that image's last and nothing depends on it, Docker deletes the
+  image and the list check names it as removed beyond the run. When the
+  image keeps another tag, nothing is deleted: ``image rm`` prints the tag
+  alone (``Untagged: <tag>``), and the image IDs the listings record do not
+  change. The image is then named only if the daemon's ``untag`` event for
+  the removal can be attributed (#4770): the run reads the daemon's events
+  for the window from just before the removal, by the daemon's clock, to
+  the refusal, and the daemon keeps only its last 256 events. A Docker API
+  that removes a tag only while it still names a given image would prevent
+  the loss outright; that is when this should be reopened.
 * Before each removal, once custody names what it will remove, it calls the
   run's ``before_removal``, which writes custody down. A removal cannot be
   undone, so one that custody could not name is not made.
@@ -149,9 +158,14 @@ adapters verifier, which is not a private file):
   forces.
 * ``image_id`` once the label proves it, ``prunable_parents``,
   ``unproven_parents``, and ``image_removal``: the command, Docker's report,
-  the images removed and proven, and, for a removal that deleted nothing
-  after which the tag is gone and the run's image remains, ``kept``: that
-  image's other references and the images built from it.
+  the images removed and proven, ``events_since`` (the daemon's clock just
+  before the removal, or why it could not be read), and, for a removal that
+  deleted nothing after which the tag is gone and the run's image remains,
+  ``kept``: that image's other references, the images built from it, and
+  ``events``: the window read, every ``untag`` event in it by image ID and
+  name, the image ``attributed`` the run's untag, and, when the events
+  settled nothing, ``unsettled``: why. On the required isolated daemon the
+  window holds only the run's own events.
 * ``referenced_images_arrived_during_build``: images that appeared during the
   build with a tag or a digest, with those references; the pulled base, or
   another client's images.
@@ -166,7 +180,12 @@ isolated daemon there are none.
 
 import json
 
-from kestrel_sdk.resources import ResourceNotFound
+from kestrel_sdk.resources import ResourceNotFound, ResourceOutcomeUnknown
+
+#: The daemon keeps this many recent events in memory, of every type. Measured
+#: on 29.10.2, both stores (#4770): a window over 300 events returned 256. A
+#: window that returns this many may have lost its oldest.
+EVENT_BUFFER = 256
 
 
 async def image_store(boundary):
@@ -233,23 +252,116 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     removal = ["image", "rm", tag] if not unproven else ["image", "rm", "--no-prune", tag]
     proven = {image["Id"], *(() if unproven else parents)}
     before_removal("image")
+    # The one read the explanation below adds to the passing path: where an
+    # event window would start, by the daemon's clock (rv-4770-1). A failure
+    # here only records why; it leaves the removal and its outcome alone.
+    since, unread = await _daemon_time(boundary)
     custody["image_removal"] = await remove_and_compare(boundary, removal, proven, refusals)
+    custody["image_removal"]["events_since"] = since if since is not None else {"unread": unread}
+
+
+async def _daemon_time(boundary):
+    """The daemon's clock, to bound an event window (rv-4770-1): ``(time, None)``, or ``(None, why)``."""
+    try:
+        time = (await boundary.invoke(["info", "--format", "{{.SystemTime}}"])).decode().strip()
+    except (ResourceOutcomeUnknown, ResourceNotFound) as error:
+        return None, f"the daemon's clock could not be read ({error})"
+    return (time, None) if time else (None, "the daemon reported no clock")
+
+
+def _untags_in(output):
+    """The ``untag`` events in ``docker events --format '{{json .}}'`` output, as ``(image ID, name)``.
+
+    Returns ``(untags, count of every event)``. Raises ``ValueError`` or
+    ``TypeError`` on output that is not one event object per line.
+    """
+    untags, count = [], 0
+    for line in output.decode().splitlines():
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if not isinstance(event, dict):
+            raise TypeError("an event that is not an object")
+        count += 1
+        if event.get("Type") == "image" and event.get("Action") == "untag":
+            actor = event.get("Actor")
+            attributes = actor.get("Attributes") if isinstance(actor, dict) else None
+            if not isinstance(attributes, dict):
+                raise TypeError("an untag event without an actor's attributes")
+            untags.append((actor.get("ID"), attributes.get("name")))
+    return untags, count
+
+
+async def _untag_events(boundary, since):
+    """Read, once and to a deadline, the daemon's events since ``since`` (rv-4770-1, condition 2).
+
+    Returns ``(evidence, untags)``; ``untags`` is ``None`` when the events
+    cannot settle anything, and ``evidence["unsettled"]`` then says why. Every
+    failure is recorded, never raised.
+    """
+    if not isinstance(since, str):
+        return {"unsettled": f"the window's start was not read before the removal: {since['unread']}"}, None
+    until, unread = await _daemon_time(boundary)
+    if until is None:
+        return {"since": since, "unsettled": f"the window's end was not read: {unread}"}, None
+    evidence = {"since": since, "until": until}
+    try:
+        output = await boundary.invoke(["events", "--since", since, "--until", until, "--format", "{{json .}}"])
+        untags, count = _untags_in(output)
+    except (ResourceOutcomeUnknown, ResourceNotFound, ValueError, TypeError) as error:
+        evidence["unsettled"] = f"the daemon's events could not be read ({error})"
+        return evidence, None
+    evidence["untag"] = [{"id": image, "name": name} for image, name in untags]
+    if count >= EVENT_BUFFER:
+        evidence["unsettled"] = (f"the window held {count} events, the daemon's whole buffer, so its oldest"
+                                 " may be lost")
+        return evidence, None
+    return evidence, untags
+
+
+def _attributed(untags, tag):
+    """The run's own ``untag``, by content alone (rv-4770-1, condition 3): ``(image ID, None, [])``, or
+    ``(None, why, candidates)``.
+
+    On the containerd store the event's name is the tag; on the classic store
+    it is the event's own image ID (measured, #4770), so one rule covers both.
+    """
+    named = sorted({image for image, name in untags if name == tag})
+    if len(named) == 1 and sum(name == tag for _, name in untags) == 1:
+        return named[0], None, []
+    if named:
+        return None, "more than one untag event named the run's tag", named
+    by_id = sorted({image for image, name in untags if name == image})
+    if not untags:
+        return None, "no untag event fell in the window", []
+    if not by_id:
+        return None, "no untag event in the window named the run's tag or an image", []
+    if len(untags) == 1:
+        return by_id[0], None, []
+    return None, (f"no untag event named the run's tag, and {len(untags)} fell in the window, so none was the"
+                  " only one"), by_id
 
 
 async def _explain_a_removal_that_deleted_nothing(boundary, *, tag, image_id, record, refusals):
-    """Say what the daemon shows when the run's tag went and its image stayed (ruling rv-4670-1).
+    """Say what the daemon shows when the run's tag went and its image stayed (rulings rv-4670-1, rv-4770-1).
 
     Measured on both stores on 29.10.2 (#4670): removing the run's tag deletes
     nothing, and leaves the run's image, when the tag had moved to an image
     that keeps another tag, when the run's image carries another reference,
     and, on the classic store, when an image built from it depends on it. The
-    last two leave evidence on the run's image (its references) or on the
-    daemon (an image whose ``Parent`` it is); a moved tag leaves none there,
-    only an ``untag`` event, which the run does not read (#4759). The
-    refusal names whichever evidence it finds, read after the removal, as able
-    to keep the image, and lists a move as possible; with neither, it calls the
-    observation consistent with a move. It asserts no cause. Nothing is
-    repaired.
+    last two leave evidence on the run's image (its references) or in the
+    image list (an image whose ``Parent`` it is). Which image the removal
+    took the tag from is in the daemon's events: the ``untag`` event carries
+    its ID, on both stores (#4770). Moving the tag emits only a ``tag`` event
+    for the image that receives it, no ``untag``.
+
+    The events are read only here, once this refusal is certain, and change
+    only its wording (rv-4770-1). When they name the run's own image, the
+    refusal says the tag had not moved and names what can keep the image.
+    When they name another image still listed after the removal, it says the
+    tag had moved, and names that image. Otherwise it names what can keep the
+    image, lists a move as possible, and says why the events did not settle
+    it. Nothing is repaired; in particular the tag is not put back.
     """
     if await _image(boundary, tag) is not None:
         return
@@ -257,20 +369,40 @@ async def _explain_a_removal_that_deleted_nothing(boundary, *, tag, image_id, re
     if kept is None:
         return
     references = [*(kept.get("RepoTags") or ()), *(kept.get("RepoDigests") or ())]
+    listed = sorted(await _all_images(boundary))
     children = []
-    for candidate in sorted(await _all_images(boundary)):
+    for candidate in listed:
         inspected = await _image(boundary, candidate)
         if inspected is not None and inspected.get("Parent") == image_id:
             children.append(candidate)
     record["kept"] = {"references": references, "children": children}
+    evidence, untags = await _untag_events(boundary, record.get("events_since"))
+    record["kept"]["events"] = evidence
     observed = f"the run's tag is gone, its image {image_id} is still present, and nothing was deleted"
-    moved = "the tag having moved to another image, which lost it; that image cannot be named (#4670)"
     causes = [*([f"other references {references}"] if references else ()),
               *([f"images built from it {children}"] if children else ())]
-    if causes:
-        refusals.append(f"{observed}: it has {' and '.join(causes)}, which can keep it; also possible: {moved}")
+    keeping = f"it has {' and '.join(causes)}, which can keep it" if causes else None
+    if untags is None:
+        attributed, why, candidates = None, evidence["unsettled"], []
     else:
-        refusals.append(f"{observed}: consistent with {moved}")
+        attributed, why, candidates = _attributed(untags, tag)
+        if attributed is not None and attributed != image_id and attributed not in listed:
+            why = f"the untag event names {attributed}, which is not listed after the removal"
+            attributed, candidates = None, [attributed]
+        evidence["attributed"] = attributed
+        if why is not None:
+            evidence["unsettled"] = why
+    if attributed == image_id:
+        said = "the daemon's untag event shows the tag still named it when removed, and the daemon kept it"
+        refusals.append(f"{observed}: {said}" + (f"; {keeping}" if keeping else ""))
+    elif attributed is not None:
+        refusals.append(f"{observed}: the daemon's untag event shows the tag had moved to image {attributed},"
+                        " which lost it (#4770)")
+    else:
+        unnamed = f"the run could not name that image: {why}" + (f"; candidates {candidates}" if candidates else "")
+        moved = f"the tag having moved to another image, which lost it; {unnamed} (#4770)"
+        refusals.append(f"{observed}: {keeping}; also possible: {moved}" if keeping
+                        else f"{observed}: consistent with {moved}")
 
 
 async def remove_and_compare(boundary, removal, proven, refusals):

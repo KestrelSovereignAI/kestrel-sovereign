@@ -7,8 +7,10 @@ behind (see ``scripts/visual_build_custody.py``).
 import copy
 
 import pytest
+from kestrel_sdk.resources import ResourceOutcomeUnknown
 
 from scripts.visual_build_custody import (
+    EVENT_BUFFER,
     BuildWindow,
     build_arguments,
     image_store,
@@ -59,9 +61,15 @@ async def test_a_completed_run_removes_its_image_and_intermediates():
     assert set(daemon.images) == {base}
     assert custody["owned_images_left"] == [] and custody["build_orphan_candidates"] == {}
     assert custody["prunable_parents"] == [step] and custody["unproven_parents"] == []
+    since = custody["image_removal"]["events_since"]
     assert custody["image_removal"] == {"command": ["image", "rm", TAG], "untagged": [TAG],
                                         "reported_deleted": [final, step], "removed": sorted([final, step]),
-                                        "proven": sorted([final, step])}
+                                        "proven": sorted([final, step]), "events_since": since}
+    # rv-4770-1: one clock read just before the removal, and no events read on the passing path.
+    removal = daemon.commands.index(["image", "rm", TAG])
+    assert daemon.commands[removal - 2] == ["info", "--format", "{{.SystemTime}}"] and since.isdigit()
+    assert not any(command[0] == "events" for command in daemon.commands)
+    assert daemon.commands.count(["info", "--format", "{{.SystemTime}}"]) == 1
 
 
 @pytest.mark.asyncio
@@ -825,43 +833,83 @@ def _built():
 
 
 def _move_tag(daemon, source, target):
-    """Another client moves the run's tag between the inspection and the removal."""
+    """Another client moves the run's tag between the inspection and the removal.
+
+    Measured (#4770): the move emits a ``tag`` event for the image that receives the tag, and no ``untag``.
+    """
     daemon.images[source]["tags"].remove(TAG)
     daemon.images[target]["tags"].append(TAG)
+    daemon.emit("tag", target, TAG)
+
+
+STORES = pytest.mark.parametrize("store", ["containerd", "classic"])
+
+
+def _on(daemon, store):
+    """The scripted daemon reporting ``store``: the untag event's name follows it (measured, #4770)."""
+    if store == "classic":
+        daemon.driver, daemon.driver_status = "overlay2", [["Backing Filesystem", "extfs"]]
+    return daemon
+
+
+def _observed(final):
+    return f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
+
+
+def _unsettled(final, why, *, keeping=None):
+    """The refusal when the events do not settle which image lost the tag (rv-4770-1, condition 4)."""
+    moved = f"the tag having moved to another image, which lost it; the run could not name that image: {why} (#4770)"
+    if keeping:
+        return f"{_observed(final)}: {keeping}; also possible: {moved}"
+    return f"{_observed(final)}: consistent with {moved}"
+
+
+def _still_named(final, keeping=None):
+    said = "the daemon's untag event shows the tag still named it when removed, and the daemon kept it"
+    return f"{_observed(final)}: {said}" + (f"; {keeping}" if keeping else "")
+
+
+def _moved(final, other):
+    return f"{_observed(final)}: the daemon's untag event shows the tag had moved to image {other}, which lost it (#4770)"
 
 
 @pytest.mark.asyncio
-async def test_a_tag_moved_to_an_image_that_keeps_another_tag_is_reported_as_possibly_moved():
-    """rv-4670-1: nothing is deleted and the run's image stays; with no other cause shown, the move is named."""
+@STORES
+async def test_a_tag_moved_to_an_image_that_keeps_another_tag_is_named_by_its_untag_event(store):
+    """rv-4770-1: nothing is deleted and the run's image stays; the removal's untag event names the image
+    that lost the tag, by the tag on containerd and by its own ID on classic, and the move is stated."""
     daemon, window, step, final = _built()
+    _on(daemon, store)
     other = daemon.image("other", tags=["other:keep"])
     daemon.before_removal = lambda: _move_tag(daemon, final, other)
     custody = _custody()
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
-    observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
     assert custody["cleanup_refusals"] == [
         f"the removal left images proven to be the run's: {sorted([final, step])}",
-        (f"{observed}: consistent with the tag having moved to another image, which lost it;"
-         " that image cannot be named (#4670)"),
+        _moved(final, other),
     ]
-    assert custody["image_removal"]["removed"] == []
-    assert custody["image_removal"]["kept"] == {"references": [], "children": []}
+    removal = custody["image_removal"]
+    assert removal["removed"] == [] and removal["untagged"] == [TAG]
+    assert {key: removal["kept"][key] for key in ("references", "children")} == {"references": [], "children": []}
+    events = removal["kept"]["events"]
+    assert events["since"] == removal["events_since"] and events["attributed"] == other
+    assert events["untag"] == [{"id": other, "name": TAG if store == "containerd" else other}]
+    assert "unsettled" not in events
     assert custody["owned_images_left"] == [final]
-    assert daemon.images[other]["tags"] == ["other:keep"]
+    assert daemon.images[other]["tags"] == ["other:keep"]  # Nothing is repaired: the tag is not put back.
 
 
 @pytest.mark.asyncio
-async def test_a_tag_moved_before_the_first_listing_is_reported_the_same_and_its_loser_is_unnamed():
+async def test_a_tag_moved_before_the_first_listing_is_named_by_the_removal_s_untag_event():
     """#4759: the move need not fall between the two listings. Moved from the
     run's own ``before_removal``, after the ownership inspection and before
-    the removal's first listing of every image, it is refused alike, and
-    nothing the run records names the image that lost the tag. The removal's
-    record keeps what ``image rm`` printed, which (as measured on both stores,
-    #4670, and modelled by the fake) is the tag alone. This pins the
-    documented limit: a change that lifts it updates both."""
-    daemon, window, step, final = _built()
+    the removal's first listing of every image, it is refused alike. What
+    ``image rm`` printed is the tag alone (as measured on both stores, #4670,
+    and modelled by the fake); the image that lost the tag is named only by
+    the daemon's untag event (#4770)."""
+    daemon, window, _step, final = _built()
     other = daemon.image("other", tags=["other:keep"])
     custody = _custody()
     moved_at = []
@@ -877,16 +925,9 @@ async def test_a_tag_moved_before_the_first_listing_is_reported_the_same_and_its
     unfiltered = [index for index, command in enumerate(daemon.commands[:removal])
                   if command[:2] == ["image", "ls"] and "--filter" not in command]
     assert len(moved_at) == 1 and unfiltered and min(unfiltered) >= moved_at[0]
-    observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
-    assert custody["cleanup_refusals"] == [
-        f"the removal left images proven to be the run's: {sorted([final, step])}",
-        (f"{observed}: consistent with the tag having moved to another image, which lost it;"
-         " that image cannot be named (#4670)"),
-    ]
+    assert custody["cleanup_refusals"][-1] == _moved(final, other)
     assert custody["image_removal"]["untagged"] == [TAG]
-    assert custody["image_removal"]["removed"] == []
-    assert other not in repr(custody)
-    assert daemon.images[other]["tags"] == ["other:keep"]
+    assert custody["image_removal"]["kept"]["events"]["attributed"] == other
 
 
 @pytest.mark.asyncio
@@ -903,37 +944,39 @@ async def test_a_tag_moved_to_an_image_with_no_other_tag_is_caught_by_the_list_c
         f"the removal left images proven to be the run's: {sorted([final, step])}",
     ]
     assert "kept" not in custody["image_removal"]
+    assert not any(command[0] == "events" for command in daemon.commands)
 
 
 @pytest.mark.asyncio
-async def test_a_run_image_kept_for_another_reference_names_it_and_lists_the_move_as_possible():
+@STORES
+async def test_a_run_image_kept_for_another_reference_is_not_reported_as_moved(store):
+    """rv-4770-1: the untag event names the run's own image, so the tag had not moved; the reference is named."""
     daemon, window, _step, final = _built()
+    _on(daemon, store)
     daemon.before_removal = lambda: daemon.images[final]["tags"].append("other:ref")
     custody = _custody()
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
-    observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
-    assert custody["cleanup_refusals"][-1] == (
-        f"{observed}: it has other references ['other:ref'], which can keep it;"
-        " also possible: the tag having moved to another image, which lost it; that image cannot be named (#4670)")
-    assert custody["image_removal"]["kept"] == {"references": ["other:ref"], "children": []}
+    assert custody["cleanup_refusals"][-1] == _still_named(final, "it has other references ['other:ref'], which can keep it")
+    kept = custody["image_removal"]["kept"]
+    assert (kept["references"], kept["children"], kept["events"]["attributed"]) == (["other:ref"], [], final)
 
 
 @pytest.mark.asyncio
-async def test_a_run_image_kept_for_an_image_built_from_it_names_that_image():
+@STORES
+async def test_a_run_image_kept_for_an_image_built_from_it_is_not_reported_as_moved(store):
     """Measured on the classic store: removing the tag of an image with a child untags it and deletes nothing."""
     daemon, window, _step, final = _built()
+    _on(daemon, store)
     child = daemon.image("child", tags=["child:1"], labels=PROOF, parent=final)
     custody = _custody()
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
-    observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
-    assert custody["cleanup_refusals"][-1] == (
-        f"{observed}: it has images built from it {[child]}, which can keep it;"
-        " also possible: the tag having moved to another image, which lost it; that image cannot be named (#4670)")
-    assert custody["image_removal"]["kept"] == {"references": [], "children": [child]}
+    assert custody["cleanup_refusals"][-1] == _still_named(final, f"it has images built from it {[child]}, which can keep it")
+    kept = custody["image_removal"]["kept"]
+    assert (kept["references"], kept["children"], kept["events"]["attributed"]) == ([], [child], final)
     assert custody["owned_images_left"] == sorted([final, child])
 
 
@@ -946,6 +989,7 @@ async def test_a_correct_removal_reports_no_kept_image():
     assert custody["cleanup_refusals"] == []
     assert custody["image_removal"]["removed"] == sorted([final, step])
     assert "kept" not in custody["image_removal"]
+    assert not any(command[0] == "events" for command in daemon.commands)
 
 
 @pytest.mark.asyncio
@@ -957,11 +1001,194 @@ async def test_a_run_image_kept_for_both_causes_names_both():
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
-    observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
-    assert custody["cleanup_refusals"][-1] == (
-        f"{observed}: it has other references ['other:ref'] and images built from it"
-        f" {[child]}, which can keep it; also possible: the tag having moved to another image, which lost it;"
-        " that image cannot be named (#4670)")
+    assert custody["cleanup_refusals"][-1] == _still_named(
+        final, f"it has other references ['other:ref'] and images built from it {[child]}, which can keep it")
+
+
+@pytest.mark.asyncio
+async def test_another_clients_untag_in_the_window_leaves_the_move_unsettled_on_the_classic_store():
+    """rv-4770-1 condition 3: two untag events named by image ID, so neither is the run's; both are listed."""
+    daemon, window, step, final = _built()
+    _on(daemon, "classic")
+    other = daemon.image("other", tags=["other:keep"])
+    theirs = daemon.image("theirs", tags=["theirs:a", "theirs:b"])
+
+    def another_client():
+        _move_tag(daemon, final, other)
+        daemon.images[theirs]["tags"].remove("theirs:b")
+        daemon.emit("untag", theirs, theirs)
+
+    daemon.before_removal = another_client
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    why = ("no untag event named the run's tag, and 2 fell in the window, so none was the only one;"
+           f" candidates {sorted([other, theirs])}")
+    assert custody["cleanup_refusals"] == [
+        f"the removal left images proven to be the run's: {sorted([final, step])}",
+        _unsettled(final, why),
+    ]
+    events = custody["image_removal"]["kept"]["events"]
+    assert events["attributed"] is None
+    assert events["unsettled"] == "no untag event named the run's tag, and 2 fell in the window, so none was the only one"
+
+
+@pytest.mark.asyncio
+async def test_another_clients_untag_in_the_window_is_told_apart_by_name_on_the_containerd_store():
+    """The same window on containerd: the other client's untag names its own tag, so the run's is found."""
+    daemon, window, _step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    theirs = daemon.image("theirs", tags=["theirs:a", "theirs:b"])
+
+    def another_client():
+        _move_tag(daemon, final, other)
+        daemon.images[theirs]["tags"].remove("theirs:b")
+        daemon.emit("untag", theirs, "theirs:b")
+
+    daemon.before_removal = another_client
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"][-1] == _moved(final, other)
+
+
+@pytest.mark.asyncio
+async def test_two_untag_events_naming_the_run_s_tag_leave_the_move_unsettled():
+    daemon, window, _step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    earlier = daemon.image("earlier", tags=["earlier:keep"])
+
+    def another_client():
+        daemon.emit("untag", earlier, TAG)  # It tagged and untagged its own image with the run's tag.
+        _move_tag(daemon, final, other)
+
+    daemon.before_removal = another_client
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"][-1] == _unsettled(
+        final, f"more than one untag event named the run's tag; candidates {sorted([earlier, other])}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [ResourceOutcomeUnknown("docker_transport_outcome_unknown"),
+                                     ValueError("not one event per line")], ids=["unreadable", "malformed"])
+async def test_events_that_cannot_be_read_keep_today_s_possible_wording_and_the_same_outcome(failure):
+    """rv-4770-1 conditions 1 and 7: a failed or malformed read settles nothing and changes nothing else."""
+    daemon, window, step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    if isinstance(failure, ValueError):
+        daemon.events_output = b"not json\n"
+    else:
+        daemon.events_failure = failure
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    refusals = custody["cleanup_refusals"]
+    assert refusals[0] == f"the removal left images proven to be the run's: {sorted([final, step])}"
+    assert len(refusals) == 2
+    assert refusals[1].startswith(f"{_observed(final)}: consistent with the tag having moved to another image,"
+                                  " which lost it; the run could not name that image: the daemon's events could not be read (")
+    assert custody["image_removal"]["kept"]["events"]["unsettled"].startswith("the daemon's events could not be read (")
+    assert custody["owned_images_left"] == [final]
+
+
+@pytest.mark.asyncio
+async def test_a_clock_that_cannot_be_read_before_a_correct_removal_changes_nothing():
+    """rv-4770-1 condition 1: the one read added to the passing path cannot change its outcome."""
+    daemon, window, step, final = _built()
+    daemon.clock_failure = ResourceOutcomeUnknown("docker_transport_outcome_unknown")
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is True
+    assert custody["cleanup_refusals"] == [] and custody["image_removal"]["removed"] == sorted([final, step])
+    assert custody["image_removal"]["events_since"] == {
+        "unread": "the daemon's clock could not be read (docker_transport_outcome_unknown)"}
+
+
+@pytest.mark.asyncio
+async def test_a_clock_that_cannot_be_read_before_the_removal_leaves_the_move_unsettled():
+    daemon, window, _step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    daemon.clock_failure = ResourceOutcomeUnknown("docker_transport_outcome_unknown")
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"][-1] == _unsettled(
+        final, "the window's start was not read before the removal: the daemon's clock could not be read"
+        " (docker_transport_outcome_unknown)")
+    assert not any(command[0] == "events" for command in daemon.commands)
+
+
+@pytest.mark.asyncio
+async def test_a_clock_that_cannot_be_read_after_the_removal_leaves_the_move_unsettled():
+    daemon, window, _step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+
+    def fail_the_clock():
+        daemon.clock_failure = ResourceOutcomeUnknown("docker_transport_outcome_unknown")
+
+    daemon.after_removal = fail_the_clock
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"][-1] == _unsettled(
+        final, "the window's end was not read: the daemon's clock could not be read (docker_transport_outcome_unknown)")
+    assert not any(command[0] == "events" for command in daemon.commands)
+
+
+@pytest.mark.asyncio
+async def test_a_window_that_fills_the_event_buffer_leaves_the_move_unsettled():
+    """Measured: the daemon keeps 256 events; a window that returns that many may have lost the run's untag."""
+    daemon, window, _step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+
+    def busy_client():
+        for index in range(EVENT_BUFFER + 44):
+            daemon.emit("tag", other, f"busy:{index}")
+        _move_tag(daemon, final, other)
+
+    daemon.before_removal = busy_client
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"][-1] == _unsettled(
+        final, f"the window held {EVENT_BUFFER} events, the daemon's whole buffer, so its oldest may be lost")
+
+
+@pytest.mark.asyncio
+async def test_an_untag_naming_an_image_gone_from_the_listing_leaves_the_move_unsettled():
+    """rv-4770-1 condition 4: the move is stated only for an image still listed after the removal."""
+    daemon, window, _step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    removed = []
+    daemon.after_removal = lambda: removed.append(True)
+    answer = daemon.invoke
+
+    async def invoke(arguments, **options):
+        if removed and arguments == ["image", "inspect", TAG] and other in daemon.images:
+            daemon.images.pop(other)  # Another client deletes it after the removal's own listings.
+        return await answer(arguments, **options)
+
+    daemon.invoke = invoke
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"][-1] == _unsettled(
+        final, f"the untag event names {other}, which is not listed after the removal; candidates {[other]}")
+    assert custody["image_removal"]["kept"]["events"]["attributed"] is None
 
 
 @pytest.mark.asyncio
@@ -1011,8 +1238,9 @@ async def test_a_run_image_kept_for_a_digest_names_the_digest():
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
-    assert custody["image_removal"]["kept"] == {"references": [digest], "children": []}
-    assert f"it has other references {[digest]}, which can keep it" in custody["cleanup_refusals"][-1]
+    kept = custody["image_removal"]["kept"]
+    assert (kept["references"], kept["children"]) == ([digest], [])
+    assert custody["cleanup_refusals"][-1] == _still_named(final, f"it has other references {[digest]}, which can keep it")
 
 
 @pytest.mark.asyncio
