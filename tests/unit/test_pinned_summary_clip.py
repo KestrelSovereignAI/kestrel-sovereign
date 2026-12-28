@@ -10,10 +10,15 @@ been left out.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import re
 import uuid
+from types import SimpleNamespace
 
 import pytest
+from kestrel_sdk.llm.decisions import DecisionTimeout
 
 from kestrel_sovereign.agent import context_manager as planner
 from kestrel_sovereign.agent.context_manager import ContextManager
@@ -22,9 +27,11 @@ from kestrel_sovereign.agent.pinned_summary import (
 )
 from kestrel_sovereign.agent.token_counter import _discovered_context_limits, get_token_counter
 from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.llm.streaming import PromptAttempt
 from kestrel_sovereign.storage.memory_answerability import (
-    MAX_ANSWERABILITY_CANDIDATES, AnswerabilityDecision,
+    MAX_ANSWERABILITY_CANDIDATES, MAX_ANSWERABILITY_CONTENT_CHARS, AnswerabilityDecision,
+    DecisionAnswerabilityGate, LLMAnswerabilityGate,
 )
 from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
 from tests.unit.test_continuity_sent_form_follow_ups import asks_for
@@ -457,3 +464,173 @@ async def test_a_row_past_the_judges_limit_takes_no_extra_place(chat, monkeypatc
     assert await judged(chat, monkeypatch, Judge(refused=judge.refused), pin) == []
     assert await judged(chat, monkeypatch, judge, pin, extra_id=pin) == []
     assert all(str(pin) not in ids for ids, _ in judge.calls)
+
+
+# --- With an embedding service, and the real judges over a scripted model ---
+
+
+class Embeddings:
+    """Counts of hashed words, so a row is near a question it shares words with."""
+
+    async def aembed(self, text: str) -> list[float]:
+        vector = [0.0] * 64
+        for word in re.findall(r"[a-z]+", text.lower()):
+            vector[hashlib.sha256(word.encode()).digest()[0] % 64] += 1.0
+        return vector
+
+    async def aembed_query(self, text: str, *, instruction: str) -> list[float]:
+        return await self.aembed(text)
+
+    def current_profile_id(self) -> str:
+        return "synthetic"
+
+    def requires_answerability_gate(self) -> bool:
+        return True
+
+    def retrieval_similarity_floor(self) -> float:
+        return 0.0
+
+
+class Model:
+    """Says that every row it is shown answers, except on the calls that are to fail."""
+
+    def __init__(self, failure=None, *, on=lambda contents: False):
+        self.failure, self.on, self.prompts, self.shown = failure, on, [], []
+
+    async def _fail_if_due(self, contents: list[str]) -> None:
+        if self.on(contents):
+            if self.failure == "hangs":
+                await asyncio.Event().wait()
+            if isinstance(self.failure, BaseException):
+                raise self.failure
+
+    async def generate(self, *, user_prompt: str, **_options) -> str:
+        """The chat judge: every row in one prompt."""
+        candidates = json.loads(user_prompt)["candidates"]
+        contents = [candidate["content"] for candidate in candidates]
+        self.prompts.append(user_prompt)
+        self.shown.extend(contents)
+        await self._fail_if_due(contents)
+        if self.failure == "no verdict" and self.on(contents):
+            return "I cannot say."
+        return json.dumps({"answerable_ids": [candidate["id"] for candidate in candidates]})
+
+    async def decide(self, request, **_options):
+        """The decision judge: one request for each row."""
+        self.shown.append(request.state["candidate"])
+        await self._fail_if_due([request.state["candidate"]])
+        (label,) = request.questions
+        return SimpleNamespace(answers={label: SimpleNamespace(p_true=0.9)}, thresholds={label: 0.5})
+
+
+CHAT, DECISION = LLMAnswerabilityGate, DecisionAnswerabilityGate
+
+
+def judge_with(chat, monkeypatch, backend, model: Model) -> Model:  # noqa: F811
+    monkeypatch.setattr(chat.manager.memory_retriever, "answerability_gate", backend(
+        model, timeout_seconds=0.2, force_local_only_provider=lambda: True))
+    return model
+
+
+@pytest.fixture
+async def embedded(chat, monkeypatch):  # noqa: F811
+    """A session whose rows are stored with their embeddings, and a judge that works."""
+    monkeypatch.setattr(
+        chat.manager.memory_retriever.conversations, "_lazy_embedding_service", Embeddings)
+    judge_with(chat, monkeypatch, CHAT, Model())
+    return chat
+
+
+async def recalled(chat, **options) -> list[int]:  # noqa: F811
+    return [row["id"] for row in await chat.manager.memory_retriever.retrieve(
+        asks_for("amber"), AGENT_DID, limit=5, read_only=True, **options)]
+
+
+@pytest.mark.parametrize("backend", [CHAT, DECISION])
+async def test_the_judge_reads_the_same_text_of_the_row_as_beside_the_others(
+    embedded, monkeypatch, backend,
+):
+    """The start of the stored row, up to the judge's own limit, and not the clip."""
+    text = " ".join(f"Synthetic vault amber uses code SYN-{n:04}." for n in range(60))
+    pin = await add_summary(embedded, text, importance=0.9)
+    for n in range(3):
+        await add_memory(embedded, note(n))
+    together = judge_with(embedded, monkeypatch, backend, Model())
+    assert pin in await recalled(embedded)
+    apart = judge_with(embedded, monkeypatch, backend, Model())
+    assert (await recalled(embedded, exclude_ids={pin}, extra_id=pin))[-1] == pin
+    assert MAX_ANSWERABILITY_CONTENT_CHARS > 200 and len(text) > MAX_ANSWERABILITY_CONTENT_CHARS
+    judged_text = text[:MAX_ANSWERABILITY_CONTENT_CHARS]
+    assert together.shown.count(judged_text) == apart.shown.count(judged_text) == 1
+    assert sorted(together.shown) == sorted(apart.shown)
+    assert apart.shown[-1] == judged_text, "it is asked about last, on its own"
+
+
+async def test_the_first_judge_call_and_the_five_memories_are_the_same_bytes(
+    embedded, monkeypatch,
+):
+    """With more candidates than the judge reads, where one more would crowd one out."""
+    pin = await pinned(embedded, notes=MAX_ANSWERABILITY_CANDIDATES + 2)
+    beside = judge_with(embedded, monkeypatch, CHAT, Model())
+    with_clip = (await embedded.plan(asks_for("amber"))).dynamic_user_context
+    without_clips(monkeypatch)
+    alone = judge_with(embedded, monkeypatch, CHAT, Model())
+    plain = (await embedded.plan(asks_for("amber"))).dynamic_user_context
+
+    (first,), (again, second) = alone.prompts, beside.prompts
+    assert again.encode() == first.encode()
+    assert len(json.loads(first)["candidates"]) == MAX_ANSWERABILITY_CANDIDATES
+    assert [row["content"] for row in json.loads(second)["candidates"]] == [FACT]
+    assert [row_id for row_id, _ in CLIP.findall(with_clip)] == [str(pin)]
+    assert CLIP.sub("", with_clip).encode() == plain.encode() and plain.count("[Memory ") == 5
+
+
+#: A row with every word of the question passes when the judge fails. One without does not.
+EXACT = "What code does synthetic vault amber use? It uses AMB-4417."
+
+
+@pytest.mark.parametrize("text, kept", [(EXACT, True), (FACT, False)], ids=["exact", "not exact"])
+@pytest.mark.parametrize("backend, failure", [
+    (CHAT, "hangs"), (CHAT, "no verdict"), (CHAT, RuntimeError("synthetic")),
+    (DECISION, DecisionTimeout("synthetic")), (DECISION, RuntimeError("synthetic")),
+], ids=lambda value: getattr(value, "__name__", None) or repr(value))
+async def test_a_failed_second_call_treats_the_row_as_any_row_and_spares_the_five(
+    embedded, monkeypatch, backend, failure, text, kept,
+):
+    pin = await pinned(embedded, text)
+    judge_with(embedded, monkeypatch, backend, Model())
+    five = await recalled(embedded, exclude_ids={pin})
+    assert len(five) == 5
+
+    model = judge_with(
+        embedded, monkeypatch, backend, Model(failure, on=lambda contents: contents == [text]))
+    failures = embedded.manager.memory_retriever.answerability_stats["failures"]
+    assert await recalled(embedded, exclude_ids={pin}, extra_id=pin) == five + [pin] * kept
+    assert model.shown[-1] == text, "the second call was made"
+    assert embedded.manager.memory_retriever.answerability_stats["failures"] == failures + 1
+
+
+@pytest.mark.parametrize("text, kept", [(EXACT, True), (FACT, False)], ids=["exact", "not exact"])
+@pytest.mark.parametrize("backend, failure", [
+    (CHAT, "hangs"), (CHAT, RuntimeError("synthetic")), (DECISION, DecisionTimeout("synthetic"))],
+    ids=lambda value: getattr(value, "__name__", None) or repr(value))
+async def test_a_failed_first_call_treats_the_row_as_any_row_and_makes_no_second(
+    embedded, monkeypatch, backend, failure, text, kept,
+):
+    """The outcome for the row is what recall gives it among the others when the judge fails."""
+    pin = await pinned(embedded, text)
+    exact = await add_memory(embedded, "What code does synthetic vault amber use? Nobody recalls.")
+    model = judge_with(embedded, monkeypatch, backend, Model(failure, on=lambda _contents: True))
+    assert (pin in await recalled(embedded)) is kept
+    model.shown.clear()
+    assert await recalled(embedded, exclude_ids={pin}, extra_id=pin) == [exact] + [pin] * kept
+    assert text not in model.shown
+
+
+async def test_a_lost_authority_in_the_second_call_ends_the_recall(embedded, monkeypatch):
+    """It is no failure of the judge, so no rule for one may hide it."""
+    pin = await pinned(embedded)
+    judge_with(embedded, monkeypatch, DECISION, Model(
+        ExecutionAuthorityError("synthetic"), on=lambda contents: contents == [FACT]))
+    with pytest.raises(ExecutionAuthorityError):
+        await recalled(embedded, exclude_ids={pin}, extra_id=pin)

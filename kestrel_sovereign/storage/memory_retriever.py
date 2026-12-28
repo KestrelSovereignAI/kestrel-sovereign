@@ -762,7 +762,9 @@ class MemoryRetriever:
         ``kept`` those of the others that passed every gate. The row faces the
         same relevance floor and rank. The answerability judge is asked about
         it in a call of its own: beside the others it could change the judge's
-        answer on them, or crowd one out of the judge's candidate limit.
+        answer on them, or crowd one out of the judge's candidate limit. If
+        that call fails in any way, the row is held to the rule for a judge
+        that failed. The others are already chosen, and stay.
         """
         rivals = self._competitive(candidates)
         passed = {id(item) for item in [*kept, extra]}
@@ -779,7 +781,16 @@ class MemoryRetriever:
         ahead = sum(item[2]["semantic"] > extra[2]["semantic"] for item in rivals)
         if ahead >= MAX_ANSWERABILITY_CANDIDATES:
             return []
-        return await self._filter_answerable(query, [extra], session_id=session_id)
+        try:
+            return await self._filter_answerable(query, [extra], session_id=session_id)
+        except Exception as exc:  # noqa: BLE001 - it must not cost the other rows
+            if is_execution_control_error(exc):
+                raise
+            self.answerability_stats["failures"] += 1
+            logger.warning(
+                "Memory answerability judge failed on row %s: %s", extra[0].get("id"), exc
+            )
+            return await self._lexical_evidence(query, [extra])
 
     def _answerability_required(self) -> bool:
         service = getattr(self.conversations, "embedding_service", None)

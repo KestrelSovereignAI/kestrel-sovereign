@@ -265,8 +265,14 @@ summary row of another session that a session's own recall shows is therefore
   superseded checks. It has a place on top of the usual five memories and comes
   last, so those stay byte for byte as they are without it, and when recall's
   tokens run out the clip is what is left out. It costs about 90 tokens for
-  English prose, and one more call of the answerability judge when an embedding
-  service is configured. A question that does not match gets no clip.
+  English prose. A question that does not match gets no clip.
+- With an embedding service, recall asks the answerability judge about the
+  pinned row in a call of its own, after the call for the other rows. The
+  judge reads the same text of it as of any row, its first 1,200 characters.
+  The call is made only for a row that passed the relevance floor and the rank.
+  If it fails, the other memories stay and the clip needs every word of the
+  question, as any row does when the judge fails. If the first call failed,
+  there is no second.
 - There is one slot. When the pinned row was folded into a later summary, the
   slot follows the stored `summarized_into` link to it, if recall could show
   that summary. The next user row records the new id, and the prompt cache
