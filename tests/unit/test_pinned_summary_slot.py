@@ -37,6 +37,7 @@ from kestrel_sovereign.llm.adapter import LLMResponse, ToolCall
 from kestrel_sovereign.llm.output_ceiling import attach_stop_reason
 from kestrel_sovereign.llm.streaming import PromptAttempt
 from kestrel_sovereign.security.input_guardrails import append_security_addendum, wrap_user_input
+from kestrel_sovereign.storage.session_grouping import shared_session_id
 from tests.shared.booted_agent import booted_agent
 from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
 from tests.unit.test_continuity_sent_form_follow_ups import (
@@ -202,6 +203,75 @@ def test_a_summary_of_the_same_session_is_not_pinned(session_id, expected):
     assert ContextManager._pin_recalled_summary(block, session_id, replaces=None) == expected
     block.committed = False
     assert ContextManager._pin_recalled_summary(block, session_id, replaces=None) is None
+
+
+class FactSummarizer:
+    async def generate(self, **_kwargs):
+        return FACT
+
+
+async def summarize(chat, writer: str, *, keep: int, session_id: str | None = None) -> dict:
+    """Fold every stored row but the last ``keep``, asked for by a turn of ``session_id``."""
+    llm, manager = FactSummarizer(), chat.manager
+    session_id = session_id or chat.session_id
+    if writer == "messages":
+        rows = [row[0] for row in await chat.stored_rows()]
+        result = await manager.summarize_messages(llm, rows[:-keep], session_id=session_id)
+    elif writer == "hierarchical":
+        result = await manager.hierarchical_compact(
+            llm, chunk_size=200, preserve_recent=keep, session_id=session_id)
+    else:
+        result = await manager.compact_session(
+            llm, preserve_recent=keep, force=True, attribution_session_id=session_id)
+    assert result["success"], result
+    return json.loads((await chat.stored_rows())[-1][3])
+
+
+@pytest.mark.parametrize("writer", ["messages", "hierarchical", "every_session"])
+async def test_a_sessions_own_summary_is_filed_in_it_while_another_session_talks(chat, writer):
+    """The newest stored row is another session's, which the time-gap rule would follow.
+
+    Filed there, the summary would leave this session's history, and this
+    session would pin it as an earlier session's.
+    """
+    for turn in range(8):
+        await chat.turn(question(turn))
+    await chat.privacy_agent.add_conversation(
+        "user", "Synthetic other chat.", session_id=str(uuid.uuid4()))
+    marker = await summarize(chat, writer, keep=3)
+    assert marker["session_id"] == chat.session_id
+
+    assembly, _ = await chat.turn(asks_for("amber"))
+    assert "AMB-4417" in str(assembly.formatted_history)
+    assembly, _ = await chat.turn(FOLLOW_UP)
+    assert assembly.pinned_summary is None and (await recorded_pins(chat))[-2:] == [None, None]
+
+
+@pytest.mark.parametrize("writer", ["messages", "hierarchical", "every_session"])
+async def test_a_summary_is_filed_where_the_messages_it_replaces_are(chat, writer):
+    """Not where it was asked for. That session only names the span, also when the
+    messages are of several sessions and the summary follows the newest row."""
+    first, second = chat.session_id, str(uuid.uuid4())
+    for turn in range(6):
+        await chat.turn(question(turn))
+    chat.session_id = second
+    await chat.turn(question(7))
+    assert (await summarize(chat, writer, keep=2))["session_id"] == first
+
+    for turn in range(6):
+        await chat.turn(question(turn))
+    asked_in = str(uuid.uuid4())
+    assert (await summarize(chat, writer, keep=2, session_id=asked_in))["session_id"] == second
+
+
+def test_rows_share_a_session_only_when_every_one_names_it():
+    def rows(*sessions):
+        return [{"metadata": {"session_id": session}} for session in sessions]
+    assert shared_session_id(rows("a", "a")) == "a"
+    assert shared_session_id(rows("a", "b")) is None
+    assert shared_session_id(rows("a", None)) is None
+    assert shared_session_id(rows("17", "17")) is None, "a row id names no session"
+    assert shared_session_id([{}, {"metadata": None}]) is None and shared_session_id([]) is None
 
 
 # --- One slot, one summary --------------------------------------------------

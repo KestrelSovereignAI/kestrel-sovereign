@@ -441,7 +441,9 @@ It also exposes explicit operations for:
 
 These tools are operator/agent-invoked persistence operations. In particular,
 `compact_context` creates a durable summary marker and marks original rows
-excluded; the originals remain restorable. They must not be described as proof
+excluded; the originals remain restorable. A summary marker is filed in the
+session its originals share. When they share none, it follows the newest
+stored row. These tools must not be described as proof
 that automatic Context C salvage runs on every production prune.
 
 The generated tool and command inventory remains

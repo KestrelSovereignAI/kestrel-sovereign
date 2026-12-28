@@ -371,6 +371,16 @@ def canonical_session_id(metadata: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def shared_session_id(rows: Iterable[Dict[str, Any]]) -> Optional[str]:
+    """The session all of ``rows`` file themselves under, or ``None`` if no single one is.
+
+    Where a summary that replaces them belongs. A row that names no session
+    leaves the answer open, so it counts as a session of its own.
+    """
+    sessions = {canonical_session_id(row.get("metadata") or {}) for row in rows}
+    return sessions.pop() if len(sessions) == 1 else None
+
+
 def group_messages_into_sessions(
     messages: Iterable[Dict[str, Any]],
     gap_minutes: float = SESSION_GAP_MINUTES,

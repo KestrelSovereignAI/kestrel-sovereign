@@ -23,6 +23,7 @@ from kestrel_sovereign.features.storage_access import (
     resolve_feature_database,
 )
 from kestrel_sovereign.security.input_guardrails import extract_raw_user_content
+from kestrel_sovereign.storage.session_grouping import shared_session_id
 
 if TYPE_CHECKING:
     from kestrel_sovereign.storage import AsyncStorage
@@ -1001,7 +1002,8 @@ class MemoryManager:
             session_id: Span attribution only (#2940) — the turn this
                 compaction was requested from, so every recursion level's
                 ``llm.generate`` span lands in that turn's Timeline band. It
-                does not scope which messages are compacted.
+                does not scope which messages are compacted, or say where the
+                marker is filed: that is the session its messages share.
 
         Returns:
             Result dict with compaction stats
@@ -1133,6 +1135,7 @@ class MemoryManager:
                     role="system",
                     content=compaction_marker["content"],
                     metadata=compaction_marker["metadata"],
+                    session_id=shared_session_id(to_compact),
                 )
 
                 # Resolve the marker's id by its unique token (metadata is stored
