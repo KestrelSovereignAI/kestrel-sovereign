@@ -99,10 +99,11 @@ So a run that uses this module does these things:
   deletes nothing; the run's own image then stays and is refused as left
   behind.
 * When a removal deletes nothing while the run's tag goes and its image
-  stays, it is refused with the cause the daemon shows (ruling rv-4670-1):
-  the image's other references, images whose ``Parent`` it is, or, with
-  neither, the tag having moved to another image, which lost it. With a
-  cause shown, the move is listed as possible only. Nothing is repaired.
+  stays, it is refused naming what the daemon shows (ruling rv-4670-1): the
+  image's other references and the images whose ``Parent`` it is, either of
+  which can keep it. With neither, the observation is called consistent with
+  the tag having moved to another image, which lost it; with either, the move
+  is listed as possible only. Nothing is repaired.
 
   The checks have three known limits. Another client deleting its own image
   between the two listings looks like a deletion beyond the run, a false
@@ -236,9 +237,11 @@ async def _explain_a_removal_that_deleted_nothing(boundary, *, tag, image_id, re
     that keeps another tag, when the run's image carries another reference,
     and, on the classic store, when an image built from it depends on it. The
     last two leave evidence on the run's image (its references) or on the
-    daemon (an image whose ``Parent`` it is); a moved tag leaves none, so it is
-    asserted only when neither is found, and listed as possible otherwise.
-    Nothing is repaired.
+    daemon (an image whose ``Parent`` it is); a moved tag leaves none. The
+    refusal names whichever evidence it finds, read after the removal, as able
+    to keep the image, and lists a move as possible; with neither, it calls the
+    observation consistent with a move. It asserts no cause. Nothing is
+    repaired.
     """
     if await _image(boundary, tag) is not None:
         return
@@ -254,10 +257,10 @@ async def _explain_a_removal_that_deleted_nothing(boundary, *, tag, image_id, re
     record["kept"] = {"references": references, "children": children}
     observed = f"the run's tag is gone, its image {image_id} is still present, and nothing was deleted"
     moved = "the tag having moved to another image, which lost it; that image cannot be named (#4670)"
-    causes = [*([f"its other references {references}"] if references else ()),
+    causes = [*([f"other references {references}"] if references else ()),
               *([f"images built from it {children}"] if children else ())]
     if causes:
-        refusals.append(f"{observed}: the daemon kept it for {' and '.join(causes)}; also possible: {moved}")
+        refusals.append(f"{observed}: it has {' and '.join(causes)}, which can keep it; also possible: {moved}")
     else:
         refusals.append(f"{observed}: consistent with {moved}")
 

@@ -230,7 +230,7 @@ async def test_a_moved_tag_on_a_real_daemon(tmp_path):
     record()
     assert custody["image_removal"]["removed"] == []
     assert extra in custody["image_removal"]["kept"]["references"]
-    assert "the daemon kept it for its other references" in custody["cleanup_refusals"][-1]
+    assert "it has other references" in custody["cleanup_refusals"][-1]
 
     # An image built from the run's image. Measured: the classic store deletes nothing and keeps the
     # run's image for it; the containerd store also keeps it but deletes its parent step.

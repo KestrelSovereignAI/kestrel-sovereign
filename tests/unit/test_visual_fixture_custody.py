@@ -878,7 +878,7 @@ async def test_a_run_image_kept_for_another_reference_names_it_and_lists_the_mov
         await _retire(daemon, custody, window)
     observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
     assert custody["cleanup_refusals"][-1] == (
-        f"{observed}: the daemon kept it for its other references ['other:ref'];"
+        f"{observed}: it has other references ['other:ref'], which can keep it;"
         " also possible: the tag having moved to another image, which lost it; that image cannot be named (#4670)")
     assert custody["image_removal"]["kept"] == {"references": ["other:ref"], "children": []}
 
@@ -894,7 +894,7 @@ async def test_a_run_image_kept_for_an_image_built_from_it_names_that_image():
         await _retire(daemon, custody, window)
     observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
     assert custody["cleanup_refusals"][-1] == (
-        f"{observed}: the daemon kept it for images built from it {[child]};"
+        f"{observed}: it has images built from it {[child]}, which can keep it;"
         " also possible: the tag having moved to another image, which lost it; that image cannot be named (#4670)")
     assert custody["image_removal"]["kept"] == {"references": [], "children": [child]}
     assert custody["owned_images_left"] == sorted([final, child])
@@ -922,8 +922,8 @@ async def test_a_run_image_kept_for_both_causes_names_both():
         await _retire(daemon, custody, window)
     observed = f"the run's tag is gone, its image {final} is still present, and nothing was deleted"
     assert custody["cleanup_refusals"][-1] == (
-        f"{observed}: the daemon kept it for its other references ['other:ref'] and images built from it"
-        f" {[child]}; also possible: the tag having moved to another image, which lost it;"
+        f"{observed}: it has other references ['other:ref'] and images built from it"
+        f" {[child]}, which can keep it; also possible: the tag having moved to another image, which lost it;"
         " that image cannot be named (#4670)")
 
 
@@ -966,13 +966,37 @@ async def test_a_timeout_while_explaining_a_kept_image_keeps_the_record_of_what_
 
 @pytest.mark.asyncio
 async def test_a_run_image_kept_for_a_digest_names_the_digest():
-    """A digest is a reference too (measured on the classic store, rv-4674-1): it keeps the image as a tag does."""
+    """A digest in another repository is a reference too (measured on the classic store, rv-4674-1)."""
     daemon, window, _step, final = _built()
-    digest = "kestrel-visual-host-proof@sha256:" + "d" * 64
+    digest = "registry.example/other@sha256:" + "d" * 64
     daemon.before_removal = lambda: daemon.images[final]["digests"].append(digest)
     custody = _custody()
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
     assert custody["image_removal"]["kept"] == {"references": [digest], "children": []}
-    assert f"the daemon kept it for its other references {[digest]}" in custody["cleanup_refusals"][-1]
+    assert f"it has other references {[digest]}, which can keep it" in custody["cleanup_refusals"][-1]
+
+
+@pytest.mark.asyncio
+async def test_a_run_image_gone_before_it_is_explained_is_not_explained():
+    """Another client deletes the run's image after the removal's last listing: nothing is claimed about it."""
+    daemon, window, step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    removed = []
+    daemon.after_removal = lambda: removed.append(True)
+    answer = daemon.invoke
+
+    async def invoke(arguments, **options):
+        if removed and arguments == ["image", "inspect", TAG] and final in daemon.images:
+            daemon.images.pop(final)
+        return await answer(arguments, **options)
+
+    daemon.invoke = invoke
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"] == [f"the removal left images proven to be the run's: {sorted([final, step])}"]
+    assert "kept" not in custody["image_removal"]
