@@ -100,15 +100,17 @@ So a run that uses this module does these things:
   behind.
 * When a removal deletes nothing while the run's tag goes and its image
   stays, it is refused naming what the daemon shows (rulings rv-4670-1,
-  rv-4770-1): the image's other references and the images whose ``Parent``
-  it is, either of which can keep it, and which image the removal took the
-  tag from, as the daemon's ``untag`` event for the removal names it. That
-  event settles the case when it can be attributed: the tag still named the
-  run's image, or it had moved to another image, which is named if the
-  listing after the removal still holds it. When it cannot, a move is
-  listed as possible, with why the events did not settle it. The events change only the wording: the run refuses and confirms in
-  exactly the cases it would without them. Nothing is repaired; the tag is
-  not put back.
+  rv-4770-1). The daemon's ``untag`` event for the removal says which image
+  the removal took the tag from, when it can be attributed. If the tag had
+  moved to another image that the listing after the removal still holds,
+  the refusal names that image. If the tag still named the run's image, the
+  refusal names the image's other references and the images whose
+  ``Parent`` it is, either of which can keep it. If the event settles
+  neither, the refusal names those, lists a move as possible, and says why
+  the events did not settle it. The record keeps the references and
+  children in every case. The events change only the wording: the run
+  refuses and confirms in exactly the cases it would without them. Nothing
+  is repaired; the tag is not put back.
 
   The checks have three known limits. Another client deleting its own image
   between the two listings looks like a deletion beyond the run, a false

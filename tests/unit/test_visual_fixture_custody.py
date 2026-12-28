@@ -1082,6 +1082,24 @@ async def test_an_untag_named_by_its_image_is_not_the_only_one_beside_an_untag_n
 
 
 @pytest.mark.asyncio
+@STORES
+async def test_a_moved_tag_is_reported_alone_and_the_image_s_other_references_are_recorded(store):
+    """When the event shows the tag moved, the refusal names the image that lost it; what can keep the run's
+    image is recorded, not said, because the move, not a reference, is why the removal left it."""
+    daemon, window, _step, final = _built()
+    _on(daemon, store)
+    daemon.images[final]["tags"].append("extra:keep")
+    other = daemon.image("other", tags=["other:keep"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"][-1] == _moved(final, other)
+    assert custody["image_removal"]["kept"]["references"] == ["extra:keep"]
+
+
+@pytest.mark.asyncio
 async def test_two_untag_events_naming_the_run_s_tag_leave_the_move_unsettled():
     daemon, window, _step, final = _built()
     other = daemon.image("other", tags=["other:keep"])
