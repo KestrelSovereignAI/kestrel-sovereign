@@ -125,9 +125,10 @@ async def test_a_container_left_on_the_image_is_refused_and_both_are_left(tmp_pa
 async def test_a_container_another_client_made_from_the_runs_image_is_never_removed(tmp_path, monkeypatch):
     """Review P2: Docker copies the image's labels into the container, so they prove nothing about who made it.
 
-    The verifier removes containers only through the steps that prove its own
-    (the release and the peers); one still on the image is refused, and it and
-    the image are both left.
+    The verifier removes containers only through the steps that made them and
+    prove its own (the release, the network peers and a scenario's own
+    servers); one still on the image is refused, and it and the image are both
+    left.
     """
     daemon = _daemon(monkeypatch)
     output = tmp_path / "evidence"

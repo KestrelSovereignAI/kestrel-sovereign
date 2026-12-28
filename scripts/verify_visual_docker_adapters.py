@@ -350,12 +350,13 @@ async def run(output, socket, *, scenario=None, capture=False):
     async def remove_image():
         """Retire the run's image and its build's leftovers.
 
-        ``scripts/visual_build_custody.py`` decides what is provably this run's,
-        removes only that, and records the rest. Custody is written before each
-        removal, once it names what that removal will remove. Containers are
-        removed only by the release and peer steps, whose proofs are stronger
-        than the label a container copies from its image: one still on the
-        image is refused, and it and the image are left.
+        ``scripts/visual_build_custody.py`` decides what the run can prove it
+        built, removes only that, and records the rest. Custody is written
+        before each removal, once it names what that removal will remove.
+        Containers are removed only by the steps that made them (the release,
+        the network peers and a scenario's own servers), whose proofs are
+        stronger than the label a container copies from its image: one still
+        on the image is refused, and it and the image are left.
         """
         confirmed = await retire_fixture_resources(
             boundary,
