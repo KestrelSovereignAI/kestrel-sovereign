@@ -196,7 +196,44 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     removal = ["image", "rm", tag] if not unproven else ["image", "rm", "--no-prune", tag]
     proven = {image["Id"], *(() if unproven else parents)}
     before_removal("image")
-    custody["image_removal"] = await remove_and_compare(boundary, removal, proven, refusals)
+    custody["image_removal"] = record = await remove_and_compare(boundary, removal, proven, refusals)
+    if not record["removed"]:
+        await _explain_a_removal_that_deleted_nothing(boundary, tag=tag, image_id=image["Id"], record=record,
+                                                      refusals=refusals)
+
+
+async def _explain_a_removal_that_deleted_nothing(boundary, *, tag, image_id, record, refusals):
+    """Say what the daemon shows when the run's tag went and its image stayed (ruling rv-4670-1).
+
+    Measured on both stores on 29.10.2 (#4670): removing the run's tag deletes
+    nothing, and leaves the run's image, when the tag had moved to an image
+    that keeps another tag, when the run's image carries another reference,
+    and, on the classic store, when an image built from it depends on it. The
+    last two leave evidence on the run's image (its references) or on the
+    daemon (an image whose ``Parent`` it is); a moved tag leaves none, so it is
+    asserted only when neither is found, and listed as possible otherwise.
+    Nothing is repaired.
+    """
+    if await _image(boundary, tag) is not None:
+        return
+    kept = await _image(boundary, image_id)
+    if kept is None:
+        return
+    references = [*(kept.get("RepoTags") or ()), *(kept.get("RepoDigests") or ())]
+    children = []
+    for candidate in sorted(await _all_images(boundary)):
+        inspected = await _image(boundary, candidate)
+        if inspected is not None and inspected.get("Parent") == image_id:
+            children.append(candidate)
+    record["kept"] = {"references": references, "children": children}
+    observed = f"the run's tag is gone, its image {image_id} is still present, and nothing was deleted"
+    moved = "the tag having moved to another image, which lost it; that image cannot be named (#4670)"
+    causes = [*([f"its other references {references}"] if references else ()),
+              *([f"images built from it {children}"] if children else ())]
+    if causes:
+        refusals.append(f"{observed}: the daemon kept it for {' and '.join(causes)}; also possible: {moved}")
+    else:
+        refusals.append(f"{observed}: consistent with {moved}")
 
 
 async def remove_and_compare(boundary, removal, proven, refusals):
