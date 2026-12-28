@@ -25,7 +25,7 @@ from kestrel_sovereign.agent.context_manager import (
 )
 from kestrel_sovereign.agent.context_stages import (
     ContextAssembly, ContextBuildMode, PinnedSummary, ReplayedMessage, build_memory_section,
-    build_rag_section, latest_exchange, opens_exchange,
+    build_rag_section, latest_exchange, opens_exchange, prune_around_pinned_summary,
 )
 from kestrel_sovereign.agent.orchestrator_engine import OrchestratorEngineMixin
 from kestrel_sovereign.agent.pinned_summary import (
@@ -960,6 +960,21 @@ async def test_a_notice_kestrel_stored_does_not_pass_for_the_latest_exchange(cha
     assembly = await chat.plan(FOLLOW_UP)
     assert assembly.pinned_summary is None
     assert any(asked in message["content"] for message in assembly.formatted_history)
+
+
+def test_an_exchange_that_was_cut_does_not_count_as_whole():
+    """A stage may shorten a message, or keep an older one, instead of dropping it."""
+    slot, history = slot_and_history()
+    history = [{**message, "content": f"{n} h"} for n, message in enumerate(history)]
+    older, exchange = history[:2], history[2:]
+    cut = [{**exchange[0], "content": "h [truncated]"}, exchange[1]]
+    for beside in ([*older, *cut], [older[0], exchange[1]]):
+        def prune(candidate, without=history):
+            return (without if candidate is None else beside), True
+
+        assert prune_around_pinned_summary(slot, exchange, prune) == (None, history)
+        assert prune_around_pinned_summary(
+            slot, exchange, lambda candidate: prune(candidate, cut)) == (slot, beside)
 
 
 @pytest.mark.parametrize("slot_size, budget, slot_kept, kept", [
