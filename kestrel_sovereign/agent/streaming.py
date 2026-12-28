@@ -52,6 +52,7 @@ from kestrel_sovereign.agent.token_counter import get_token_counter
 from kestrel_sovereign.llm.error_handling import LLMError
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.llm.streaming import PromptAttempt
+from kestrel_sovereign.agent.pinned_summary import pinned_summary_metadata
 from kestrel_sovereign.agent.semantic_recall import persistence_dependency_metadata
 from kestrel_sovereign.llm.adapter import LLMResponse, OperatorInstruction, ThinkingDelta, ToolInputSuspensionResponse
 from kestrel_sovereign.llm.generation_gate import judge_generation
@@ -1839,6 +1840,7 @@ class StreamingMixin:
         _user_meta = {
             "sent_form": True,
             **semantic_recall_metadata,
+            **pinned_summary_metadata(context_result),
             **turn_opener_metadata(None, sender=current_turn_sender()),
         }
         if attachments:

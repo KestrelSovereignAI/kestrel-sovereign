@@ -263,6 +263,7 @@ async def test_the_corrected_block_cannot_push_history_out(chat, first_tokens, s
         asked.update(kwargs)
 
     await chat.manager._recall_again(
-        recall, assembly, budget, first, frozenset({7}), spare_tokens=spare)
+        recall, assembly, budget, first, frozenset({7}),
+        slice_tokens=budget.memories, spare_tokens=spare)
     assert asked == {"max_tokens": room, "exclude_ids": frozenset({7})}
     assert assembly.dynamic_blocks == [] and budget.allocations["memories"].used == 0

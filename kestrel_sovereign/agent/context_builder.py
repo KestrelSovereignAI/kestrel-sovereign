@@ -1573,7 +1573,7 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
             )
         breakdown["_artifacts"] = {
             "system_prompt": plan.assembly.system_prompt,
-            "formatted_history": plan.assembly.formatted_history,
+            "formatted_history": plan.assembly.messages,
             "dynamic_user_context": plan.assembly.dynamic_user_context,
         }
         return breakdown

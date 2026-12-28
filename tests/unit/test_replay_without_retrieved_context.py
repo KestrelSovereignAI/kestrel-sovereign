@@ -17,6 +17,7 @@ import pytest
 
 from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT, ContextManager
 from kestrel_sovereign.agent.context_stages import ContextBuildMode, assemble_dynamic_user_context
+from kestrel_sovereign.agent.pinned_summary import pinned_summary_metadata
 from kestrel_sovereign.features.privacy.feature import PrivacyAgent
 from kestrel_sovereign.privacy import PrivacyMode
 from kestrel_sovereign.prompt_templates import user_prompt_template
@@ -71,6 +72,7 @@ class Chat:
             conversation_history=history, session_id=self.session_id,
             mode=ContextBuildMode.DRY_RUN,
         )
+        self.built = plan
         return plan.assembly
 
     async def turn(self, query: str):
@@ -80,7 +82,8 @@ class Chat:
         sent = user_prompt_template().format(
             context=assembly.dynamic_user_context, query=wrapped)
         await self.privacy_agent.add_conversation(
-            "user", wrapped, metadata={"sent_form": True},
+            "user", wrapped,
+            metadata={"sent_form": True, **pinned_summary_metadata(self.built)},
             session_id=self.session_id, rendered_content=sent,
         )
         await self.privacy_agent.add_conversation("assistant", REPLY, session_id=self.session_id)

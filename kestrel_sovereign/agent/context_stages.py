@@ -124,6 +124,14 @@ class ReplayedMessage(dict):
     row_id: Optional[int] = None
 
 
+class PinnedSummary(ReplayedMessage):
+    """The pinned summary's message, which leads the history of every turn.
+
+    ``row_id`` is always set: the summary is shown here and nowhere else.
+    Pruning drops it only after every history message.
+    """
+
+
 def is_cleared_tool_result(content: Any) -> bool:
     """Whether ``microcompact_tool_results`` replaced this content by its marker."""
     return isinstance(content, str) and content.startswith('{"cleared":')
@@ -191,6 +199,8 @@ class SectionResult:
     dynamic_block: Optional[str] = None
     #: Memory rehearsal-effect targets, recorded only after insertion.
     message_ids: Tuple[int, ...] = ()
+    #: ``(row id, session id)`` of the recalled rows that are summaries.
+    summary_rows: Tuple[Tuple[int, Optional[str]], ...] = ()
     #: True when the retrieved memories came back as a structured block.
     is_memory_block: bool = False
     #: Populated when retrieval raised; surfaced as a build warning.
@@ -220,6 +230,8 @@ class ContextAssembly:
     system_prompt: str = ""
     prompt_preamble: Optional[PromptPreamble] = None
     dynamic_blocks: List[str] = field(default_factory=list)
+    #: A prior session's summary, carried through this whole session.
+    pinned_summary: Optional[PinnedSummary] = None
     formatted_history: List[Dict[str, str]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     episode_count: int = 0
@@ -234,10 +246,16 @@ class ContextAssembly:
         return assemble_dynamic_user_context(self.dynamic_blocks)
 
     @property
+    def messages(self) -> List[Dict[str, str]]:
+        """What is sent between the system prompt and the live user message."""
+        slot = [] if self.pinned_summary is None else [self.pinned_summary]
+        return [*slot, *self.formatted_history]
+
+    @property
     def sent_row_ids(self) -> frozenset[int]:
-        """The stored rows the history window holds whole."""
+        """The rows shown outside recall: the pinned one, and history's whole ones."""
         return frozenset(
-            message.row_id for message in self.formatted_history
+            message.row_id for message in self.messages
             if isinstance(message, ReplayedMessage) and message.row_id is not None
         )
 
@@ -293,6 +311,8 @@ class ContextBuildPlan:
     degraded_reason: Optional[str] = None
     retryable_route_budget: bool = False
     memory_access_ids: Tuple[int, ...] = ()
+    #: The summary row this turn's stored user message records as pinned.
+    pinned_summary_id: Optional[int] = None
     salvage_requirement: Optional["PrunedSpan"] = None
     pruned_span: Optional["PrunedSpan"] = None
     durable_salvage_enabled: bool = False
@@ -409,6 +429,7 @@ def build_memory_section(
     count_tokens: Callable[[str], int],
     *,
     message_ids: Tuple[int, ...] = (),
+    summary_rows: Tuple[Tuple[int, Optional[str]], ...] = (),
     is_memory_block: bool = False,
 ) -> SectionResult:
     """Normalize a retrieved memory block into the shared DYNAMIC section.
@@ -424,6 +445,7 @@ def build_memory_section(
         items=count_memory_blocks(memory_text),
         dynamic_block=wrap_memories(memory_text),
         message_ids=message_ids,
+        summary_rows=summary_rows,
         is_memory_block=is_memory_block,
     )
 

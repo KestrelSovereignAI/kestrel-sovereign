@@ -5,8 +5,9 @@ without that context. Continuity checks that store plain user rows cannot see
 the effect of that, so these store the sent form.
 
 A compacted session keeps its summary as a row of its own history. A new
-session reaches the summary only through memory retrieval, so a follow-up that
-retrieves nothing does not see it. The xfail below names that gap.
+session reaches the summary only through memory retrieval. The first one it
+surfaces is pinned for the session, so a follow-up that retrieves nothing still
+sees it.
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ class RecallingChat(Chat):
     async def codes_seen(self, query: str) -> set[str]:
         assembly = await self.plan(query)
         text = "\n".join([assembly.dynamic_user_context,
-                          *(m["content"] for m in assembly.formatted_history)])
+                          *(m["content"] for m in assembly.messages)])
         return {code for code in CODES.values() if code in text}
 
 
@@ -102,11 +103,6 @@ async def test_the_compacted_session_sees_every_summary_fact_on_a_follow_up(comp
         assert await chat.codes_seen(FOLLOW_UPS[follow_up]) == set(CODES.values())
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="a new session's follow-up that retrieves nothing does not see the summary; "
-           "needs one pinned summary slot in the turn context",
-)
 @pytest.mark.parametrize("follow_up", list(FOLLOW_UPS))
 async def test_a_new_session_sees_every_summary_fact_on_every_follow_up(compacted, follow_up):
     path, _ = compacted

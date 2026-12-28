@@ -210,9 +210,45 @@ Production applies these gates:
 - Retrieval failures are recorded as warnings and do not replace canonical
   history.
 
+Recall leaves out the rows this turn already shows: those the history window
+holds whole, and the pinned summary. A row that was pruned, or cut to fit, can
+still be recalled. History is fitted after recall, so its window is estimated
+first and checked once it is final; if the estimate was wrong in a way that
+matters, recall runs a second time inside the space the first block used. When
+the serving model's window is unknown, no history row is excluded: showing a row
+twice is better than losing it. A prune at serving time, for example after a
+fallback to a smaller model, is not seen by this check.
+
 The memory retriever is invoked read-only from context assembly. Retrieval
 results are transport material for this turn; they do not mutate the user's
 canonical utterance.
+
+#### The pinned summary
+
+A new session reaches an earlier session's compaction summary only through
+recall, which trivial and unrelated follow-ups do not trigger. The first
+summary row of another session that a session's own recall shows is therefore
+**pinned** for the rest of the session
+([`pinned_summary.py`](../../kestrel_sovereign/agent/pinned_summary.py)):
+
+- The turn that recalled it, and every turn after it, stores the row id as
+  `pinned_summary_id` in its user row's metadata. The pin is stored data, so it
+  survives a restart. Existing rows are not changed.
+- Each later turn reads the summary from its own row and sends it as one
+  message ahead of the history, in the `<retrieved_context>` envelope, escaped.
+  Only the row decides those bytes, so the message stays in the cached prefix.
+- It is shown whole up to the standard memories share of the payload budget,
+  and otherwise cut with a mark. A superseded row is shown with a label.
+- Pruning drops it only after every history message.
+- There is one slot. The pin is replaced only when its row was folded into a
+  later summary, or can no longer be recalled and another summary surfaces.
+  Both are logged.
+- A session whose recall never shows a summary has no pin. Sessions store no
+  link to an earlier session, and the newest summary is never a default.
+
+A resumed Codex thread is sent only the live message, so it does not get this
+message again. It holds the summary from the turn that recalled it. A fresh
+thread is reseeded with the pinned summary and the history.
 
 ### 6. Select cache-stable history with lumpy pruning
 
@@ -286,6 +322,8 @@ provider cache hit.
   that carried retrieved context changes once, when it goes from live to
   history, so an automatic prefix cache misses from that turn on;
 - dynamic retrieval is attached to the current user turn;
+- the pinned summary leads the history with the same bytes on every turn. The
+  turn after it is pinned is the first to carry it, so that turn misses once;
 - the history suffix moves in chunks rather than one message at a time; and
 - provider adapters apply only the cache controls their route supports.
 

@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Collection, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, List, Optional
 
 from kestrel_sovereign.conversation_speakers import (
     EXTERNAL_ASSISTANT_ROLE,
@@ -36,6 +36,84 @@ logger = logging.getLogger(__name__)
 # bounding a pathological read.
 _COMPACT_HISTORY_LIMIT = 1_000_000
 
+# Characters of an ordinary recalled row the memories block shows (the
+# long-standing bound). A longer row is cut there, and the cut is marked.
+# Summary rows are not held to it: see ``_SUMMARY_ROW_TYPES``.
+_RECALLED_ROW_CHARS = 200
+
+# ``metadata.type`` of the system rows that carry a summary in place of the
+# rows it excludes from context: ``ConversationManager.compact_session``
+# ("compaction"), ``MemoryManager.hierarchical_compact``
+# ("hierarchical_compaction"), the conversation summary
+# ("context_summary") and a folded durable salvage ("salvage"). Once the
+# originals are excluded, a session that did not see them gets them back
+# passively only through this row. So it is shown whole when it fits the
+# budget, and a cut is always marked.
+_SUMMARY_ROW_TYPES = frozenset(
+    {"compaction", "hierarchical_compaction", "context_summary", "salvage"}
+)
+
+
+def _is_summary_row(role: str, metadata: Dict[str, Any]) -> bool:
+    """A summary row the agent wrote itself (see ``_SUMMARY_ROW_TYPES``)."""
+    return role == "system" and metadata.get("type") in _SUMMARY_ROW_TYPES
+
+
+def _recalled_body(text: str, shown: int, *, escape: bool) -> str:
+    """The first ``shown`` characters of a recalled row, as the block renders them.
+
+    The cut is made on the stored text and escaping follows, so a cut never
+    splits an entity such as ``&amp;``. A cut is always marked, with how much
+    of the row is shown.
+    """
+    body = text[:shown]
+    if escape:
+        body = html.escape(body, quote=False)
+    if shown < len(text):
+        body += f"... [cut: {shown:,} of {len(text):,} characters shown]"
+    return body
+
+
+def _render_recalled_row(
+    text: str,
+    *,
+    prefix: str,
+    suffix: str,
+    escape: bool,
+    summary: bool,
+    fits: Callable[[str], bool],
+) -> Optional[str]:
+    """As much of one recalled row as the memories block shows, or None.
+
+    The row is ``prefix``, then the shown part of the stored ``text`` (see
+    ``_recalled_body``), then ``suffix``; ``fits`` says whether a rendered row
+    fits what is left of the budget. An ordinary row shows at most
+    ``_RECALLED_ROW_CHARS``. A summary row shows whole when it fits; otherwise
+    the longest prefix that fits, marked as cut, but never less than an
+    ordinary row may show: a shorter sliver says almost nothing, yet would
+    still be credited as recalled and take the room of the rows after it. A
+    row that does not fit at that length is left out.
+    """
+    def render(shown: int) -> str:
+        return f"{prefix}{_recalled_body(text, shown, escape=escape)}{suffix}"
+
+    if not summary:
+        rendered = render(min(len(text), _RECALLED_ROW_CHARS))
+        return rendered if fits(rendered) else None
+    whole = render(len(text))
+    if fits(whole):
+        return whole
+    best: Optional[str] = None
+    low, high = _RECALLED_ROW_CHARS, len(text) - 1
+    while low <= high:
+        shown = (low + high) // 2
+        candidate = render(shown)
+        if fits(candidate):
+            best, low = candidate, shown + 1
+        else:
+            high = shown - 1
+    return best
+
 
 @dataclass(frozen=True)
 class RetrievedMemoryBlock:
@@ -43,6 +121,8 @@ class RetrievedMemoryBlock:
 
     text: str
     message_ids: tuple[int, ...]
+    #: ``(row id, session id)`` of each rendered row that is a summary.
+    summary_rows: tuple[tuple[int, Optional[str]], ...] = ()
 
 
 class MemoryManager:
@@ -229,6 +309,7 @@ class MemoryManager:
             footer = "--- END MEMORIES ---"
             parts = list(header)
             rendered_ids: list[int] = []
+            summary_rows: list[tuple[int, Optional[str]]] = []
             for mem in memories:
                 content = mem.get("content", "")
                 meta = mem.get("metadata", {})
@@ -308,6 +389,8 @@ class MemoryManager:
                 message_id = mem.get("id")
                 if isinstance(message_id, int):
                     rendered_ids.append(message_id)
+                    if _is_summary_row(role, meta):
+                        summary_rows.append((message_id, meta.get("session_id")))
 
             if len(parts) == len(header):
                 return None
@@ -321,7 +404,10 @@ class MemoryManager:
                 )
 
             if return_details:
-                return RetrievedMemoryBlock(text=text, message_ids=tuple(rendered_ids))
+                return RetrievedMemoryBlock(
+                    text=text, message_ids=tuple(rendered_ids),
+                    summary_rows=tuple(summary_rows),
+                )
             return text
 
         except (ConnectionError, TimeoutError) as e:

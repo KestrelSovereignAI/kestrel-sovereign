@@ -9177,6 +9177,7 @@ Expected Duration: {expected_duration}
             # already done — ``conversation_history`` above is the session's.
             session_id=session_id,
         )
+        from kestrel_sovereign.agent.pinned_summary import pinned_summary_metadata
         from kestrel_sovereign.agent.semantic_recall import (
             persistence_dependency_metadata,
         )
@@ -9265,6 +9266,7 @@ Expected Duration: {expected_duration}
         user_meta = {
             "sent_form": True,
             **semantic_recall_metadata,
+            **pinned_summary_metadata(context_result),
             **turn_opener_metadata(signal_wake, sender=current_turn_sender()),
         }
         user_message_id = None

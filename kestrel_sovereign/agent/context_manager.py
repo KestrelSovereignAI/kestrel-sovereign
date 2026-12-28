@@ -59,7 +59,12 @@ from .salvage import (
     is_durable_salvage_enabled,
     salvage_messages,
 )
-from .memory_manager import MemoryManager
+from .memory_manager import MemoryManager, _is_summary_row
+from .pinned_summary import (
+    PINNED_SUMMARY_SHARE,
+    pinned_summary_id,
+    render_pinned_summary,
+)
 from .tool_context_manager import ToolContextManager
 
 if TYPE_CHECKING:
@@ -224,6 +229,9 @@ class ContextResult:
     # persistence uses it to make later fact erasure retract only artifacts
     # that actually depended on the assertion.
     semantic_recall_dependencies: Tuple[Tuple[str, str], ...] = ()
+    # Summary row pinned for the session. The turn's stored user message
+    # records it (``pinned_summary.pinned_summary_metadata``).
+    pinned_summary_id: Optional[int] = None
     budget_model: Optional[str] = None
     budgeted_plan_model: Optional[str] = None
     prompt_preamble: Optional[PromptPreamble] = None
@@ -920,6 +928,14 @@ class ContextManager:
                 "skipping memory + RAG retrieval (#1404)"
             )
 
+        # The summary pinned for this session, on every turn that has one. It
+        # is paid from the memories slice, then from slack that earlier
+        # sections released. Recall may use the slack that is left, up to the
+        # slice it has without a slot.
+        recall_slice = budget.memories
+        pinned_id = await self._load_pinned_summary(
+            assembly, budget, history, sections, include_memories=include_memories)
+
         # 3. Emotionally-weighted memories (into dynamic user context, not
         # system, so the system prefix stays cacheable). Access rehearsal is
         # recorded only after the block is actually inserted.
@@ -935,15 +951,21 @@ class ContextManager:
             session_id=session_id,
         )
         memory_result: Optional[SectionResult] = None
-        estimated_rows: frozenset[int] = frozenset()
+        estimated_rows = assembly.sent_row_ids  # Only the pinned one so far.
         if measure_expensive_sections:
             if include_memories and self.memory_retriever and not (
                 trivial_turn or defer_history_budget
             ):
                 estimated_rows = self._estimate_sent_rows(
-                    assembly, budget, history, tools_tokens=tools_tokens)
+                    assembly, budget, history,
+                    reserved_tokens=tools_tokens + recall_slice + budget.rag)
             memory_result = await recall(
-                max_tokens=budget.memories, exclude_ids=estimated_rows)
+                max_tokens=(
+                    recall_slice if assembly.pinned_summary is None
+                    else min(recall_slice, budget.effective_budget("memories"))
+                ),
+                exclude_ids=estimated_rows,
+            )
         self._commit_dynamic_section(assembly, budget, memory_result)
         memory_section = partial(
             self._memory_section, budget, include_memories=include_memories,
@@ -1077,6 +1099,7 @@ class ContextManager:
             )
             assembly.system_prompt = ""
             assembly.dynamic_blocks.clear()
+            assembly.pinned_summary = None
             assembly.formatted_history.clear()
             return self._degraded_plan(
                 assembly,
@@ -1086,13 +1109,14 @@ class ContextManager:
                 mode=mode,
             )
 
-        if memory_result is not None or estimated_rows:
-            sent_rows = assembly.sent_row_ids if not defer_history_budget else frozenset()
+        if measure_expensive_sections and (memory_result is not None or estimated_rows):
+            sent_rows = estimated_rows if defer_history_budget else assembly.sent_row_ids
             shown = memory_result.message_ids if (
                 memory_result is not None and memory_result.committed) else ()
             if not (estimated_rows <= sent_rows and sent_rows.isdisjoint(shown)):
                 memory_result = await self._recall_again(
                     recall, assembly, budget, memory_result, sent_rows,
+                    slice_tokens=recall_slice,
                     spare_tokens=budget.total_budget - rendered_payload_tokens,
                 )
                 sections["memories"] = memory_section(memory_result)
@@ -1100,6 +1124,9 @@ class ContextManager:
             memory_result.message_ids
             if memory_result is not None and memory_result.committed else ()
         )
+        if pinned_id is None:
+            pinned_id = self._pin_recalled_summary(
+                memory_result, session_id, replaces=pinned_summary_id(history))
 
         raw_history_tokens = sum(
             self.counter.count(m.get("content", "") or "") for m in history
@@ -1207,8 +1234,15 @@ class ContextManager:
             subsection_rows[-1]["tokens"] += (
                 sections["system"].tokens - attributed
             )
+        slot_tokens = (
+            self.counter.count_messages(assembly.messages) - history_tokens
+            if assembly.pinned_summary is not None else 0
+        )
+        if "pinned_summary" in sections:
+            sections["pinned_summary"] = self._pinned_summary_section(assembly, slot_tokens)
         total_tokens = (
             self.counter.count(assembly.system_prompt)
+            + slot_tokens
             + history_tokens
             + dynamic_tokens
             + tools_tokens
@@ -1233,6 +1267,7 @@ class ContextManager:
             mandatory_system_tokens=mandatory_system_tokens,
             state_of_mind=state_of_mind,
             memory_access_ids=memory_access_ids,
+            pinned_summary_id=pinned_id,
             salvage_requirement=salvage_requirement,
             pruned_span=pruned_span,
             durable_salvage_enabled=durable_salvage_enabled,
@@ -1351,7 +1386,8 @@ class ContextManager:
         assembly = plan.assembly
         return ContextResult(
             system_prompt=assembly.system_prompt,
-            messages=assembly.formatted_history,
+            messages=assembly.messages,
+            pinned_summary_id=plan.pinned_summary_id,
             total_tokens=plan.total_tokens,
             budget_summary=plan.budget_summary,
             episode_count=assembly.episode_count,
@@ -1765,6 +1801,90 @@ class ContextManager:
                 result.tokens,
             )
 
+    async def _load_pinned_summary(
+        self,
+        assembly: ContextAssembly,
+        budget: TokenBudget,
+        history: List[Dict],
+        sections: Dict[str, ContextSectionPlan],
+        *,
+        include_memories: bool,
+    ) -> Optional[int]:
+        """Fill the slot from the pin the session recorded.
+
+        Returns the row that stays pinned, which can be one this turn does not
+        show, or None when the session has no pin or its row is gone.
+        """
+        recorded = pinned_summary_id(history)
+        load = getattr(self.memory_retriever, "load_recallable", None)
+        if recorded is None or load is None or not include_memories:
+            return recorded
+        held = {row.get("id") for row in history}
+        if recorded in held:
+            return recorded
+        try:
+            row = await load(recorded)
+        except Exception as e:
+            if is_execution_control_error(e):
+                raise
+            logger.warning("Pinned summary %s could not be read: %s", recorded, e)
+            assembly.warnings.append(f"Pinned summary unavailable: {e}")
+            return recorded
+        if row is None or not _is_summary_row(row["role"], row.get("metadata") or {}):
+            logger.info("Pinned summary %s can no longer be recalled; the slot is open", recorded)
+            return None
+        if row["id"] != recorded:
+            logger.info(
+                "Pinned summary %s was folded into %s, which replaces it", recorded, row["id"])
+            if row["id"] in held:
+                return row["id"]
+        assembly.pinned_summary = render_pinned_summary(
+            row, count_tokens=self.counter.count,
+            max_tokens=min(
+                int(budget.total_budget * PINNED_SUMMARY_SHARE),
+                budget.effective_budget("memories"),
+            ),
+        )
+        if assembly.pinned_summary is None:
+            assembly.warnings.append("The pinned summary did not fit the context budget")
+        else:
+            budget.use(
+                "memories", self.counter.count(assembly.pinned_summary["content"]))
+        sections["pinned_summary"] = self._pinned_summary_section(assembly, 0)
+        return row["id"]
+
+    @staticmethod
+    def _pinned_summary_section(assembly: ContextAssembly, tokens: int) -> ContextSectionPlan:
+        shown = assembly.pinned_summary is not None
+        return ContextSectionPlan(
+            name="pinned_summary",
+            destination=SectionDestination.HISTORY,
+            status=SectionStatus.INCLUDED if shown else SectionStatus.EXCLUDED,
+            tokens=tokens,
+            items=int(shown),
+            provenance=("pinned_summary_row",),
+            reason=None if shown else "pinned summary did not fit the budget",
+        )
+
+    @staticmethod
+    def _pin_recalled_summary(
+        result: Optional[SectionResult],
+        session_id: Optional[str],
+        *,
+        replaces: Optional[int],
+    ) -> Optional[int]:
+        """Choose the first other-session summary this turn's recall showed, if any."""
+        if result is None or not result.committed or not session_id:
+            return None
+        for row_id, origin in result.summary_rows:
+            if origin != session_id:
+                logger.info(
+                    "Pinned summary %s for session %s%s", row_id, session_id,
+                    f", replacing {replaces}" if replaces is not None else "",
+                )
+                return row_id
+        return None
+
     def _memory_section(
         self,
         budget: TokenBudget,
@@ -1914,6 +2034,7 @@ class ContextManager:
             memory_text,
             self.counter.count,
             message_ids=tuple(memories.message_ids) if is_block else (),
+            summary_rows=memories.summary_rows if is_block else (),
             is_memory_block=is_block,
         )
 
@@ -2090,7 +2211,7 @@ class ContextManager:
         budget: TokenBudget,
         history: List[Dict],
         *,
-        tools_tokens: int,
+        reserved_tokens: int,
     ) -> frozenset[int]:
         """The rows history would send whole if recall and RAG filled their slices.
 
@@ -2098,13 +2219,12 @@ class ContextManager:
         rules. Assuming full slices makes it err toward too few rows, which
         costs a second recall only when a row really was shown twice.
         """
-        trial = ContextAssembly(system_prompt=assembly.system_prompt)
+        trial = ContextAssembly(
+            system_prompt=assembly.system_prompt, pinned_summary=assembly.pinned_summary)
         trial_budget = deepcopy(budget)
         self._apply_history(trial, trial_budget, history)
         self._final_prune_to_payload_budget(
-            trial, trial_budget,
-            extra_tokens=tools_tokens + budget.memories + budget.rag,
-        )
+            trial, trial_budget, extra_tokens=reserved_tokens)
         return trial.sent_row_ids
 
     async def _recall_again(
@@ -2115,6 +2235,7 @@ class ContextManager:
         first: Optional[SectionResult],
         sent_rows: frozenset[int],
         *,
+        slice_tokens: int,
         spare_tokens: int,
     ) -> Optional[SectionResult]:
         """Replace the memories block with one that excludes ``sent_rows``.
@@ -2127,7 +2248,7 @@ class ContextManager:
         used = first.tokens if replaces else 0
         room = used + max(0, spare_tokens - self.RECALL_WRAPPER_TOKENS)
         again = await recall(
-            max_tokens=min(budget.memories, room), exclude_ids=sent_rows)
+            max_tokens=min(slice_tokens, room), exclude_ids=sent_rows)
         if again is not None and again.warning is not None:
             assembly.warnings.append(again.warning)
             if replaces:
@@ -2168,7 +2289,7 @@ class ContextManager:
             return (
                 self.counter.count(assembly.system_prompt)
                 + self.counter.count(assembly.dynamic_user_context)
-                + self.counter.count_messages(assembly.formatted_history)
+                + self.counter.count_messages(assembly.messages)
                 + extra_tokens
             )
 
@@ -2190,6 +2311,11 @@ class ContextManager:
         allocation.used = self.counter.count_messages(assembly.formatted_history)
         allocation.items = len(assembly.formatted_history)
         after = rendered_tokens()
+        if after > budget.total_budget and assembly.pinned_summary is not None:
+            assembly.pinned_summary = None
+            assembly.warnings.append(
+                "The pinned summary did not fit the payload and was left out of this turn")
+            after = rendered_tokens()
         if dropped_messages:
             assembly.warnings.append(
                 "Final payload pruning removed "

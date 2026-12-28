@@ -60,6 +60,7 @@ from kestrel_sovereign.a2a.stores.unified.observability_store import (
     infer_tool_result_status,
     tool_result_size_bytes,
 )
+from kestrel_sovereign.agent.context_stages import PinnedSummary
 from kestrel_sovereign.agent.direct_tool_arguments import (
     ToolArgumentRewriteError,
     hook_rewrite_argument_error,
@@ -4849,12 +4850,16 @@ class OrchestratorEngineMixin:
         if history_len and measure_messages(protected + middle) > message_budget:
             head = protected[:1]
             history = list(protected[1:1 + history_len])
+            # The pinned summary stands for a whole earlier session, so it
+            # goes only when no replayed message is left to shed.
+            pinned = history[:1] if isinstance(history[0], PinnedSummary) else []
+            history = history[len(pinned):]
             tail = list(protected[1 + history_len:])
             shed = 0
-            while history and (
-                measure_messages(head + history + tail + middle) > message_budget
+            while (history or pinned) and (
+                measure_messages(head + pinned + history + tail + middle) > message_budget
             ):
-                history.pop(0)
+                (history or pinned).pop(0)
                 shed += 1
             if shed:
                 # A shed cuts mid-exchange: dropping a user row while keeping
@@ -4872,7 +4877,7 @@ class OrchestratorEngineMixin:
                     shed,
                     history_len,
                 )
-            protected = head + history + tail
+            protected = head + pinned + history + tail
 
         if not prune_tool_results:
             return protected + middle

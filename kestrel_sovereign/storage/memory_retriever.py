@@ -570,6 +570,43 @@ class MemoryRetriever:
 
         return results
 
+    @staticmethod
+    def _is_withheld(metadata: Dict[str, Any]) -> bool:
+        """Whether a row must not reach the model through recall."""
+        # A canonical fact deletion marks only its exact derived turn
+        # artifacts as excluded. Candidate sources intentionally include
+        # history, salient, lexical, vector-hydrated and by-id rows, so this
+        # central gate is the final backstop for every retrieval path.
+        if metadata.get("excluded_from_context"):
+            return True
+        # Operator/signal transport and explicit commands are control plane
+        # records, not autobiographical memories. They can contain vocabulary
+        # that spuriously dominates kNN (especially the query embedded in a
+        # prior !memory command), so fail closed here.
+        return bool(metadata.get("operator_signal") or metadata.get("signal_wake"))
+
+    async def load_recallable(self, message_id: int) -> Optional[Dict[str, Any]]:
+        """Load one row by id, or None when recall could not show it.
+
+        A row that was folded into a later summary resolves to that summary,
+        through the link the fold recorded. A superseded row is returned: the
+        caller shows it with a label, where query recall leaves it out.
+        """
+        visited: set[int] = set()
+        while message_id not in visited:
+            visited.add(message_id)
+            rows = await self.conversations.get_messages_by_ids([message_id])
+            if not rows:
+                return None
+            metadata = rows[0].get("metadata") or {}
+            if not self._is_withheld(metadata):
+                return rows[0]
+            successor = str(metadata.get("summarized_into") or "")
+            if not successor.isdigit():
+                return None
+            message_id = int(successor)
+        return None
+
     def _score_candidates(
         self,
         history: Sequence[Dict[str, Any]],
@@ -595,18 +632,7 @@ class MemoryRetriever:
             content = msg.get("content", "")
             metadata = msg.get("metadata", {}) or {}
 
-            # A canonical fact deletion marks only its exact derived turn
-            # artifacts as excluded. Candidate sources above intentionally
-            # include history, salient, lexical, and vector-hydrated rows, so
-            # this central gate is the final backstop for every retrieval path.
-            if metadata.get("excluded_from_context"):
-                continue
-
-            # Operator/signal transport and explicit commands are control
-            # plane records, not autobiographical memories. They can contain
-            # vocabulary that spuriously dominates kNN (especially the query
-            # embedded in a prior !memory command), so fail closed here.
-            if metadata.get("operator_signal") or metadata.get("signal_wake"):
+            if self._is_withheld(metadata):
                 continue
             # Structured claim tools already hide superseded decisions/action
             # items by default. General recall must honor the same explicit
