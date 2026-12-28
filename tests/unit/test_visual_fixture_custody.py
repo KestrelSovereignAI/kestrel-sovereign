@@ -12,7 +12,9 @@ from kestrel_sdk.resources import ResourceNotFound
 from tests.integration.visual_fixture_custody import (
     BuildWindow,
     build_arguments,
+    require_containerd_image_store,
     retire_fixture_resources,
+    retire_keeping_primary_failure,
 )
 
 LABEL = "io.kestrel.visual-computer"
@@ -36,6 +38,7 @@ class Daemon:
         self.containers = {}
         self.commands = []
         self.before_removal = None
+        self.driver_status = [["driver-type", "io.containerd.snapshotter.v1"]]
 
     def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step"):
         image_id = _id(name)
@@ -60,7 +63,7 @@ class Daemon:
     def _remove_untagged_chain(self, image_id, *, prune):
         """Delete the untagged image, then, when pruning, each untagged parent nothing else references."""
         deleted = []
-        while image_id is not None and not self.images[image_id]["tags"]:
+        while image_id in self.images and not self.images[image_id]["tags"]:
             if any(other["parent"] == image_id for other in self.images.values()):
                 break
             parent = self.images.pop(image_id)["parent"]
@@ -95,6 +98,8 @@ class Daemon:
             image = self.images[image_id]
             return json.dumps([{"Id": image_id, "RepoTags": image["tags"], "RepoDigests": [],
                                 "Parent": image["parent"] or "", "Config": {"Labels": image["labels"]}}]).encode()
+        if arguments == ["info", "--format", "{{json .DriverStatus}}"]:
+            return json.dumps(self.driver_status).encode()
         if arguments[:2] == ["image", "history"]:
             return (self.images[arguments[-1]]["history"] + "\n").encode()
         if arguments[:3] == ["container", "rm", "--force"]:
@@ -447,3 +452,209 @@ async def test_a_pruned_unproven_parent_is_caught_even_if_no_prune_is_ignored():
     with pytest.raises(RuntimeError, match="reached beyond the run"):
         await _retire(daemon, custody, window)
     assert custody["image_removal"]["deleted"] == [final, cached]
+
+
+@pytest.mark.asyncio
+async def test_a_daemon_on_the_containerd_image_store_is_accepted():
+    await require_containerd_image_store(Daemon())
+
+
+@pytest.mark.asyncio
+async def test_a_daemon_on_the_classic_image_store_is_refused_before_any_build():
+    """The classic store reports freed layers as ``Deleted:``, which the removal check would refuse."""
+    daemon = Daemon()
+    daemon.driver_status = [["Backing Filesystem", "extfs"], ["Supports d_type", "true"]]
+
+    with pytest.raises(RuntimeError, match="containerd image store"):
+        await require_containerd_image_store(daemon)
+    assert daemon.commands == [["info", "--format", "{{json .DriverStatus}}"]]
+
+
+@pytest.mark.asyncio
+async def test_a_parent_deleted_during_cleanup_ends_the_parent_walk():
+    """The final image's parent chain names an image that no longer exists."""
+    daemon = Daemon()
+    window = await BuildWindow.open(daemon)
+    step = daemon.image("step", parent=_id("vanished"))
+    final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    assert await _retire(daemon, custody, window) is True
+    assert custody["prunable_parents"] == [step]
+    assert daemon.images == {}
+
+
+async def _retire_after(daemon, custody, *, primary_failed):
+    return await retire_keeping_primary_failure(daemon, primary_failed=primary_failed, label=LABEL,
+                                                identity=IDENTITY, tag=TAG, custody=custody, window=None)
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_refusal_is_recorded_not_raised_while_a_failure_propagates():
+    daemon = Daemon()
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    foreign = daemon.image("foreign", tags=["other:1"])
+    daemon.container("impostor", foreign, PROOF)
+    custody = _custody(final)
+
+    assert await _retire_after(daemon, custody, primary_failed=True) is False
+    assert custody["cleanup_failure"]["type"] == "RuntimeError"
+    assert custody["cleanup_failure"]["reason"].startswith("refusing cleanup")
+    assert custody["cleanup_refusals"] == ["container " + "impostor".ljust(64, "c")[:12] + ": not proven this run's"]
+
+
+@pytest.mark.asyncio
+async def test_a_docker_error_in_cleanup_is_recorded_while_a_failure_propagates():
+    daemon = FailsAfterRefusal()
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    foreign = daemon.image("foreign", tags=["other:1"])
+    daemon.container("impostor", foreign, PROOF)
+    custody = _custody(final)
+
+    assert await _retire_after(daemon, custody, primary_failed=True) is False
+    assert custody["cleanup_failure"] == {"type": "TimeoutError", "reason": "boundary timeout"}
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_refusal_is_raised_when_nothing_else_failed():
+    daemon = Daemon()
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    foreign = daemon.image("foreign", tags=["other:1"])
+    daemon.container("impostor", foreign, PROOF)
+    custody = _custody(final)
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire_after(daemon, custody, primary_failed=False)
+    assert "cleanup_failure" not in custody
+
+
+async def _finish(daemon, custody, *, stop_host, window=None):
+    from tests.integration.visual_product_run import finish_run
+
+    records = []
+    await finish_run(daemon, stop_host=stop_host, custody=custody, record=lambda: records.append(dict(custody)),
+                     label=LABEL, identity=IDENTITY, tag=TAG, window=window)
+    return records
+
+
+async def _host_stops():
+    return None
+
+
+async def _host_interrupted():
+    raise KeyboardInterrupt
+
+
+def _refusing_daemon():
+    daemon = Daemon()
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    foreign = daemon.image("foreign", tags=["other:1"])
+    daemon.container("impostor", foreign, PROOF)
+    return daemon, _custody(final)
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_while_the_host_stops_is_not_replaced_by_a_cleanup_refusal():
+    """The run's body succeeded; Ctrl-C arrives while the host shuts down."""
+    daemon, custody = _refusing_daemon()
+
+    with pytest.raises(KeyboardInterrupt):
+        await _finish(daemon, custody, stop_host=_host_interrupted)
+    assert custody["primary_failure"] == {"type": "KeyboardInterrupt", "reason": "", "during": "host shutdown"}
+    assert custody["cleanup_failure"]["type"] == "RuntimeError"
+    assert custody["physical_cleanup_confirmed"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_host_shutdown_failure_after_a_failed_run_is_recorded_beside_it():
+    daemon, custody = _refusing_daemon()
+    custody["primary_failure"] = {"type": "AssertionError", "reason": "plan refused"}
+
+    with pytest.raises(KeyboardInterrupt):
+        await _finish(daemon, custody, stop_host=_host_interrupted)
+    assert custody["primary_failure"] == {"type": "AssertionError", "reason": "plan refused"}
+    assert custody["host_shutdown_failure"]["type"] == "KeyboardInterrupt"
+
+
+async def _host_times_out():
+    raise TimeoutError("serving did not stop")
+
+
+@pytest.mark.asyncio
+async def test_a_host_shutdown_error_after_a_failed_run_is_recorded_not_raised():
+    """Raising it would replace the run's own failure, which is propagating."""
+    daemon, custody = _refusing_daemon()
+    custody["primary_failure"] = {"type": "AssertionError", "reason": "plan refused"}
+
+    await _finish(daemon, custody, stop_host=_host_times_out)
+    assert custody["primary_failure"] == {"type": "AssertionError", "reason": "plan refused"}
+    assert custody["host_shutdown_failure"] == {"type": "TimeoutError", "reason": "serving did not stop",
+                                                "during": "host shutdown"}
+    assert custody["cleanup_failure"]["type"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_a_host_shutdown_error_after_a_clean_run_is_raised():
+    daemon = Daemon()
+    custody = _custody(daemon.image("final", tags=[TAG], labels=PROOF))
+
+    with pytest.raises(TimeoutError):
+        await _finish(daemon, custody, stop_host=_host_times_out)
+    assert custody["primary_failure"]["type"] == "TimeoutError"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_run_keeps_its_failure_when_cleanup_refuses():
+    daemon, custody = _refusing_daemon()
+    custody["primary_failure"] = {"type": "AssertionError", "reason": "plan refused"}
+
+    records = await _finish(daemon, custody, stop_host=_host_stops)
+    assert custody["cleanup_failure"]["type"] == "RuntimeError"
+    assert custody["physical_cleanup_confirmed"] is False
+    assert records[-1]["cleanup_failure"] == custody["cleanup_failure"]
+
+
+@pytest.mark.asyncio
+async def test_a_clean_run_raises_a_cleanup_refusal():
+    daemon, custody = _refusing_daemon()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _finish(daemon, custody, stop_host=_host_stops)
+    assert "cleanup_failure" not in custody
+
+
+@pytest.mark.asyncio
+async def test_a_clean_run_with_nothing_left_is_confirmed():
+    daemon = Daemon()
+    window = await BuildWindow.open(daemon)
+    final = daemon.image("final", tags=[TAG], labels=PROOF)
+    await window.close(daemon)
+    custody = _custody(final)
+
+    await _finish(daemon, custody, stop_host=_host_stops, window=window)
+    assert custody["physical_cleanup_confirmed"] is True
+    assert daemon.images == {}
+
+
+@pytest.mark.asyncio
+async def test_the_runner_refuses_a_classic_store_daemon_before_building(tmp_path, monkeypatch):
+    from kestrel_sovereign.visual_computer import docker as docker_module
+    from tests.integration.visual_product_run import (
+        InferenceUnderTest,
+        run_visual_product,
+    )
+
+    daemon = Daemon()
+    daemon.driver_status = [["Backing Filesystem", "extfs"]]
+    monkeypatch.setattr(docker_module, "DockerBoundary", lambda socket: daemon)
+    custody = {"image_id": None, "session_id": None}
+
+    with pytest.raises(RuntimeError, match="containerd image store"):
+        await run_visual_product(tmp_path, monkeypatch, inference=InferenceUnderTest(visual_model="m", llm_config={}),
+                                 key="k", docker_socket="/unused", output=tmp_path, identity=IDENTITY,
+                                 custody=custody, record=lambda: None)
+    assert custody["primary_failure"]["type"] == "RuntimeError"
+    assert not any(command[0] == "build" for command in daemon.commands)
+    # Nothing was built, so there is nothing to leave behind.
+    assert custody["physical_cleanup_confirmed"] is True

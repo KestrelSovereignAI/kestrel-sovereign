@@ -28,7 +28,12 @@ from uuid import uuid4
 import httpx
 from cryptography.fernet import Fernet
 
-from tests.integration.visual_fixture_custody import BuildWindow, build_arguments, retire_fixture_resources
+from tests.integration.visual_fixture_custody import (
+    BuildWindow,
+    build_arguments,
+    require_containerd_image_store,
+    retire_keeping_primary_failure,
+)
 
 #: What the model is asked to do. The task contains no code: only actual
 #: screen pixels reveal it.
@@ -96,6 +101,7 @@ async def run_visual_product(tmp_path: Path, monkeypatch, *, inference: Inferenc
     sock=None
     window=None
     try:
+        await require_containerd_image_store(boundary)
         window=await BuildWindow.open(boundary)
         # Write ahead what existed before the build, so that a hard kill (whose
         # cleanup never runs) still leaves what tells the build's images apart.
@@ -219,38 +225,63 @@ async def run_visual_product(tmp_path: Path, monkeypatch, *, inference: Inferenc
         custody["primary_failure"]={"type":type(error).__qualname__,"reason":str(error)[:300]};record()
         raise
     finally:
-        custody["physical_cleanup_confirmed"]=False
-        custody["forced_cleanup_containers"]=[]
+        async def stop_host():
+            if runner is not None and serving is not None and not serving.done() and custody["session_id"]:
+                try:
+                    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}",trust_env=False,
+                                                 headers={"X-API-Key":key},timeout=30) as cleanup:
+                        response=await cleanup.post(f'/api/visual-computer/sessions/{custody["session_id"]}/release')
+                        custody["final_host_release_status"]=response.status_code
+                except Exception as error:
+                    custody["final_host_release_error"]=type(error).__name__
+            if runner is not None:runner.should_exit=True
+            if serving is not None:await asyncio.wait_for(serving,15)
+            if sock is not None:sock.close()
+            if app is not None:
+                server._unmount_feature_routers(app);app.router.lifespan_context=lifespan
+            if agent is not None:
+                from kestrel_sovereign.testing.native_shutdown_budget import shutdown_fixture_agent
+                await shutdown_fixture_agent(agent)
+            if llm is not None:await llm.close()
+
+        await finish_run(boundary,stop_host=stop_host,custody=custody,record=record,
+                         label=LABEL,identity=identity,tag=tag,window=window)
+
+
+async def finish_run(boundary, *, stop_host: Callable[[], Awaitable[None]], custody: dict,
+                     record: Callable[[], None], **retire_arguments) -> None:
+    """Stop the host, then retire the run's Docker resources, without replacing a failure in flight.
+
+    A failure is in flight when the run's body recorded one, or when stopping
+    the host raised. While one is, an ordinary error from either step is
+    recorded in custody instead of raised. An interrupt or a cancellation
+    while the host stops is always raised: it must still stop the session.
+    The cleanup assertions run only when nothing failed: custody carries the
+    cleanup result either way. Forced test cleanup cannot prove host cleanup.
+    """
+    custody["physical_cleanup_confirmed"]=False
+    custody["forced_cleanup_containers"]=[]
+    try:
         try:
-            try:
-                if runner is not None and serving is not None and not serving.done() and custody["session_id"]:
-                    try:
-                        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}",trust_env=False,
-                                                     headers={"X-API-Key":key},timeout=30) as cleanup:
-                            response=await cleanup.post(f'/api/visual-computer/sessions/{custody["session_id"]}/release')
-                            custody["final_host_release_status"]=response.status_code
-                    except Exception as error:
-                        custody["final_host_release_error"]=type(error).__name__
-                if runner is not None:runner.should_exit=True
-                if serving is not None:await asyncio.wait_for(serving,15)
-                if sock is not None:sock.close()
-                if app is not None:
-                    server._unmount_feature_routers(app);app.router.lifespan_context=lifespan
-                if agent is not None:
-                    from kestrel_sovereign.testing.native_shutdown_budget import shutdown_fixture_agent
-                    await shutdown_fixture_agent(agent)
-                if llm is not None:await llm.close()
-            finally:
-                # Retire only this fixture, even after another cleanup failure,
-                # and found by its label even when the build never returned.
-                # Forced test cleanup cannot prove host cleanup.
-                retired=await retire_fixture_resources(boundary,label=LABEL,identity=identity,tag=tag,
-                                                       custody=custody,window=window)
-            custody["physical_cleanup_confirmed"]=bool(retired) and not custody["forced_cleanup_containers"]
-            # After a primary failure, custody.json carries the cleanup result.
-            # An assertion here would replace that failure, or an interrupt.
+            await stop_host()
+        except BaseException as error:
+            failure={"type":type(error).__qualname__,"reason":str(error)[:300],"during":"host shutdown"}
             if "primary_failure" not in custody:
-                assert not custody["forced_cleanup_containers"], "host left fixture containers requiring forced cleanup"
-                assert retired, "fixture cleanup unconfirmed; see custody.json"
+                custody["primary_failure"]=failure
+                raise
+            custody["host_shutdown_failure"]=failure
+            # The run's own failure is propagating: an ordinary error here
+            # would replace it. An interrupt still goes up.
+            if not isinstance(error, Exception):
+                raise
         finally:
-            record()
+            # Retire only this fixture, even after another cleanup failure,
+            # and found by its label even when the build never returned.
+            retired=await retire_keeping_primary_failure(boundary,primary_failed="primary_failure" in custody,
+                                                         custody=custody,**retire_arguments)
+        custody["physical_cleanup_confirmed"]=bool(retired) and not custody["forced_cleanup_containers"]
+        if "primary_failure" not in custody:
+            assert not custody["forced_cleanup_containers"], "host left fixture containers requiring forced cleanup"
+            assert retired, "fixture cleanup unconfirmed; see custody.json"
+    finally:
+        record()
