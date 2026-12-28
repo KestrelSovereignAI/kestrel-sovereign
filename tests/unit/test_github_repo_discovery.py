@@ -230,6 +230,22 @@ async def test_a_configured_org_name_stays_one_path_segment(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dot_segment", [".", ".."])
+async def test_a_configured_dot_segment_org_is_refused_not_sent(monkeypatch, dot_segment):
+    _configure(monkeypatch, {"orgs": ["KestrelSovereignAI", dot_segment]})
+    seen_urls = []
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_recording_handler(seen_urls))
+    ) as client:
+        with pytest.raises(github_endpoints.HTTPException) as refused:
+            await github_endpoints.discover_accessible_repos(client=client)
+
+    assert refused.value.status_code == 500
+    assert seen_urls == []
+
+
+@pytest.mark.asyncio
 async def test_the_repos_route_refuses_an_org_outside_the_configured_orgs(monkeypatch):
     _configure(monkeypatch, {"orgs": ["KestrelSovereignAI"]})
     seen_urls = []

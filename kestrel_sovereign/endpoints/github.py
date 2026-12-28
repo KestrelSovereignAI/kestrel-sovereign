@@ -79,8 +79,20 @@ def _configured_orgs(config: dict[str, Any]) -> list[str]:
 
     This is ``[github].orgs``, or ``_DEFAULT_ORGS`` when that is not set. It
     bounds both the default listing and any org a caller names.
+
+    Each name is percent-encoded into the URL, which keeps every name but
+    ``.`` and ``..`` one path segment: ``quote`` leaves those two as they
+    are, and httpx drops them as dot segments. They are refused as a
+    configuration error rather than sent.
     """
-    return _list_config(config.get("orgs")) or list(_DEFAULT_ORGS)
+    orgs = _list_config(config.get("orgs")) or list(_DEFAULT_ORGS)
+    for name in orgs:
+        if name in {".", ".."}:
+            raise HTTPException(
+                status_code=500,
+                detail="[github].orgs contains a name that is not a single path segment",
+            )
+    return orgs
 
 
 def _allowed_org(org: str, allowed: list[str]) -> str:
