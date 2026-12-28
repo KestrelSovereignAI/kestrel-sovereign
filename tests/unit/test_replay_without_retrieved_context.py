@@ -63,7 +63,7 @@ class Chat:
         self.session_id = str(uuid.uuid4())
         self.constitution = "Synthetic constitution."
 
-    async def plan(self, query: str):
+    async def plan(self, query: str, **options):
         history = await self.privacy_agent.get_conversation_history(
             limit=CONTEXT_HISTORY_LIMIT, session_id=self.session_id,
         )
@@ -71,12 +71,12 @@ class Chat:
             query=query, constitution=self.constitution, include_briefing=True,
             include_memories=True, include_rag=False, privacy_mode="NORMAL",
             conversation_history=history, session_id=self.session_id,
-            mode=ContextBuildMode.DRY_RUN,
+            mode=ContextBuildMode.DRY_RUN, **options,
         )
         self.built = plan
         return plan.assembly
 
-    async def turn(self, query: str):
+    async def turn(self, query: str, reply: str = REPLY):
         """Plan a turn, then store it the way ``process_input`` and streaming do."""
         assembly = await self.plan(query)
         wrapped = wrap_user_input(query)
@@ -88,7 +88,7 @@ class Chat:
                 ContextManager._render_context_plan(self.built))},
             session_id=self.session_id, rendered_content=sent,
         )
-        await self.privacy_agent.add_conversation("assistant", REPLY, session_id=self.session_id)
+        await self.privacy_agent.add_conversation("assistant", reply, session_id=self.session_id)
         return assembly, sent
 
     async def stored_rows(self):

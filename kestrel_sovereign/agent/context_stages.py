@@ -117,19 +117,44 @@ class ReplayedMessage(dict):
 
     ``row_id`` is set only when the message carries the whole row. A row that
     was cut to fit, or a tool result that was cleared, is not held by the
-    history, so recall may still show it. It is a plain dict to every consumer
-    and serializes like one.
+    history, so recall may still show it. ``opens_exchange`` marks a message
+    from the user. It is a plain dict to every consumer and serializes like one.
     """
 
     row_id: Optional[int] = None
+    opens_exchange: bool = False
 
 
 class PinnedSummary(ReplayedMessage):
     """The pinned summary's message, which leads the history of every turn.
 
     ``row_id`` is always set: the summary is shown here and nowhere else.
-    Pruning drops it only after every history message.
+    Pruning drops it after the older history messages and before the
+    :func:`latest_exchange`. ``tokens`` is what it was charged in the plan's
+    budget, and ``from_history`` the part of that the history slice paid.
     """
+
+    tokens: int = 0
+    from_history: int = 0
+
+
+def opens_exchange(row: Dict[str, Any]) -> bool:
+    """Whether a stored row is the user's own, not a notice stored in that role."""
+    return row.get("role") in ("user", "human") and not (
+        row.get("metadata") or {}).get("operator_signal")
+
+
+def latest_exchange(
+    messages: List[Dict[str, Any]], opens: Callable[[Dict[str, Any]], bool],
+) -> List[Dict[str, Any]]:
+    """The newest message ``opens`` accepts and all that follow it.
+
+    Only the newest message when it accepts none.
+    """
+    for index in range(len(messages) - 1, -1, -1):
+        if opens(messages[index]):
+            return messages[index:]
+    return messages[-1:]
 
 
 def is_cleared_tool_result(content: Any) -> bool:

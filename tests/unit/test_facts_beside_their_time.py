@@ -68,6 +68,33 @@ async def test_every_fact_in_the_sent_context_is_beside_the_time_it_was_stated(c
     assert not undated, f"{len(undated)} of {len(found)} mentions carry no time of their own"
 
 
+async def asked_in_a_new_session(chat) -> list[Mention]:
+    """Each fact is asked for on its own turn, and each reply states it."""
+    chat.session_id = str(uuid.uuid4())
+    found = []
+    for beacon, channel, _ in FACTS:
+        assembly, _ = await chat.turn(question(beacon), reply=f"It transmits on {channel}.")
+        found += mentions(assembly)
+    return found
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "a reply that repeats a recalled fact carries at most the reply's own time"))
+async def test_a_fact_kept_by_a_reply_is_beside_the_time_it_was_stated(chat):
+    """Showing when each history row was sent does not close this one."""
+    found = await asked_in_a_new_session(chat)
+    undated = [mention for mention in found if not mention.dated]
+    assert not undated, f"{len(undated)} of {len(found)} mentions carry no time of their own"
+
+
+async def test_a_fact_kept_by_a_reply_stays_in_context_without_its_time(chat):
+    """The gap above, exactly: recalled once with its time, then carried by the reply."""
+    found = await asked_in_a_new_session(chat)
+    turns = len(FACTS)
+    assert [m.source for m in found if m.dated] == ["recalled"] * turns
+    assert [m.source for m in found if not m.dated] == ["history"] * (turns * (turns - 1) // 2)
+
+
 async def test_only_history_rows_show_a_fact_without_its_time(chat):
     """The gap above, exactly: each fact is sent once, by history, and undated.
 

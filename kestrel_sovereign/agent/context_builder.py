@@ -22,7 +22,7 @@ from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.logging_config import content_log_summary
 from kestrel_sovereign.security.input_guardrails import wrap_user_input
 
-from .context_stages import ReplayedMessage, is_cleared_tool_result
+from .context_stages import ReplayedMessage, is_cleared_tool_result, opens_exchange
 from .system_prompt_assembler import (
     LEGACY_MANDATORY_SYSTEM_SUBSECTIONS,
     LEGACY_PROMPT_ADAPTATION,
@@ -765,6 +765,7 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
                 and not is_cleared_tool_result(msg.get('content'))
             ):
                 replayed.row_id = msg_id
+            replayed.opens_exchange = opens_exchange(msg)
             formatted.append(replayed)
             total_tokens += msg_tokens
 

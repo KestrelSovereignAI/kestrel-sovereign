@@ -42,7 +42,9 @@ from .context_stages import (
     compute_pruned_span,
     emit_content_for_msg,
     finalize_section,
+    latest_exchange,
     microcompact_tool_results,
+    opens_exchange,
     EPHEMERAL_NOTICE,
 )
 from .token_counter import _MODEL_FOR_BUDGET, TokenCounter, get_token_counter
@@ -263,6 +265,7 @@ class ContextManager:
     # Room kept for the ``<retrieved_context>`` and ``<memories>`` envelopes
     # when recall runs again after the payload was measured.
     RECALL_WRAPPER_TOKENS = 40
+    PINNED_SUMMARY_LEFT_OUT = "The pinned summary did not fit the context budget"
 
     # Threshold for using episodes vs raw history
     EPISODE_THRESHOLD_MESSAGES = 20
@@ -1081,6 +1084,9 @@ class ContextManager:
 
         # 5. Format conversation history with the remaining (elastic) budget,
         # lumpy-anchored for a cache-stable prefix, then reconciled to fit.
+        if not defer_history_budget:
+            self._drop_slot_that_costs_the_latest_exchange(
+                assembly, budget, history, extra_tokens=tools_tokens)
         self._apply_history(assembly, budget, history, defer_budget=defer_history_budget)
         rendered_payload_tokens = (
             self._final_prune_to_payload_budget(assembly, budget, extra_tokens=tools_tokens)
@@ -1856,13 +1862,47 @@ class ContextManager:
             max_tokens=int(budget.total_budget * PINNED_SUMMARY_SHARE),
         )
         tokens = self.counter.count(pinned["content"]) if pinned is not None else 0
-        if pinned is not None and budget.fund("memories", tokens, source="history"):
+        from_history = (
+            budget.fund("memories", tokens, source="history") if pinned is not None else None)
+        if from_history is not None:
             budget.use("memories", tokens)
+            pinned.tokens, pinned.from_history = tokens, from_history
             assembly.pinned_summary = pinned
         else:
-            assembly.warnings.append("The pinned summary did not fit the context budget")
+            assembly.warnings.append(self.PINNED_SUMMARY_LEFT_OUT)
         sections["pinned_summary"] = self._pinned_summary_section(assembly, 0)
         return row["id"]
+
+    def _drop_slot_that_costs_the_latest_exchange(
+        self,
+        assembly: ContextAssembly,
+        budget: TokenBudget,
+        history: List[Dict],
+        *,
+        extra_tokens: int,
+    ) -> None:
+        """Older history pays for the pinned summary. The latest exchange never does.
+
+        Fits the history beside the slot on copies. When the payload is still
+        too large, or the latest exchange is no longer whole, the slot is left
+        out and its budget returned, so the turn is planned as without one.
+        """
+        slot = assembly.pinned_summary
+        if slot is None:
+            return
+        trial, tokens = self._try_history(assembly, budget, history, extra_tokens=extra_tokens)
+        exchange = self.context_builder.format_conversation_history(
+            history=latest_exchange(history, opens_exchange))
+        kept = trial.formatted_history[len(trial.formatted_history) - len(exchange):]
+        if tokens <= budget.total_budget and kept == exchange:
+            return
+        assembly.pinned_summary = None
+        assembly.warnings.append(self.PINNED_SUMMARY_LEFT_OUT)
+        allocation = budget.allocations["memories"]
+        allocation.used -= slot.tokens
+        allocation.items -= 1
+        budget.refund(
+            "memories", slot.tokens, source="history", from_source=slot.from_history)
 
     @staticmethod
     def _pinned_summary_section(assembly: ContextAssembly, tokens: int) -> ContextSectionPlan:
@@ -2226,17 +2266,28 @@ class ContextManager:
     ) -> frozenset[int]:
         """The rows history would send whole if recall and RAG filled their slices.
 
-        Runs the real history stage on copies, so the estimate follows the same
-        rules. Assuming full slices makes it err toward too few rows, which
-        costs a second recall only when a row really was shown twice.
+        Assuming full slices makes it err toward too few rows, which costs a
+        second recall only when a row really was shown twice.
         """
+        trial, _ = self._try_history(assembly, budget, history, extra_tokens=reserved_tokens)
+        return trial.sent_row_ids
+
+    def _try_history(
+        self,
+        assembly: ContextAssembly,
+        budget: TokenBudget,
+        history: List[Dict],
+        *,
+        extra_tokens: int,
+    ) -> Tuple[ContextAssembly, int]:
+        """The real history stage on copies: what it would send, and the payload's tokens."""
         trial = ContextAssembly(
-            system_prompt=assembly.system_prompt, pinned_summary=assembly.pinned_summary)
+            system_prompt=assembly.system_prompt, pinned_summary=assembly.pinned_summary,
+            dynamic_blocks=list(assembly.dynamic_blocks))
         trial_budget = deepcopy(budget)
         self._apply_history(trial, trial_budget, history)
-        self._final_prune_to_payload_budget(
-            trial, trial_budget, extra_tokens=reserved_tokens)
-        return trial.sent_row_ids
+        return trial, self._final_prune_to_payload_budget(
+            trial, trial_budget, extra_tokens=extra_tokens)
 
     async def _recall_again(
         self,
@@ -2322,11 +2373,6 @@ class ContextManager:
         allocation.used = self.counter.count_messages(assembly.formatted_history)
         allocation.items = len(assembly.formatted_history)
         after = rendered_tokens()
-        if after > budget.total_budget and assembly.pinned_summary is not None:
-            assembly.pinned_summary = None
-            assembly.warnings.append(
-                "The pinned summary did not fit the payload and was left out of this turn")
-            after = rendered_tokens()
         if dropped_messages:
             assembly.warnings.append(
                 "Final payload pruning removed "

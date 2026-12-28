@@ -661,11 +661,12 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
             )
         return slack
 
-    def fund(self, target: str, tokens: int, *, source: str) -> bool:
+    def fund(self, target: str, tokens: int, *, source: str) -> Optional[int]:
         """Give ``target`` more budget: released slack first, then ``source``'s.
 
         For a cost that must not come out of what ``target`` already has.
-        Returns False, and moves nothing, when slack and the unused budget of
+        Returns the part ``source`` paid, which :meth:`refund` needs. Returns
+        None, and moves nothing, when slack and the unused budget of
         ``source`` cannot cover ``tokens`` together.
 
         Raises:
@@ -674,12 +675,19 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
         if tokens < 0:
             raise ValueError(f"tokens must be non-negative (got {tokens})")
         slack = min(tokens, self._elastic_pool)
-        if tokens - slack > self.allocations[source].remaining:
-            return False
+        from_source = tokens - slack
+        if from_source > self.allocations[source].remaining:
+            return None
         self._elastic_pool -= slack
-        self.allocations[source].budget -= tokens - slack
+        self.allocations[source].budget -= from_source
         self.allocations[target].budget += tokens
-        return True
+        return from_source
+
+    def refund(self, target: str, tokens: int, *, source: str, from_source: int) -> None:
+        """Undo :meth:`fund` for ``tokens`` that ``target`` did not use."""
+        self.allocations[target].budget -= tokens
+        self.allocations[source].budget += from_source
+        self._elastic_pool += tokens - from_source
 
     def effective_budget(self, source: str) -> int:
         """Spend-ceiling for ``source`` including the elastic pool.

@@ -250,9 +250,11 @@ summary row of another session that a session's own recall shows is therefore
   the conversation grows. `search_memory` still finds what a cut removed. A
   superseded row is shown with a label.
 - It is paid from slack that earlier sections released, then from the history
-  slice, so live recall keeps its own slice. If those cannot pay for it, the
-  turn goes without it. Pruning drops it only after every history message, so
-  in a long session it can cost up to 10% of the payload budget in history.
+  slice, so live recall keeps its own slice. Older messages are pruned before
+  it, so in a long session it can cost up to 10% of the payload budget in
+  history. The latest exchange (the user's newest stored message and all that
+  follows it) and the live message never pay for it. If they would have to, the
+  turn goes without the summary and is planned as if there were none.
 - There is one slot. When the pinned row was folded into a later summary, the
   slot follows the stored `summarized_into` link to it, if recall could show
   that summary. The next user row records the new id, and the prompt cache

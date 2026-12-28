@@ -15,12 +15,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from kestrel_sovereign.agent import context_manager as planner
+from kestrel_sovereign.agent import context_manager as planner, streaming as serving_module
 from kestrel_sovereign.agent.context_manager import (
     CONTEXT_HISTORY_LIMIT, ContextManager, ContextResult,
 )
 from kestrel_sovereign.agent.context_stages import (
-    ContextAssembly, ContextBuildMode, PinnedSummary, build_memory_section,
+    ContextAssembly, ContextBuildMode, PinnedSummary, ReplayedMessage, build_memory_section,
+    latest_exchange, opens_exchange,
 )
 from kestrel_sovereign.agent.orchestrator_engine import OrchestratorEngineMixin
 from kestrel_sovereign.agent.pinned_summary import (
@@ -35,7 +36,7 @@ from kestrel_sovereign.features.memory.feature import MemoryFeature
 from kestrel_sovereign.llm.adapter import LLMResponse, ToolCall
 from kestrel_sovereign.llm.output_ceiling import attach_stop_reason
 from kestrel_sovereign.llm.streaming import PromptAttempt
-from kestrel_sovereign.security.input_guardrails import append_security_addendum
+from kestrel_sovereign.security.input_guardrails import append_security_addendum, wrap_user_input
 from tests.shared.booted_agent import booted_agent
 from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
 from tests.unit.test_continuity_sent_form_follow_ups import (
@@ -462,7 +463,7 @@ def words(chat, share: float) -> str:
     return sentence * int(total * share / (count(sentence * 100) / 100))
 
 
-async def test_a_slot_the_budget_cannot_pay_for_is_left_out_whole(chat):
+async def test_a_slot_the_budget_cannot_pay_for_is_left_out_whole(chat, monkeypatch):
     """It is not cut further, and the pin stays for the next turn."""
     pin = await add_summary(chat, (FACT + long_summary())[:SUMMARY_CHARS])
     await chat.turn(asks_for("amber"))
@@ -470,6 +471,11 @@ async def test_a_slot_the_budget_cannot_pay_for_is_left_out_whole(chat):
     assembly, _ = await chat.turn(FOLLOW_UP)
     assert assembly.pinned_summary is None and not chat.built.degraded_mode
     assert "The pinned summary did not fit the context budget" in assembly.warnings
+    budget = chat.built.budget_summary
+    with monkeypatch.context() as patched:
+        patched.setattr(planner, "PINNED_SUMMARY_SHARE", 0.0)
+        await chat.plan(FOLLOW_UP)
+    assert budget["elastic_pool_remaining"] == chat.built.budget_summary["elastic_pool_remaining"]
     chat.constitution = usual
     assembly, _ = await chat.turn(FOLLOW_UP)
     assert "[cut:" not in assembly.pinned_summary["content"]
@@ -480,21 +486,40 @@ def test_funding_a_section_takes_slack_first_and_makes_no_budget():
     budget = create_budget("gpt-4", elastic=True)
     memories, history = budget.memories, budget.history
     slack = budget.mark_section_finalized("episodes")
-    assert budget.fund("memories", slack - 1, source="history")
+    assert budget.fund("memories", slack - 1, source="history") == 0
     assert (budget.memories, budget.history, budget.elastic_pool) == (
         memories + slack - 1, history, 1)
-    assert budget.fund("memories", 11, source="history")
+    assert budget.fund("memories", 11, source="history") == 10
     assert (budget.memories, budget.history, budget.elastic_pool) == (
         memories + slack + 10, history - 10, 0)
-    assert not budget.fund("memories", budget.history + 1, source="history")
+    assert budget.fund("memories", budget.history + 1, source="history") is None
     assert (budget.memories, budget.history) == (memories + slack + 10, history - 10)
+    budget.refund("memories", 11, source="history", from_source=10)
+    assert (budget.memories, budget.history, budget.elastic_pool) == (
+        memories + slack - 1, history, 1)
     with pytest.raises(ValueError):
         budget.fund("memories", -1, source="history")
 
 
-@pytest.mark.parametrize("system_share", [0.0, 0.15, 0.35])
-async def test_a_full_slot_takes_nothing_from_live_recall(chat, monkeypatch, system_share):
-    """Recall is offered the same tokens with the slot as without it."""
+async def add_messages(chat, texts) -> None:
+    """Stored turns of this session, a user row first, as both reply writers store them."""
+    for index, text in enumerate(texts):
+        if index % 2:
+            await chat.privacy_agent.add_conversation("assistant", text, session_id=chat.session_id)
+        else:
+            await chat.privacy_agent.add_conversation(
+                "user", wrap_user_input(text), session_id=chat.session_id,
+                metadata={"sent_form": True}, rendered_content=wrap_user_input(text))
+
+
+@pytest.mark.parametrize("messages", [8, 20, 32])
+@pytest.mark.parametrize("system_share", [0.0, 0.15, 0.25, 0.3, 0.35, 0.4, 0.5])
+async def test_a_full_slot_takes_nothing_from_live_recall(chat, monkeypatch, system_share, messages):
+    """Recall is offered the same tokens with the slot as without it.
+
+    From a system share of 0.35 on that is little or nothing in both cases.
+    The slot is not the cause, and must not make it worse.
+    """
     offered = []
     real = chat.manager.memory_manager.retrieve_memories
 
@@ -504,17 +529,18 @@ async def test_a_full_slot_takes_nothing_from_live_recall(chat, monkeypatch, sys
 
     await add_summary(chat, FACT + long_summary() * 5)
     await chat.turn(asks_for("amber"))
+    await add_messages(chat, [f"Synthetic filler item {n}." for n in range(messages - 2)])
     chat.constitution = words(chat, system_share)
     monkeypatch.setattr(chat.manager.memory_manager, "retrieve_memories", retrieve)
-    for turn in range(2, TURNS + 1):
-        with_slot = await chat.plan(question(turn))
-        assert "[cut:" in with_slot.pinned_summary["content"], "the slot must be full"
-        with monkeypatch.context() as patched:
-            patched.setattr(planner, "PINNED_SUMMARY_SHARE", 0.0)
-            assert (await chat.plan(question(turn))).pinned_summary is None
-        await chat.turn(question(turn))
-    beside, without = offered[0::3], offered[1::3]
-    assert beside == without and min(without) > 0, (beside, without)
+
+    with_slot = await chat.plan(question(1))
+    beside, offered[:] = offered[0], []
+    assert "[cut:" in with_slot.pinned_summary["content"], "the slot must be full"
+    assert len(with_slot.formatted_history) == messages
+    monkeypatch.setattr(planner, "PINNED_SUMMARY_SHARE", 0.0)
+    assert (await chat.plan(question(1))).pinned_summary is None
+    assert beside == offered[0]
+    assert beside > 1_500 or system_share >= 0.35
 
 
 async def test_a_fact_the_cut_removed_is_found_by_search(chat):
@@ -578,27 +604,147 @@ def slot_and_history(size: int = 100):
     return slot, [{"role": role, "content": "h" * size} for role in ("user", "assistant") * 2]
 
 
-def test_the_final_payload_prune_drops_the_slot_last(chat_manager):
-    count = chat_manager.counter.count_messages
+#: The system prompt's share of the budget, the older messages and the share of
+#: each, the share of each message of the latest exchange, and what is sent:
+#: the slot, and the whole history.
+TIGHT = {
+    "everything fits": (0.3, 4, 0.02, 0.02, True, True),
+    "older history pays": (0.3, 4, 0.12, 0.05, True, False),
+    "older history pays in a long session": (0.3, 36, 0.02, 0.05, True, False),
+    "older history pays beside a large system prompt": (0.6, 4, 0.03, 0.11, True, False),
+    "the exchange would have to pay too": (0.6, 4, 0.03, 0.14, False, False),
+    "only the exchange could pay": (0.5, 0, 0.0, 0.22, False, True),
+    "the exchange does not fit without the slot either": (0.6, 0, 0.0, 0.25, False, False),
+}
+
+
+@pytest.mark.parametrize(
+    "system, older_count, older, latest, slot_sent, whole", TIGHT.values(), ids=TIGHT)
+async def test_the_latest_exchange_is_never_pruned_to_pay_for_the_slot(
+    chat, monkeypatch, system, older_count, older, latest, slot_sent, whole,
+):
+    """The slot goes instead, and then costs the turn nothing."""
+    pin = await add_summary(chat, FACT + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    exchange = [words(chat, latest) + "newest question", words(chat, latest) + "newest reply"]
+    await add_messages(
+        chat, [f"older {n} " + words(chat, older) for n in range(older_count)] + exchange)
+    chat.constitution = words(chat, system)
+
+    assembly = await chat.plan(FOLLOW_UP)
+    planned = chat.built
+    assert not planned.degraded_mode and planned.total_tokens <= planned.total_budget
+    assert (assembly.pinned_summary is not None) is slot_sent
+    assert pinned_summary_metadata(ContextManager._render_context_plan(planned)) == {
+        PINNED_SUMMARY_KEY: pin, PINNED_SUMMARY_SENT_KEY: slot_sent}
+    history = assembly.formatted_history
+    assert (len(history) == 2 + older_count + 2) is whole
+    if slot_sent:
+        assert exchange[0] in history[-2]["content"] and history[-1]["content"] == exchange[1]
+        return
+    assert "The pinned summary did not fit the context budget" in assembly.warnings
+    monkeypatch.setattr(planner, "PINNED_SUMMARY_SHARE", 0.0)
+    assert assembly.messages == (await chat.plan(FOLLOW_UP)).messages
+    assert planned.budget_summary == chat.built.budget_summary
+
+
+async def test_the_exchange_is_whole_at_every_size_around_the_limit(chat, monkeypatch):
+    """Wrappers and tool schemas push the payload over by a few tokens the slices do not see."""
+    await add_summary(chat, FACT + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    chat.constitution = words(chat, 0.3)
+    tools = [{"name": "synthetic", "description": words(chat, 0.1)}]
+    rows = []
+
+    async def stored(**_options):
+        return rows
+
+    monkeypatch.setattr(chat.privacy_agent, "get_conversation_history", stored)
+    rows[:] = [{"role": "user", "content": "newest question"}, {"role": "assistant", "content": ""}]
+    await chat.plan(FOLLOW_UP, tools=tools)
+    room, sent = chat.built.total_budget - chat.built.total_tokens, []
+    # Two replies share the size, so that neither reaches the limit for one message.
+    for size in range(room - 60, room + 40, 4):
+        rows[1:] = [{"role": "assistant", "content": " a" * part} for part in (size // 2, size - size // 2)]
+        assembly = await chat.plan(FOLLOW_UP, tools=tools)
+        sent.append(assembly.pinned_summary is not None)
+        assert len(assembly.formatted_history) == 3 and chat.built.total_tokens <= chat.built.total_budget
+        assert [m["content"] for m in assembly.formatted_history[1:]] == [r["content"] for r in rows[1:]]
+    assert sent == sorted(sent, reverse=True) and set(sent) == {True, False}
+
+
+async def test_tool_schemas_count_when_the_slot_is_weighed_against_the_exchange(chat):
+    await add_summary(chat, FACT + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    exchange = [words(chat, 0.05) + "newest question", words(chat, 0.05) + "newest reply"]
+    await add_messages(chat, exchange)
+    large = words(chat, 0.33)
+    chat.constitution = words(chat, 0.5)
+    for tools, slot_sent in ([], True), ([{"name": "synthetic", "description": large}], False):
+        assembly = await chat.plan(FOLLOW_UP, tools=tools)
+        assert (assembly.pinned_summary is not None) is slot_sent
+        assert exchange[0] in assembly.formatted_history[-2]["content"]
+
+
+@pytest.mark.parametrize("retrieved, exchange, slot_sent", [
+    (0.2, 0.04, True), (0.85, 0.04, False), (0.85, 0.0, True), (0.95, 0.0, False)])
+async def test_retrieved_blocks_count_when_the_slot_is_weighed_against_the_exchange(
+    chat, retrieved, exchange, slot_sent,
+):
+    budget = create_budget(chat.manager.model, elastic=True)
+    slot, _ = slot_and_history()
+    slot["content"] = words(chat, 0.1)
+    slot.tokens = chat.manager.counter.count(slot["content"])
+    slot.from_history = budget.fund("memories", slot.tokens, source="history")
+    budget.use("memories", slot.tokens)
+    assembly = ContextAssembly(pinned_summary=slot, dynamic_blocks=[words(chat, retrieved)])
+    history = [{"role": role, "content": words(chat, exchange)}
+               for role in ("user", "assistant") if exchange]
+    chat.manager._drop_slot_that_costs_the_latest_exchange(
+        assembly, budget, history, extra_tokens=0)
+    assert (assembly.pinned_summary is slot) is slot_sent
+
+
+async def test_the_latest_exchange_opens_with_the_users_own_message(chat):
+    notice = {"operator_signal": True}
+    rows = [{"role": "user", "content": "1"}, {"role": "assistant", "content": "2"},
+            {"role": "human", "content": "3"}, {"role": "user", "content": "4", "metadata": notice},
+            {"role": "system", "content": "5"}, {"role": "assistant", "content": "6"}]
+    assert latest_exchange(rows, opens_exchange) == rows[2:]
+    assert latest_exchange(rows[3:], opens_exchange) == rows[-1:], "no user message to open one"
+    assert latest_exchange([], opens_exchange) == []
+    sent = chat.manager.context_builder.format_conversation_history(rows)
+    assert [message.opens_exchange for message in sent] == [True, False, True, False, False, False]
+
+
+async def test_a_notice_kestrel_stored_does_not_pass_for_the_latest_exchange(chat):
+    """An operator notice is stored as a user row, between the question and the reply."""
+    await add_summary(chat, FACT + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    asked = words(chat, 0.2) + "newest question"
+    await add_messages(chat, [asked])
+    await chat.privacy_agent.add_conversation(
+        "user", "Synthetic operator notice.", session_id=chat.session_id,
+        metadata={"sent_form": True, "operator_signal": True, "operator_signal_sources": ["test"]},
+        rendered_content="Synthetic operator notice.")
+    await chat.privacy_agent.add_conversation("assistant", REPLY, session_id=chat.session_id)
+    chat.constitution = words(chat, 0.72)
+    assembly = await chat.plan(FOLLOW_UP)
+    assert assembly.pinned_summary is None
+    assert any(asked in message["content"] for message in assembly.formatted_history)
+
+
+@pytest.mark.parametrize("slot_size, budget, slot_kept, kept", [
+    (100, 580, True, 4), (100, 570, True, 2), (100, 380, True, 2),
+    (100, 379, False, 2), (100, 280, False, 2), (100, 279, False, 0),
+    # Older messages the slot cost come back when it goes.
+    (300, 570, False, 4), (300, 580, True, 2),
+])
+def test_the_serving_prune_drops_the_slot_before_the_latest_exchange(
+    slot_size, budget, slot_kept, kept,
+):
     slot, history = slot_and_history()
-    budget = create_budget("gpt-4", elastic=True)
-    assembly = ContextAssembly(pinned_summary=slot, formatted_history=history)
-    chat_manager._final_prune_to_payload_budget(
-        assembly, budget, extra_tokens=budget.total_budget - count([slot]))
-    assert assembly.messages == [slot]
-    chat_manager._final_prune_to_payload_budget(
-        assembly, budget, extra_tokens=budget.total_budget)
-    assert assembly.messages == [] and "pinned summary did not fit" in assembly.warnings[-1]
-
-
-@pytest.fixture
-async def chat_manager(chat):
-    return chat.manager
-
-
-@pytest.mark.parametrize("budget, kept", [(570, 3), (450, 3), (300, 1), (150, 0)])
-def test_the_serving_prune_drops_the_slot_last(budget, kept):
-    slot, history = slot_and_history()
+    slot["content"] = "S" * slot_size
     messages = [{"role": "system", "content": "s" * 40}, slot, *history,
                 {"role": "user", "content": "u" * 40}]
     pruned = OrchestratorEngineMixin._prune_orchestrator_messages(
@@ -606,7 +752,21 @@ def test_the_serving_prune_drops_the_slot_last(budget, kept):
         measure_messages=lambda sent: sum(len(m["content"]) for m in sent),
         message_budget=budget)
     assert pruned[0] is messages[0] and pruned[-1] is messages[-1]
-    assert pruned[1:-1] == ([slot, *history[5 - kept:]] if kept else [])
+    assert pruned[1:-1] == [slot] * slot_kept + history[4 - kept:]
+
+
+def test_the_serving_prune_does_not_take_a_notice_for_the_latest_exchange():
+    slot, history = slot_and_history()
+    asked = ReplayedMessage(role="user", content="q" * 100)
+    asked.opens_exchange = True
+    notice = ReplayedMessage(role="user", content="n" * 100)
+    messages = [{"role": "system", "content": ""}, slot, asked, notice, history[1],
+                {"role": "user", "content": ""}]
+    pruned = OrchestratorEngineMixin._prune_orchestrator_messages(
+        None, messages, [], protected_prefix=len(messages), history_len=4,
+        measure_messages=lambda sent: sum(len(m["content"]) for m in sent),
+        message_budget=300)
+    assert pruned[1:-1] == [asked, notice, history[1]]
 
 
 # --- Codex ------------------------------------------------------------------
@@ -732,6 +892,22 @@ async def test_the_reply_row_says_whether_a_provider_was_sent_the_slot(monkeypat
     assert served_pinned_summary_metadata(context) == {}, "a turn without a pin records nothing"
 
 
+async def test_a_turn_whose_history_must_be_salvaged_goes_without_the_slot(monkeypatch):
+    """The serving prompt may not cut that history, so without this the turn is refused."""
+    monkeypatch.setattr(serving_module, "is_durable_salvage_enabled", lambda: True)
+    slot, history = slot_and_history(2_000)
+    attempt = PromptAttempt("synthetic:api", "synthetic", "scripted")
+    context, prompt, messages = serving_turn(monkeypatch, attempt, 100, slot=slot, history=history)
+    room = get_token_counter(attempt.budget_model).count_rendered_messages(
+        [messages[0], *history, messages[-1]])
+    for spare, sent in ((5_000, messages), (100, [messages[0], *history, messages[-1]])):
+        monkeypatch.setitem(
+            _discovered_context_limits, attempt.budget_model, room + spare + RESPONSE_RESERVE)
+        prepared = await prompt.prepare(
+            attempt, {"name": attempt.route, "adapter": object()}, messages, None)
+        assert [m["content"] for m in prepared.messages[1:]] == [m["content"] for m in sent[1:]]
+
+
 async def test_a_reused_codex_thread_is_recorded_as_not_sent_the_slot(monkeypatch):
     slot, history = slot_and_history()
     adapter = _adapter_with(_TEXT_TURN)
@@ -791,7 +967,7 @@ async def test_the_stored_pin_is_the_newest_of_this_agents_session_and_of_user_r
     assert await stored() == 102
 
 
-@pytest.mark.parametrize("serving", ["as_planned", "roomy", "tight"])
+@pytest.mark.parametrize("serving", ["as_planned", "roomy", "exchange_only", "tight"])
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_a_real_turn_records_the_pin_and_later_ones_send_it(
     tmp_path, monkeypatch, streaming, serving,
@@ -807,10 +983,14 @@ async def test_a_real_turn_records_the_pin_and_later_ones_send_it(
     async def serve(messages, prepare_attempt=None):
         if prepare_attempt is not None:
             room = 100_000
-            if serving == "tight":  # The system prompt, an operator notice and the live message.
+            if serving in ("exchange_only", "tight"):
+                # The system prompt, an operator notice and the live message,
+                # and in the first case all of the history but the slot.
                 system = append_security_addendum(messages[0]["content"])
+                history = [m for m in messages[1:-1] if not isinstance(m, PinnedSummary)]
                 room = 200 + get_token_counter(attempt.budget_model).count_rendered_messages(
-                    [{"role": "system", "content": system}, messages[-1]])
+                    [{"role": "system", "content": system},
+                     *(history if serving == "exchange_only" else []), messages[-1]])
             monkeypatch.setitem(
                 _discovered_context_limits, attempt.budget_model, room + RESPONSE_RESERVE)
             prepared = await prepare_attempt(
@@ -868,11 +1048,13 @@ async def test_a_real_turn_records_the_pin_and_later_ones_send_it(
     assert [meta.get(PINNED_SUMMARY_KEY) for meta in turns] == [summary, summary]
     assert [meta.get(PINNED_SUMMARY_SENT_KEY) for meta in turns] == [False, True]
     assert [meta.get(PINNED_SUMMARY_SENT_KEY) for meta in replies] == {
-        "as_planned": [None, None], "roomy": [False, True], "tight": [False, False]}[serving]
+        "as_planned": [None, None], "roomy": [False, True],
+        "exchange_only": [False, False], "tight": [False, False]}[serving]
     first, follow_up = sent[0], sent[-1]
     assert HEAD not in str(first) and str(first).count("AMB-4417") == 1
-    if serving == "tight":
+    if serving in ("exchange_only", "tight"):
         assert "AMB-4417" not in str(follow_up)
+        assert (asks_for("amber") in str(follow_up)) is (serving == "exchange_only")
         return
     assert follow_up[1]["content"].count(HEAD) == 1 and "AMB-4417" in follow_up[1]["content"]
     assert "AMB-4417" not in str(follow_up[2:])

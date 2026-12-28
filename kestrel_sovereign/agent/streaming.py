@@ -269,6 +269,11 @@ class TurnPrompt:
             )
             rendered[0] = {"role": "system", "content": system_prompt}
             tokens = measure(rendered)
+            if known_window is not None and tokens > limit and durable_replay:
+                # History that must be salvaged is not cut here. The pinned
+                # summary is no part of it, and the turn can go without it.
+                rendered[:] = [m for m in rendered if not isinstance(m, PinnedSummary)]
+                tokens = measure(rendered)
             if known_window is not None and tokens > limit and not durable_replay:
                 prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
                     rendered, self.history_ids, True,

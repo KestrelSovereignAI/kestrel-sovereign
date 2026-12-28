@@ -60,7 +60,7 @@ from kestrel_sovereign.a2a.stores.unified.observability_store import (
     infer_tool_result_status,
     tool_result_size_bytes,
 )
-from kestrel_sovereign.agent.context_stages import PinnedSummary
+from kestrel_sovereign.agent.context_stages import PinnedSummary, latest_exchange
 from kestrel_sovereign.agent.direct_tool_arguments import (
     ToolArgumentRewriteError,
     hook_rewrite_argument_error,
@@ -4849,18 +4849,29 @@ class OrchestratorEngineMixin:
         # ``protected``) are structural and never dropped.
         if history_len and measure_messages(protected + middle) > message_budget:
             head = protected[:1]
-            history = list(protected[1:1 + history_len])
-            # The pinned summary stands for a whole earlier session, so it
-            # goes only when no replayed message is left to shed.
-            pinned = history[:1] if isinstance(history[0], PinnedSummary) else []
-            history = history[len(pinned):]
+            replayed = list(protected[1:1 + history_len])
+            # The pinned summary stands for a whole earlier session, so older
+            # messages go before it. It goes before the latest exchange, and
+            # then the older messages it would have cost stay.
+            pinned = replayed[:1] if isinstance(replayed[0], PinnedSummary) else []
+            replayed = replayed[len(pinned):]
             tail = list(protected[1 + history_len:])
-            shed = 0
-            while (history or pinned) and (
-                measure_messages(head + pinned + history + tail + middle) > message_budget
-            ):
-                (history or pinned).pop(0)
-                shed += 1
+
+            def over() -> bool:
+                return measure_messages(
+                    head + pinned + history + tail + middle) > message_budget
+
+            history = list(replayed)
+            if pinned:
+                kept = len(latest_exchange(history, lambda message: getattr(
+                    message, "opens_exchange", message.get("role") == "user")))
+                while len(history) > kept and over():
+                    history.pop(0)
+                if over():
+                    pinned, history = [], list(replayed)
+            while history and over():
+                history.pop(0)
+            shed = history_len - len(pinned) - len(history)
             if shed:
                 # A shed cuts mid-exchange: dropping a user row while keeping
                 # its assistant reply leaves the replayed span opening on a
