@@ -307,7 +307,7 @@ async def test_a_moved_tag_on_a_real_daemon(tmp_path):
     assert len(custody["cleanup_refusals"]) == 2 and custody["image_removal"]["removed"] == []
     assert custody["cleanup_refusals"][-1].endswith(
         ": consistent with the tag having moved to another image, which lost it; the run could not name that image:"
-        " the daemon's events could not be read (injected) (#4770)")
+        " the daemon's events could not be read (ResourceOutcomeUnknown('injected')) (#4770)")
 
     # The tag moves to an image with no other tag: Docker deletes it, and the list check names it.
     identity, tag, window = await _build_run(boundary, context)

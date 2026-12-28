@@ -124,8 +124,9 @@ So a run that uses this module does these things:
   alone (``Untagged: <tag>``), and the image IDs the listings record do not
   change. The image is then named only if the daemon's ``untag`` event for
   the removal can be attributed (#4770): the run reads the daemon's events
-  for the window from just before the removal, by the daemon's clock, to
-  the refusal, and the daemon keeps only its last 256 events. A Docker API
+  for the window from just before the ownership inspection, by the
+  daemon's clock, to the refusal, and the daemon keeps only its last 256
+  events; a window it may have lost part of settles nothing. A Docker API
   that removes a tag only while it still names a given image would prevent
   the loss outright; that is when this should be reopened.
 * Before each removal, once custody names what it will remove, it calls the
@@ -159,13 +160,15 @@ adapters verifier, which is not a private file):
 * ``image_id`` once the label proves it, ``prunable_parents``,
   ``unproven_parents``, and ``image_removal``: the command, Docker's report,
   the images removed and proven, ``events_since`` (the daemon's clock just
-  before the removal, or why it could not be read), and, for a removal that
-  deleted nothing after which the tag is gone and the run's image remains,
-  ``kept``: that image's other references, the images built from it, and
+  before the ownership inspection, or why it could not be read), and, for a
+  removal that deleted nothing after which the tag is gone and the run's
+  image remains, ``kept``: that image's other references, the images built
+  from it, and
   ``events``: the window read, every ``untag`` event in it by image ID and
-  name, the image ``attributed`` the run's untag, and, when the events
-  settled nothing, ``unsettled``: why. On the required isolated daemon the
-  window holds only the run's own events.
+  name (when they could be read), the image ``attributed`` the run's untag
+  (``None`` when none is), and, when the events settled nothing,
+  ``unsettled``: why. On the required isolated daemon the window holds only
+  the run's own events.
 * ``referenced_images_arrived_during_build``: images that appeared during the
   build with a tag or a digest, with those references; the pulled base, or
   another client's images.
@@ -179,13 +182,17 @@ isolated daemon there are none.
 """
 
 import json
+import re
+from datetime import datetime
 
 from kestrel_sdk.resources import ResourceNotFound, ResourceOutcomeUnknown
 
-#: The daemon keeps this many recent events in memory, of every type. Measured
-#: on 29.10.2, both stores (#4770): a window over 300 events returned 256. A
-#: window that returns this many may have lost its oldest.
-EVENT_BUFFER = 256
+# What the clock and event reads can fail with, short of cancellation or a
+# process the boundary could not reap: the daemon's refusal or an unknown
+# outcome, a CLI that could not be launched, or output that is not what
+# Docker prints. Each is recorded as why the events settled nothing.
+_READ_FAILURES = (ResourceOutcomeUnknown, ResourceNotFound, OSError, ValueError, TypeError)
+_RFC3339 = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)")
 
 
 async def image_store(boundary):
@@ -242,8 +249,13 @@ async def _prunable_parents(boundary, image):
     return chain
 
 
-async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals, before_removal):
-    """Remove the tagged image through its tag, pruning only parents that appeared during the build."""
+async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals, before_removal, since):
+    """Remove the tagged image through its tag, pruning only parents that appeared during the build.
+
+    ``since`` is the daemon's clock read before the ownership inspection, or
+    why it could not be read: where the window of events the explanation
+    reads starts.
+    """
     parents = await _prunable_parents(boundary, image)
     built = await window.created(boundary) if window is not None else frozenset()
     unproven = [parent for parent in parents if parent not in built]
@@ -252,52 +264,66 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     removal = ["image", "rm", tag] if not unproven else ["image", "rm", "--no-prune", tag]
     proven = {image["Id"], *(() if unproven else parents)}
     before_removal("image")
-    # The one read the explanation below adds to the passing path: where an
-    # event window would start, by the daemon's clock (rv-4770-1). A failure
-    # here only records why; it leaves the removal and its outcome alone.
-    since, unread = await _daemon_time(boundary)
     custody["image_removal"] = await remove_and_compare(boundary, removal, proven, refusals)
-    custody["image_removal"]["events_since"] = since if since is not None else {"unread": unread}
+    custody["image_removal"]["events_since"] = since
 
 
 async def _daemon_time(boundary):
     """The daemon's clock, to bound an event window (rv-4770-1): ``(time, None)``, or ``(None, why)``."""
     try:
         time = (await boundary.invoke(["info", "--format", "{{.SystemTime}}"])).decode().strip()
-    except (ResourceOutcomeUnknown, ResourceNotFound) as error:
-        return None, f"the daemon's clock could not be read ({error})"
+    except _READ_FAILURES as error:
+        return None, f"the daemon's clock could not be read ({error!r})"
     return (time, None) if time else (None, "the daemon reported no clock")
 
 
-def _untags_in(output):
-    """The ``untag`` events in ``docker events --format '{{json .}}'`` output, as ``(image ID, name)``.
+def _nanoseconds(time):
+    """An RFC 3339 time as the daemon prints it, in nanoseconds since the epoch; ``ValueError`` otherwise."""
+    match = _RFC3339.fullmatch(time)
+    if match is None:
+        raise ValueError(f"not a daemon time: {time!r}")
+    zone = "+00:00" if match[3] == "Z" else match[3]
+    whole = int(datetime.fromisoformat(match[1] + zone).timestamp())
+    return whole * 10**9 + int((match[2] or "").ljust(9, "0"))
 
-    Returns ``(untags, count of every event)``. Raises ``ValueError`` or
-    ``TypeError`` on output that is not one event object per line.
+
+def _events_in(output):
+    """``docker events --format '{{json .}}'`` output, as ``(timeNano, event)``.
+
+    Raises ``ValueError`` or ``TypeError`` on output that is not one event
+    object per line with its time, or on an ``untag`` event without its
+    image's ID.
     """
-    untags, count = [], 0
+    events = []
     for line in output.decode().splitlines():
         if not line.strip():
             continue
         event = json.loads(line)
-        if not isinstance(event, dict):
-            raise TypeError("an event that is not an object")
-        count += 1
+        if not isinstance(event, dict) or not isinstance(event.get("timeNano"), int):
+            raise TypeError("an event that is not an object with its time")
         if event.get("Type") == "image" and event.get("Action") == "untag":
             actor = event.get("Actor")
             attributes = actor.get("Attributes") if isinstance(actor, dict) else None
-            if not isinstance(attributes, dict):
-                raise TypeError("an untag event without an actor's attributes")
-            untags.append((actor.get("ID"), attributes.get("name")))
-    return untags, count
+            if not isinstance(attributes, dict) or not isinstance(actor.get("ID"), str) or not actor["ID"]:
+                raise TypeError("an untag event without its image's ID and attributes")
+        events.append((event["timeNano"], event))
+    return events
 
 
 async def _untag_events(boundary, since):
-    """Read, once and to a deadline, the daemon's events since ``since`` (rv-4770-1, condition 2).
+    """Read, once and to a deadline, the daemon's untag events since ``since`` (rv-4770-1, condition 2).
+
+    The daemon keeps only its last 256 events, of every type, and an event
+    after the window still takes the place of the oldest (measured on 29.10.2,
+    both stores, #4770), so how many events a window returns cannot show what
+    it lost. The read takes every event the daemon still holds, up to the
+    window's end by its clock, and the window counts as whole only if one
+    of them is older than its start: events leave oldest first.
 
     Returns ``(evidence, untags)``; ``untags`` is ``None`` when the events
-    cannot settle anything, and ``evidence["unsettled"]`` then says why. Every
-    failure is recorded, never raised.
+    cannot settle anything, and ``evidence["unsettled"]`` then says why. A
+    read that fails is recorded, not raised, short of cancellation or a
+    process the boundary could not reap.
     """
     if not isinstance(since, str):
         return {"unsettled": f"the window's start was not read before the removal: {since['unread']}"}, None
@@ -306,17 +332,20 @@ async def _untag_events(boundary, since):
         return {"since": since, "unsettled": f"the window's end was not read: {unread}"}, None
     evidence = {"since": since, "until": until}
     try:
-        output = await boundary.invoke(["events", "--since", since, "--until", until, "--format", "{{json .}}"])
-        untags, count = _untags_in(output)
-    except (ResourceOutcomeUnknown, ResourceNotFound, ValueError, TypeError) as error:
-        evidence["unsettled"] = f"the daemon's events could not be read ({error})"
+        start = _nanoseconds(since)
+        held = _events_in(await boundary.invoke(["events", "--since", "0", "--until", until,
+                                                 "--format", "{{json .}}"]))
+    except _READ_FAILURES as error:
+        evidence["unsettled"] = f"the daemon's events could not be read ({error!r})"
         return evidence, None
-    evidence["untag"] = [{"id": image, "name": name} for image, name in untags]
-    if count >= EVENT_BUFFER:
-        evidence["unsettled"] = (f"the window held {count} events, the daemon's whole buffer, so its oldest"
-                                 " may be lost")
+    window = [event for time, event in held if time >= start]
+    evidence["untag"] = [{"id": event["Actor"]["ID"], "name": event["Actor"]["Attributes"].get("name")}
+                         for event in window if event.get("Type") == "image" and event.get("Action") == "untag"]
+    if not any(time < start for time, _ in held):
+        evidence["unsettled"] = (f"the daemon holds {len(held)} events and none from before the window's start,"
+                                 " so the window's oldest may be lost")
         return evidence, None
-    return evidence, untags
+    return evidence, [(untag["id"], untag["name"]) for untag in evidence["untag"]]
 
 
 def _attributed(untags, tag):
@@ -327,10 +356,10 @@ def _attributed(untags, tag):
     it is the event's own image ID (measured, #4770), so one rule covers both.
     """
     named = sorted({image for image, name in untags if name == tag})
-    if len(named) == 1 and sum(name == tag for _, name in untags) == 1:
+    if len(named) == 1:
         return named[0], None, []
     if named:
-        return None, "more than one untag event named the run's tag", named
+        return None, "untag events naming the run's tag name more than one image", named
     by_id = sorted({image for image, name in untags if name == image})
     if not untags:
         return None, "no untag event fell in the window", []
@@ -376,7 +405,8 @@ async def _explain_a_removal_that_deleted_nothing(boundary, *, tag, image_id, re
         if inspected is not None and inspected.get("Parent") == image_id:
             children.append(candidate)
     record["kept"] = {"references": references, "children": children}
-    evidence, untags = await _untag_events(boundary, record.get("events_since"))
+    evidence, untags = await _untag_events(boundary, record["events_since"])
+    evidence["attributed"] = None
     record["kept"]["events"] = evidence
     observed = f"the run's tag is gone, its image {image_id} is still present, and nothing was deleted"
     causes = [*([f"other references {references}"] if references else ()),
@@ -513,6 +543,11 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
         before_removal("container")
         await boundary.invoke(["container", "rm", "--force", record["Id"]])
 
+    # The one read rv-4770-1 adds to the passing path: where the window of
+    # events an unexplained removal reads starts, by the daemon's clock. It
+    # comes before the ownership inspection, so it does not widen the time
+    # in which the tag can move. A failure only records why.
+    since, unread = await _daemon_time(boundary)
     image = await _image(boundary, tag)
     if image is not None:
         if (image.get("Config", {}).get("Labels") or {}).get(proof_key) != identity:
@@ -525,7 +560,8 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
             # recorded below, rather than meet the daemon's conflict.
             if not refusals:
                 await _remove_through_tag(boundary, tag=tag, image=image, window=window, custody=custody,
-                                          refusals=refusals, before_removal=before_removal)
+                                          refusals=refusals, before_removal=before_removal,
+                                          since=since if since is not None else {"unread": unread})
 
     left = set(await _all_images(boundary, "--filter", proof))
     custody["owned_images_left"] = sorted(left)

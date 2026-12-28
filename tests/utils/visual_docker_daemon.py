@@ -7,8 +7,22 @@ tests expect.
 """
 
 import json
+from datetime import UTC, datetime
 
 from kestrel_sdk.resources import ResourceNotFound
+
+#: The fake daemon's clock starts here and ticks a nanosecond per command.
+CLOCK_START = datetime(2026, 12, 28, tzinfo=UTC)
+_START_NS = int(CLOCK_START.timestamp()) * 10**9
+
+
+def daemon_time(tick):
+    """The fake clock at ``tick``, as the daemon prints ``SystemTime`` (RFC 3339, nanoseconds)."""
+    return f"{CLOCK_START:%Y-%m-%dT%H:%M:%S}.{tick:09d}Z"
+
+
+def _tick(time):
+    return 0 if time == "0" else int(time.rpartition(".")[2].removesuffix("Z"))
 
 
 def fake_id(name):
@@ -39,8 +53,9 @@ class Daemon:
         self.build_failure = None
         # The daemon's clock ticks once per command. Its events, as
         # ``docker events --format '{{json .}}'`` prints them, keep only the
-        # last ``event_buffer`` (measured 256). ``clock_failure`` and
-        # ``events_failure``, when set, are raised by those reads.
+        # last ``event_buffer`` of every type (measured 256), whatever window
+        # is read. ``clock_failure`` and ``events_failure``, when set, are
+        # raised by those reads; ``events_output`` replaces what is read.
         self.clock = 0
         self.events = []
         self.event_buffer = 256
@@ -53,7 +68,7 @@ class Daemon:
 
     def emit(self, action, image_id, name):
         """An image event at the daemon's current time, as another client's command makes."""
-        self.events.append({"Type": "image", "Action": action, "time": self.clock,
+        self.events.append({"Type": "image", "Action": action, "timeNano": _START_NS + self.clock,
                             "Actor": {"ID": image_id, "Attributes": {"name": name}}})
         del self.events[:-self.event_buffer]
 
@@ -62,7 +77,8 @@ class Daemon:
             raise self.events_failure
         if self.events_output is not None:
             return self.events_output
-        window = [event for event in self.events if int(since) <= event["time"] <= int(until)]
+        window = [event for event in self.events
+                  if _tick(since) <= event["timeNano"] - _START_NS <= _tick(until)]
         return "".join(json.dumps(event) + "\n" for event in window).encode()
 
     def image(self, name, *, tags=(), labels=None, parent=None, history="RUN step", digests=()):
@@ -119,7 +135,7 @@ class Daemon:
         if arguments == ["info", "--format", "{{.SystemTime}}"]:
             if self.clock_failure is not None:
                 raise self.clock_failure
-            return f"{self.clock}\n".encode()
+            return f"{daemon_time(self.clock)}\n".encode()
         if arguments[0] == "events":
             assert arguments[1::2][:3] == ["--since", "--until", "--format"] and arguments[-1] == "{{json .}}"
             return self._events(arguments[2], arguments[4])

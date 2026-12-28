@@ -10,14 +10,13 @@ import pytest
 from kestrel_sdk.resources import ResourceOutcomeUnknown
 
 from scripts.visual_build_custody import (
-    EVENT_BUFFER,
     BuildWindow,
     build_arguments,
     image_store,
     retire_fixture_resources,
     retire_keeping_primary_failure,
 )
-from tests.utils.visual_docker_daemon import Daemon, fake_id
+from tests.utils.visual_docker_daemon import Daemon, daemon_time, fake_id
 
 LABEL = "io.kestrel.visual-computer"
 IDENTITY = "a" * 32
@@ -65,9 +64,9 @@ async def test_a_completed_run_removes_its_image_and_intermediates():
     assert custody["image_removal"] == {"command": ["image", "rm", TAG], "untagged": [TAG],
                                         "reported_deleted": [final, step], "removed": sorted([final, step]),
                                         "proven": sorted([final, step]), "events_since": since}
-    # rv-4770-1: one clock read just before the removal, and no events read on the passing path.
-    removal = daemon.commands.index(["image", "rm", TAG])
-    assert daemon.commands[removal - 2] == ["info", "--format", "{{.SystemTime}}"] and since.isdigit()
+    # rv-4770-1: one clock read, just before the ownership inspection, and no events read on the passing path.
+    clock = daemon.commands.index(["info", "--format", "{{.SystemTime}}"])
+    assert daemon.commands[clock + 1] == ["image", "inspect", TAG] and since == daemon_time(clock + 1)
     assert not any(command[0] == "events" for command in daemon.commands)
     assert daemon.commands.count(["info", "--format", "{{.SystemTime}}"]) == 1
 
@@ -828,6 +827,7 @@ def _built():
     window = BuildWindow(frozenset(daemon.images))
     step = daemon.image("step", parent=base)
     final = daemon.image("final", tags=[TAG], labels=PROOF, parent=step)
+    daemon.emit("tag", final, TAG)  # The build's own event, before the window: the buffer reaches back past it.
     window.after = frozenset(daemon.images)
     return daemon, window, step, final
 
@@ -1070,13 +1070,17 @@ async def test_two_untag_events_naming_the_run_s_tag_leave_the_move_unsettled():
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
     assert custody["cleanup_refusals"][-1] == _unsettled(
-        final, f"more than one untag event named the run's tag; candidates {sorted([earlier, other])}")
+        final, f"untag events naming the run's tag name more than one image; candidates {sorted([earlier, other])}")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ResourceOutcomeUnknown("docker_transport_outcome_unknown"), b"not json\n",
-                                     b'"an event"\n', b'{"Type": "image", "Action": "untag"}\n'],
-                         ids=["unreadable", "not-json", "not-an-object", "untag-without-actor"])
+@pytest.mark.parametrize("failure", [
+    ResourceOutcomeUnknown("docker_transport_outcome_unknown"), OSError(11, "Resource temporarily unavailable"),
+    b"not json\n", b'"an event"\n', b'{"Type": "image", "Action": "tag"}\n',
+    b'{"Type": "image", "Action": "untag", "timeNano": 1}\n',
+    b'{"Type": "image", "Action": "untag", "timeNano": 1, "Actor": {"Attributes": {"name": "t"}}}\n',
+], ids=["unreadable", "not-launched", "not-json", "not-an-object", "no-time", "untag-without-actor",
+        "untag-without-id"])
 async def test_events_that_cannot_be_read_keep_today_s_possible_wording_and_the_same_outcome(failure):
     """rv-4770-1 conditions 1 and 7: a failed or malformed read settles nothing and changes nothing else."""
     daemon, window, step, final = _built()
@@ -1100,16 +1104,17 @@ async def test_events_that_cannot_be_read_keep_today_s_possible_wording_and_the_
 
 
 @pytest.mark.asyncio
-async def test_a_clock_that_cannot_be_read_before_a_correct_removal_changes_nothing():
+@pytest.mark.parametrize("failure", [ResourceOutcomeUnknown("docker_transport_outcome_unknown"),
+                                     OSError(11, "Resource temporarily unavailable")], ids=["unknown", "not-launched"])
+async def test_a_clock_that_cannot_be_read_before_a_correct_removal_changes_nothing(failure):
     """rv-4770-1 condition 1: the one read added to the passing path cannot change its outcome."""
     daemon, window, step, final = _built()
-    daemon.clock_failure = ResourceOutcomeUnknown("docker_transport_outcome_unknown")
+    daemon.clock_failure = failure
     custody = _custody()
 
     assert await _retire(daemon, custody, window) is True
     assert custody["cleanup_refusals"] == [] and custody["image_removal"]["removed"] == sorted([final, step])
-    assert custody["image_removal"]["events_since"] == {
-        "unread": "the daemon's clock could not be read (docker_transport_outcome_unknown)"}
+    assert custody["image_removal"]["events_since"] == {"unread": f"the daemon's clock could not be read ({failure!r})"}
 
 
 @pytest.mark.asyncio
@@ -1117,14 +1122,14 @@ async def test_a_clock_that_cannot_be_read_before_the_removal_leaves_the_move_un
     daemon, window, _step, final = _built()
     other = daemon.image("other", tags=["other:keep"])
     daemon.before_removal = lambda: _move_tag(daemon, final, other)
-    daemon.clock_failure = ResourceOutcomeUnknown("docker_transport_outcome_unknown")
+    failure = ResourceOutcomeUnknown("docker_transport_outcome_unknown")
+    daemon.clock_failure = failure
     custody = _custody()
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
     assert custody["cleanup_refusals"][-1] == _unsettled(
-        final, "the window's start was not read before the removal: the daemon's clock could not be read"
-        " (docker_transport_outcome_unknown)")
+        final, f"the window's start was not read before the removal: the daemon's clock could not be read ({failure!r})")
     assert not any(command[0] == "events" for command in daemon.commands)
 
 
@@ -1133,9 +1138,10 @@ async def test_a_clock_that_cannot_be_read_after_the_removal_leaves_the_move_uns
     daemon, window, _step, final = _built()
     other = daemon.image("other", tags=["other:keep"])
     daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    failure = ResourceOutcomeUnknown("docker_transport_outcome_unknown")
 
     def fail_the_clock():
-        daemon.clock_failure = ResourceOutcomeUnknown("docker_transport_outcome_unknown")
+        daemon.clock_failure = failure
 
     daemon.after_removal = fail_the_clock
     custody = _custody()
@@ -1143,18 +1149,23 @@ async def test_a_clock_that_cannot_be_read_after_the_removal_leaves_the_move_uns
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
     assert custody["cleanup_refusals"][-1] == _unsettled(
-        final, "the window's end was not read: the daemon's clock could not be read (docker_transport_outcome_unknown)")
+        final, f"the window's end was not read: the daemon's clock could not be read ({failure!r})")
     assert not any(command[0] == "events" for command in daemon.commands)
+
+
+def _incomplete(daemon):
+    return (f"the daemon holds {daemon.event_buffer} events and none from before the window's start,"
+            " so the window's oldest may be lost")
 
 
 @pytest.mark.asyncio
 async def test_a_window_that_fills_the_event_buffer_leaves_the_move_unsettled():
-    """Measured: the daemon keeps 256 events; a window that returns that many may have lost the run's untag."""
+    """Measured: the daemon keeps 256 events; once none from before the window remain, its oldest may be lost."""
     daemon, window, _step, final = _built()
     other = daemon.image("other", tags=["other:keep"])
 
     def busy_client():
-        for index in range(EVENT_BUFFER + 44):
+        for index in range(daemon.event_buffer + 44):
             daemon.emit("tag", other, f"busy:{index}")
         _move_tag(daemon, final, other)
 
@@ -1163,8 +1174,72 @@ async def test_a_window_that_fills_the_event_buffer_leaves_the_move_unsettled():
 
     with pytest.raises(RuntimeError, match="refusing cleanup"):
         await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"][-1] == _unsettled(final, _incomplete(daemon))
+
+
+@pytest.mark.asyncio
+async def test_events_after_the_window_that_push_the_run_s_untag_out_leave_the_move_unsettled():
+    """Review P2, measured on both stores: events after ``until`` still take the oldest places in the
+    buffer, so a window can lose the run's untag while returning far fewer than 256 events. Here what
+    is left of the window is another client's lone untag, by image ID, which would be the "sole" one."""
+    daemon, window, _step, final = _built()
+    _on(daemon, "classic")
+    other = daemon.image("other", tags=["other:keep"])
+    theirs = daemon.image("theirs", tags=["theirs:a", "theirs:b"])
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    daemon.after_removal = lambda: daemon.emit("untag", theirs, theirs)  # Inside the window, after the run's.
+    answer = daemon.invoke
+
+    def the_run_s_untag():
+        return [event for event in daemon.events if event["Action"] == "untag" and event["Actor"]["ID"] == other]
+
+    async def invoke(arguments, **options):
+        if arguments[0] == "events":
+            while the_run_s_untag():
+                daemon.emit("tag", other, "later")  # After the window's end, before the read.
+        return await answer(arguments, **options)
+
+    daemon.invoke = invoke
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    events = custody["image_removal"]["kept"]["events"]
+    assert events["untag"] == [{"id": theirs, "name": theirs}]  # All the window still held of untags.
+    assert events["attributed"] is None
     assert custody["cleanup_refusals"][-1] == _unsettled(
-        final, f"the window held {EVENT_BUFFER} events, the daemon's whole buffer, so its oldest may be lost")
+        final, "the daemon holds 256 events and none from before the window's start, so the window's oldest"
+        " may be lost")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("theirs_untag", [False, True], ids=["no-untag", "only-theirs"])
+async def test_a_window_without_the_run_s_untag_attributes_nothing(theirs_untag):
+    """rv-4770-1 condition 3, otherwise: with no untag at all, or only one naming another reference, none
+    is the run's. (The run's own is dropped here as a daemon that failed to record it would.)"""
+    daemon, window, _step, final = _built()
+    other = daemon.image("other", tags=["other:keep"])
+    theirs = daemon.image("theirs", tags=["theirs:a"])
+
+    def another_client():
+        _move_tag(daemon, final, other)
+        if theirs_untag:
+            daemon.emit("untag", theirs, "theirs:b")
+
+    daemon.before_removal = another_client
+
+    def drop_the_run_s_untag():
+        daemon.events = [event for event in daemon.events if event["Actor"]["ID"] != other]
+
+    daemon.after_removal = drop_the_run_s_untag
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    why = ("no untag event in the window named the run's tag or an image" if theirs_untag
+           else "no untag event fell in the window")
+    assert custody["cleanup_refusals"][-1] == _unsettled(final, why)
+    assert custody["image_removal"]["kept"]["events"]["attributed"] is None
 
 
 @pytest.mark.asyncio
