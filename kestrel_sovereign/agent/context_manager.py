@@ -240,6 +240,9 @@ class ContextResult:
     # The route of each model call the turn made, and whether the model had the
     # summary on it (``pinned_summary.record_model_call``).
     pinned_summary_calls: List[Tuple[Optional[str], bool]] = field(default_factory=list)
+    # The summary's message, when the plan gave it up for the latest exchange. A
+    # serving prompt that cannot send that exchange either takes it back.
+    spare_pinned_summary: Optional[PinnedSummary] = None
     budget_model: Optional[str] = None
     budgeted_plan_model: Optional[str] = None
     prompt_preamble: Optional[PromptPreamble] = None
@@ -1135,6 +1138,9 @@ class ContextManager:
             memory_result.message_ids
             if memory_result is not None and memory_result.committed else ()
         )
+        spare = assembly.spare_pinned_summary
+        if spare is not None and spare.row_id in memory_access_ids:
+            assembly.spare_pinned_summary = None  # The memories block shows it.
         if pinned_id is None:
             pinned_id = self._pin_recalled_summary(
                 memory_result, pin_session, replaces=recorded_pin)
@@ -1399,6 +1405,7 @@ class ContextManager:
             system_prompt=assembly.system_prompt,
             messages=assembly.messages,
             pinned_summary_id=plan.pinned_summary_id,
+            spare_pinned_summary=assembly.spare_pinned_summary,
             total_tokens=plan.total_tokens,
             budget_summary=plan.budget_summary,
             episode_count=assembly.episode_count,
@@ -1924,6 +1931,7 @@ class ContextManager:
         kept, _ = prune_around_pinned_summary(slot, exchange, prune)
         if kept is None:
             self._release_slot(assembly, budget)
+            assembly.spare_pinned_summary = slot
             assembly.warnings.append(self.PINNED_SUMMARY_LEFT_OUT)
 
     @staticmethod

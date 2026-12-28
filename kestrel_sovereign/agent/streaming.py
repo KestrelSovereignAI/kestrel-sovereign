@@ -167,7 +167,8 @@ class TurnPrompt:
             return None
         return cls(
             agent, context, context.prompt_preamble, extension_prefix, session_id,
-            frozenset(id(message) for message in context.messages),
+            frozenset(id(message) for message in (
+                *context.messages, context.spare_pinned_summary) if message is not None),
         )
 
     async def prepare(
@@ -282,9 +283,14 @@ class TurnPrompt:
                     rendered, self.history_ids, True,
                 )
                 if history_len:
+                    # The plan may have given the pinned summary for an exchange
+                    # that this prompt cannot send either. The prune decides again.
+                    spare = self.context.spare_pinned_summary
+                    offered = [] if spare is None or holds_pinned_summary(rendered) else [spare]
                     rendered[:] = OrchestratorEngineMixin._prune_orchestrator_messages(
-                        self.agent, rendered, tools,
-                        protected_prefix=prefix, history_len=history_len,
+                        self.agent, [rendered[0], *offered, *rendered[1:]], tools,
+                        protected_prefix=prefix + len(offered),
+                        history_len=history_len + len(offered),
                         measure_messages=measure, message_budget=limit,
                         prune_tool_results=False,
                     )

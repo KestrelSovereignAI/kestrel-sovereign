@@ -269,6 +269,10 @@ summary row of another session that a session's own recall shows is therefore
   that has to cut the question itself removes the reply too, so that what is
   left opens on a user message. There the reply is lost either way, and the
   summary stays.
+- The plan does not count the live message, so the serving prompt can fail to
+  send an exchange that the plan gave the summary for. It then takes the summary
+  back, if that fits, by the same rule. It does not when the memories block
+  already shows the summary's row.
 - The results of this turn's own tools are part of the live turn, so the summary
   goes before any of them is cut. The results of earlier turns are history.
 - A question that matches the summary also gets a clip of it from recall: the

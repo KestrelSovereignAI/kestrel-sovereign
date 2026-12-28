@@ -298,6 +298,8 @@ class ContextAssembly:
     dynamic_blocks: List[str] = field(default_factory=list)
     #: A prior session's summary, carried through this whole session.
     pinned_summary: Optional[PinnedSummary] = None
+    #: The same message, when the plan gave it up for the latest exchange.
+    spare_pinned_summary: Optional[PinnedSummary] = None
     formatted_history: List[Dict[str, str]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     episode_count: int = 0

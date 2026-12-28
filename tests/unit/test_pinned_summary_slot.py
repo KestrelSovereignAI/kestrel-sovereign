@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -893,7 +894,11 @@ SENT_OF_THEM = {
 async def test_both_stages_keep_the_reply_of_a_large_exchange_or_else_the_slot(
     chat, monkeypatch, system,
 ):
-    """The serving prompt sends each plan as it is, and decides the same from the same messages."""
+    """The serving prompt sends each plan as it is, and decides the same from the same messages.
+
+    The plan does not count the live message. When a longer one costs the reply after
+    all, the serving prompt takes back the slot that the plan had given for it.
+    """
     pin = await add_summary(chat, FACT + long_summary() * 5)
     await chat.turn(asks_for("amber"))
     slot = (await chat.plan(FOLLOW_UP)).pinned_summary
@@ -910,13 +915,22 @@ async def test_both_stages_keep_the_reply_of_a_large_exchange_or_else_the_slot(
             "S" if isinstance(m, PinnedSummary) else "q" if "newest question" in m["content"]
             else "a" if m["content"].endswith("newest reply") else "?" for m in messages)
 
-    async def served(assembly, history):
+    async def served(planned, live, history=None):
+        """What is sent of the plan, or of ``history`` in its place."""
         attempt = PromptAttempt("synthetic:api", "synthetic", "scripted")
-        _, prompt, messages = serving_turn(
-            monkeypatch, attempt, chat.built.total_budget, slot=None, history=history,
-            text=assembly.system_prompt, live=assembly.dynamic_user_context + FOLLOW_UP)
+        monkeypatch.setitem(_discovered_context_limits, attempt.budget_model,
+                            planned.total_budget + RESPONSE_RESERVE)
+        context = ContextManager._render_context_plan(planned)
+        text = context.system_prompt
+        context = replace(
+            context, budget_model=attempt.budget_model,
+            messages=context.messages if history is None else history,
+            prompt_preamble=PromptPreamble.from_sections(text, [("constitution", text)]))
+        prompt = TurnPrompt.for_context(serving_agent(), context, "", "synthetic")
         prepared = await prompt.prepare(
-            attempt, {"name": attempt.route, "adapter": object()}, messages, None)
+            attempt, {"name": attempt.route, "adapter": object()},
+            [{"role": "system", "content": text}, *context.messages, live], None)
+        assert prepared.messages[prepared.eager_image_message_end - 1:] == [live]
         return prepared.messages[1:-1]
 
     for (question_share, reply_share), expected in zip(LARGE_EXCHANGES, SENT_OF_THEM[system]):
@@ -927,17 +941,42 @@ async def test_both_stages_keep_the_reply_of_a_large_exchange_or_else_the_slot(
         assert named(assembly.messages) == expected, (question_share, reply_share)
         assert pinned_summary_metadata(ContextManager._render_context_plan(planned)) == {
             PINNED_SUMMARY_KEY: pin, PINNED_SUMMARY_SENT_KEY: "S" in expected}
-        assert await served(assembly, assembly.messages) == assembly.messages
         with monkeypatch.context() as patched:
             patched.setattr(planner, "PINNED_SUMMARY_SHARE", 0.0)
             without = (await chat.plan(FOLLOW_UP)).messages
-        assert await served(assembly, [slot, *without]) == assembly.messages
+        for length in (0, 60, 300, 1_000, 3_000):
+            live = {"role": "user", "content": (
+                assembly.dynamic_user_context + "word " * length + FOLLOW_UP)}
+            sent = await served(planned, live)
+            if not length:
+                assert sent == assembly.messages == await served(planned, live, [slot, *without])
+            around = [{"role": "system", "content": assembly.system_prompt}, live]
+            alone = {name for name, message in (("S", slot), ("a", rows[1]))
+                     if count([*around, message]) <= planned.total_budget}
+            assert "S" in alone and alone & set(named(sent)), (question_share, reply_share, length)
 
-        around = [{"role": "system", "content": assembly.system_prompt},
-                  {"role": "user", "content": assembly.dynamic_user_context + FOLLOW_UP}]
-        alone = {name for name, message in (("S", slot), ("a", rows[1]))
-                 if count([*around, message]) <= planned.total_budget}
-        assert "S" in alone and alone & set(expected)
+
+async def test_a_slot_given_for_the_exchange_is_spare_unless_recall_shows_its_row(chat, monkeypatch):
+    """Else a serving prompt that takes it back would show the summary twice."""
+    pin = await add_summary(chat, FACT + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    chat.constitution = words(chat, 0.3)
+    rows = [{"role": role, "content": words(chat, 0.29)} for role in ("user", "assistant")]
+
+    async def stored(**_options):
+        return rows
+
+    slot = (await chat.plan(FOLLOW_UP)).pinned_summary
+    monkeypatch.setattr(chat.privacy_agent, "get_conversation_history", stored)
+    for question, recalled in ((FOLLOW_UP, False), (asks_for("amber"), True)):
+        assembly = await chat.plan(question)
+        assert assembly.pinned_summary is None and len(assembly.formatted_history) == 2
+        assert (FACT in assembly.dynamic_user_context) is recalled
+        spare = ContextManager._render_context_plan(chat.built).spare_pinned_summary
+        assert spare == (None if recalled else slot) and (recalled or spare.row_id == pin)
+    rows[:] = []
+    assembly = await chat.plan(FOLLOW_UP)
+    assert assembly.pinned_summary == slot and assembly.spare_pinned_summary is None
 
 
 @pytest.mark.parametrize("roles, kept", [
@@ -1426,20 +1465,23 @@ async def test_a_turn_that_keeps_the_pin_without_the_slot_says_so(chat, monkeypa
     assert [turn[PINNED_SUMMARY_SENT_KEY] for turn in turns] == [False, True, False, True]
 
 
+def serving_agent() -> SimpleNamespace:
+    return SimpleNamespace(
+        _assemble_post_build_system_prompt=lambda text, _, **kwargs: text,
+        context_manager=SimpleNamespace(_resolve_state_of_mind_snapshot=lambda *_: (None, None)))
+
+
 def serving_turn(
     monkeypatch, attempt, window, *, slot, session_id="synthetic", history=(), live="live",
     text="Synthetic instructions.",
 ):
     """A planned turn, holding the slot if there is one, ready to be prepared for ``attempt``."""
     monkeypatch.setitem(_discovered_context_limits, attempt.budget_model, window + RESPONSE_RESERVE)
-    agent = SimpleNamespace(
-        _assemble_post_build_system_prompt=lambda text, _, **kwargs: text,
-        context_manager=SimpleNamespace(_resolve_state_of_mind_snapshot=lambda *_: (None, None)))
     messages = [*([] if slot is None else [slot]), *history]
     context = ContextResult(
         text, messages, 0, {}, budget_model=attempt.budget_model, pinned_summary_id=1)
     preamble = PromptPreamble.from_sections(text, [("constitution", text)])
-    prompt = TurnPrompt(agent, context, preamble, "", session_id, frozenset(map(id, messages)))
+    prompt = TurnPrompt(serving_agent(), context, preamble, "", session_id, frozenset(map(id, messages)))
     return context, prompt, [{"role": "system", "content": text}, *messages,
                              {"role": "user", "content": live}]
 
