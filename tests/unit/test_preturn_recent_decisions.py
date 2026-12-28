@@ -755,9 +755,10 @@ async def test_turn_read_os_error_omits_the_path(tmp_path):
 
 
 def test_a_read_error_is_rendered_as_its_first_line_only():
-    """The error above names the file by its full path, so under a long
-    temporary directory the 200-character cap alone can cut the quoted line
-    off. Rendered directly, the rule is pinned whatever the path."""
+    """Exercise the line bound directly with a short synthetic path.
+
+    The strategy readers remove file text before this renderer runs.
+    """
     error = (
         "/a/STRATEGY.yaml could not be parsed as YAML: mapping values are not "
         'allowed here\n  in "<unicode string>", line 2, column 25:\n'
