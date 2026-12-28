@@ -9180,6 +9180,7 @@ Expected Duration: {expected_duration}
         from kestrel_sovereign.agent.pinned_summary import (
             pinned_summary_metadata,
             served_pinned_summary_metadata,
+            unprepared_call_recorder,
         )
         from kestrel_sovereign.agent.semantic_recall import (
             persistence_dependency_metadata,
@@ -9485,7 +9486,7 @@ Expected Duration: {expected_duration}
             # conversation while the first call had full context.
             conversation_history=context_result.messages,
             **({"prepare_attempt": partial(attempt_prompt.prepare, governance_only=True)}
-               if attempt_prompt else {}),
+               if attempt_prompt else unprepared_call_recorder(context_result)),
         )
 
         # #2675: assemble the SAME tool/narration evidence the streaming path

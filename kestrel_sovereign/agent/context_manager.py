@@ -237,9 +237,9 @@ class ContextResult:
     # Summary row pinned for the session. The turn's stored user message
     # records it (``pinned_summary.pinned_summary_metadata``).
     pinned_summary_id: Optional[int] = None
-    # Whether a provider accepted a prompt that held it, once one accepted any
-    # (``pinned_summary.served_pinned_summary_metadata``).
-    pinned_summary_served: Optional[bool] = None
+    # The route of each model call the turn made, and whether the model had the
+    # summary on it (``pinned_summary.record_model_call``).
+    pinned_summary_calls: List[Tuple[Optional[str], bool]] = field(default_factory=list)
     budget_model: Optional[str] = None
     budgeted_plan_model: Optional[str] = None
     prompt_preamble: Optional[PromptPreamble] = None

@@ -239,10 +239,12 @@ summary row of another session that a session's own recall shows is therefore
   out of context. Existing rows are not changed.
 - A pinned summary is not always a sent one. `pinned_summary_sent` on the user
   row says whether the turn's plan held the message. The prompt is fitted again
-  for the model that serves it, so `pinned_summary_sent` on the reply row says
-  whether a prompt a provider accepted held it. The reply row's value wins. A
-  reply without the key (a stopped turn, or a dispatcher that sends the plan
-  as it is) leaves the user row's value standing.
+  for each model call, so `pinned_summary_sent` on the reply row says whether the
+  calls a provider accepted had it: true for all of them, false for none, and
+  `"some_calls"` when they differ, for example when tool output took its room
+  after the first call. The reply row's value wins. A reply without the key (a
+  stopped turn, or a dispatcher that sends the plan as it is) leaves the user
+  row's value standing.
 - Each later turn reads the summary from its own row and sends it as one
   message ahead of the history, in the `<retrieved_context>` envelope, escaped.
   Only the row decides those bytes, so the message stays in the cached prefix.
@@ -255,11 +257,20 @@ summary row of another session that a session's own recall shows is therefore
   it, so in a long session it can cost up to 10% of the payload budget in
   history. The latest exchange (the user's newest stored message and all that
   follows it) and the live message never pay for it. If they would have to, the
-  turn goes without the summary and is planned as if there were none. When the
-  exchange cannot be sent whole even then, dropping the summary would protect
-  nothing, so it stays if it fits. The plan and the prompt fitted for the
-  serving model both decide this with `prune_around_pinned_summary`, which
-  compares what is sent with the summary and without it.
+  turn goes without the summary and is planned as if there were none. That also
+  holds when only the exchange's reply can be saved: a reply is sent without its
+  question rather than the summary. When the exchange fares no better without
+  the summary, dropping it would protect nothing, so it stays if it fits. The
+  plan and the prompt fitted for the serving model both decide this with
+  `prune_around_pinned_summary`, which compares what is sent with the summary
+  and without it.
+- The two stages treat a cut question differently. The plan may keep the reply,
+  and a serving prompt that has room sends that plan as it is. A serving prompt
+  that has to cut the question itself removes the reply too, so that what is
+  left opens on a user message. There the reply is lost either way, and the
+  summary stays.
+- The results of this turn's own tools are part of the live turn, so the summary
+  goes before any of them is cut. The results of earlier turns are history.
 - A question that matches the summary also gets a clip of it from recall: the
   row's first 200 characters, marked `[clip of pinned summary <row id>]`, with
   the row's own time. The summary's message does not reach the model on every
@@ -289,7 +300,8 @@ summary row of another session that a session's own recall shows is therefore
   summary, with a warning, and records no pin. The next turn reads it again.
 
 A resumed Codex thread is sent only the live message, so it does not get this
-message, and `pinned_summary_sent` is false. It holds only what the recalling
+message, and `pinned_summary_sent` is false, unless an earlier call of the same
+turn sent the summary to that thread. It holds only what the recalling
 turn showed, a 200-character excerpt of the summary. A fresh thread is reseeded
 with the pinned summary and the history.
 

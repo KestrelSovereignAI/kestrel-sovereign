@@ -322,7 +322,7 @@ async def test_a_serving_window_that_drops_the_summary_leaves_the_clip(chat, mon
         for spare, slot_sent in ((5_000, True), (-1_500, False)):
             monkeypatch.setitem(
                 _discovered_context_limits, attempt.budget_model, size + spare + RESPONSE_RESERVE)
-            context.pinned_summary_served = None
+            context.pinned_summary_calls.clear()
             prepared = await prompt.prepare(
                 attempt, {"name": attempt.route, "adapter": object()}, messages, None)
             await prepared.accept()

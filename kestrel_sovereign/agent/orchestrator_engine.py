@@ -4382,6 +4382,7 @@ class OrchestratorEngineMixin:
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         continuation_user_content: Optional[str] = None,
         prepare_attempt=None,
+        note_call=None,
     ) -> str:
         """Run the non-streaming loop behind a completed-effect Stop fence."""
 
@@ -4403,6 +4404,7 @@ class OrchestratorEngineMixin:
                 conversation_history=conversation_history,
                 continuation_user_content=continuation_user_content,
                 prepare_attempt=prepare_attempt,
+                note_call=note_call,
             )
         except asyncio.CancelledError as error:
             state = current_invocation_effect_checkpoint()
@@ -4438,6 +4440,7 @@ class OrchestratorEngineMixin:
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         continuation_user_content: Optional[str] = None,
         prepare_attempt=None,
+        note_call=None,
     ) -> str:
         """
         Handle the orchestrator's response, executing any tool calls.
@@ -4491,6 +4494,8 @@ class OrchestratorEngineMixin:
                         bool(continuation_user_content or user_message),
                         effective_model, invocation_context=invocation_context,
                     )
+                    if note_call is not None:
+                        note_call(sent)
                 response = await self._repair_premature_turn_yield(
                     response=response,
                     request=continuation_user_content or user_message,
@@ -4571,6 +4576,8 @@ class OrchestratorEngineMixin:
                     messages, all_tools, protected_prefix=protected_prefix,
                     history_len=history_len, model=effective_model,
                 )
+                if note_call is not None:
+                    note_call(sent)
 
             logging.info(f"[ORCHESTRATOR] Calling LLM with {len(sent)} messages, {len(all_tools)} tools")
             # #2614: propagate the caller's explicit invocation_context (if
@@ -4938,6 +4945,7 @@ class OrchestratorEngineMixin:
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         continuation_user_content: Optional[str] = None,
         prepare_attempt=None,
+        note_call=None,
     ):
         """
         Streaming version of _handle_orchestrator_response.
@@ -5014,6 +5022,8 @@ class OrchestratorEngineMixin:
                         bool(continuation_user_content or user_message),
                         effective_model, invocation_context=invocation_context,
                     )
+                    if note_call is not None:
+                        note_call(sent)
                 response = await self._repair_premature_turn_yield(
                     response=response,
                     request=continuation_user_content or user_message,
@@ -5182,6 +5192,8 @@ class OrchestratorEngineMixin:
                     messages, all_tools, protected_prefix=protected_prefix,
                     history_len=history_len, model=effective_model,
                 )
+                if note_call is not None:
+                    note_call(sent)
 
             logging.info(f"[ORCHESTRATOR-STREAM] Checking for more tool calls with {len(sent)} messages, {len(all_tools)} tools")
             # Replaced the prior generate_with_messages → stream_with_messages

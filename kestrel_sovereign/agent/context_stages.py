@@ -165,26 +165,37 @@ def prune_around_pinned_summary(
     """The one rule on who pays for the pinned summary, for every stage that prunes.
 
     Older history pays first, then the summary, and never the latest
-    ``exchange``. So the summary is dropped when that lets the whole exchange
-    be sent. When the exchange is not sent whole either way, dropping it would
-    protect nothing, and it stays if it fits.
+    ``exchange``. So the summary is dropped when the exchange fares better
+    without it: it is sent whole, or its reply is sent where neither would be.
+    A reply is worth sending without its question. A question without its reply
+    counts as lost. When the exchange fares no better, dropping the summary
+    would protect nothing, and it stays if it fits.
 
     ``prune`` is the stage's own. It returns the history it sends beside the
     summary, or without one, and whether that payload fits. The rule compares
-    the two results, so it holds whatever the stage does to the history. Every
-    call must start from the whole history of the turn: one that starts from
-    what an earlier call kept cannot give the older messages back.
+    the two results, so it holds whatever the stage does to the history: one
+    that removes a reply whose question it cut has lost that reply. Every call
+    must start from the whole history of the turn: one that starts from what an
+    earlier call kept cannot give the older messages back.
     """
-    def whole(history: List[Dict[str, Any]]) -> bool:
-        return history[len(history) - len(exchange):] == exchange
+    reply = latest_exchange(exchange, _is_reply)
+    parts = [reply, exchange] if any(map(_is_reply, exchange)) else [exchange]
+
+    def fares(history: List[Dict[str, Any]]) -> int:
+        """How many of ``parts`` the history ends with: the reply, and the whole exchange."""
+        return sum(history[len(history) - len(part):] == part for part in parts)
 
     history, fits = prune(slot)
-    if slot is None or (fits and whole(history)):
+    if slot is None or (fits and fares(history) == len(parts)):
         return slot, history
     without, _ = prune(None)
-    if fits and not whole(without):
+    if fits and fares(without) <= fares(history):
         return slot, history
     return None, without
+
+
+def _is_reply(message: Dict[str, Any]) -> bool:
+    return message.get("role") == "assistant"
 
 
 def is_cleared_tool_result(content: Any) -> bool:

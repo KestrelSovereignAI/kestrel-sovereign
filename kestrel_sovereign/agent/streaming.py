@@ -56,7 +56,9 @@ from kestrel_sovereign.agent.context_stages import PinnedSummary
 from kestrel_sovereign.agent.pinned_summary import (
     holds_pinned_summary,
     pinned_summary_metadata,
+    record_model_call,
     served_pinned_summary_metadata,
+    unprepared_call_recorder,
 )
 from kestrel_sovereign.agent.semantic_recall import persistence_dependency_metadata
 from kestrel_sovereign.llm.adapter import LLMResponse, OperatorInstruction, ThinkingDelta, ToolInputSuspensionResponse
@@ -99,6 +101,7 @@ class PreparedTurnAttempt:
     injected_clauses: list[str]
     dropped_clauses: list[str]
     context: ContextResult
+    route: str
     sends_pinned_summary: bool
     accepted: bool = False
 
@@ -110,8 +113,8 @@ class PreparedTurnAttempt:
         if self.accepted:
             return
         self.accepted = True
-        self.context.pinned_summary_served = (
-            self.sends_pinned_summary or bool(self.context.pinned_summary_served))
+        record_model_call(
+            self.context, self.messages, route=self.route, sent=self.sends_pinned_summary)
         from kestrel_sovereign.agent.context_manager import record_serving_prompt_clauses
 
         record_serving_prompt_clauses(self.injected_clauses, self.dropped_clauses)
@@ -345,7 +348,8 @@ class TurnPrompt:
         return PreparedTurnAttempt(
             rendered, system_prompt, notice, self.agent, self.session_id, human_end,
             injected, dropped + assembly.dropped_clauses,
-            context=self.context, sends_pinned_summary=sends_pinned_summary(rendered),
+            context=self.context, route=attempt.route,
+            sends_pinned_summary=sends_pinned_summary(rendered),
         )
 
 
@@ -2362,7 +2366,7 @@ class StreamingMixin:
                     # speech for dispatched subagents.
                     continuation_user_content=prompt + lazy_hint,
                     **({"prepare_attempt": partial(attempt_prompt.prepare, governance_only=True)}
-                       if attempt_prompt else {}),
+                       if attempt_prompt else unprepared_call_recorder(context_result)),
                 )) as _owned_forwarder_1870:
                     async for chunk in _owned_forwarder_1870:
                         if isinstance(chunk, ToolInputSuspensionResponse):

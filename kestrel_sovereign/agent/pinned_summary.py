@@ -15,16 +15,18 @@ recall applies.
 A pinned summary is not always a sent one: a turn keeps its pin when the slot
 did not fit. ``pinned_summary_sent`` records which it was. The user row, stored
 before the model is called, says whether the turn's plan held the slot. The
-prompt is fitted again for the model that serves it, so the reply row says
-whether a prompt a provider accepted held it, and it overrides the user row.
-It is false for a reused Codex thread, which is sent only the live message. A
-reply stored without the key leaves the user row's answer standing.
+prompt is fitted again for each model call, so the reply row says whether the
+calls a provider accepted had it, and it overrides the user row: true when all
+of them did, false when none did, and ``some_calls`` when they differ, as when
+tool output takes its room. It is false for a reused Codex thread, which is
+sent only the live message, unless this turn sent it there. A reply stored
+without the key leaves the user row's answer standing.
 """
 
 from __future__ import annotations
 
 import html
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from .context_stages import PinnedSummary, assemble_dynamic_user_context, wrap_memories
 from .memory_manager import _render_recalled_row
@@ -35,6 +37,9 @@ PINNED_SUMMARY_KEY = "pinned_summary_id"
 
 #: Metadata key saying whether the turn sent it, on the user and the reply row.
 PINNED_SUMMARY_SENT_KEY = "pinned_summary_sent"
+
+#: Its value on a reply row when the turn's model calls differ.
+SENT_ON_SOME_CALLS = "some_calls"
 
 #: Most of the whole payload budget the slot may take: the standard memories
 #: share. The slice itself changes with the conversation's length, and a limit
@@ -57,12 +62,43 @@ def pinned_summary_metadata(context: Any) -> Dict[str, Any]:
     }
 
 
-def served_pinned_summary_metadata(context: Any) -> Dict[str, bool]:
-    """What a stored reply records about the slot, once a provider accepted a prompt."""
-    served = getattr(context, "pinned_summary_served", None)
-    if type(served) is not bool or not pinned_summary_metadata(context):
+def record_model_call(
+    context: Any, messages: List[Dict[str, Any]], *,
+    route: Optional[str] = None, sent: bool = True,
+) -> None:
+    """Note whether the model had the slot on one call of the turn.
+
+    ``sent`` is false when the adapter did not send the prompt's slot. A
+    resumed thread is sent only what is new, and it still holds the slot if an
+    earlier call of this turn sent it on the same ``route``.
+    """
+    calls = context.pinned_summary_calls
+    calls.append((route, holds_pinned_summary(messages) and (sent or (route, True) in calls)))
+
+
+def unprepared_call_recorder(context: Any) -> Dict[str, Callable[[List[Dict[str, Any]]], None]]:
+    """The tool loop's ``note_call`` option for a turn that fits no prompt per attempt.
+
+    The loop then fits its own, and can drop a slot that the turn's first call
+    was sent as planned.
+    """
+    if not pinned_summary_metadata(context).get(PINNED_SUMMARY_SENT_KEY):
         return {}
-    return {PINNED_SUMMARY_SENT_KEY: served}
+
+    def note_call(messages: List[Dict[str, Any]]) -> None:
+        if not context.pinned_summary_calls:
+            record_model_call(context, context.messages)
+        record_model_call(context, messages)
+
+    return {"note_call": note_call}
+
+
+def served_pinned_summary_metadata(context: Any) -> Dict[str, Union[bool, str]]:
+    """What a stored reply records about the slot, once the turn made a call it knows of."""
+    if not pinned_summary_metadata(context) or not context.pinned_summary_calls:
+        return {}
+    had_it = {had for _, had in context.pinned_summary_calls}
+    return {PINNED_SUMMARY_SENT_KEY: SENT_ON_SOME_CALLS if len(had_it) > 1 else had_it.pop()}
 
 
 def render_pinned_summary(

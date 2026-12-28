@@ -29,7 +29,7 @@ from kestrel_sovereign.agent.context_stages import (
 )
 from kestrel_sovereign.agent.orchestrator_engine import OrchestratorEngineMixin
 from kestrel_sovereign.agent.pinned_summary import (
-    PINNED_SUMMARY_KEY, PINNED_SUMMARY_SENT_KEY, PINNED_SUMMARY_SHARE,
+    PINNED_SUMMARY_KEY, PINNED_SUMMARY_SENT_KEY, PINNED_SUMMARY_SHARE, SENT_ON_SOME_CALLS,
     pinned_summary_metadata, render_pinned_summary, served_pinned_summary_metadata,
 )
 from kestrel_sovereign.agent.streaming import TurnPrompt
@@ -876,6 +876,94 @@ async def test_the_latest_exchange_is_never_pruned_to_pay_for_the_slot(
     assert planned.budget_summary == chat.built.budget_summary
 
 
+#: What is sent of a large latest exchange: the summary (S), the question (q) and
+#: the reply (a). By the system prompt's share of the budget, then by the shares of
+#: the question and the reply. In the two rows with "a" alone, the reply fits only
+#: without the summary, and its question does not fit at all.
+LARGE_EXCHANGES = ((0.02, 0.6), (0.25, 0.25), (0.4, 0.02), (0.6, 0.02), (0.15, 0.15), (0.1, 0.3))
+SENT_OF_THEM = {
+    0.3: ("Sa", "Sqa", "Sqa", "Sa", "Sqa", "Sqa"),
+    0.5: ("S", "qa", "qa", "Sa", "Sqa", "Sqa"),
+    0.6: ("S", "Sa", "Sa", "Sa", "Sqa", "qa"),
+    0.7: ("S", "a", "Sa", "Sa", "qa", "a"),
+}
+
+
+@pytest.mark.parametrize("system", SENT_OF_THEM)
+async def test_both_stages_keep_the_reply_of_a_large_exchange_or_else_the_slot(
+    chat, monkeypatch, system,
+):
+    """The serving prompt sends each plan as it is, and decides the same from the same messages."""
+    pin = await add_summary(chat, FACT + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    slot = (await chat.plan(FOLLOW_UP)).pinned_summary
+    count, rows = chat.manager.counter.count_messages, []
+
+    async def stored(**_options):
+        return rows
+
+    monkeypatch.setattr(chat.privacy_agent, "get_conversation_history", stored)
+    chat.constitution = words(chat, system)
+
+    def named(messages) -> str:
+        return "".join(
+            "S" if isinstance(m, PinnedSummary) else "q" if "newest question" in m["content"]
+            else "a" if m["content"].endswith("newest reply") else "?" for m in messages)
+
+    async def served(assembly, history):
+        attempt = PromptAttempt("synthetic:api", "synthetic", "scripted")
+        _, prompt, messages = serving_turn(
+            monkeypatch, attempt, chat.built.total_budget, slot=None, history=history,
+            text=assembly.system_prompt, live=assembly.dynamic_user_context + FOLLOW_UP)
+        prepared = await prompt.prepare(
+            attempt, {"name": attempt.route, "adapter": object()}, messages, None)
+        return prepared.messages[1:-1]
+
+    for (question_share, reply_share), expected in zip(LARGE_EXCHANGES, SENT_OF_THEM[system]):
+        rows[:] = [{"role": "user", "content": "newest question " + words(chat, question_share)},
+                   {"role": "assistant", "content": words(chat, reply_share) + " newest reply"}]
+        assembly = await chat.plan(FOLLOW_UP)
+        planned = chat.built
+        assert named(assembly.messages) == expected, (question_share, reply_share)
+        assert pinned_summary_metadata(ContextManager._render_context_plan(planned)) == {
+            PINNED_SUMMARY_KEY: pin, PINNED_SUMMARY_SENT_KEY: "S" in expected}
+        assert await served(assembly, assembly.messages) == assembly.messages
+        with monkeypatch.context() as patched:
+            patched.setattr(planner, "PINNED_SUMMARY_SHARE", 0.0)
+            without = (await chat.plan(FOLLOW_UP)).messages
+        assert await served(assembly, [slot, *without]) == assembly.messages
+
+        around = [{"role": "system", "content": assembly.system_prompt},
+                  {"role": "user", "content": assembly.dynamic_user_context + FOLLOW_UP}]
+        alone = {name for name, message in (("S", slot), ("a", rows[1]))
+                 if count([*around, message]) <= planned.total_budget}
+        assert "S" in alone and alone & set(expected)
+
+
+@pytest.mark.parametrize("roles, kept", [
+    (("user", "tool", "assistant", "user", "assistant"), 2), (("user", "tool", "assistant"), 1)],
+    ids=["an older turn's", "the latest exchange's"])
+async def test_what_the_tools_of_an_earlier_turn_returned_goes_before_the_slot(
+    chat, monkeypatch, roles, kept,
+):
+    """It is history. Only this turn's own tool results outlast the slot."""
+    await add_summary(chat, FACT + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    rows = [{"role": role, "content": f"{n} " + words(chat, 0.6 if role == "tool" else 0.02)}
+            for n, role in enumerate(roles)]
+
+    async def stored(**_options):
+        return [dict(row) for row in rows]
+
+    monkeypatch.setattr(chat.privacy_agent, "get_conversation_history", stored)
+    chat.constitution = words(chat, 0.3)
+    assembly = await chat.plan(FOLLOW_UP)
+    assert assembly.pinned_summary is not None
+    history = [message["content"] for message in assembly.formatted_history]
+    assert all(row["content"] in sent for row, sent in zip(rows[-kept:], history[-kept:], strict=True))
+    assert not any(content.startswith("1 ") for content in history), "the tool result went"
+
+
 async def test_the_exchange_is_whole_at_every_size_around_the_limit(chat, monkeypatch):
     """Wrappers and tool schemas push the payload over by a few tokens the slices do not see."""
     await add_summary(chat, FACT + long_summary() * 5)
@@ -962,13 +1050,46 @@ async def test_a_notice_kestrel_stored_does_not_pass_for_the_latest_exchange(cha
     assert any(asked in message["content"] for message in assembly.formatted_history)
 
 
+@pytest.mark.parametrize("exchange, beside, without, slot_kept", [
+    ("qa", "", "a", False),
+    ("qa", "a", "a", True),
+    ("qa", "a", "qa", False),
+    ("qa", "", "", True),
+    # A question without its reply is lost.
+    ("qa", "", "q", True), ("qa", "q", "a", False), ("qa", "q", "q", True),
+    # So is what an earlier turn's tools returned: it is history, and not the reply.
+    ("qta", "a", "ta", True), ("qta", "", "t", True), ("qta", "", "ta", False),
+    # The last of several replies is the reply, with what follows it.
+    ("qab", "", "b", False), ("qab", "", "a", True), ("qan", "", "an", False),
+    ("qan", "", "n", True),
+    # No reply was stored: the question is the exchange.
+    ("q", "", "q", False), ("qn", "", "qn", False), ("qn", "", "n", True), ("", "", "", True),
+])
+def test_the_slot_goes_when_the_latest_exchange_fares_better_without_it(
+    exchange, beside, without, slot_kept,
+):
+    slot, _ = slot_and_history()
+    roles = {"q": "user", "a": "assistant", "b": "assistant", "n": "system", "t": "tool"}
+
+    def rows(names):
+        return [{"role": roles[name], "content": name} for name in names]
+
+    for fits in (True, False):
+        kept, history = prune_around_pinned_summary(
+            slot, rows(exchange),
+            lambda candidate: (rows(without), True) if candidate is None else (rows(beside), fits))
+        stays = slot_kept and fits
+        assert (kept is slot) is stays and history == rows(beside if stays else without)
+
+
 def test_an_exchange_that_was_cut_does_not_count_as_whole():
     """A stage may shorten a message, or keep an older one, instead of dropping it."""
     slot, history = slot_and_history()
     history = [{**message, "content": f"{n} h"} for n, message in enumerate(history)]
     older, exchange = history[:2], history[2:]
-    cut = [{**exchange[0], "content": "h [truncated]"}, exchange[1]]
-    for beside in ([*older, *cut], [older[0], exchange[1]]):
+    cut = [exchange[0], {**exchange[1], "content": "h [truncated]"}]
+    asked = {**exchange[0], "content": "h [truncated]"}
+    for beside in ([*older, *cut], [*older, asked, exchange[1]], [older[0], exchange[1]]):
         def prune(candidate, without=history):
             return (without if candidate is None else beside), True
 
@@ -980,7 +1101,8 @@ def test_an_exchange_that_was_cut_does_not_count_as_whole():
 @pytest.mark.parametrize("slot_size, budget, slot_kept, kept", [
     (100, 580, True, 4), (100, 570, True, 2), (100, 380, True, 2),
     (100, 379, False, 2), (100, 280, False, 2),
-    # The exchange is lost with and without the slot, so the slot stays while it fits.
+    # The reply would fit without the slot. But this stage removes a reply whose
+    # question it cut, so the exchange is lost either way, and the slot stays while it fits.
     (100, 279, True, 0), (100, 180, True, 0), (100, 179, False, 0),
     # Older messages the slot cost come back when it goes.
     (300, 570, False, 4), (300, 580, True, 2),
@@ -1072,18 +1194,63 @@ def test_the_serving_prune_does_not_take_a_notice_for_the_latest_exchange():
     assert pruned[1:-1] == [asked, notice, history[1]]
 
 
+def test_the_serving_prune_gives_the_slot_for_a_reply_it_can_send_without_its_question():
+    """What is left after the question then opens on a user message, so the reply stays."""
+    slot, history = slot_and_history()
+    asked, notice = (ReplayedMessage(role="user", content=letter * 100) for letter in "qn")
+    asked.opens_exchange = True
+    messages = [{"role": "system", "content": ""}, slot, asked, notice, history[1],
+                {"role": "user", "content": ""}]
+    pruned = OrchestratorEngineMixin._prune_orchestrator_messages(
+        None, messages, [], protected_prefix=len(messages), history_len=4,
+        measure_messages=lambda sent: sum(len(m["content"]) for m in sent),
+        message_budget=299)
+    assert pruned[1:-1] == [notice, history[1]]
+
+
+@pytest.mark.parametrize("with_history", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+async def test_growing_tool_output_takes_the_slot_before_any_tool_result(
+    monkeypatch, prepared, with_history,
+):
+    """This turn's tool results are part of the live turn. The slot never outlasts one."""
+    slot, history = slot_and_history(4_000)
+    history = history if with_history else []
+    attempt = PromptAttempt("synthetic:api", "synthetic", "scripted")
+    _, prompt, messages = serving_turn(monkeypatch, attempt, 2_500, slot=slot, history=history)
+    call = {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "call", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]}
+    outcomes = []
+    for size in range(0, 6_000, 100):
+        output = "word " * size
+        turn = [*messages, call, {"role": "tool", "tool_call_id": "call", "content": output}]
+        if prepared:
+            sent = (await prompt.prepare(
+                attempt, {"name": attempt.route, "adapter": object()}, turn, None)).messages
+        else:
+            sent = OrchestratorEngineMixin._prune_orchestrator_messages(
+                None, turn, [], protected_prefix=len(messages), history_len=len(messages) - 2,
+                measure_messages=lambda sent: sum(len(m["content"]) for m in sent),
+                message_budget=22_000)
+        outcomes.append((slot in sent, sent[-1]["content"] == output))
+    assert (True, False) not in outcomes, "a tool result was cut beside the slot"
+    first_cut = outcomes.index((False, False))
+    assert outcomes[0] == (True, True) and (False, True) in outcomes[:first_cut]
+    assert set(outcomes[first_cut:]) == {(False, False)}
+
+
 class ToolLoop(OrchestratorEngineMixin):
     """The tool loop over a scripted model, for a dispatcher that prepares no attempt.
 
     ``results`` holds the size of the tool result of each pass. ``sent`` and
-    ``repaired`` record the messages of each call.
+    ``repaired`` record the messages of each call, and ``noted`` what the loop reports.
     """
 
     llm_service = SimpleNamespace(_context_limit=200)  # 700 characters, with no reserve.
 
     def __init__(self, results, *, repair_first=False, repair_last=False):
         self.results, self.repair_first, self.repair_last = list(results), repair_first, repair_last
-        self.sent, self.repaired = [], []
+        self.sent, self.repaired, self.noted = [], [], []
 
     @staticmethod
     def calls_tool() -> LLMResponse:
@@ -1136,7 +1303,7 @@ class ToolLoop(OrchestratorEngineMixin):
             response=LLMResponse(content="Let me check.") if self.repair_first else self.calls_tool(),
             feature_tools=[{}] if self.repair_first else [], system_prompt="s" * 40,
             force_local_only=False, effective_model="synthetic", user_message="u" * 40,
-            session_id="synthetic", conversation_history=history)
+            session_id="synthetic", conversation_history=history, note_call=self.noted.append)
         if streaming:
             async for _ in self._handle_orchestrator_response_streaming(**turn):
                 pass
@@ -1160,6 +1327,7 @@ async def test_a_later_pass_gives_back_the_messages_an_earlier_one_dropped_for_t
     loop = ToolLoop([160] if repair_first else [10, 150], repair_first=repair_first)
     await loop.run(monkeypatch, [slot, *history], streaming=streaming)
     first, last = [*loop.repaired, *loop.sent]
+    assert loop.noted == [first, last]
     assert replayed_in(first) == [slot, *history[2:]]
     assert replayed_in(last) == history
     assert [len(m["content"]) for m in last if m["role"] == "tool"] == (
@@ -1260,11 +1428,13 @@ async def test_a_turn_that_keeps_the_pin_without_the_slot_says_so(chat, monkeypa
 
 def serving_turn(
     monkeypatch, attempt, window, *, slot, session_id="synthetic", history=(), live="live",
+    text="Synthetic instructions.",
 ):
     """A planned turn, holding the slot if there is one, ready to be prepared for ``attempt``."""
     monkeypatch.setitem(_discovered_context_limits, attempt.budget_model, window + RESPONSE_RESERVE)
-    agent = SimpleNamespace(_assemble_post_build_system_prompt=lambda text, _, **kwargs: text)
-    text = "Synthetic instructions."
+    agent = SimpleNamespace(
+        _assemble_post_build_system_prompt=lambda text, _, **kwargs: text,
+        context_manager=SimpleNamespace(_resolve_state_of_mind_snapshot=lambda *_: (None, None)))
     messages = [*([] if slot is None else [slot]), *history]
     context = ContextResult(
         text, messages, 0, {}, budget_model=attempt.budget_model, pinned_summary_id=1)
@@ -1291,11 +1461,16 @@ async def test_the_reply_row_says_whether_a_provider_was_sent_the_slot(monkeypat
     assert slot not in dropped.messages and served_pinned_summary_metadata(context) == {}
     await dropped.accept()
     assert served_pinned_summary_metadata(context) == {PINNED_SUMMARY_SENT_KEY: False}
+    await dropped.accept()
+    assert len(context.pinned_summary_calls) == 1, "an attempt is accepted once"
     await (await prepare(50_000)).accept()
-    assert served_pinned_summary_metadata(context) == {PINNED_SUMMARY_SENT_KEY: True}
-    await (await prepare(100)).accept()
-    assert served_pinned_summary_metadata(context) == {PINNED_SUMMARY_SENT_KEY: True}, (
-        "one request of the turn sent it")
+    assert served_pinned_summary_metadata(context) == {
+        PINNED_SUMMARY_SENT_KEY: SENT_ON_SOME_CALLS}
+    context.pinned_summary_calls.clear()
+    for window, record in ((50_000, True), (50_000, True), (100, SENT_ON_SOME_CALLS),
+                           (50_000, SENT_ON_SOME_CALLS)):
+        await (await prepare(window)).accept()
+        assert served_pinned_summary_metadata(context) == {PINNED_SUMMARY_SENT_KEY: record}
 
     context.pinned_summary_id = None
     assert served_pinned_summary_metadata(context) == {}, "a turn without a pin records nothing"
@@ -1335,8 +1510,42 @@ async def test_a_reused_codex_thread_is_recorded_as_not_sent_the_slot(monkeypatc
         sent = [params for method, params in adapter._client.requests if method == "turn/start"][-1]
         assert served_pinned_summary_metadata(context) == {
             PINNED_SUMMARY_SENT_KEY: slot["content"] in str(sent["input"])}
-        served.append(context.pinned_summary_served)
+        served.append(served_pinned_summary_metadata(context)[PINNED_SUMMARY_SENT_KEY])
     assert served == [True, False]
+
+
+@pytest.mark.parametrize("first_route, record", [
+    ("openai:plan", True), ("synthetic:api", SENT_ON_SOME_CALLS)])
+async def test_a_later_call_on_a_codex_thread_still_has_the_slot_only_if_this_turn_sent_it_there(
+    monkeypatch, first_route, record,
+):
+    """A resumed thread is sent only what is new. That is not the same as losing the summary."""
+    slot, history = slot_and_history()
+    adapter = _adapter_with(_TEXT_TURN)
+    codex = await adapter.prepare_prompt_turn("gpt-5.5")
+    on_codex = PromptAttempt("openai:plan", "openai", "gpt-5.5", codex)
+    elsewhere = PromptAttempt("synthetic:api", "synthetic", "scripted")
+    monkeypatch.setitem(
+        _discovered_context_limits, elsewhere.budget_model, 50_000 + RESPONSE_RESERVE)
+
+    async def call(context, prompt, messages, attempt):
+        served_by = adapter if attempt is on_codex else object()
+        prepared = await prompt.prepare(
+            attempt, {"name": attempt.route, "adapter": served_by}, messages, None)
+        if attempt is on_codex:
+            await adapter.get_response(
+                "x", "gpt-5.5", prepared.messages, session_id="synthetic", codex_prompt_turn=codex)
+        await prepared.accept()
+
+    if first_route != on_codex.route:  # An earlier turn opened the thread.
+        await call(*serving_turn(monkeypatch, on_codex, 50_000, slot=None, history=history), on_codex)
+    turn = serving_turn(monkeypatch, on_codex, 50_000, slot=slot, history=history)
+    await call(*turn, on_codex if first_route == on_codex.route else elsewhere)
+    await call(*turn, on_codex)
+    inputs = [str(params["input"]) for method, params in adapter._client.requests
+              if method == "turn/start"]
+    assert slot["content"] not in inputs[-1], "the thread is resumed"
+    assert served_pinned_summary_metadata(turn[0]) == {PINNED_SUMMARY_SENT_KEY: record}
 
 
 # --- The real turn writers --------------------------------------------------
@@ -1520,3 +1729,103 @@ async def test_a_streamed_reply_that_used_tools_records_what_was_served(
     replies = [json.loads(row[0]) for row in rows]
     assert all(reply["tool_results"] for reply in replies), "the turn must have used a tool"
     assert [reply.get(PINNED_SUMMARY_SENT_KEY) for reply in replies] == [False, True]
+
+
+@pytest.mark.parametrize("prepares", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("room_later", [False, True])
+async def test_a_turn_that_loses_the_slot_after_a_tool_call_says_so(
+    tmp_path, monkeypatch, streaming, prepares, room_later,
+):
+    """The first call of the turn is sent the slot. The call after the tool may have no room for it.
+
+    ``prepares`` is a dispatcher that has each prompt fitted for the model that
+    serves it. Without one, the tool loop fits its own prompts.
+    """
+    attempt = PromptAttempt("synthetic:api", "synthetic", "scripted")
+    call = ToolCall(id="call-1", name="synthetic_lookup", arguments={})
+    sent: list[list[dict]] = []
+    engine._init_constants()
+    monkeypatch.setattr(engine, "CONTEXT_RESERVE_FRACTION", 0.0)
+
+    async with booted_agent(
+        tmp_path, name="Kite", provenance="test:pinned-summary", features=frozenset(),
+    ) as agent:
+        def leave_no_room(messages) -> None:
+            """For the next call: all but the slot, a notice, and a small tool result."""
+            rest = [m for m in messages if not isinstance(m, PinnedSummary)]
+            system = append_security_addendum(messages[0]["content"])
+            window = 600 + get_token_counter(attempt.budget_model).count_rendered_messages(
+                [{"role": "system", "content": system}, *rest[1:]])
+            monkeypatch.setitem(
+                _discovered_context_limits, attempt.budget_model, window + RESPONSE_RESERVE)
+            tools = sum(len(json.dumps(tool)) for tool in agent._build_all_tools())
+            characters = sum(len(m["content"]) for m in rest) + tools + 2_000
+            monkeypatch.setattr(
+                agent.llm_service, "_context_limit", int(characters / 3.5), raising=False)
+
+        async def serve(messages, prepare_attempt=None):
+            if len(sent) % 2 == 0:
+                monkeypatch.setitem(
+                    _discovered_context_limits, attempt.budget_model, 100_000 + RESPONSE_RESERVE)
+            planned = messages
+            if prepare_attempt is not None:
+                prepared = await prepare_attempt(
+                    attempt, {"name": attempt.route, "adapter": object()}, messages, None)
+                await prepared.accept()
+                messages = prepared.messages
+            sent.append(messages)
+            if len(sent) % 2:
+                if not room_later:
+                    leave_no_room(planned)
+                return attach_stop_reason(LLMResponse(content="", tool_calls=[call]), "tool_calls")
+            return attach_stop_reason(LLMResponse(content="Noted."), "stop")
+
+        async def generate(*, prepare_attempt, messages, **_kwargs):
+            return await serve(messages, prepare_attempt)
+
+        async def generate_as_planned(**kwargs):
+            return await serve(kwargs["messages"])
+
+        async def streamed(response):
+            if response.content:
+                yield response.content
+            yield response
+
+        async def stream(*, prepare_attempt, messages, **_kwargs):
+            async for item in streamed(await serve(messages, prepare_attempt)):
+                yield item
+
+        async def stream_as_planned(**kwargs):
+            async for item in streamed(await serve(kwargs["messages"])):
+                yield item
+
+        monkeypatch.setattr(agent.llm_service, "generate_with_messages",
+                            generate if prepares else generate_as_planned)
+        for name in ("stream_with_tool_detection", "stream_with_messages"):
+            monkeypatch.setattr(
+                agent.llm_service, name, stream if prepares else stream_as_planned)
+        session_id = str(uuid.uuid4())
+        await agent.privacy_agent.add_conversation(
+            "system", FACT + long_summary()[:12_000], metadata={"type": "compaction"},
+            session_id=str(uuid.uuid4()))
+        for text in (asks_for("amber"), FOLLOW_UP):
+            if streaming:
+                async for _ in agent.process_input_streaming(text, session_id=session_id):
+                    pass
+            else:
+                await agent.process_input(text, session_id=session_id)
+        rows = await agent._raw_storage.db.fetchall(
+            "SELECT role, metadata FROM conversation_history WHERE session_id = ? "
+            "AND role IN ('user', 'assistant') ORDER BY id", (session_id,))
+
+    assert [any(isinstance(m, PinnedSummary) for m in messages) for messages in sent] == [
+        False, False, True, room_later]
+    assert sent[-1][-1]["role"] == "tool" and not sent[-1][-1]["content"].startswith(
+        engine.PRUNED_TOOL_RESULT_PREFIX)
+    stored = [(row[0], json.loads(row[1] or "{}")) for row in rows]
+    user = [m for role, m in stored if role == "user" and not m.get("operator_signal")][-1]
+    first_reply, *_, reply = [m for role, m in stored if role == "assistant"]
+    assert first_reply.get(PINNED_SUMMARY_SENT_KEY) is (False if prepares else None)
+    assert user[PINNED_SUMMARY_SENT_KEY] is True, "the plan held it"
+    assert reply.get(PINNED_SUMMARY_SENT_KEY) == (True if room_later else SENT_ON_SOME_CALLS)
