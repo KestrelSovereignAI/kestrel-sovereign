@@ -128,6 +128,9 @@ class DecisionResult:
     in_memory: bool
     persisted: bool
     error: Optional[str] = None
+    # Set when the decider may not make this decision: one of the
+    # ``policy_authority`` codes, which the approval route answers with.
+    code: Optional[str] = None
     # True when the decision was accepted for a request whose original
     # tool-call awaiter had already been cancelled (AWAITER_GONE). The
     # scope rule is still persisted (future calls benefit), but the
@@ -220,6 +223,65 @@ class ChannelListener:
     def __post_init__(self):
         if not math.isfinite(self.lifetime_seconds) or self.lifetime_seconds <= 0:
             raise ValueError("Require a finite positive channel lifetime")
+
+
+OWNER_DECISION_REQUIRED = "Owner decision required"
+
+
+class _PrivateChannelTap:
+    """The owner's tap on a private-channel prompt, as the decider.
+
+    Only :meth:`ApprovalQueue.submit_channel_decision` supplies it, after
+    checking the request is an ordinary live tool call; it approves once or
+    denies, never anything lasting and never a Sovereign-only request.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "PRIVATE_CHANNEL_TAP"
+
+
+PRIVATE_CHANNEL_TAP = _PrivateChannelTap()
+
+
+def _decider_refusal(decider, approved: bool, scope: str) -> Optional[tuple[str, str]]:
+    """Why ``decider`` may not make this decision, as ``(code, message)``, or
+    ``None`` if it may.
+
+    A decision on a pending request is a person's (rv-security-routes-3).
+    Every decision names who made it, and nothing here reads the turn's
+    caller: a model tool call inherits that, so reading it would let the
+    agent approve itself or another turn.
+    """
+    from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
+    from kestrel_sovereign.auth import CallerContext
+    from kestrel_sovereign.features.security.policy_authority import (
+        OWNER_DECISION_REQUIRED_CODE,
+        SECURITY_OPERATOR_MESSAGE,
+        SECURITY_OPERATOR_REQUIRED,
+        SOVEREIGN_AUTHORITY_MESSAGE,
+        SOVEREIGN_AUTHORITY_REQUIRED,
+        holds_policy_authority,
+        is_lasting_decision,
+        is_security_operator,
+    )
+
+    lasting = is_lasting_decision(approved, scope)
+    if decider is None:
+        return OWNER_DECISION_REQUIRED_CODE, OWNER_DECISION_REQUIRED
+    if decider is PRIVATE_CHANNEL_TAP:
+        return (SOVEREIGN_AUTHORITY_REQUIRED, "A private channel decides only once") if lasting else None
+    if not isinstance(decider, CallerContext):
+        raise TypeError(f"A decision needs a CallerContext decider, not {type(decider).__name__}")
+    if current_turn_is_signal_driven():
+        # A wake, a peer's task or a scheduled turn has no person in it.
+        return OWNER_DECISION_REQUIRED_CODE, OWNER_DECISION_REQUIRED
+    if not is_security_operator(decider):
+        return SECURITY_OPERATOR_REQUIRED, SECURITY_OPERATOR_MESSAGE
+    if lasting and not holds_policy_authority(decider):
+        return SOVEREIGN_AUTHORITY_REQUIRED, SOVEREIGN_AUTHORITY_MESSAGE
+    return None
 
 
 class ApprovalQueue:
@@ -941,6 +1003,19 @@ class ApprovalQueue:
             return str(e)
         return None
 
+    @staticmethod
+    def _log_decider(decider, approved: bool, scope: str, refusal: Optional[tuple[str, str]]) -> None:
+        """One line per decision attempt, refused ones included (rv-security-routes-2 item 3)."""
+        from kestrel_sovereign.auth import CallerContext
+        from kestrel_sovereign.features.security.policy_authority import log_policy_decision
+
+        log_policy_decision(
+            decider if isinstance(decider, CallerContext) else None,
+            gate="private_channel" if decider is PRIVATE_CHANNEL_TAP else "decider",
+            action=f"{'approve' if approved else 'deny'}:{scope}",
+            outcome="admitted" if refusal is None else "refused",
+        )
+
     async def submit_channel_decision(self, request: ApprovalRequest, approved: bool) -> DecisionResult:
         """Resolve one live, ordinary tool request. Never grant a session rule or operator approval."""
         if (
@@ -953,7 +1028,10 @@ class ApprovalQueue:
         ):
             return DecisionResult(in_memory=False, persisted=False, error="Invalid channel request")
         with self.bind_channel(None):
-            result = await self.submit_decision(request.id, approved, "once" if approved else "user_denied")
+            result = await self.submit_decision(
+                request.id, approved, "once" if approved else "user_denied",
+                operator_caller=PRIVATE_CHANNEL_TAP,
+            )
             if result.in_memory:
                 request.channel_retirement = "resolved"
             return result
@@ -964,7 +1042,7 @@ class ApprovalQueue:
         approved: bool,
         scope: str = "once",
         *,
-        operator_caller=None,
+        operator_caller,
     ) -> DecisionResult:
         """
         Submit a user's decision for a pending request.
@@ -975,15 +1053,31 @@ class ApprovalQueue:
             request_id: ID of the pending request
             approved: Whether the user approved the request
             scope: Scope of approval - "once", "session", or "always"
+            operator_caller: Who decided, required and never inferred: the
+                approval route's HTTP caller, the caller who typed the
+                command, or :data:`PRIVATE_CHANNEL_TAP`. ``None`` (the model
+                calling a tool) is refused for every request. An operator may
+                approve once or deny; a lasting approval needs the Sovereign.
 
         Returns:
             DecisionResult with ``in_memory=True`` when the pending request
             accepted the decision, and ``persisted=True`` only when the
             scope/audit persistence path completed or was unnecessary.
         """
+        from kestrel_sovereign.features.security.policy_authority import (
+            OWNER_DECISION_REQUIRED_CODE,
+            SOVEREIGN_AUTHORITY_REQUIRED,
+        )
+
         if self._channel_listener.get() is not None:
             # A chat command or model tool cannot approve itself or another turn.
-            return DecisionResult(in_memory=False, persisted=False, error="Owner decision required")
+            refusal = (OWNER_DECISION_REQUIRED_CODE, OWNER_DECISION_REQUIRED)
+        else:
+            refusal = _decider_refusal(operator_caller, approved, scope)
+        self._log_decider(operator_caller, approved, scope, refusal)
+        if refusal is not None:
+            code, message = refusal
+            return DecisionResult(in_memory=False, persisted=False, error=message, code=code)
         request = self._pending.get(request_id)
         if not request:
             logger.warning(f"Decision submitted for unknown request: {request_id}")
@@ -997,7 +1091,12 @@ class ApprovalQueue:
             return DecisionResult(in_memory=False, persisted=False,
                                   error='Native actions accept only once approvals')
         if request.sovereign_once:
-            from kestrel_sovereign.auth import caller_context_scope
+            from kestrel_sovereign.auth import CallerContext, caller_context_scope
+
+            if not isinstance(operator_caller, CallerContext):
+                return DecisionResult(in_memory=False, persisted=False,
+                                      error="This approval requires the Sovereign",
+                                      code=SOVEREIGN_AUTHORITY_REQUIRED)
             from kestrel_sovereign.security.host_authority import HostAuthorityError, require_sovereign_caller
 
             # Only the interactive approval endpoint supplies its own caller.
@@ -1006,7 +1105,8 @@ class ApprovalQueue:
                 with caller_context_scope(operator_caller):
                     require_sovereign_caller("This approval")
             except HostAuthorityError as error:
-                return DecisionResult(in_memory=False, persisted=False, error=str(error))
+                return DecisionResult(in_memory=False, persisted=False, error=str(error),
+                                      code=SOVEREIGN_AUTHORITY_REQUIRED)
         if request.once_only and approved and scope != "once":
             return DecisionResult(in_memory=False, persisted=False,
                                   error=("This request accepts only once approvals"

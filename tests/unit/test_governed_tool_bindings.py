@@ -22,6 +22,7 @@ from kestrel_sovereign.agent import orchestrator_engine
 from kestrel_sovereign.security.input_guardrails import MAX_TOOL_ARG_LENGTH
 from kestrel_sovereign.testing.fixtures import native_tool_effect_agent as native_tool_effect_agent
 from tests.unit.test_tool_effect_invocation import governed
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 
 class _Tool:
@@ -362,7 +363,7 @@ async def test_binding_uses_native_permission_store_and_approval_queue(host, tmp
             if decision == "cancel":
                 call.cancel()
             else:
-                await approvals.submit_decision(request.id, decision != "reject", "once")
+                await approvals.submit_decision(request.id, decision != "reject", "once", operator_caller=SOVEREIGN_DECIDER)
         if decision == "replace":
             with pytest.raises(ResourceConflict):
                 await call
@@ -370,7 +371,7 @@ async def test_binding_uses_native_permission_store_and_approval_queue(host, tmp
             with pytest.raises(asyncio.CancelledError):
                 await call
             assert request.status == ApprovalStatus.AWAITER_GONE
-            late = await approvals.submit_decision(request.id, True, "once")
+            late = await approvals.submit_decision(request.id, True, "once", operator_caller=SOVEREIGN_DECIDER)
             assert late.awaiter_gone and late.persisted
             assert approvals.pending_count == 0
             row = await backend.fetch_one("SELECT result_status, error_class FROM a2a_tool_dispatches")
@@ -390,7 +391,7 @@ async def test_binding_uses_native_permission_store_and_approval_queue(host, tmp
             request = await requests.get()
             assert not call.done()
             assert tool.calls == expected
-            await approvals.submit_decision(request.id, False, "once")
+            await approvals.submit_decision(request.id, False, "once", operator_caller=SOVEREIGN_DECIDER)
             assert (await call)["success"] is False
             assert tool.calls == expected
     finally:

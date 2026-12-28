@@ -38,11 +38,36 @@ from kestrel_sovereign.visual_computer.docker import (
     PROVIDER,
 )
 from scripts.verify_visual_browser_sandbox import CONTEXT, source_identity
+from scripts.visual_build_custody import (
+    BuildWindow,
+    build_arguments,
+    image_store,
+    retire_fixture_resources,
+)
 from scripts.visual_conformance_capture import (
     ConformanceCapture,
     proves_owned_container,
 )
 from scripts.visual_owned_peers import OwnedNetworkPeers
+
+
+class AcceptanceCheckFailed(AssertionError):
+    """A claim a real-Docker acceptance run exists to prove did not hold.
+
+    The message names the claim.
+    """
+
+
+def require(holds, claim):
+    """Fail the run unless ``holds``. The visual verifiers check with this, never ``assert``.
+
+    ``python -O`` and ``PYTHONOPTIMIZE`` remove every ``assert`` statement,
+    the expression it tests included. An awaited call inside the check then
+    never runs either, so a run would report success having checked nothing
+    and skipped steps such as an export's release.
+    """
+    if not holds:
+        raise AcceptanceCheckFailed(claim)
 
 
 @contextlib.contextmanager
@@ -287,7 +312,7 @@ async def run(output, socket, *, scenario=None, capture=False):
 
     record()
     provider, lease, request, recorder = None, None, None, None
-    holding, peers, primary = None, None, None
+    holding, peers, primary, window = None, None, None, None
     uncertain = False
     # Custody and diagnostics writes that failed where raising would hide or
     # replace another failure; _finalize reports them and fails the run.
@@ -323,22 +348,32 @@ async def run(output, socket, *, scenario=None, capture=False):
             raise RuntimeError("owned container cleanup unconfirmed")
 
     async def remove_image():
-        try:
-            image = json.loads(await boundary.invoke(["image", "inspect", tag]))[0]
-        except ResourceNotFound:
-            return
-        if (
-            custody["image_id"] is not None and image["Id"] != custody["image_id"]
-        ) or image["Config"].get("Labels", {}).get(LABEL + ".proof") != identity:
-            raise RuntimeError("refusing cleanup of replaced image")
-        custody["image_id"] = image["Id"]
-        _record_before_removal(record, "image")
-        await boundary.invoke(["image", "rm", tag])
-        try:
-            await boundary.invoke(["image", "inspect", image["Id"]])
-        except ResourceNotFound:
-            return
-        raise RuntimeError("owned image cleanup unconfirmed")
+        """Retire the run's image and its build's leftovers.
+
+        ``scripts/visual_build_custody.py`` removes the image the run's tag
+        names once it carries the run's label, prunes only parents that
+        appeared during the build, and records the rest. Images built from the
+        run's image carry its label too, so this proves the run built the image
+        only on an isolated daemon (see that module's docstring). Custody is
+        written before each removal, once it names what that removal will
+        remove.
+        Containers are removed only by the steps that made them (the release,
+        the network peers and a scenario's own servers), whose proofs are
+        stronger than the label a container copies from its image: one still
+        on the image is refused, and it and the image are left.
+        """
+        confirmed = await retire_fixture_resources(
+            boundary,
+            label=LABEL,
+            identity=identity,
+            tag=tag,
+            custody=custody,
+            window=window,
+            before_removal=lambda resource: _record_before_removal(record, resource),
+            force_containers=False,
+        )
+        if not confirmed:
+            raise RuntimeError("owned image cleanup unconfirmed; see custody.json")
 
     async def cleanup(errors):
         await _clean_up(
@@ -357,28 +392,35 @@ async def run(output, socket, *, scenario=None, capture=False):
             )
             await recorder.capture_daemon(boundary.invoke, "start")
             recorder.attach(boundary, "verifier")
+        # Each result names the image store it was measured on (rv-4674-1).
+        custody["image_store"] = await image_store(boundary)
+        record()
+        window = await BuildWindow.open(boundary)
+        # Written ahead, so a hard kill, whose cleanup never runs, still leaves
+        # what tells this build's images apart from those before it.
+        (output / "images-before-build.private.txt").write_text(
+            "".join(image_id + "\n" for image_id in sorted(window.before))
+        )
         try:
             build = await boundary.invoke(
-                [
-                    "build",
-                    "--label",
-                    f"{LABEL}.proof={identity}",
-                    "--tag",
-                    tag,
-                    str(CONTEXT),
-                ],
-                timeout=600,
+                build_arguments(LABEL, identity, tag, CONTEXT), timeout=600
             )
         except DockerCommandError as error:
             # A failed diagnostics write must not replace the unknown outcome.
             with _kept(persistence_errors):
                 (output / "build.log").write_bytes(error.diagnostics.get_secret_value())
             raise
+        await window.close(boundary)
         (output / "build.log").write_bytes(build)
         image = json.loads(await boundary.invoke(["image", "inspect", tag]))[0]
-        custody["image_id"] = image["Id"]
+        # Once the build returns, its tag may already name another client's
+        # image, so custody names the image only if it carries the run's
+        # label. That is all the label proves: an image built FROM the run's
+        # image carries it too, which is one reason the daemon must be
+        # isolated (see scripts/visual_build_custody.py).
         if image["Config"].get("Labels", {}).get(LABEL + ".proof") != identity:
             raise RuntimeError("image ownership mismatch")
+        custody["image_id"] = image["Id"]
         record()
         if scenario is not None:
             custody["result"] = await scenario(boundary, image, identity, output)
@@ -420,9 +462,15 @@ async def run(output, socket, *, scenario=None, capture=False):
         if recorder is not None:
             recorder.require_intact()
         repeated = await provider.acquire(request, quote)
-        assert repeated.provider_resource_id == lease.provider_resource_id
+        require(
+            repeated.provider_resource_id == lease.provider_resource_id,
+            "a repeated acquire returns the lease's own container",
+        )
         connection = await provider.connect(scope, lease)
-        assert connection == await provider.connect(scope, lease)
+        require(
+            connection == await provider.connect(scope, lease),
+            "connecting twice to one lease returns the same connection",
+        )
         driver = DockerComputerDriver(docker_socket=socket)
         if recorder is not None:
             recorder.attach(driver.boundary, "driver")
@@ -435,7 +483,10 @@ async def run(output, socket, *, scenario=None, capture=False):
             expires_at=lease.expires_at,
         )
         session = await driver.open(session_request, connection)
-        assert (await provider.inspect(scope, lease)).state == "ready"
+        require(
+            (await provider.inspect(scope, lease)).state == "ready",
+            "the provider reports the lease ready once a session is open",
+        )
         admission = await driver._admission(connection)
         observation = await driver.observe(session)
         before = observation.image.get_secret_value()
@@ -451,26 +502,41 @@ async def run(output, socket, *, scenario=None, capture=False):
                 action=effect,
             )
             receipt = await driver.act(session, action)
-            assert receipt.outcome == "completed"
+            require(receipt.outcome == "completed", "each action completes")
             return action, receipt
 
         from kestrel_sdk.computer_use import Click
 
         await act(Click(x=20, y=20))
         typed, receipt = await act(TypeText(text="Persistent SDK browser draft"))
-        assert await driver.act(session, typed) == receipt
-        assert await driver.action_status(session, typed.action_id) == receipt
+        require(
+            await driver.act(session, typed) == receipt,
+            "repeating an action returns its first receipt",
+        )
+        require(
+            await driver.action_status(session, typed.action_id) == receipt,
+            "action status returns the action's receipt",
+        )
         after = (await driver.observe(session)).image.get_secret_value()
-        assert before != after
+        require(before != after, "typing changed the browser's pixels")
         (output / "browser.png").write_bytes(after)
         # A separately constructed driver binds the same connection/page. It
         # cannot initialize a second browser or discard deduplication state.
         reconnect = DockerComputerDriver(docker_socket=socket)
         if recorder is not None:
             recorder.attach(reconnect.boundary, "reconnect-driver")
-        assert await reconnect.open(session_request, connection) == session
-        assert await reconnect.action_status(session, typed.action_id) == receipt
-        assert (await reconnect.observe(session)).image.get_secret_value() == after
+        require(
+            await reconnect.open(session_request, connection) == session,
+            "a second driver binds the same session",
+        )
+        require(
+            await reconnect.action_status(session, typed.action_id) == receipt,
+            "a second driver sees the first driver's receipt",
+        )
+        require(
+            (await reconnect.observe(session)).image.get_secret_value() == after,
+            "a second driver observes the same pixels",
+        )
         from kestrel_sdk.artifacts import ArtifactRef, ArtifactFile, ArtifactManifest
         from kestrel_sdk.workspaces import (
             TransferLimits,
@@ -513,8 +579,14 @@ async def run(output, socket, *, scenario=None, capture=False):
         document = (
             await transfer.read_export(session, snapshot.snapshot_id, "document.html")
         ).get_secret_value()
-        assert b"Persistent SDK browser draft" in document
-        assert await transfer.prepare_export(session, frozen_request) == snapshot
+        require(
+            b"Persistent SDK browser draft" in document,
+            "the exported document holds the typed draft",
+        )
+        require(
+            await transfer.prepare_export(session, frozen_request) == snapshot,
+            "preparing the same export again returns the same snapshot",
+        )
         (output / "document.html").write_bytes(document)
         changed = document.replace(
             b"Persistent SDK browser draft", b"Pinned revision materialized in Docker"
@@ -538,26 +610,38 @@ async def run(output, socket, *, scenario=None, capture=False):
             ),
             manifest=ArtifactManifest(files=(file,), entrypoint=file.path),
         )
-        assert (await transfer.prepare_import(session, incoming)).state == "ready"
+        require(
+            (await transfer.prepare_import(session, incoming)).state == "ready",
+            "the import is prepared ready",
+        )
         await transfer.write_import_file(
             session, incoming.transfer_id, file, SecretBytes(changed)
         )
         materialized = await transfer.commit_import(session, incoming.transfer_id)
-        assert (
-            await transfer.commit_import(session, incoming.transfer_id) == materialized
+        require(
+            await transfer.commit_import(session, incoming.transfer_id) == materialized,
+            "committing the import again returns the same materialization",
         )
-        assert (
-            await transfer.prepare_import(session, incoming)
-        ).materialization == materialized
+        require(
+            (await transfer.prepare_import(session, incoming)).materialization
+            == materialized,
+            "preparing a committed import returns its materialization",
+        )
         exported = await transfer.prepare_export(
             session, export_request("revision-export", "fresh-revision", (file.path,))
         )
-        assert (
-            await transfer.read_export(session, exported.snapshot_id, file.path)
-        ).get_secret_value() == changed
-        assert (
-            await transfer.release_export(session, "revision-export")
-        ).state == "released"
+        require(
+            (
+                await transfer.read_export(session, exported.snapshot_id, file.path)
+            ).get_secret_value()
+            == changed,
+            "the materialized revision exports byte for byte",
+        )
+        require(
+            (await transfer.release_export(session, "revision-export")).state
+            == "released",
+            "the revision export is released",
+        )
         # Exercise real symlink, hardlink and FIFO boundaries in this exact
         # uniquely owned container; no host filesystem is mounted or addressed.
         cid = lease.provider_resource_id
@@ -592,18 +676,25 @@ async def run(output, socket, *, scenario=None, capture=False):
                 rejected.append(kind)
             else:
                 raise AssertionError("unsupported filesystem object exported")
-            assert (
-                await transfer.release_export(session, test_request.transfer_id)
-            ).state == "released"
-        assert rejected == ["symlink", "hardlink", "fifo"]
+            require(
+                (await transfer.release_export(session, test_request.transfer_id)).state
+                == "released",
+                "a refused export is released",
+            )
+        require(
+            rejected == ["symlink", "hardlink", "fifo"],
+            "symlinks, hardlinks and FIFOs are each refused for export",
+        )
         # Cleanup a partial import; no completion receipt can exist for it.
         pending = incoming.model_copy(
             update={"transfer_id": "partial", "workspace_id": "partial-target"}
         )
         await transfer.prepare_import(session, pending)
-        assert (
-            await transfer.abort_import(session, pending.transfer_id)
-        ).state == "aborted"
+        require(
+            (await transfer.abort_import(session, pending.transfer_id)).state
+            == "aborted",
+            "a partial import aborts",
+        )
         try:
             await transfer.prepare_import(session, pending)
         except ResourceNotFound:
@@ -636,9 +727,11 @@ async def run(output, socket, *, scenario=None, capture=False):
             pass
         else:
             raise AssertionError("atomic import replaced a racing destination")
-        assert (
-            await transfer.abort_import(session, racing.transfer_id)
-        ).state == "aborted"
+        require(
+            (await transfer.abort_import(session, racing.transfer_id)).state
+            == "aborted",
+            "the refused racing import aborts",
+        )
         session = await driver.control(
             session,
             ControlRequest(
@@ -691,13 +784,20 @@ async def run(output, socket, *, scenario=None, capture=False):
             ),
         )
         control_seconds = asyncio.get_running_loop().time() - started
-        assert (
+        require(
             taken.controller == "human"
             and taken.state == "paused"
-            and taken.control_epoch == session.control_epoch + 1
+            and taken.control_epoch == session.control_epoch + 1,
+            "takeover hands control to the human, paused, at the next epoch",
         )
-        assert control_seconds < 5
-        assert await driver.status(scope, session.session_id) == taken
+        require(
+            control_seconds < 5,
+            "takeover completes within 5 seconds while every normal slot is held",
+        )
+        require(
+            await driver.status(scope, session.session_id) == taken,
+            "session status reports the takeover",
+        )
         await holding
         try:
             await transfer.read_export(taken, snapshot.snapshot_id, "document.html")
@@ -705,9 +805,11 @@ async def run(output, socket, *, scenario=None, capture=False):
             pass
         else:
             raise AssertionError("takeover did not fence workspace reads")
-        assert (
-            await transfer.release_export(session, snapshot.snapshot_id)
-        ).state == "released"
+        require(
+            (await transfer.release_export(session, snapshot.snapshot_id)).state
+            == "released",
+            "the workspace snapshot is released after takeover",
+        )
         try:
             await driver.act(session, typed)
         except ResourceConflict:
@@ -749,6 +851,8 @@ from workspace import WorkspaceTransport
 from kestrel_sdk.artifacts import ArtifactFile,ArtifactManifest,ArtifactRef
 from kestrel_sdk.workspaces import TransferLimits,WorkspaceImportRequest
 from kestrel_sdk.resources import ResourceConflict
+def require(holds,claim):
+ if not holds:raise AssertionError(claim)
 request={"schema_version":1,"session_id":"filesystem-proof","scope":{"schema_version":1,"tenant_id":"synthetic","principal_id":"filesystem-proof","agent_id":None},"lease_id":"filesystem-proof","surface":"browser","required_capabilities":["screenshot"],"expires_at":(datetime.now(UTC)+timedelta(seconds=30)).isoformat()}
 controller=BrowserController(object(),request)
 controller._session.update(state="paused",controller="none",control_epoch=1)
@@ -765,8 +869,8 @@ destination=transport._area('workspaces','racing');destination.mkdir();inode=des
 try:transport.commit_import(session,'racing')
 except ResourceConflict:pass
 else:raise AssertionError('atomic install replaced a racing target')
-assert destination.stat().st_ino==inode and list(destination.iterdir())==[]
-assert transport.abort_import(session,'racing').state=='aborted'
+require(destination.stat().st_ino==inode and list(destination.iterdir())==[],'the racing target is untouched and empty')
+require(transport.abort_import(session,'racing').state=='aborted','the racing import aborts')
 lost=incoming('lost-receipt')
 transport.prepare_import(session,lost);transport.write_import_file(session,lost.transfer_id,file,content)
 original=transport._persist
@@ -780,13 +884,13 @@ transport._persist=persist
 try:transport.commit_import(session,lost.transfer_id)
 except OSError:pass
 else:raise AssertionError('receipt persistence failure was hidden')
-assert transport.records[lost.transfer_id]['status'].state=='unknown'
+require(transport.records[lost.transfer_id]['status'].state=='unknown','a failed receipt write leaves the transfer unknown')
 installed=transport._area('workspaces',lost.workspace_id);inode=installed.stat().st_ino
 status=transport.status(session,lost.transfer_id)
-assert status.state=='complete'
-assert transport.commit_import(session,lost.transfer_id)==status.materialization
-assert installed.stat().st_ino==inode
-assert transport._file(installed,file.path,1024)==content
+require(status.state=='complete','status reconciles the installed workspace as complete')
+require(transport.commit_import(session,lost.transfer_id)==status.materialization,'committing again returns the reconciled materialization')
+require(installed.stat().st_ino==inode,'reconciliation installed no second copy')
+require(transport._file(installed,file.path,1024)==content,'the installed file holds the imported content')
 print(json.dumps({'racing_empty_target_not_replaced':True,'lost_receipt_reconciled_without_second_install':True}))
 """,
                 ]
@@ -801,8 +905,14 @@ print(json.dumps({'racing_empty_target_not_replaced':True,'lost_receipt_reconcil
             await asyncio.sleep(0.5)
         else:
             raise AssertionError("worker failed autonomous expiry")
-        assert state["ExitCode"] == 0 and not state["OOMKilled"]
-        assert datetime.fromisoformat(state["FinishedAt"]) >= lease.expires_at
+        require(
+            state["ExitCode"] == 0 and not state["OOMKilled"],
+            "the worker exited cleanly on expiry, not OOM-killed",
+        )
+        require(
+            datetime.fromisoformat(state["FinishedAt"]) >= lease.expires_at,
+            "the worker stopped no earlier than the lease's expiry",
+        )
         after_source = source_identity()
         if after_source != custody["source"]:
             raise RuntimeError("source changed during real Docker acceptance")

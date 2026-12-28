@@ -28,7 +28,7 @@ from kestrel_sdk.resources import ResourceConflict, ResourceNotFound, ResourceOu
 from kestrel_sovereign.visual_computer.docker import DockerComputerDriver, DockerEnvironmentProvider, PROVIDER
 from kestrel_sovereign.visual_computer import docker_egress
 from kestrel_sovereign.visual_computer.docker_egress import DockerEgressPolicy, OwnedTestServer, OWNED_SERVER_LABEL
-from scripts.verify_visual_docker_adapters import run
+from scripts.verify_visual_docker_adapters import require, run
 from scripts.verify_visual_docker_egress import OriginalCall, owned_server_arguments
 
 
@@ -129,7 +129,7 @@ async def scenario(boundary,image,identity,output):
     client_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     client_context.verify_flags = ssl.create_default_context().verify_flags
     client_context.load_verify_locations(cadata=root_pem.decode())
-    assert client_context.check_hostname and client_context.verify_mode == ssl.CERT_REQUIRED
+    require(client_context.check_hostname and client_context.verify_mode == ssl.CERT_REQUIRED, "the test client context requires a verified hostname")
     native_context = ssl.create_default_context
     native_connect = asyncio.open_connection
     loop = asyncio.get_running_loop()
@@ -203,23 +203,23 @@ async def scenario(boundary,image,identity,output):
                 with patch.object(docker_egress.ssl,"create_default_context",return_value=context):
                     try:
                         receipt = await caller.invoke(driver,value,action)
-                        assert receipt.outcome == "unknown"
+                        require(receipt.outcome == "unknown", "a refused TLS fixture's action ended unknown")
                     except (ResourceNotFound,ResourceOutcomeUnknown):pass
                 state = await stats(endpoint)
-                assert state["requests"] == [] and state["active"] == 0
-                assert state["sni"] and all(name == endpoint.ownership+".invalid" for name in state["sni"])
+                require(state["requests"] == [] and state["active"] == 0, "a refused TLS fixture received no HTTP request and holds no socket")
+                require(state["sni"] and all(name == endpoint.ownership+".invalid" for name in state["sni"]), "the refused connection sent the fixture's own SNI")
                 error = next(item for item in reversed(manifest["connections"]) if item["port"] == endpoint.port)
-                assert error["error_class"] == "SSLCertVerificationError" and error["check_hostname"] and error["verify_mode"] == "CERT_REQUIRED"
+                require(error["error_class"] == "SSLCertVerificationError" and error["check_hostname"] and error["verify_mode"] == "CERT_REQUIRED", "the refusal was a certificate verification failure with hostname checking on")
                 failures.append({"fixture":label,"verify_code":error["verify_code"],"original_action_id":action.action_id,
                     "no_http_request":True,"peer_sni":state["sni"],"server_active_sockets":state["active"]})
                 provider,lease = leases[-1]
-                assert (await provider.release(lease.scope,lease)).state == "released"
-            assert failures[0]["verify_code"] != failures[1]["verify_code"]
+                require((await provider.release(lease.scope,lease)).state == "released", "each refused fixture's lease is released")
+            require(failures[0]["verify_code"] != failures[1]["verify_code"], "the untrusted chain and the wrong hostname fail with different verify codes")
             driver,caller,value = await session(valid,"-trusted")
             async def act(effect):
                 action = await request(driver,value,effect)
                 receipt = await caller.invoke(driver,value,action)
-                assert receipt.outcome == "completed",receipt
+                require(receipt.outcome == "completed", f"the action completed: {receipt}")
                 return receipt
             with patch.object(docker_egress.ssl,"create_default_context",return_value=client_context):
                 await act(Navigate(url=valid.origin+"/editor"))
@@ -236,12 +236,12 @@ async def scenario(boundary,image,identity,output):
                     expected_control_epoch=value.control_epoch,operation="pause"))
                 seconds = loop.time()-started
                 result = await asyncio.gather(pending,return_exceptions=True)
-                assert isinstance(result[0],(ResourceOutcomeUnknown,ResourceConflict,asyncio.CancelledError))
+                require(isinstance(result[0],(ResourceOutcomeUnknown,ResourceConflict,asyncio.CancelledError)), "the stopped action ended unknown, conflicted or cancelled")
                 state = await stats(valid)
-                assert state["slow_closed"] and state["active"] == 0 and seconds < 5
-                assert not caller.tasks and not driver._pumps and not driver._borrowers
+                require(state["slow_closed"] and state["active"] == 0 and seconds < 5, "Stop closed the TLS socket within 5 seconds")
+                require(not caller.tasks and not driver._pumps and not driver._borrowers, "no caller task, pump or borrower outlived Stop")
                 receipt = await driver.action_status(stopped,slow.action_id)
-                assert receipt.outcome == "unknown"
+                require(receipt.outcome == "unknown", "the stopped action's receipt is unknown")
                 from kestrel_sdk.workspaces import TransferLimits,WorkspaceExportRequest
                 transfer = driver.workspace_transfer()
                 snapshot = await transfer.prepare_export(stopped,WorkspaceExportRequest(transfer_id="tls-export",
@@ -249,14 +249,14 @@ async def scenario(boundary,image,identity,output):
                     workspace_id="browser",expires_at=stopped.expires_at,limits=TransferLimits(max_files=1,max_file_bytes=131072,max_total_bytes=131072),
                     paths=("document.html",),entrypoint="document.html"))
                 html = (await transfer.read_export(stopped,snapshot.snapshot_id,"document.html")).get_secret_value()
-                assert b"OWNED TLS VERIFIED" in html
+                require(b"OWNED TLS VERIFIED" in html, "the TLS export holds the typed text")
                 (output/"tls-document.html").write_bytes(html)
                 await transfer.release_export(stopped,snapshot.snapshot_id)
             expected_host = valid.ownership+".invalid:"+str(valid.port)
-            assert state["requests"] and all(item["host"] == expected_host for item in state["requests"])
-            assert all(name == valid.ownership+".invalid" for name in state["sni"])
+            require(state["requests"] and all(item["host"] == expected_host for item in state["requests"]), "every accepted request named the pinned host")
+            require(all(name == valid.ownership+".invalid" for name in state["sni"]), "every accepted connection sent the pinned SNI")
             manifest["accepted_server_evidence"] = state
-            assert all(item["address"] == "127.0.0.1" and item["check_hostname"] and item["verify_mode"] == "CERT_REQUIRED" for item in manifest["connections"])
+            require(all(item["address"] == "127.0.0.1" and item["check_hostname"] and item["verify_mode"] == "CERT_REQUIRED" for item in manifest["connections"]), "every connection went to 127.0.0.1 with hostname verification required")
             manifest["result"] = {"owned_https_only":True,"public_https_interoperability":False,"runtime_dns_never_called":True,
                 "literal_pin_original_host_and_sni":True,"certificate_failures":failures,"temporary_ca_sha256":hashlib.sha256(root_pem).hexdigest(),
                 "browser_tls_edit_and_export":True,"png_sha256":hashlib.sha256(pixels).hexdigest(),"stop_seconds":seconds,
@@ -277,7 +277,7 @@ async def scenario(boundary,image,identity,output):
             try:await boundary.inspect(config["Id"])
             except ResourceNotFound:pass
             else:raise AssertionError("owned TLS fixture cleanup unconfirmed")
-        assert all(not driver._borrowers and not driver._pumps and not caller.tasks for driver,caller in drivers)
+        require(all(not driver._borrowers and not driver._pumps and not caller.tasks for driver,caller in drivers), "no borrower, pump or caller task outlived cleanup")
         manifest["cleanup_confirmed"] = True;record()
 
 

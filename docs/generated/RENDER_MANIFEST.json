@@ -1840,6 +1840,26 @@
     },
     {
       "existing_code_refs": [
+        "kestrel_sovereign/features/visual_computer/feature.py",
+        "pyproject.toml",
+        "scripts/verify_visual_browser_sandbox.py",
+        "tests/integration/test_visual_computer_product.py",
+        "tests/integration/test_visual_computer_remote_inference.py",
+        "tests/integration/visual_product_run.py",
+        "tests/integration/visual_remote_checks.py"
+      ],
+      "findings": [],
+      "missing_code_refs": [],
+      "missing_links": [],
+      "path": "docs/architecture/testing/VISUAL_INFERENCE_LIVE_ACCEPTANCE.md",
+      "privacy": "internal",
+      "render": "internal",
+      "status": "active",
+      "title": "Visual inference live acceptance runbook (#3712)",
+      "type": "Architecture Spec"
+    },
+    {
+      "existing_code_refs": [
         "KESTREL_FEATURES.md"
       ],
       "findings": [],
@@ -5158,6 +5178,18 @@
       "render": "public",
       "status": "proposed",
       "title": "Core 0.69.1",
+      "type": "Release Note"
+    },
+    {
+      "existing_code_refs": [],
+      "findings": [],
+      "missing_code_refs": [],
+      "missing_links": [],
+      "path": "docs/releases/v0.70.0.md",
+      "privacy": "public",
+      "render": "public",
+      "status": "proposed",
+      "title": "Core 0.70.0",
       "type": "Release Note"
     },
     {

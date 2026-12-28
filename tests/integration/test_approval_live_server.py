@@ -25,16 +25,17 @@ import json
 import socket
 import threading
 import time
+from uuid import uuid4
 
 import httpx
 import pytest
 import uvicorn
-from fastapi import FastAPI
 
 from kestrel_sovereign.endpoints.agent import router as agent_router, _sse_connections
 from kestrel_sovereign.endpoints.security import router as security_router
 from kestrel_sovereign.agent.event_manager import EventManagerMixin
 from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
+from tests.shared.agent_http import authenticated_agent_app
 
 
 class _ApprovalAgent(EventManagerMixin):
@@ -81,13 +82,17 @@ def clean_sse_connections():
 
 
 @pytest.fixture
-def live_server():
-    app = FastAPI()
-    app.include_router(agent_router)
-    app.include_router(security_router)
+def live_server(monkeypatch):
+    # Served behind the production auth rail; the test client presents the
+    # host key, as the console does, because session-scoped approval is
+    # Sovereign-only (rv-security-routes-1).
+    credential = uuid4().hex
+    monkeypatch.setenv("KESTREL_API_KEY", credential)
     agent = _ApprovalAgent()
     agent.features = {"SecurityFeature": _SecurityFeatureShim(agent)}
-    app.state.agent = agent
+    app = authenticated_agent_app(agent, session_secret=uuid4().hex)
+    app.include_router(agent_router)
+    app.include_router(security_router)
 
     port = _free_port()
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
@@ -107,7 +112,7 @@ def live_server():
     else:
         raise RuntimeError(f"uvicorn failed to bind on port {port}")
 
-    yield {"url": f"http://127.0.0.1:{port}", "agent": agent}
+    yield {"url": f"http://127.0.0.1:{port}", "agent": agent, "credential": credential}
 
     server.should_exit = True
     thread.join(timeout=5.0)
@@ -143,7 +148,9 @@ async def test_real_http_sse_delivers_approval_and_decision_resolves_caller(live
     base_url = live_server["url"]
     agent = live_server["agent"]
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(
+        timeout=10.0, headers={"X-API-Key": live_server["credential"]},
+    ) as client:
         started = asyncio.Event()
         reader_task = asyncio.create_task(
             _read_approval_event(client, f"{base_url}/api/agent/notifications/sse", started)
@@ -207,7 +214,9 @@ async def test_real_http_denying_posts_404_after_request_times_out(live_server):
     assert scope == "timeout"
 
     # Now try to submit a decision for any ID — the queue is empty.
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    async with httpx.AsyncClient(
+        timeout=5.0, headers={"X-API-Key": live_server["credential"]},
+    ) as client:
         response = await client.post(
             f"{base_url}/api/security/approve",
             json={"approval_id": "ghost-id", "approved": True, "scope": "once"},

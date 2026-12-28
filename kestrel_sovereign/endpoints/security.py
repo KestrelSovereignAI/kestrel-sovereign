@@ -6,13 +6,24 @@ Provides REST API for managing security permissions and approval queue.
 
 import logging
 
-from fastapi import APIRouter, Query, Request, HTTPException
+from fastapi import APIRouter, Depends, Query, Request, HTTPException
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 
 from kestrel_sovereign.rate_limit import limiter
-from kestrel_sovereign.endpoints.agent_helpers import caller_is_sovereign, get_agent, get_caller
+from kestrel_sovereign.endpoints.agent_helpers import (
+    caller_is_sovereign,
+    get_agent,
+    get_caller,
+    require_security_operator,
+    require_security_policy_authority,
+)
 from kestrel_sovereign.features.security.permissions import RetiredPermissionGroupError, UnknownFeatureError
+from kestrel_sovereign.features.security.policy_authority import (
+    DECIDER_REFUSAL_CODES,
+    is_lasting_decision,
+)
+from kestrel_sovereign.api_errors import ApiHTTPException
 
 logger = logging.getLogger(__name__)
 
@@ -227,7 +238,7 @@ async def get_permission_tree(request: Request):
     )
 
 
-@router.post("/permissions")
+@router.post("/permissions", dependencies=[Depends(require_security_policy_authority)])
 @limiter.limit("30/minute")
 async def set_tool_permission(request: Request, data: SetPermissionRequest):
     """
@@ -279,7 +290,7 @@ async def set_tool_permission(request: Request, data: SetPermissionRequest):
     return response
 
 
-@router.post("/permissions/feature")
+@router.post("/permissions/feature", dependencies=[Depends(require_security_policy_authority)])
 @limiter.limit("30/minute")
 async def set_feature_permission(request: Request, data: SetFeaturePermissionRequest):
     """
@@ -395,7 +406,11 @@ async def get_auto_mode(request: Request):
     )
 
 
-@router.post("/auto-mode", response_model=AutoModeResponse)
+@router.post(
+    "/auto-mode",
+    response_model=AutoModeResponse,
+    dependencies=[Depends(require_security_operator)],
+)
 @limiter.limit("30/minute")
 async def set_auto_mode(request: Request, data: AutoModeRequest):
     """
@@ -404,12 +419,17 @@ async def set_auto_mode(request: Request, data: AutoModeRequest):
     Explicit DENY and ALWAYS_ASK permissions remain DENY/ALWAYS_ASK. All
     other configured or unregistered tools resolve as AUTO while Auto is
     enabled. The "always" tier persists across refresh and server restart.
+
+    Turning Auto off takes authority away, so any console operator may.
+    Any other tier is policy and needs the Sovereign.
     """
     if data.scope not in ("off", "session", "always"):
         raise HTTPException(
             status_code=400,
             detail=f"Invalid scope '{data.scope}'. Use: off, session, always",
         )
+    if data.scope != "off":
+        require_security_policy_authority(request)
 
     security = get_security_feature(request)
     await security.permission_store.set_global_auto_mode_scope(data.scope)
@@ -432,7 +452,7 @@ async def set_auto_mode(request: Request, data: AutoModeRequest):
     )
 
 
-@router.post("/approve")
+@router.post("/approve", dependencies=[Depends(require_security_operator)])
 @limiter.limit("30/minute")
 async def submit_approval(request: Request, data: ApprovalDecisionRequest):
     """
@@ -442,14 +462,22 @@ async def submit_approval(request: Request, data: ApprovalDecisionRequest):
         approval_id: ID of the pending request
         approved: Whether to approve or deny
         scope: "once", "session", or "always"
-    """
-    security = get_security_feature(request)
 
+    Deciding the one call in front of the operator is open to any console
+    operator, and so is denying at any scope: a denial writes nothing. An
+    approval that outlasts the call, a session or permanent scope or a
+    remembered rule, is policy and needs the Sovereign. So does any decision
+    on a request only the Sovereign may answer; the queue refuses it with
+    ``sovereign_authority_required``, and so does this route.
+    """
     if data.scope not in ("once", "session", "always"):
         raise HTTPException(
             status_code=400,
             detail=f"Invalid scope '{data.scope}'. Use: once, session, always"
         )
+    if is_lasting_decision(data.approved, data.scope, remember=data.remember):
+        require_security_policy_authority(request)
+    security = get_security_feature(request)
 
     # Capture the request BEFORE submit_decision resolves/pops it, so
     # "Approve-and-remember" can derive a rule from its args.
@@ -473,15 +501,15 @@ async def submit_approval(request: Request, data: ApprovalDecisionRequest):
         )
         raise HTTPException(status_code=400, detail=message)
 
-    operator = (
-        {"operator_caller": get_caller(request)}
-        if pending_req is not None and pending_req.sovereign_once else {}
-    )
     decision = await security.approval_queue.submit_decision(
-        data.approval_id, data.approved, data.scope, **operator,
+        data.approval_id, data.approved, data.scope,
+        operator_caller=get_caller(request),
     )
 
     if not decision.in_memory:
+        if decision.code in DECIDER_REFUSAL_CODES:
+            # Not gone: still pending, and this caller may not decide it.
+            raise ApiHTTPException(403, code=decision.code, message=decision.error)
         raise HTTPException(
             status_code=404,
             detail=f"Request '{data.approval_id}' not found or expired"
@@ -583,7 +611,7 @@ async def get_audit_log(request: Request, limit: int = Query(50, ge=1, le=500)):
     )
 
 
-@router.post("/cancel/{request_id}")
+@router.post("/cancel/{request_id}", dependencies=[Depends(require_security_operator)])
 @limiter.limit("30/minute")
 async def cancel_request(request: Request, request_id: str):
     """
@@ -602,7 +630,7 @@ async def cancel_request(request: Request, request_id: str):
     )
 
 
-@router.post("/cancel-all")
+@router.post("/cancel-all", dependencies=[Depends(require_security_operator)])
 @limiter.limit("30/minute")
 async def cancel_all_requests(request: Request):
     """
@@ -615,7 +643,7 @@ async def cancel_all_requests(request: Request):
     return {"success": True, "cancelled": count}
 
 
-@router.post("/reset-session")
+@router.post("/reset-session", dependencies=[Depends(require_security_operator)])
 @limiter.limit("30/minute")
 async def reset_session_overrides(request: Request):
     """
@@ -639,7 +667,7 @@ async def list_auto_approve_rules(request: Request):
     return {"rules": rules, "count": len(rules)}
 
 
-@router.delete("/auto-approve/rules/{rule_id}")
+@router.delete("/auto-approve/rules/{rule_id}", dependencies=[Depends(require_security_operator)])
 @limiter.limit("30/minute")
 async def revoke_auto_approve_rule(request: Request, rule_id: int):
     """Revoke a remembered rule. Constitutional invariant (c):

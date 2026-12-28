@@ -13,6 +13,7 @@ from kestrel_sovereign.services.private_channel import (
     TurnRefused,
 )
 from tests.integration import test_sponsor_budget
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 ledger = test_sponsor_budget.ledger
 native_pg = test_sponsor_budget.native_pg
@@ -209,7 +210,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
         await work.claim(Expense.MODEL)
 
         async def notify(request):
-            assert not await queue.submit_decision(request.id, True, "always")
+            assert not await queue.submit_decision(request.id, True, "always", operator_caller=SOVEREIGN_DECIDER)
             prompt = ApprovalPrompt(work, policy, request, request.tool_name)
             reply = prompt.reply("")
             await prompt.claim(Expense.DELIVERY)

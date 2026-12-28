@@ -11,7 +11,7 @@ changes from the first build snapshot through cleanup, named explicitly by
 ``KESTREL_VISUAL_TEST_DOCKER_SOCKET``. There is no default socket. Cleanup
 detects, but cannot prevent, the run's tag being moved to another image
 between its inspection and its removal. Only control of the image store makes
-that removal safe. See ``tests/integration/visual_fixture_custody.py``.
+that removal safe. See ``scripts/visual_build_custody.py``.
 """
 import json
 import os

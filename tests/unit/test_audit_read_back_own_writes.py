@@ -29,6 +29,7 @@ import re
 import pytest
 
 from kestrel_sovereign.features.security.permissions import PermissionStore
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 
 # The two real filings, trimmed. Same defect, same reasoning chain,
@@ -794,7 +795,7 @@ async def test_a_decision_answered_later_still_labels_the_dispatch(tmp_path):
             await asyncio.sleep(0.01)
             pending = queue.pending_requests
             if pending:
-                await queue.submit_decision(pending[0].id, True, "once")
+                await queue.submit_decision(pending[0].id, True, "once", operator_caller=SOVEREIGN_DECIDER)
                 return
         raise AssertionError("the request never reached the queue")
 

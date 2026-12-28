@@ -18,6 +18,7 @@ endpoint fails to resolve the caller.
 
 import asyncio
 import json
+from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -28,6 +29,7 @@ from kestrel_sovereign.endpoints.agent import _sse_connections, notifications_ss
 from kestrel_sovereign.endpoints.security import router as security_router
 from kestrel_sovereign.agent.event_manager import EventManagerMixin
 from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
+from tests.shared.agent_http import authenticated_agent_app
 
 
 class _ApprovalAgent(EventManagerMixin):
@@ -103,14 +105,17 @@ def _build_request(app, disconnect_event: asyncio.Event):
 
 
 @pytest.mark.asyncio
-async def test_approval_request_reaches_sse_and_decision_resolves_caller():
-    app = FastAPI()
-    app.include_router(agent_router)
-    app.include_router(security_router)
-
+async def test_approval_request_reaches_sse_and_decision_resolves_caller(monkeypatch):
+    # The decision goes through the production auth rail with the host key, as
+    # the console's does: a session-scoped approval is Sovereign-only
+    # (rv-security-routes-1).
+    credential = uuid4().hex
+    monkeypatch.setenv("KESTREL_API_KEY", credential)
     agent = _ApprovalAgent()
     agent.features = {"SecurityFeature": _SecurityFeatureShim(agent)}
-    app.state.agent = agent
+    app = authenticated_agent_app(agent, session_secret=uuid4().hex)
+    app.include_router(agent_router)
+    app.include_router(security_router)
 
     disconnect = asyncio.Event()
     request = _build_request(app, disconnect)
@@ -167,6 +172,7 @@ async def test_approval_request_reaches_sse_and_decision_resolves_caller():
         approve_response = client.post(
             "/api/security/approve",
             json={"approval_id": request_id, "approved": True, "scope": "session"},
+            headers={"X-API-Key": credential},
         )
         assert approve_response.status_code == 200, approve_response.text
         assert approve_response.json()["approved"] is True
