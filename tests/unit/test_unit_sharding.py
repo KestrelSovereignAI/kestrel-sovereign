@@ -280,10 +280,10 @@ def test_ci_integration_shards_preserve_services_filters_and_verified_checkout()
     assert job['strategy'] == {'fail-fast': False, 'matrix': {'shard': [1, 2]}}
     assert set(job['services']) == {'postgres', 'redis'}
     step, = [s for s in job['steps'] if s.get('name') == 'Run integration tests']
-    args = shlex.split(step['run'].replace('${{ matrix.shard }}', '1'))
+    args = shlex.split(step['run'].replace('${{ matrix.shard }}', 'SHARD'))
     assert args[:4] == ['uv', 'run', 'pytest', 'tests/integration/']
     assert args[args.index('-p') + 1] == 'tests.utils.unit_sharding'
-    assert '--integration-shard=1' in args and '--shard-count=2' in args
+    assert '--integration-shard=SHARD' in args and '--shard-count=2' in args
     assert '--shard-manifests=integration-shard-manifests' in args
     assert '--integration-revision=$(git rev-parse HEAD)' in args
     assert set(args[args.index('-m') + 1].split(' and ')) == {
