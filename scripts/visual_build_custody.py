@@ -50,8 +50,8 @@ not observed is therefore never confirmed clean, whatever the snapshots show.
 So a run that uses this module does these things:
 
 * It builds with ``--force-rm --no-cache``.
-* It finds its final image and containers by the run's label, listing with
-  ``-a``, whether or not the image is still tagged. An image ID would only be
+* It finds the images and containers that carry the run's label, listing
+  with ``-a``, whether or not the image is still tagged. An image ID would only be
   recorded after the build succeeds.
 * It records the untagged images that appeared while an unfinished build ran.
   Their only removal would be by ID, and removing images by ID is not done
@@ -70,7 +70,8 @@ So a run that uses this module does these things:
   ``--no-prune`` and leaves cleanup unconfirmed.
 * It lists every image immediately before and immediately after the
   removal, and checks that the images that disappeared are exactly the ones
-  proven to be the run's (ruling rv-4674-1). It does not read the
+  it proved: the image the tag names, carrying the run's label, and the
+  parents that appeared during the build (ruling rv-4674-1). It does not read the
   ``Deleted:`` lines for this: on the classic store they also name layers. An
   image removed beyond the proof, or a proven one left behind, is recorded
   and raised, and nothing is repaired. This catches the tag moving, between
@@ -87,8 +88,8 @@ So a run that uses this module does these things:
 * Before each removal, once custody names what it will remove, it calls the
   run's ``before_removal``, which writes custody down. A removal cannot be
   undone, so one that custody could not name is not made.
-* A container still on the run's image is forced out only when the run says
-  so (``force_containers``): the product fixture does, for containers its
+* A container still on an image carrying the run's label is forced out only
+  when the run says so (``force_containers``): the product fixture does, for containers its
   host left; the adapters verifier, whose own steps prove ownership more
   strongly, does not, and refuses any such container instead.
 
@@ -160,7 +161,7 @@ async def _prunable_parents(boundary, image):
 
 
 async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals, before_removal):
-    """Remove the run's image through its tag, pruning only parents proven to be the run's."""
+    """Remove the tagged image through its tag, pruning only parents that appeared during the build."""
     parents = await _prunable_parents(boundary, image)
     built = await window.created(boundary) if window is not None else frozenset()
     unproven = [parent for parent in parents if parent not in built]
@@ -230,7 +231,7 @@ class BuildWindow:
 
 async def retire_fixture_resources(boundary, *, label, identity, tag, custody, window, before_removal,
                                    force_containers):
-    """Remove this run's containers and image, and record anything left that cannot be removed.
+    """Remove the containers and image carrying this run's label, and record anything left that cannot be removed.
 
     ``window`` is ``None`` when the build never started. The return value is
     true only when the build's end was observed and nothing this run built
@@ -243,8 +244,8 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
     be undone, so a caller can write custody down first. If it raises, nothing
     more is removed and its error propagates.
 
-    ``force_containers`` says whether a container still on the run's image,
-    and carrying its label, is removed by force. Docker copies an image's
+    ``force_containers`` says whether a container still on an image carrying
+    the run's label, and carrying the label itself, is removed by force. Docker copies an image's
     labels into every container run from it, so the label proves the
     container is the run's only on a daemon no other client uses. A run that
     removes its own containers through stronger proofs passes false: a
@@ -274,7 +275,7 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
             refusals.append(f"container {container[:12]}: not proven this run's")
             continue
         if not force_containers:
-            refusals.append(f"container {container[:12]}: still on the run's image; not forced")
+            refusals.append(f"container {container[:12]}: still on an image carrying the run's label; not forced")
             continue
         custody["forced_cleanup_containers"].append(record["Id"])
         before_removal("container")

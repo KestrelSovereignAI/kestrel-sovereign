@@ -4,6 +4,8 @@ The daemon models what Docker 29.10.2's legacy builder was measured to leave
 behind (see ``scripts/visual_build_custody.py``).
 """
 
+import copy
+
 import pytest
 
 from scripts.visual_build_custody import (
@@ -727,7 +729,7 @@ async def test_custody_names_each_removal_before_it_happens():
     def before_removal(resource):
         removals = [command for command in daemon.commands
                     if command[:2] in (["container", "rm"], ["image", "rm"])]
-        seen.append((resource, dict(custody), removals))
+        seen.append((resource, copy.deepcopy(custody), removals))
 
     assert await _retire(daemon, custody, window, before_removal=before_removal) is True
     (container, at_container, done_then), (image, at_image, done_after) = seen
@@ -785,7 +787,7 @@ async def test_a_run_that_forces_no_containers_leaves_one_on_its_image_and_the_i
     daemon, window, step, final = _built_with_a_worker()
     custody = _custody()
 
-    with pytest.raises(RuntimeError, match="still on the run's image; not forced"):
+    with pytest.raises(RuntimeError, match="still on an image carrying the run's label; not forced"):
         await _retire(daemon, custody, window, force_containers=False)
     assert "worker".ljust(64, "c") in daemon.containers and {final, step} <= set(daemon.images)
     assert not any(command[:2] in (["container", "rm"], ["image", "rm"]) for command in daemon.commands)

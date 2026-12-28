@@ -975,7 +975,7 @@ async def test_cleanup_failure_is_kept_beside_the_primary_failure(
     # nothing, and left both.
     refusal = error.exceptions[2]
     assert error.exceptions[1] is rm_error and len(error.exceptions) == 3
-    assert type(refusal) is RuntimeError and str(refusal) == f"refusing cleanup: container {CID[:12]}: still on the run's image; not forced"
+    assert type(refusal) is RuntimeError and str(refusal) == f"refusing cleanup: container {CID[:12]}: still on an image carrying the run's label; not forced"
     assert daemon.argv().count(["container", "rm", "--force", CID]) == 1  # The release's own.
     assert not any(arguments[:2] == ["image", "rm"] for arguments in daemon.argv())
     assert daemon.container_present and daemon.image_present
@@ -1528,7 +1528,7 @@ async def test_a_removal_waits_until_custody_names_what_it_removes(
     if resource == "container":
         # The image step forces no container: it refused this one, and left
         # it and the image.
-        assert str(error.exceptions[2]) == f"refusing cleanup: container {CID[:12]}: still on the run's image; not forced"
+        assert str(error.exceptions[2]) == f"refusing cleanup: container {CID[:12]}: still on an image carrying the run's label; not forced"
         assert daemon.container_present and daemon.image_present
         assert custody["unknown_container_id"] == CID
     else:
@@ -1760,7 +1760,7 @@ async def test_a_lease_release_waits_until_custody_names_the_lease(
     # The release never ran, and the image step forces no container.
     assert daemon.container_present
     assert ["container", "rm", "--force", CID] not in daemon.argv()
-    assert str(error.exceptions[2]) == f"refusing cleanup: container {CID[:12]}: still on the run's image; not forced"
+    assert str(error.exceptions[2]) == f"refusing cleanup: container {CID[:12]}: still on an image carrying the run's label; not forced"
     assert custody["cleanup_confirmed"] is False
     assert custody["lease"]["state"] != "released"
     assert {"type": "RuntimeError", "message": str(left), "cause": "PermissionError"} in (

@@ -286,20 +286,25 @@ which the visual product fixture also uses:
   into containers run from the run's image and images built from it, so these
   lists also name any that another client made that way.
 - It builds with `--force-rm --no-cache`.
-- It finds the run's image and containers by the run's label, tagged or not.
-- It removes the image through its tag. Untagged parents are pruned only when
-  each is proven to have appeared during the build.
+- It finds the images and containers that carry the run's label, tagged or
+  not.
+- It removes the image the run's tag names, through the tag, once it carries
+  the run's label. Untagged parents are pruned only when each is proven to
+  have appeared during the build; for a build whose end was not observed,
+  that means between its start and the cleanup.
 - It then checks the images that disappeared from `docker image ls -aq`
-  against the ones proven to be the run's. An image removed beyond those, or
+  against the ones it proved: that image and the parents it may prune. An image removed beyond those, or
   a proven one left behind, fails cleanup and is not repaired. This works the
   same on the classic and containerd image stores (ruling rv-4674-1).
-- Images that an unfinished build committed are recorded, never removed:
-  removal by image ID is not done (#4670). A build whose end was not observed,
+- Untagged images that an unfinished build committed are recorded, never
+  removed: removal by image ID is not done (#4670). If the build got as far
+  as tagging its final image, that image is removed through its tag as
+  above. A build whose end was not observed,
   such as one with an unknown outcome, never confirms cleanup.
 - The image step forces no container. Containers are removed by the steps
   that made them: the release, the network peers, and a scenario's own
-  servers, each with its own ownership proof. A container still on the run's
-  image when the image step reaches it, such as one a failed release left, is
+  servers, each with its own ownership proof. A container still on an image
+  carrying the run's label when the image step reaches it, such as one a failed release left, is
   refused: the label it carries is copied from the image by Docker, so it
   proves nothing about who made the container. It and the image are both
   left, and cleanup fails. (The product fixture, whose host may leave
@@ -317,7 +322,8 @@ image, it can be recorded and removed as the run's image.
 
 An interruption during finalization is not survived. The interrupted Docker
 call is reaped, but the remaining cleanup steps and the final snapshot do not
-run, owned resources can remain (they carry this run's owner label), and
+run, owned resources can remain (the containers and network carry this run's
+owner label, the image its proof label), and
 custody stays provisional. The same holds while finalization is joining a body
 call. The body's own failure then survives only as the interruption's
 implicit context and is not written to custody. A provisional record is an

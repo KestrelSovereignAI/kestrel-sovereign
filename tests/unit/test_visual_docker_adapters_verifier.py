@@ -115,7 +115,7 @@ async def test_a_container_left_on_the_image_is_refused_and_both_are_left(tmp_pa
         await verifier.run(output, "/fixture.sock", scenario=leaves_a_container)
 
     custody = _custody(output)
-    assert custody["cleanup_refusals"] == [f"container {leftover[:12]}: still on the run's image; not forced"]
+    assert custody["cleanup_refusals"] == [f"container {leftover[:12]}: still on an image carrying the run's label; not forced"]
     assert custody["owned_containers_left"] == [leftover]
     assert custody["cleanup_confirmed"] is False and custody["outcome"] == "failed"
     assert leftover in daemon.containers and fake_id("built-final") in daemon.images
@@ -143,7 +143,7 @@ async def test_a_container_another_client_made_from_the_runs_image_is_never_remo
     another = "another".ljust(64, "c")
     assert another in daemon.containers
     assert not any(command[:2] in (["container", "rm"], ["image", "rm"]) for command in daemon.commands)
-    assert custody["cleanup_refusals"] == [f"container {another[:12]}: still on the run's image; not forced"]
+    assert custody["cleanup_refusals"] == [f"container {another[:12]}: still on an image carrying the run's label; not forced"]
     assert custody["cleanup_confirmed"] is False and custody["outcome"] == "failed"
     assert fake_id("built-final") in daemon.images
 
