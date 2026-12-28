@@ -78,6 +78,7 @@ from kestrel_sovereign.security.request_auth import (
     RequestAuthenticationService,
 )
 from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 
 pytestmark = [pytest.mark.mcp_integration, pytest.mark.timeout(30)]
@@ -349,11 +350,11 @@ async def test_app_tool_uses_original_core_one_shot_approval_and_required_audit(
     try:
         approval = await asyncio.wait_for(b.requests.get(), 5)
         assert not call.done() and b.markers == ["once"]
-        assert await b.queue.submit_decision(approval.id, True, scope="once")
+        assert await b.queue.submit_decision(approval.id, True, scope="once", operator_caller=SOVEREIGN_DECIDER)
         response = await asyncio.wait_for(call, 5)
         assert response.status_code == 200, response.text
         assert response.json()["_meta"]["private-witness"] == "approved"
-        assert not await b.queue.submit_decision(approval.id, True, scope="once")
+        assert not await b.queue.submit_decision(approval.id, True, scope="once", operator_caller=SOVEREIGN_DECIDER)
         assert b.markers == ["once", "approved"]
         rows = await b.backend.fetch_all("SELECT session_id,result_status FROM a2a_tool_dispatches")
         assert [tuple(row) for row in rows] == [("original-chat", "success"), ("original-chat", "success")]

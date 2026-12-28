@@ -15,6 +15,7 @@ from tests.integration.test_mcp_permission_boundary import (
     test_one_shot_approval_cannot_be_replayed_for_an_external_call as _once,
     test_pending_approval_cannot_execute_against_a_replacement_connection as _replacement,
 )
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 
 pytestmark = [pytest.mark.mcp_integration, pytest.mark.docker_mcp, pytest.mark.timeout(120)]
@@ -61,7 +62,7 @@ async def test_cancelled_native_gateway_call_physically_retires_its_peer(mcp_bou
     await boundary.store.set_permission(boundary.owner, boundary.handle, PermissionLevel.ASK)
     call = boundary.invoke("cancelled-cold-peer")
     request = await asyncio.wait_for(boundary.requests.get(), 5)
-    assert await boundary.queue.submit_decision(request.id, True, scope="once")
+    assert await boundary.queue.submit_decision(request.id, True, scope="once", operator_caller=SOVEREIGN_DECIDER)
 
     async def entered_native_call():
         while await boundary.witness() != ["cancelled-cold-peer"]:
@@ -91,7 +92,7 @@ async def test_cancelled_native_gateway_call_physically_retires_its_peer(mcp_bou
             finally:
                 await boundary.feature.shutdown()
     assert call.cancelled()
-    assert not await boundary.queue.submit_decision(request.id, True, scope="once")
+    assert not await boundary.queue.submit_decision(request.id, True, scope="once", operator_caller=SOVEREIGN_DECIDER)
     assert gateway.process is None and process.poll() is not None
     assert not connection.is_connected
     assert gateway._profile_id is None and gateway._profile_pending is None, profile

@@ -15,6 +15,16 @@ from kestrel_sovereign.agent.invocation import (
 )
 from kestrel_sovereign.api_errors import ApiHTTPException
 from kestrel_sovereign.features.security.hooks import reserved_session_id
+from kestrel_sovereign.features.security.policy_authority import (
+    SECURITY_OPERATOR_AUTH_METHODS,  # noqa: F401 - re-exported for callers of this module
+    SECURITY_OPERATOR_MESSAGE,
+    SECURITY_OPERATOR_REQUIRED,
+    SOVEREIGN_AUTHORITY_MESSAGE,
+    SOVEREIGN_AUTHORITY_REQUIRED,
+    holds_policy_authority,
+    is_security_operator,
+    log_policy_decision,
+)
 from kestrel_sovereign.tools.effect_journal import logical_operation_key
 
 
@@ -69,6 +79,70 @@ def caller_is_sovereign(request: Request) -> bool:
     """
     caller = get_caller(request)
     return getattr(caller, "is_sovereign", False) is True
+
+
+def require_security_operator(request: Request):
+    """Admit a console operator to the security controls that grant nothing.
+
+    Approving or denying one pending call, cancelling pending calls, turning
+    global Auto off, clearing session overrides and revoking a remembered
+    rule either spend authority once or take it away. A console login may do
+    them. Anything that grants authority beyond the call in front of the
+    operator is policy, and needs :func:`require_security_policy_authority`
+    as well.
+    """
+    caller = get_caller(request)
+    admitted = is_security_operator(caller)
+    log_policy_decision(
+        caller, gate="operator", action=_security_action(request),
+        outcome="admitted" if admitted else "refused",
+    )
+    if not admitted:
+        raise ApiHTTPException(
+            403,
+            code=SECURITY_OPERATOR_REQUIRED,
+            message=SECURITY_OPERATOR_MESSAGE,
+        )
+    return caller
+
+
+def require_security_policy_authority(request: Request):
+    """Admit only the Sovereign to a change in an agent's security policy.
+
+    Policy is whatever outlasts the call in front of the operator: a tool
+    permission, a global Auto tier of ``session`` or ``always``, an approval
+    scoped to the session or for good, a remembered auto-approve rule. A
+    console login never holds it, whatever its email, because the login
+    allowlist admits people and confers no authority (rv-security-routes-1).
+
+    Declared as the dependency of a route whose every request is policy. A
+    route whose body decides it (``/auto-mode``, ``/approve``) declares
+    :func:`require_security_operator` and calls this first in its handler
+    for the lasting variants.
+    """
+    caller = get_caller(request)
+    admitted = holds_policy_authority(caller)
+    log_policy_decision(
+        caller, gate="policy", action=_security_action(request),
+        outcome="admitted" if admitted else "refused",
+    )
+    if not admitted:
+        raise ApiHTTPException(
+            403,
+            code=SOVEREIGN_AUTHORITY_REQUIRED,
+            message=SOVEREIGN_AUTHORITY_MESSAGE,
+        )
+    return caller
+
+
+def _security_action(request: Request) -> str:
+    """Name a security request by its method and route template.
+
+    The template, not the URL, so a request id or rule id in the path does
+    not reach the log line.
+    """
+    route = request.scope.get("route")
+    return f"{request.method} {getattr(route, 'path', None) or request.url.path}"
 
 
 def sovereign_actor_id(request: Request) -> str:

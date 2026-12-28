@@ -19,6 +19,7 @@ from kestrel_sovereign.features.security.approval_queue import (
     ApprovalRequest,
     ApprovalStatus,
 )
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 
 async def test_sovereign_approval_is_bound_to_the_waiter_and_an_operator_decision(monkeypatch):
@@ -41,7 +42,7 @@ async def test_sovereign_approval_is_bound_to_the_waiter_and_an_operator_decisio
     details["settings"]["limit"] = 9
     assert pending.tool_args["settings"] == {"limit": 5}
     with caller_context_scope(operator):
-        assert not (await queue.submit_decision(pending.id, True)).in_memory
+        assert not (await queue.submit_decision(pending.id, True, operator_caller=SOVEREIGN_DECIDER)).in_memory
     assert not (await queue.submit_decision(
         pending.id, True, operator_caller=CallerContext.authenticated("chat-user"),
     )).in_memory
@@ -139,7 +140,7 @@ async def test_submit_decision_on_awaiter_gone_persists_and_reports():
     except asyncio.CancelledError:
         pass
 
-    result = await queue.submit_decision(request_id, approved=True, scope="session")
+    result = await queue.submit_decision(request_id, approved=True, scope="session", operator_caller=SOVEREIGN_DECIDER)
 
     assert result.awaiter_gone is True
     assert result.in_memory is True
@@ -157,7 +158,7 @@ async def test_submit_decision_on_awaiter_gone_persists_and_reports():
 async def test_submit_decision_on_awaiter_gone_once_scope_still_reports():
     queue, request_id = await _start_and_cancel()
 
-    result = await queue.submit_decision(request_id, approved=True, scope="once")
+    result = await queue.submit_decision(request_id, approved=True, scope="once", operator_caller=SOVEREIGN_DECIDER)
 
     assert result.awaiter_gone is True
     assert result.in_memory is True
@@ -182,7 +183,7 @@ async def test_normal_approval_still_awaiter_gone_false():
 
     request_id = queue.pending_requests[0].id
 
-    result = await queue.submit_decision(request_id, approved=True, scope="once")
+    result = await queue.submit_decision(request_id, approved=True, scope="once", operator_caller=SOVEREIGN_DECIDER)
 
     assert result.awaiter_gone is False
     assert result.in_memory is True
@@ -228,17 +229,17 @@ async def test_tagged_kite_exact_once_approval_does_not_grant_future_calls(tmp_p
                 assert approval.once_only and approval.timeout_seconds == 60
                 assert approval.tool_args == args
                 assert await queue.request_approval(feature, tool, args) == (False, "no_approver")
-                refused = await queue.submit_decision(approval.id, True, "always")
+                refused = await queue.submit_decision(approval.id, True, "always", operator_caller=SOVEREIGN_DECIDER)
                 assert not refused.in_memory
                 if decide:
-                    accepted = await queue.submit_decision(approval.id, True, "once")
+                    accepted = await queue.submit_decision(approval.id, True, "once", operator_caller=SOVEREIGN_DECIDER)
                     assert accepted.in_memory and not accepted.awaiter_gone
                     assert await waiter == (True, "once")
                 else:
                     waiter.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await waiter
-                    assert not (await queue.submit_decision(approval.id, True, "once")).in_memory
+                    assert not (await queue.submit_decision(approval.id, True, "once", operator_caller=SOVEREIGN_DECIDER)).in_memory
             finally:
                 if not waiter.done():
                     waiter.cancel()
@@ -273,7 +274,7 @@ async def test_tagged_kite_deadline_includes_unresponsive_notification(tmp_path)
             ) == (False, "timeout")
     expired, = notices
     assert queue.pending_count == 0
-    assert not (await queue.submit_decision(expired, True)).in_memory
+    assert not (await queue.submit_decision(expired, True, operator_caller=SOVEREIGN_DECIDER)).in_memory
 
 
 class _BlockingPermissionStore:
@@ -324,7 +325,7 @@ async def test_late_approve_cancelled_during_persist_reports_awaiter_gone():
     # Start submit_decision — it will set APPROVED then block inside
     # _persist_decision on store.set_permission.
     submit = asyncio.create_task(
-        queue.submit_decision(request_id, approved=True, scope="session")
+        queue.submit_decision(request_id, approved=True, scope="session", operator_caller=SOVEREIGN_DECIDER)
     )
     await store.entered.wait()
 
