@@ -1068,5 +1068,5 @@ async def test_strategy_read_refuses_retargeted_source(tmp_path, monkeypatch, ca
     await feature.initialize()
 
     assert "source changed while reading" in caplog.text
-    assert feature._load_error == "OSError"
+    assert feature._load_error == "source changed while reading"
     assert feature._strategy_source_target is None

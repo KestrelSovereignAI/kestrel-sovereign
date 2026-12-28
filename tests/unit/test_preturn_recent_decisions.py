@@ -725,6 +725,35 @@ async def test_strategy_read_errors_in_both_prompts_are_structural(
     assert "could not be read at turn start" in preturn
 
 
+@pytest.mark.asyncio
+async def test_strategy_root_shape_is_actionable_without_the_value(tmp_path):
+    path = tmp_path / "STRATEGY.yaml"
+    path.write_text("- PRIVATEVALUE\n", encoding="utf-8")
+    feature = StrategicMemoryFeature(
+        SimpleNamespace(agent_id="did:test:shape", agent_data_dir=str(tmp_path))
+    )
+    await feature.initialize()
+    for prompt in (
+        feature.decision_index(6000),
+        await build_operational_state_block(_agent_with(feature)),
+    ):
+        assert "expected a mapping, got list" in prompt
+        assert "PRIVATEVALUE" not in prompt
+        assert str(tmp_path) not in prompt
+
+
+@pytest.mark.asyncio
+async def test_turn_read_os_error_omits_the_path(tmp_path):
+    feature = await _feature(tmp_path, [_decision("fine at boot")])
+    path = tmp_path / "STRATEGY.yaml"
+    path.unlink()
+    path.mkdir()
+    prompt = await build_operational_state_block(_agent_with(feature))
+    assert "IsADirectoryError" in prompt
+    assert str(tmp_path) not in prompt
+    assert "fine at boot" not in prompt
+
+
 def test_a_read_error_is_rendered_as_its_first_line_only():
     """The error above names the file by its full path, so under a long
     temporary directory the 200-character cap alone can cut the quoted line

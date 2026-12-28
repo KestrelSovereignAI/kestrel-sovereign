@@ -144,6 +144,10 @@ class _WorkOrderWakeFailure:
 logger = logging.getLogger(__name__)
 
 
+class _StrategySourceChanged(OSError):
+    """The source disappeared or no longer named the file just read."""
+
+
 def _read_strategy_source(path: Path) -> tuple[Optional[bytes], Optional[str]]:
     """Read strategy bytes with the target that still names those bytes."""
     try:
@@ -152,7 +156,7 @@ def _read_strategy_source(path: Path) -> tuple[Optional[bytes], Optional[str]]:
         return None, None
     target = verified_source_target(path, identity)
     if target is None:
-        raise OSError(f"Strategy source changed while reading: {path}")
+        raise _StrategySourceChanged(f"Strategy source changed while reading: {path}")
     return raw, target
 
 
@@ -333,12 +337,24 @@ class _StrategyFileConflict(Exception):
     """
 
 
+class _StrategyRootError(_StrategyFileConflict):
+    """The document is valid YAML with the wrong root type."""
+
+    def __init__(self, path: Path, root: Any):
+        self.root_type = type(root).__name__
+        super().__init__(f"{path} is a YAML {self.root_type}, not a mapping")
+
+
 def _prompt_read_error(error: Exception) -> str:
     """Only structured diagnostics may reach the two strategy prompts (#4422).
 
     The wrapped parser exception can quote file data on its very first
     line. Keep the original exception for logs and deliberate tool reads.
     """
+    if isinstance(error, _StrategySourceChanged):
+        return "source changed while reading"
+    if isinstance(error, _StrategyRootError):
+        return f"expected a mapping, got {error.root_type}"
     if isinstance(error, _StrategyFileConflict) and error.__cause__ is not None:
         error = error.__cause__
     name = type(error).__name__
@@ -369,9 +385,7 @@ def _parse_strategy(raw: bytes, path: Path) -> Dict[str, Any]:
     if parsed is None:
         return {}
     if not isinstance(parsed, dict):
-        raise _StrategyFileConflict(
-            f"{path} is a YAML {type(parsed).__name__}, not a mapping"
-        )
+        raise _StrategyRootError(path, parsed)
     return parsed
 
 
@@ -510,7 +524,7 @@ class StrategicMemoryFeature(Feature):
                 if self._strategy_path.exists():
                     raw, source_target = _read_strategy_source(self._strategy_path)
                     if raw is None:
-                        raise OSError(f"Strategy source disappeared: {self._strategy_path}")
+                        raise _StrategySourceChanged(f"Strategy source disappeared: {self._strategy_path}")
                     self._strategy_source_target = source_target
                     if HAS_YAML:
                         self._data = _parse_strategy(raw, self._strategy_path)
