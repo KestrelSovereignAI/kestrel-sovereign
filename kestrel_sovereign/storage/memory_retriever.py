@@ -41,6 +41,7 @@ import struct
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import (
+    Collection,
     List, Dict, Any, FrozenSet, Iterable, Optional, Sequence, Tuple, Union,
 )
 import json
@@ -289,6 +290,7 @@ class MemoryRetriever:
         min_relevance: float = 0.2,
         read_only: bool = False,
         session_id: Optional[str] = None,
+        exclude_ids: Collection[int] = (),
     ) -> List[Dict[str, Any]]:
         """
         Retrieve memories with human-like weighting.
@@ -308,6 +310,9 @@ class MemoryRetriever:
                 span attribution (#2940) for the answerability judge's LLM
                 call below — it selects nothing and scopes nothing. ``None``
                 for retrieval outside a turn.
+            exclude_ids: Row ids the caller already shows. They are left out
+                before scoring, so they neither take a result slot nor raise
+                the relevance other rows are compared with.
 
         Returns:
             List of message dicts with 'score' field added,
@@ -385,10 +390,11 @@ class MemoryRetriever:
                 raise
             logger.warning("Lexical memory candidate generation unavailable: %s", exc)
             lexical = []
+        excluded = {str(row_id) for row_id in exclude_ids}
         by_id = {
             str(row.get("id")): row
             for row in [*history, *salient, *lexical]
-            if row.get("id") is not None
+            if row.get("id") is not None and str(row.get("id")) not in excluded
         }
         history = list(by_id.values())
 
@@ -434,7 +440,9 @@ class MemoryRetriever:
             # reranking is not constrained to recent/salient seed rows.
             missing_vector_ids = [
                 int(row_id) for row_id in semantic_similarities
-                if row_id not in by_id and str(row_id).isdigit()
+                if row_id not in by_id
+                and row_id not in excluded
+                and str(row_id).isdigit()
             ]
             if missing_vector_ids:
                 try:

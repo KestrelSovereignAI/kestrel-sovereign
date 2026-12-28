@@ -112,6 +112,23 @@ EPHEMERAL_NOTICE = (
 )
 
 
+class ReplayedMessage(dict):
+    """A history message as sent, which also knows the stored row it replays.
+
+    ``row_id`` is set only when the message carries the whole row. A row that
+    was cut to fit, or a tool result that was cleared, is not held by the
+    history, so recall may still show it. It is a plain dict to every consumer
+    and serializes like one.
+    """
+
+    row_id: Optional[int] = None
+
+
+def is_cleared_tool_result(content: Any) -> bool:
+    """Whether ``microcompact_tool_results`` replaced this content by its marker."""
+    return isinstance(content, str) and content.startswith('{"cleared":')
+
+
 # ---------------------------------------------------------------------------
 # Typed per-build plan
 # ---------------------------------------------------------------------------
@@ -215,6 +232,14 @@ class ContextAssembly:
     def dynamic_user_context(self) -> str:
         """Assemble the per-turn ``<retrieved_context>`` block (or ``""``)."""
         return assemble_dynamic_user_context(self.dynamic_blocks)
+
+    @property
+    def sent_row_ids(self) -> frozenset[int]:
+        """The stored rows the history window holds whole."""
+        return frozenset(
+            message.row_id for message in self.formatted_history
+            if isinstance(message, ReplayedMessage) and message.row_id is not None
+        )
 
 
 @dataclass
@@ -634,7 +659,7 @@ def microcompact_tool_results(history: List[Dict], keep_recent: int) -> int:
         content = msg.get("content", "")
 
         # Already cleared?
-        if isinstance(content, str) and content.startswith('{"cleared":'):
+        if is_cleared_tool_result(content):
             continue
 
         # Build informative marker

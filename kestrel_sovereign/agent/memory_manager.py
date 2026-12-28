@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Collection, Dict, List, Optional
 
 from kestrel_sovereign.conversation_speakers import (
     EXTERNAL_ASSISTANT_ROLE,
@@ -140,6 +140,7 @@ class MemoryManager:
         read_only: bool = False,
         return_details: bool = False,
         session_id: Optional[str] = None,
+        exclude_ids: Collection[int] = (),
     ) -> Optional[str | RetrievedMemoryBlock]:
         """
         Retrieve emotionally-weighted memories.
@@ -169,6 +170,8 @@ class MemoryManager:
                 exported a root span of its own beside every turn. Forwarded
                 only when set, matching ``min_score``, so a retriever double
                 without the parameter is unaffected on the sessionless path.
+            exclude_ids: Rows the turn already shows elsewhere, left out of
+                the retrieval. Forwarded only when there are any.
         """
         if not self.memory_retriever:
             return None
@@ -200,6 +203,8 @@ class MemoryManager:
                 retrieve_kwargs["min_relevance"] = min_relevance
             if session_id:
                 retrieve_kwargs["session_id"] = session_id
+            if exclude_ids:
+                retrieve_kwargs["exclude_ids"] = exclude_ids
             # Selection happens below, after formatting and token accounting.
             # Suppress the retriever's eager rehearsal writes so over-budget
             # rows do not gain strength merely for being candidates.
