@@ -38,9 +38,8 @@ logger = logging.getLogger(__name__)
 # bounding a pathological read.
 _COMPACT_HISTORY_LIMIT = 1_000_000
 
-# Characters of an ordinary recalled row the memories block shows (the
-# long-standing bound). A longer row is cut there, and the cut is marked.
-# Summary rows are not held to it: see ``_SUMMARY_ROW_TYPES``.
+# Characters of an ordinary row that ``_render_recalled_row`` shows, and the
+# fewest it shows of a summary row it has to cut: see ``_SUMMARY_ROW_TYPES``.
 _RECALLED_ROW_CHARS = 200
 
 # ``metadata.type`` of the system rows that carry a summary in place of the
@@ -49,8 +48,9 @@ _RECALLED_ROW_CHARS = 200
 # ("hierarchical_compaction"), the conversation summary
 # ("context_summary") and a folded durable salvage ("salvage"). Once the
 # originals are excluded, a session that did not see them gets them back
-# passively only through this row. So it is shown whole when it fits the
-# budget, and a cut is always marked.
+# passively only through this row. So as the pinned summary it is shown whole
+# when it fits its budget, and a cut is always marked. The memories block does
+# neither: it cuts any row at 200 characters and ends it with "...".
 _SUMMARY_ROW_TYPES = frozenset(
     {"compaction", "hierarchical_compaction", "context_summary", "salvage"}
 )
@@ -62,7 +62,7 @@ def _is_summary_row(role: str, metadata: Dict[str, Any]) -> bool:
 
 
 def _recalled_body(text: str, shown: int, *, escape: bool) -> str:
-    """The first ``shown`` characters of a recalled row, as the block renders them.
+    """The first ``shown`` characters of a stored row, ready to be shown.
 
     The cut is made on the stored text and escaping follows, so a cut never
     splits an entity such as ``&amp;``. A cut is always marked, with how much
@@ -85,16 +85,18 @@ def _render_recalled_row(
     summary: bool,
     fits: Callable[[str], bool],
 ) -> Optional[str]:
-    """As much of one recalled row as the memories block shows, or None.
+    """As much of one stored row as fits, or None.
+
+    The pinned summary is rendered here. The memories block is not: it has a
+    cut of its own, in ``retrieve_memories``.
 
     The row is ``prefix``, then the shown part of the stored ``text`` (see
     ``_recalled_body``), then ``suffix``; ``fits`` says whether a rendered row
     fits what is left of the budget. An ordinary row shows at most
     ``_RECALLED_ROW_CHARS``. A summary row shows whole when it fits; otherwise
     the longest prefix that fits, marked as cut, but never less than an
-    ordinary row may show: a shorter sliver says almost nothing, yet would
-    still be credited as recalled and take the room of the rows after it. A
-    row that does not fit at that length is left out.
+    ordinary row may show: a shorter sliver says almost nothing. A row that
+    does not fit at that length is left out.
     """
     def render(shown: int) -> str:
         return f"{prefix}{_recalled_body(text, shown, escape=escape)}{suffix}"
