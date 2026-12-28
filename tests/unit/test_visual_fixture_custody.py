@@ -740,6 +740,24 @@ async def test_custody_names_each_removal_before_it_happens():
     assert done_after == [["container", "rm", "--force", "worker".ljust(64, "c")]]
 
 
+@pytest.mark.asyncio
+async def test_a_container_carrying_the_label_after_the_removals_leaves_cleanup_unconfirmed():
+    """A container that appears after the scan, carrying the run's label, is recorded as left.
+
+    Every removal succeeds and every image is accounted for, so only the final
+    listing of containers stands between this run and a confirmed cleanup.
+    """
+    daemon, window, step, final = _built_with_a_worker()
+    base = daemon.images[step]["parent"]
+    daemon.after_removal = lambda: daemon.container("late", base, PROOF)
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is False
+    assert custody["owned_containers_left"] == ["late".ljust(64, "c")]
+    assert custody["owned_images_left"] == [] and custody["build_orphan_candidates"] == {}
+    assert custody["unproven_parents"] == [] and custody["build_end_observed"] is True
+
+
 @pytest.mark.parametrize("refused", ["container", "image"])
 @pytest.mark.asyncio
 async def test_a_removal_custody_cannot_name_is_not_made(refused):
