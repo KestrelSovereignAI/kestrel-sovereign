@@ -190,3 +190,31 @@ async def test_a_vanished_tag_confirms_cleanup_once_its_images_are_gone(tmp_path
 
     assert custody["cleanup_confirmed"] is True and custody["outcome"] == "passed"
     assert custody["owned_images_left"] == [] and custody["build_orphan_candidates"] == {}
+
+
+@pytest.mark.asyncio
+async def test_custody_never_names_an_image_it_has_not_proven_the_runs(tmp_path, monkeypatch):
+    """#4671 follow-up: the tag may name another client's image once the build returns."""
+    daemon = _daemon(monkeypatch)
+    output = tmp_path / "evidence"
+    build = daemon._build
+
+    def build_then_another_client_takes_the_tag(arguments):
+        built = build(arguments)
+        tag = arguments[arguments.index("--tag") + 1]
+        daemon.images[fake_id("built-final")]["tags"].remove(tag)
+        daemon.image("foreign", tags=[tag], labels={LABEL + ".proof": "another-run"})
+        return built
+
+    daemon._build = build_then_another_client_takes_the_tag
+    with pytest.raises(ExceptionGroup) as raised:
+        await verifier.run(output, "/fixture.sock", scenario=_passes)
+
+    assert [str(error) for error in raised.value.exceptions] == [
+        "image ownership mismatch",
+        "refusing cleanup: the run's tag names an image without the run's label",
+    ]
+    custody = _custody(output)
+    assert custody["image_id"] is None
+    assert custody["owned_images_left"] == [fake_id("built-final")]
+    assert fake_id("foreign") in daemon.images

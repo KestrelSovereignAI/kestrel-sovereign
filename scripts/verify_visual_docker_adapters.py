@@ -389,9 +389,11 @@ async def run(output, socket, *, scenario=None, capture=False):
         await window.close(boundary)
         (output / "build.log").write_bytes(build)
         image = json.loads(await boundary.invoke(["image", "inspect", tag]))[0]
-        custody["image_id"] = image["Id"]
+        # Custody names only an image proven to be the run's: once the build
+        # returns, its tag may already name another client's image.
         if image["Config"].get("Labels", {}).get(LABEL + ".proof") != identity:
             raise RuntimeError("image ownership mismatch")
+        custody["image_id"] = image["Id"]
         record()
         if scenario is not None:
             custody["result"] = await scenario(boundary, image, identity, output)
