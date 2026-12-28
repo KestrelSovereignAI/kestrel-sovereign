@@ -9,7 +9,7 @@ local-only: it is the witness that local-only refuses remote models.
 
 Run it only against an isolated, disposable Docker daemon that no other client
 changes from the first build snapshot through cleanup. See
-``tests/integration/visual_fixture_custody.py``.
+``scripts/visual_build_custody.py``.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from uuid import uuid4
 import httpx
 from cryptography.fernet import Fernet
 
-from tests.integration.visual_fixture_custody import (
+from scripts.visual_build_custody import (
     BuildWindow,
     build_arguments,
     image_store,
@@ -105,7 +105,7 @@ async def run_visual_product(tmp_path: Path, monkeypatch, *, inference: Inferenc
         window=await BuildWindow.open(boundary)
         # Write ahead what existed before the build, so that a hard kill (whose
         # cleanup never runs) still leaves what tells the build's images apart.
-        (output/"images-before-build.txt").write_text("".join(i+"\n" for i in sorted(window.before)))
+        (output/"images-before-build.private.txt").write_text("".join(i+"\n" for i in sorted(window.before)))
         custody.update(build="started",build_started_at=datetime.now(UTC).isoformat());record()
         build=await boundary.invoke(build_arguments(LABEL,identity,tag,CONTEXT),timeout=600)
         await window.close(boundary)
@@ -277,8 +277,11 @@ async def finish_run(boundary, *, stop_host: Callable[[], Awaitable[None]], cust
         finally:
             # Retire only this fixture, even after another cleanup failure,
             # and found by its label even when the build never returned.
+            # Custody names each removal's target before it is removed.
             retired=await retire_keeping_primary_failure(boundary,primary_failed="primary_failure" in custody,
-                                                         custody=custody,**retire_arguments)
+                                                         custody=custody,before_removal=lambda resource:record(),
+                                                         force_containers=True,
+                                                         **retire_arguments)
         custody["physical_cleanup_confirmed"]=bool(retired) and not custody["forced_cleanup_containers"]
         if "primary_failure" not in custody:
             assert not custody["forced_cleanup_containers"], "host left fixture containers requiring forced cleanup"

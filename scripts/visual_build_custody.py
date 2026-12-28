@@ -1,6 +1,9 @@
-"""Custody of the Docker resources the visual product fixture builds and runs.
+"""Custody of the Docker resources a real-Docker visual run builds and runs.
 
-The fixture builds through ``DockerBoundary``. That boundary runs the docker CLI
+Two runs use it: the visual product fixture
+(``tests/integration/visual_product_run.py``) and the adapters verifier
+(``scripts/verify_visual_docker_adapters.py``). Each builds through
+``DockerBoundary``. That boundary runs the docker CLI
 with an empty ``--config``, so buildx is not found and the daemon's legacy
 builder runs the build. Measured on Docker Desktop 29.10.2 (Engine API 1.57)
 on 2026-12-26:
@@ -44,11 +47,11 @@ Nothing observes when a legacy build ends once its client is gone. A step or
 the tag could land after any snapshot this module takes. A build whose end was
 not observed is therefore never confirmed clean, whatever the snapshots show.
 
-So the fixture does these things:
+So a run that uses this module does these things:
 
 * It builds with ``--force-rm --no-cache``.
-* It finds its final image and containers by the run's label, listing with
-  ``-a``, whether or not the image is still tagged. An image ID would only be
+* It finds the images and containers that carry the run's label, listing
+  with ``-a``, whether or not the image is still tagged. An image ID would only be
   recorded after the build succeeds.
 * It records the untagged images that appeared while an unfinished build ran.
   Their only removal would be by ID, and removing images by ID is not done
@@ -67,7 +70,8 @@ So the fixture does these things:
   ``--no-prune`` and leaves cleanup unconfirmed.
 * It lists every image immediately before and immediately after the
   removal, and checks that the images that disappeared are exactly the ones
-  proven to be the run's (ruling rv-4674-1). It does not read the
+  it proved: the image the tag names, carrying the run's label, and the
+  parents that appeared during the build (ruling rv-4674-1). It does not read the
   ``Deleted:`` lines for this: on the classic store they also name layers. An
   image removed beyond the proof, or a proven one left behind, is recorded
   and raised, and nothing is repaired. This catches the tag moving, between
@@ -81,12 +85,19 @@ So the fixture does these things:
   between the two listings looks like a deletion beyond the run, a false
   refusal. An image deleted and recreated with the same ID between them is
   not seen.
+* Before each removal, once custody names what it will remove, it calls the
+  run's ``before_removal``, which writes custody down. A removal cannot be
+  undone, so one that custody could not name is not made.
+* A container still on an image carrying the run's label is forced out only
+  when the run says so (``force_containers``): the product fixture does, for containers its
+  host left; the adapters verifier, whose own steps prove ownership more
+  strongly, does not, and refuses any such container instead.
 
 Labels prove less than they appear to. Docker copies an image's labels into
 every container run from it, and into every image built ``FROM`` it. So a
 container, or a derived image, that another client creates from the run's
-image passes the label checks. That, and the tag race above, are why the
-fixture requires an isolated, disposable daemon that no other client changes
+image passes the label checks. That, and the tag race above, are why both
+runs require an isolated, disposable daemon that no other client changes
 during the run.
 """
 
@@ -96,17 +107,23 @@ from kestrel_sdk.resources import ResourceNotFound
 
 
 async def image_store(boundary):
-    """The daemon's storage driver and its status, as ``docker info`` reports them.
+    """Which image store the daemon uses: its storage driver, and the snapshotter it reports, if any.
 
     Recorded in the run's evidence, so each result names the image store it
-    was measured on. The cleanup below is the same on every store.
+    was measured on. The cleanup below is the same on every store. Measured on
+    29.10.2: the containerd store reports ``driver-type`` in ``DriverStatus``
+    (``io.containerd.snapshotter.v1``); the classic store reports none, which
+    is kept as ``None``. A driver with no status at all (``vfs``) reports
+    ``DriverStatus: null``. The rest of ``DriverStatus`` can name host
+    filesystems and pools, and is not kept.
     """
     info = json.loads(await boundary.invoke(["info", "--format", "{{json .}}"]))
-    return {"driver": info["Driver"], "driver_status": info["DriverStatus"]}
+    status = dict(info["DriverStatus"] or ())
+    return {"driver": info["Driver"], "driver_type": status.get("driver-type")}
 
 
 def build_arguments(label, identity, tag, context):
-    """The fixture's build command: labelled, uniquely tagged, never leaving a failed step's container."""
+    """The run's build command: labelled, uniquely tagged, never leaving a failed step's container."""
     return ["build", "--force-rm", "--no-cache", "--label", f"{label}.proof={identity}", "--tag", tag,
             str(context)]
 
@@ -143,8 +160,8 @@ async def _prunable_parents(boundary, image):
     return chain
 
 
-async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals):
-    """Remove the run's image through its tag, pruning only parents proven to be the run's."""
+async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals, before_removal):
+    """Remove the tagged image through its tag, pruning only parents that appeared during the build."""
     parents = await _prunable_parents(boundary, image)
     built = await window.created(boundary) if window is not None else frozenset()
     unproven = [parent for parent in parents if parent not in built]
@@ -152,6 +169,7 @@ async def _remove_through_tag(boundary, *, tag, image, window, custody, refusals
     custody["unproven_parents"] = unproven
     removal = ["image", "rm", tag] if not unproven else ["image", "rm", "--no-prune", tag]
     proven = {image["Id"], *(() if unproven else parents)}
+    before_removal("image")
     custody["image_removal"] = await remove_and_compare(boundary, removal, proven, refusals)
 
 
@@ -211,14 +229,31 @@ class BuildWindow:
         return end - self.before
 
 
-async def retire_fixture_resources(boundary, *, label, identity, tag, custody, window):
-    """Remove this run's containers and image, and record anything left that cannot be removed.
+async def retire_fixture_resources(boundary, *, label, identity, tag, custody, window, before_removal,
+                                   force_containers):
+    """Remove the containers and image carrying this run's label, and record anything left that cannot be removed.
 
     ``window`` is ``None`` when the build never started. The return value is
     true only when the build's end was observed and nothing this run built
     remains. A container or an image that carries the run's tag or label but
     fails the ownership checks is refused, not removed. Refusals are raised
     only after everything left has been recorded.
+
+    ``before_removal`` is called with ``"container"`` or ``"image"`` before
+    each removal, once ``custody`` names what it will remove: a removal cannot
+    be undone, so a caller can write custody down first. If it raises, nothing
+    more is removed and its error propagates.
+
+    ``force_containers`` says whether a container still on an image carrying
+    the run's label, and carrying the label itself, is removed by force. Docker copies an image's
+    labels into every container run from it, so the label proves the
+    container is the run's only on a daemon no other client uses. A run that
+    removes its own containers through stronger proofs passes false: a
+    container left on the image is then refused, and it and the image stay.
+    ``custody["forced_cleanup_containers"]`` names each container that needed
+    forcing, before its removal is tried. ``owned_containers_left`` then says
+    whether it went, unless ``before_removal`` or the removal raised first:
+    the error propagates and nothing after it is recorded.
     """
     proof_key = f"{label}.proof"
     proof = f"label={proof_key}={identity}"
@@ -239,7 +274,11 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
         if record["Image"] not in owned or (record["Config"].get("Labels") or {}).get(proof_key) != identity:
             refusals.append(f"container {container[:12]}: not proven this run's")
             continue
+        if not force_containers:
+            refusals.append(f"container {container[:12]}: still on an image carrying the run's label; not forced")
+            continue
         custody["forced_cleanup_containers"].append(record["Id"])
+        before_removal("container")
         await boundary.invoke(["container", "rm", "--force", record["Id"]])
 
     image = await _image(boundary, tag)
@@ -254,7 +293,7 @@ async def retire_fixture_resources(boundary, *, label, identity, tag, custody, w
             # recorded below, rather than meet the daemon's conflict.
             if not refusals:
                 await _remove_through_tag(boundary, tag=tag, image=image, window=window, custody=custody,
-                                          refusals=refusals)
+                                          refusals=refusals, before_removal=before_removal)
 
     left = set(await _all_images(boundary, "--filter", proof))
     custody["owned_images_left"] = sorted(left)

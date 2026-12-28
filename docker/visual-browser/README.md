@@ -212,8 +212,8 @@ name, immutable ID), at each lifecycle stage observed, before any policy check
 reads it. Only inspections made through the boundaries the verifier attaches
 are kept: its own, the provider's and its drivers'. The driver that the
 provider builds inside its own `inspect` is not attached, so its inspections
-are not kept. Apart from those daemon-wide snapshots, nothing about any other
-resource is written. A daemon whose identity or isolation configuration changes
+are not kept. Apart from those daemon-wide snapshots and the build custody described
+below, nothing about any other resource is written. A daemon whose identity or isolation configuration changes
 before the final snapshot fails the run. The comparison covers its ID, version,
 OS, architecture, kernel, runtimes and default runtime, security options,
 cgroup version and driver, and live-restore setting. Only the start and final
@@ -266,9 +266,68 @@ primary one and cleanup closes them. A failure in cleanup's own attempt leaves
 cleanup unconfirmed. A run refused before any Docker operation (no Docker CLI,
 or a socket path that is not absolute) writes no custody at all.
 
+The worker image is built and retired by `scripts/visual_build_custody.py`,
+which the visual product fixture also uses:
+
+- It records which image store the daemon uses in `custody.json`
+  (`image_store`: the storage driver and the snapshotter it reports), so each
+  result names the store it was measured on. `custody.json` keeps no other
+  storage detail; with `--conformance-capture`, the
+  `conformance/daemon-*-info.private.json` files keep the full `docker info`.
+- Before the build it writes every image ID on the daemon to
+  `images-before-build.private.txt`, so a run killed before cleanup still
+  leaves what tells its build's images apart. To account for its removal,
+  `custody.json` can also name images and containers that are not the
+  run's: images that arrived during the build (the pulled base, with its tags
+  and digests), untagged images that appeared with the step that created
+  each, the untagged parents a removal could prune and those not proven the
+  run's, any image a removal took beyond the run, and the first 12 characters
+  of the ID of each container it refused. Its `owned_images_found`,
+  `owned_images_left` and `owned_containers_left` list, by full ID, every
+  image and container that carries the run's label. Docker copies that label
+  into containers run from the run's image and images built from it, so these
+  lists also name any that another client made that way.
+- It builds with `--force-rm --no-cache`.
+- It finds the images and containers that carry the run's label, tagged or
+  not.
+- It removes the image the run's tag names, through the tag, once it carries
+  the run's label. Untagged parents are pruned only when each is proven to
+  have appeared during the build; for a build whose end was not observed,
+  that means between its start and the cleanup.
+- It then checks the images that disappeared from `docker image ls -aq`
+  against the ones it proved: that image and the parents it may prune. An
+  image removed beyond those, or a proven one left behind, fails cleanup and
+  is not repaired. This works the same on the classic and containerd image
+  stores (ruling rv-4674-1).
+- Removal by image ID is not done (#4670). If an unfinished build got as far
+  as tagging its final image, that image is removed through its tag as
+  above, which prunes the parents that appeared since the build started.
+  Any other untagged image the build committed is recorded, never removed.
+  A build whose end was not observed, such as one with an unknown outcome,
+  never confirms cleanup.
+- The image step forces no container. Containers are removed by the steps
+  that made them: the release, the network peers, and a scenario's own
+  servers, each with its own ownership proof. A container still on an image
+  carrying the run's label when the image step reaches it, such as one a failed release left, is
+  refused: the label it carries is copied from the image by Docker, so it
+  proves nothing about who made the container. It and the image are both
+  left, and cleanup fails. (The product fixture, whose host may leave
+  containers behind, does force those, on its isolated daemon.)
+- `custody.json` is written before each removal, naming what it removes; a
+  removal it cannot name is not made.
+
+Run it only on an isolated, disposable daemon. If the run's tag is moved to an
+image that keeps another tag, the run's image is left and cleanup fails, but
+the moved tag is neither named nor repaired (#4670). Another client deleting
+its own image during the removal also fails cleanup. A container or image
+another client makes from the run's image carries the run's label and passes
+the label checks: if it takes the run's tag before the run inspects the
+image, it can be recorded and removed as the run's image.
+
 An interruption during finalization is not survived. The interrupted Docker
 call is reaped, but the remaining cleanup steps and the final snapshot do not
-run, owned resources can remain (they carry this run's owner label), and
+run, owned resources can remain (the containers and network carry this run's
+owner label, the image its proof label), and
 custody stays provisional. The same holds while finalization is joining a body
 call. The body's own failure then survives only as the interruption's
 implicit context and is not written to custody. A provisional record is an

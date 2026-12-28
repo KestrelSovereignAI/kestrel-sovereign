@@ -32,7 +32,7 @@ from uuid import uuid4
 
 import pytest
 
-from tests.integration.visual_fixture_custody import (
+from scripts.visual_build_custody import (
     BuildWindow,
     build_arguments,
     image_store,
@@ -81,7 +81,9 @@ async def test_the_removal_check_on_a_real_daemon(tmp_path):
     evidence["correct_removal"] = custody
     try:
         confirmed = await retire_fixture_resources(boundary, label=LABEL, identity=identity, tag=tag,
-                                                   custody=custody, window=window)
+                                                   custody=custody, window=window,
+                                                   before_removal=lambda resource: record(),
+                                                   force_containers=True)
     finally:
         record()
     assert confirmed is True
