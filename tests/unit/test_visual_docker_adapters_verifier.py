@@ -155,3 +155,38 @@ def test_the_evidence_pins_the_build_custody_code():
     files = source_identity()["build_context_files"]
     helper = (ROOT / "scripts" / "visual_build_custody.py").read_bytes()
     assert files["verification/visual_build_custody.py"] == hashlib.sha256(helper).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_a_vanished_tag_does_not_confirm_cleanup_while_its_image_remains(tmp_path, monkeypatch):
+    """#4671: another client untags the run's image; the image itself stays, found by its label."""
+    daemon = _daemon(monkeypatch)
+    output = tmp_path / "evidence"
+
+    async def another_client_untags(boundary, image, identity, output):
+        daemon.images[image["Id"]]["tags"].clear()
+        return {"scenario": "complete"}
+
+    with pytest.raises(RuntimeError, match="owned image cleanup unconfirmed"):
+        await verifier.run(output, "/fixture.sock", scenario=another_client_untags)
+
+    custody = _custody(output)
+    assert custody["owned_images_left"] == [fake_id("built-final")] == [custody["image_id"]]
+    assert custody["cleanup_confirmed"] is False and custody["outcome"] == "failed"
+    assert not any(command[:2] == ["image", "rm"] for command in daemon.commands)
+
+
+@pytest.mark.asyncio
+async def test_a_vanished_tag_confirms_cleanup_once_its_images_are_gone(tmp_path, monkeypatch):
+    """#4671: another client removes the run's image and its steps; nothing the run built remains."""
+    daemon = _daemon(monkeypatch)
+    output = tmp_path / "evidence"
+
+    async def another_client_removes(boundary, image, identity, output):
+        del daemon.images[fake_id("built-final")], daemon.images[fake_id("built-step")]
+        return {"scenario": "complete"}
+
+    custody = await verifier.run(output, "/fixture.sock", scenario=another_client_removes)
+
+    assert custody["cleanup_confirmed"] is True and custody["outcome"] == "passed"
+    assert custody["owned_images_left"] == [] and custody["build_orphan_candidates"] == {}
