@@ -51,6 +51,7 @@ from .error_handling import (
     LLMProviderUnavailableError,
     LLMAllProvidersFailedError,
     attempt_route,
+    provider_error_text,
     stamp_attempt_route,
 )
 from .openai_adapter import OpenAIAdapter
@@ -6796,6 +6797,11 @@ No other text or formatting.
 
         errors = {}
         route_errors: list[BaseException] = []  # attempted routes only
+        # #2674 finding 4, #4729: an enforcing-audit turn's provider text (which
+        # can embed the withheld prompt / response body) reaches no log line,
+        # telemetry event or raised message of this walk, only its type. Bound
+        # to THIS context, never global state.
+        redact = getattr(invocation_context, "redact_content", False)
         for provider_index, provider in enumerate(available_providers):
             if not explicit_selection and self._skip_paid_fallback(
                 provider, available_providers, provider_index
@@ -6871,16 +6877,12 @@ No other text or formatting.
             except LLMProviderError as e:
                 if is_tool_execution_terminal_error(e):
                     raise
-                logger.warning(f"Provider {provider['name']} failed: {e}")
+                diagnostic = provider_error_text(e, redact=redact)
+                logger.warning(f"Provider {provider['name']} failed: {diagnostic}")
                 errors[provider['name']] = e
                 route_errors.append(e)
                 # Record the failed attempt as an event on the one
                 # logical-request span (opened by the public entry method).
-                # #2674 finding 4: thread the per-invocation redaction flag so an
-                # enforcing-audit turn records only the exception class, never the
-                # raw provider error text (which can embed the withheld prompt /
-                # response body). Bound to THIS context, never global state.
-                redact = getattr(invocation_context, "redact_content", False)
                 telemetry.record_llm_attempt_failure(
                     provider["name"], e, redact_content=redact,
                 )
@@ -6889,9 +6891,8 @@ No other text or formatting.
                     # The provider answered that the request itself is broken
                     # (400), so no other route receives it, as in
                     # generate_with_messages (#4726, rv-4726-1). Read from the
-                    # wrapper's own field, one level, never a cause chain; the
-                    # route is the loop's, since the wrapper names 'unknown'.
-                    diagnostic = type(rejected).__name__ if redact else str(rejected)
+                    # wrapper's own field, one level, never a cause chain.
+                    diagnostic = provider_error_text(rejected, redact=redact)
                     logger.error(
                         f"Provider {provider['name']} rejected request (400): {diagnostic}"
                     )
@@ -6919,13 +6920,13 @@ No other text or formatting.
                         "Configured routes exhausted in get_response: preferred "
                         "vendor %s route %s failed and every remaining route is "
                         "an unconfigured vendor. Error: %s",
-                        available_providers[0].get("vendor"), provider["name"], e,
+                        available_providers[0].get("vendor"), provider["name"], diagnostic,
                     )
                     exhausted = LLMServiceError(
                         f"Preferred route {provider['name']} failed and the "
                         f"only remaining routes are unconfigured vendors; "
                         f"refusing to silently swap vendors. "
-                        f"Underlying error: {e}"
+                        f"Underlying error: {diagnostic}"
                     )
                     # This too is an aggregate of every attempted route: its
                     # verdicts describe them all, not this route's error.
@@ -6937,7 +6938,7 @@ No other text or formatting.
         # and models a route cannot serve were not attempted), and whether an
         # attempt ended unfinished. Surfaces read the verdicts, never the
         # routes' errors behind them.
-        aggregate = LLMAllProvidersFailedError(errors)
+        aggregate = LLMAllProvidersFailedError(errors, redact=redact)
         state_aggregate_verdicts(aggregate, route_errors)
         raise aggregate from aggregate.declined_wait
 

@@ -4,10 +4,12 @@ Error handling decorators and utilities for LLM operations.
 This module provides standardized error handling patterns to replace
 broad exception catches throughout the LLM service code.
 """
+import inspect
 import logging
 import time
 import asyncio
-from typing import Callable, Optional, Type, Dict
+from collections.abc import Mapping
+from typing import Callable, Optional, Tuple, Type, Dict
 from functools import wraps
 
 import openai
@@ -65,11 +67,36 @@ class LLMProviderUnavailableError(LLMError):
 
 
 class LLMAllProvidersFailedError(LLMError):
-    """All configured providers have failed."""
-    def __init__(self, errors: Dict[str, Exception]):
+    """All configured providers have failed.
+
+    ``redact`` is the walk's ``redact_content``: the message then names each
+    attempted route's provider error by type only (:func:`provider_error_text`).
+    A skipped route's reason is Kestrel's own text and stays. ``errors`` keeps
+    the errors themselves either way.
+    """
+    def __init__(self, errors: Dict[str, Exception], *, redact: bool = False):
         self.errors = errors
-        error_summary = "; ".join([f"{provider}: {str(error)}" for provider, error in errors.items()])
+        error_summary = "; ".join(
+            f"{provider}: "
+            f"{provider_error_text(error, redact=redact and isinstance(error, LLMProviderError))}"
+            for provider, error in errors.items()
+        )
         super().__init__(f"All providers failed: {error_summary}")
+
+
+def provider_error_text(error: BaseException, *, redact: bool) -> str:
+    """What a log line or a raised message may say about a provider's error.
+
+    A provider's error text can echo the prompt or response a turn withheld
+    under ``redact_content`` (#2674), so a redacted turn names only the type:
+    the provider's own exception's when ``error`` wraps one, so the line still
+    says what failed (#4729). Every route-walk site formats an error through
+    this one function.
+    """
+    if not redact:
+        return str(error)
+    original = getattr(error, "original_error", None)
+    return type(original if isinstance(original, BaseException) else error).__name__
 
 
 #: Runtime attribute on the error one provider attempt raised: the name of the
@@ -102,6 +129,28 @@ def attempt_route(error: BaseException) -> Optional[str]:
     return route if isinstance(route, str) and route else None
 
 
+def _attempt_scope(
+    signature: inspect.Signature, provider_name: Optional[str], args: tuple, kwargs: dict,
+) -> Tuple[str, bool]:
+    """The route one decorated attempt is sent to, and whether its content is
+    redacted, read from the attempt's own arguments.
+
+    The route is the ``provider`` argument's ``name``: the route mapping every
+    decorated attempt takes, whether passed by position or by keyword (#4728).
+    Without one, the name given at decoration, else ``'unknown'``. Redaction is
+    the ``invocation_context`` argument's ``redact_content`` (#4729). Arguments
+    that do not bind raise here, as the call itself would.
+    """
+    arguments = signature.bind(*args, **kwargs).arguments
+    route = arguments.get("provider")
+    name = route.get("name") if isinstance(route, Mapping) else None
+    context = arguments.get("invocation_context")
+    return (
+        name if isinstance(name, str) and name else provider_name or "unknown",
+        bool(getattr(context, "redact_content", False)),
+    )
+
+
 def handle_llm_errors(
     provider_name: Optional[str] = None,
     log_errors: bool = True,
@@ -109,8 +158,13 @@ def handle_llm_errors(
 ):
     """Decorator to handle LLM-specific errors with proper logging and classification.
 
+    The wrapper names the route the attempt was sent to and, on a redacted
+    attempt, logs and wraps only the error's type (:func:`_attempt_scope`,
+    :func:`provider_error_text`): no traceback, since it would repeat the text.
+
     Args:
-        provider_name: Name of the provider (if known at decoration time)
+        provider_name: Name of the provider (if known at decoration time); a
+            ``provider`` route argument names the route instead
         log_errors: Whether to log errors (default: True)
         reraise_as: Exception type to reraise as (default: keep original structure)
 
@@ -120,9 +174,11 @@ def handle_llm_errors(
             ...
     """
     def decorator(func: Callable) -> Callable:
+        signature = inspect.signature(func)
+
         @wraps(func)
         async def async_wrapper(*args, **kwargs):
-            provider = provider_name or kwargs.get('provider_name', 'unknown')
+            provider, redact = _attempt_scope(signature, provider_name, args, kwargs)
             try:
                 return await func(*args, **kwargs)
             except ExecutionAuthorityError:
@@ -132,7 +188,7 @@ def handle_llm_errors(
                     raise
                 error = LLMProviderTimeoutError(provider, "Request timeout", e)
                 if log_errors:
-                    logger.error(f"Timeout in {func.__name__} for provider {provider}: {e}")
+                    logger.error(f"Timeout in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}")
                 if reraise_as:
                     raise reraise_as(str(error)) from e
                 raise error from e
@@ -141,7 +197,7 @@ def handle_llm_errors(
                     raise
                 error = LLMProviderAuthError(provider, "Authentication failed", e)
                 if log_errors:
-                    logger.error(f"Auth error in {func.__name__} for provider {provider}: {e}", exc_info=True)
+                    logger.error(f"Auth error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}", exc_info=not redact)
                 if reraise_as:
                     raise reraise_as(str(error)) from e
                 raise error from e
@@ -150,7 +206,7 @@ def handle_llm_errors(
                     raise
                 error = LLMProviderQuotaError(provider, "Quota exceeded", e)
                 if log_errors:
-                    logger.error(f"Rate limit in {func.__name__} for provider {provider}: {e}", exc_info=True)
+                    logger.error(f"Rate limit in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}", exc_info=not redact)
                 if reraise_as:
                     raise reraise_as(str(error)) from e
                 raise error from e
@@ -159,7 +215,7 @@ def handle_llm_errors(
                     raise
                 error = LLMProviderError(provider, "Connection error", e)
                 if log_errors:
-                    logger.error(f"Connection error in {func.__name__} for provider {provider}: {e}", exc_info=True)
+                    logger.error(f"Connection error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}", exc_info=not redact)
                 if reraise_as:
                     raise reraise_as(str(error)) from e
                 raise error from e
@@ -168,7 +224,7 @@ def handle_llm_errors(
                     raise
                 error = LLMProviderError(provider, "API error", e)
                 if log_errors:
-                    logger.error(f"API error in {func.__name__} for provider {provider}: {e}", exc_info=True)
+                    logger.error(f"API error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}", exc_info=not redact)
                 if reraise_as:
                     raise reraise_as(str(error)) from e
                 raise error from e
@@ -183,9 +239,9 @@ def handle_llm_errors(
                 # it specifically (e.g. ``get_response``'s
                 # ``except ModelNotAvailableForRoute``). See #2352.
                 if log_errors:
-                    logger.debug(f"LLM error in {func.__name__} for provider {provider}: {e}")
+                    logger.debug(f"LLM error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}")
                 if reraise_as:
-                    raise reraise_as(str(e)) from e
+                    raise reraise_as(provider_error_text(e, redact=redact)) from e
                 raise
             except Exception as e:
                 if is_execution_control_error(e):
@@ -199,10 +255,10 @@ def handle_llm_errors(
                 elif 'timeout' in error_msg:
                     error = LLMProviderTimeoutError(provider, "Provider timeout", e)
                 else:
-                    error = LLMProviderError(provider, str(e), e)
+                    error = LLMProviderError(provider, provider_error_text(e, redact=redact), e)
 
                 if log_errors:
-                    logger.error(f"Error in {func.__name__} for provider {provider}: {e}", exc_info=True)
+                    logger.error(f"Error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}", exc_info=not redact)
 
                 if reraise_as:
                     raise reraise_as(str(error)) from e
@@ -210,7 +266,7 @@ def handle_llm_errors(
 
         @wraps(func)
         def sync_wrapper(*args, **kwargs):
-            provider = provider_name or kwargs.get('provider_name', 'unknown')
+            provider, redact = _attempt_scope(signature, provider_name, args, kwargs)
             try:
                 return func(*args, **kwargs)
             except ExecutionAuthorityError:
@@ -220,7 +276,7 @@ def handle_llm_errors(
                     raise
                 error = LLMProviderAuthError(provider, "Authentication failed", e)
                 if log_errors:
-                    logger.error(f"Auth error in {func.__name__} for provider {provider}: {e}", exc_info=True)
+                    logger.error(f"Auth error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}", exc_info=not redact)
                 if reraise_as:
                     raise reraise_as(str(error)) from e
                 raise error from e
@@ -229,7 +285,7 @@ def handle_llm_errors(
                     raise
                 error = LLMProviderQuotaError(provider, "Quota exceeded", e)
                 if log_errors:
-                    logger.error(f"Rate limit in {func.__name__} for provider {provider}: {e}", exc_info=True)
+                    logger.error(f"Rate limit in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}", exc_info=not redact)
                 if reraise_as:
                     raise reraise_as(str(error)) from e
                 raise error from e
@@ -238,7 +294,7 @@ def handle_llm_errors(
                     raise
                 error = LLMProviderError(provider, "Connection error", e)
                 if log_errors:
-                    logger.error(f"Connection error in {func.__name__} for provider {provider}: {e}", exc_info=True)
+                    logger.error(f"Connection error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}", exc_info=not redact)
                 if reraise_as:
                     raise reraise_as(str(error)) from e
                 raise error from e
@@ -247,7 +303,7 @@ def handle_llm_errors(
                     raise
                 error = LLMProviderError(provider, "API error", e)
                 if log_errors:
-                    logger.error(f"API error in {func.__name__} for provider {provider}: {e}", exc_info=True)
+                    logger.error(f"API error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}", exc_info=not redact)
                 if reraise_as:
                     raise reraise_as(str(error)) from e
                 raise error from e
@@ -257,9 +313,9 @@ def handle_llm_errors(
                 # Already-classified LLM error — pass it through unchanged
                 # rather than re-wrapping as "Provider unknown" (#2352).
                 if log_errors:
-                    logger.debug(f"LLM error in {func.__name__} for provider {provider}: {e}")
+                    logger.debug(f"LLM error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}")
                 if reraise_as:
-                    raise reraise_as(str(e)) from e
+                    raise reraise_as(provider_error_text(e, redact=redact)) from e
                 raise
             except Exception as e:
                 if is_execution_control_error(e):
@@ -273,10 +329,10 @@ def handle_llm_errors(
                 elif 'timeout' in error_msg:
                     error = LLMProviderTimeoutError(provider, "Provider timeout", e)
                 else:
-                    error = LLMProviderError(provider, str(e), e)
+                    error = LLMProviderError(provider, provider_error_text(e, redact=redact), e)
 
                 if log_errors:
-                    logger.error(f"Error in {func.__name__} for provider {provider}: {e}", exc_info=True)
+                    logger.error(f"Error in {func.__name__} for provider {provider}: {provider_error_text(e, redact=redact)}", exc_info=not redact)
 
                 if reraise_as:
                     raise reraise_as(str(error)) from e

@@ -122,10 +122,10 @@ async def test_with_retry_rides_a_plan_limit_400_then_raises_it_unchanged():
 # ------------------------------------------------------------------- the walk
 
 
-def _routes(first_error, *, first="anthropic:api", second="openai:api"):
+def _routes(first_error, *, first="anthropic:api", second="openai:api", second_error=None):
     """Two routes in the service's internal format: the first raises
-    ``first_error``, the second answers. ``attempted`` lists the adapters
-    called, in order."""
+    ``first_error``, the second answers, or raises ``second_error`` when one
+    is given. ``attempted`` lists the adapters called, in order."""
     attempted: list[str] = []
 
     def adapter(name, error=None):
@@ -147,7 +147,7 @@ def _routes(first_error, *, first="anthropic:api", second="openai:api"):
                 "adapter": adapter(name, error), "model": "m", "is_cloud": True,
                 "is_local": False, "base_url": None}
 
-    return [route(first, first_error), route(second)], attempted
+    return [route(first, first_error), route(second, second_error)], attempted
 
 
 def _configure(service, providers, *, allow_paid_fallback=True):
