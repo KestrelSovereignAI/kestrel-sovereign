@@ -28,6 +28,7 @@ from kestrel_sovereign.storage.db.interface import DatabaseError
 
 from .context_builder import ContextBuilder, _count_tool_schema_tokens
 from .context_stages import (
+    ClippedQuestion,
     ContextAssembly,
     ContextBuildMode,
     ContextBuildPlan,
@@ -50,6 +51,7 @@ from .context_stages import (
     loaded_without_user,
     microcompact_tool_results,
     opens_exchange,
+    partial_tool_exchange,
     prune_around_pinned_summary,
     settle_opening,
     warn_history_without_user_dropped,
@@ -1103,14 +1105,15 @@ class ContextManager:
 
         # 5. Format conversation history with the remaining (elastic) budget,
         # lumpy-anchored for a cache-stable prefix, then reconciled to fit.
-        if not defer_history_budget:
+        if defer_history_budget:
+            self._apply_history(assembly, budget, history, defer_budget=True)
+        else:
             self._drop_slot_that_costs_the_latest_exchange(
                 assembly, budget, history, query=query, extra_tokens=tools_tokens)
-            rendered_payload_tokens = self._fit_history(
-                assembly, budget, history, query=query, extra_tokens=tools_tokens)
-        else:
-            self._apply_history(assembly, budget, history, defer_budget=True)
-            rendered_payload_tokens = 0
+        rendered_payload_tokens = (
+            self._fit_history(assembly, budget, history, query=query, extra_tokens=tools_tokens)
+            if not defer_history_budget else 0
+        )
         assembly.loaded_without_user = loaded_without_user(history)
         assembly.lost_history_without_user = (
             len(assembly.formatted_history) < assembly.loaded_without_user)
@@ -1164,6 +1167,11 @@ class ContextManager:
             self.counter.count(m.get("content", "") or "") for m in history
         )
         history_tokens = self.counter.count_messages(assembly.formatted_history)
+        opening = assembly.formatted_history[0] if assembly.formatted_history else None
+        clip_details = (
+            {"clipped_question_row_id": opening.question_ends.row_id}
+            if isinstance(opening, ClippedQuestion) and opening.question_ends else {}
+        )
         sections["history"] = ContextSectionPlan(
             name="history",
             destination=SectionDestination.HISTORY,
@@ -1182,6 +1190,7 @@ class ContextManager:
             details={
                 "messages_total": len(history),
                 "messages_kept_after_pruning": len(assembly.formatted_history),
+                **clip_details,
             },
         )
 
@@ -2373,15 +2382,18 @@ class ContextManager:
         self._apply_history(assembly, budget, history)
         tokens = self._final_prune_to_payload_budget(assembly, budget, extra_tokens=extra_tokens)
         sent = assembly.formatted_history
-        if (len(history) < 2 or not opens_exchange(history[-2])
-                or history[-2].get("id") is None or history[-1].get("role") != "assistant"
-                or len(sent) >= 2 and getattr(sent[-2], "row_id", None) == history[-2]["id"]):
+        latest = latest_exchange(history, opens_exchange)
+        drop_chain = partial_tool_exchange(sent, latest)
+        if not drop_chain and (
+            len(latest) != 2 or latest[0].get("id") is None or latest[1].get("role") != "assistant"
+            or len(sent) >= 2 and getattr(sent[-2], "row_id", None) == latest[0]["id"]
+        ):
             return tokens
 
         # Give a cut question no more than this history could spend. In
         # particular do not move its cache anchor or refill the whole exchange.
         exchange = self.context_builder.format_conversation_history(
-            history=history[-2:], max_tokens=None)
+            history=latest, max_tokens=None) if not drop_chain else []
         slot = [] if assembly.pinned_summary is None else [assembly.pinned_summary]
         count = self.counter.count_messages
         fixed = tokens - count(assembly.messages)
@@ -2392,7 +2404,7 @@ class ContextManager:
             return (count(candidate) <= ceiling
                     and extra_tokens + count([system, *slot, *candidate, live]) <= budget.total_budget)
 
-        kept = fit_latest_reply(sent, exchange, after_slot=bool(slot), fits=fits)
+        kept = [] if drop_chain else fit_latest_reply(sent, exchange, after_slot=bool(slot), fits=fits)
         if kept is sent:
             return tokens
         assembly.formatted_history = kept

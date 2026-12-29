@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 
 import pytest
@@ -15,7 +16,7 @@ from kestrel_sovereign.security.input_guardrails import strip_user_input_wrapper
 from tests.unit.test_continuity_sent_form_follow_ups import asks_for
 from tests.unit.test_pinned_summary_slot import (  # noqa: F401 (fixture)
     FACT, FOLLOW_UP, LARGE_EXCHANGES, OVER_THE_PLANS_SLICE, add_summary, assert_sendable,
-    chat, large_exchange, served, stored_history, words,
+    chat, large_exchange, replayed_message, served, stored_history, tool_call, words,
 )
 from tests.unit.test_replay_without_retrieved_context import long_summary
 
@@ -190,15 +191,16 @@ async def test_an_older_cut_question_takes_its_reply_with_it(chat, monkeypatch):
     assert_sendable(prepared.messages)
 
 
-async def test_clipped_question_still_requires_its_original_salvage(chat, monkeypatch):  # noqa: F811
+async def test_a_clip_never_retires_the_question_while_its_reply_is_kept(chat, monkeypatch):  # noqa: F811
     monkeypatch.setenv("KESTREL_CONTEXT_C_DURABLE_SALVAGE", "true")
     _, whole = await setup_exchange(chat, monkeypatch, 0.6, LARGE_EXCHANGES[2], False)
     plan = chat.built
     assert_history(plan.assembly.messages, "ca", None, whole)
     assert plan.durable_salvage_enabled
-    assert plan.salvage_requirement is plan.pruned_span
-    assert plan.salvage_requirement.dropped_ids == [whole[0].row_id]
-    assert plan.pruned_span.total_dropped_count == 1
+    assert plan.salvage_requirement is None
+    assert plan.pruned_span is None
+    assert plan.sections["history"].details["clipped_question_row_id"] == whole[0].row_id
+    assert whole[0].row_id not in plan.assembly.sent_row_ids
 
 
 async def test_stored_large_question_and_reply_survive_behind_the_slot(chat, monkeypatch):  # noqa: F811
@@ -238,3 +240,24 @@ async def test_a_notice_or_a_question_without_a_stored_id_cannot_make_a_clip(
     assert assembly.messages == []
     assert await check_served(
         monkeypatch, chat.built, FOLLOW_UP, "", None, whole, raw=True) == []
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_a_completed_tool_exchange_is_never_fitted_as_a_pair(
+    chat, monkeypatch, caplog, pinned, oversized,  # noqa: F811
+):
+    """The latest exchange has both a tool step and a final answer."""
+    slot, _ = await setup_exchange(chat, monkeypatch, 0.6, (0.02, 0.02), pinned)
+    question, reply = (
+        replayed_message(**row) for row in large_exchange(chat, 0.6 if oversized else 0.02, 0.02)
+    )
+    chain = [question, *tool_call("lookup", "Result"), reply]
+    lead = [slot] if pinned else []
+    live = {"role": "user", "content": FOLLOW_UP}
+    with caplog.at_level(logging.INFO, logger="kestrel_sovereign.agent.context_stages"):
+        prepared, _ = await served(monkeypatch, chat.built, live, history=lead + chain)
+    assert_sendable(prepared.messages)
+    assert prepared.messages[1:-1] == (lead if oversized else lead + chain)
+    if oversized:
+        assert "pair fitting declined for tool exchange" in caplog.text

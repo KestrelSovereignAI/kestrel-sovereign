@@ -61,7 +61,7 @@ from kestrel_sovereign.a2a.stores.unified.observability_store import (
     tool_result_size_bytes,
 )
 from kestrel_sovereign.agent.context_stages import (
-    ClippedQuestion, PinnedSummary, fit_latest_reply, latest_exchange,
+    ClippedQuestion, PinnedSummary, fit_latest_reply, latest_exchange, opens_exchange,
     prune_around_pinned_summary, settle_opening,
 )
 from kestrel_sovereign.agent.direct_tool_arguments import (
@@ -4898,7 +4898,7 @@ class OrchestratorEngineMixin:
                 return history, fits(history)
 
             exchange = latest_exchange(replayed, lambda message: getattr(
-                message, "opens_exchange", message.get("role") == "user"))
+                message, "opens_exchange", opens_exchange(message)))
             kept, history = prune_around_pinned_summary(slot, exchange, newest_that_fit)
             if kept is not slot:
                 logging.warning(

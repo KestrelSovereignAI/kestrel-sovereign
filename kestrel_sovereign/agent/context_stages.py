@@ -167,6 +167,27 @@ class ClippedQuestion(ReplayedMessage):
     opens_exchange = True
 
 
+def _tool_step(message: Dict[str, Any]) -> bool:
+    return bool(message.get("tool_calls") or message.get("role") == "tool"
+                or LLMAdapter._is_tool_result_turn(message))
+
+
+def partial_tool_exchange(
+    kept: List[Dict[str, Any]], exchange: List[Dict[str, Any]],
+) -> bool:
+    """A final answer after a tool step needs its complete exchange.
+
+    While tools are still running, the ordinary call/result pairing rule
+    applies. Never turn a completed chain into a question and answer pair.
+    """
+    if (len(kept) >= len(exchange) or not exchange
+            or exchange[-1].get("role") != "assistant" or _tool_step(exchange[-1])
+            or not any(map(_tool_step, exchange[:-1]))):
+        return False
+    logger.info("Latest reply pair fitting declined for tool exchange")
+    return True
+
+
 def fit_latest_reply(
     history: List[Dict[str, Any]], exchange: List[Dict[str, Any]], *,
     after_slot: bool, fits: Callable[[List[Dict[str, Any]]], bool],
@@ -177,6 +198,8 @@ def fit_latest_reply(
     from a notice or move a tool result away from the call that produced it.
     Both stages measure each actual candidate, down to the mark alone.
     """
+    if partial_tool_exchange(history, exchange):
+        return []
     if len(exchange) != 2 or (history[-2:] == exchange
                               and not isinstance(exchange[0], ClippedQuestion)):
         return history
@@ -218,8 +241,8 @@ class PinnedSummary(ReplayedMessage):
 
 def opens_exchange(row: Dict[str, Any]) -> bool:
     """Whether a stored row is the user's own, not a notice stored in that role."""
-    return row.get("role") in ("user", "human") and not (
-        row.get("metadata") or {}).get("operator_signal")
+    return (row.get("role") in ("user", "human") and not _tool_step(row)
+            and not (row.get("metadata") or {}).get("operator_signal"))
 
 
 def latest_exchange(
@@ -268,8 +291,8 @@ def settle_opening(
     a user message, it may open on one reply whose question was cut: the last
     before the next message from the user, with the results of the tools it
     called, if none is missing. Such a reply goes as soon as the summary does:
-    no adapter repairs a request that opens on an assistant message, and
-    providers may refuse it. A tool result opens nothing, because the call it
+    enforce this even on routes such as the Claude CLI that serialize the
+    history inside one user message. A tool result opens nothing, because the call it
     answers is gone.
 
     A history that lost nothing opens as it was loaded, for example on the
@@ -826,9 +849,14 @@ def compute_pruned_span(
     already session-filtered acquisition input (#713).
     """
     dropped_count = len(history) - len(formatted_history)
-    if formatted_history and isinstance(formatted_history[0], ClippedQuestion):
-        # Its mark takes one place but does not cover the original row.
-        dropped_count += 1
+    # A marked question still represents its original row. Retiring it now
+    # would leave a detached answer on the next load. The same applies when
+    # a pin alone holds a reply: retire only complete older exchanges.
+    if formatted_history and getattr(formatted_history[0], "question_cut", False):
+        for index in range(dropped_count - 1, -1, -1):
+            if opens_exchange(history[index]):
+                dropped_count = index
+                break
     if dropped_count <= 0:
         return None
     dropped = history[:dropped_count]
