@@ -61,7 +61,8 @@ from kestrel_sovereign.a2a.stores.unified.observability_store import (
     tool_result_size_bytes,
 )
 from kestrel_sovereign.agent.context_stages import (
-    PinnedSummary, latest_exchange, prune_around_pinned_summary, settle_opening,
+    ClippedQuestion, PinnedSummary, fit_latest_reply, latest_exchange,
+    prune_around_pinned_summary, settle_opening,
 )
 from kestrel_sovereign.agent.direct_tool_arguments import (
     ToolArgumentRewriteError,
@@ -4377,7 +4378,9 @@ class OrchestratorEngineMixin:
         own dicts and the prune only ever drops or replaces whole entries, never
         rewrites a replayed row in place.
         """
-        history_len = sum(1 for m in messages if id(m) in history_ids)
+        # A newly rendered clip took a replayed row's place and therefore
+        # has a different identity. It must never displace the live turn.
+        history_len = sum(1 for m in messages if id(m) in history_ids or isinstance(m, ClippedQuestion))
         return 1 + history_len + (1 if has_user_message else 0), history_len
 
     async def _handle_orchestrator_response(
@@ -4890,6 +4893,8 @@ class OrchestratorEngineMixin:
                 # A shed cuts mid-exchange (codex review, #2841).
                 settle_opening(
                     history, cut=len(history) < len(replayed), after_slot=pinned is not None)
+                history = fit_latest_reply(
+                    history, exchange, after_slot=pinned is not None, fits=fits)
                 return history, fits(history)
 
             exchange = latest_exchange(replayed, lambda message: getattr(
