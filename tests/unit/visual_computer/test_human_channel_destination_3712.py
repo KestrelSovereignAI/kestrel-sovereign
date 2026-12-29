@@ -431,30 +431,55 @@ async def test_status_reads_still_reach_the_machine(harness, monkeypatch):
     status of a manual input whose outcome was not recorded, are metadata
     reads, never a frame or input, and they still go to the remote machine
     after its location stops being granted. Refusing them too would be a
-    change to that doc, not a silent one here."""
+    change to that doc, not a silent one here.
+
+    rv-3712-9 permits these reads on three conditions, each pinned here: the
+    request carries only what the machine already holds (9a), the response
+    carries no frame, screen content or input text (9b), and a read never
+    sends or re-sends an input (9c)."""
     async with admitted(harness, monkeypatch, "remote") as s:
         lease = await in_human_control(s)
         frame = (await s.client.get(s.human+"/observation", headers=AUTH)).json()["frame"]
         act = s.extension.act
+        sent = []
 
         async def unacknowledged(*args):
+            sent.append(args)
             await act(*args)
             raise ResourceOutcomeUnknown("input acknowledgement lost")
 
         s.extension.act = unacknowledged
-        typed = await s.client.post(s.human+"/actions", headers=AUTH, json=manual_input(s, lease, frame))
+        typed_input = manual_input(s, lease, frame)
+        typed = await s.client.post(s.human+"/actions", headers=AUTH, json=typed_input)
         assert typed.status_code != 200 and s.extension.effects == 1, typed.text
+        (session, _, _), = sent
         leave_cloud(s)
         reached = []
         for name in ("status", "action_status"):
             async def counted(*args, _method=getattr(s.extension, name), _name=name):
-                reached.append(_name)
+                reached.append((_name, args))
                 return await _method(*args)
             setattr(s.extension, name, counted)
-        assert (await s.client.get(s.human, headers=AUTH)).status_code == 200
+        status = await s.client.get(s.human, headers=AUTH)
+        assert status.status_code == 200, status.text
         settled = await s.client.get(s.human+"/actions/manual", headers=AUTH)
         assert settled.status_code == 200, settled.text
-        assert reached == ["status", "action_status"]
+        assert [name for name, _ in reached] == ["status", "action_status"]
+        # 9a: each argument is one the machine issued or already accepted: its
+        # own session, the channel request it accepted at open, the lease it
+        # returned, and the ID of the input it received.
+        (_, status_args), (_, action_args) = reached
+        assert status_args == (session, s.extension.lease.request)
+        assert action_args == (session, s.extension.lease, "manual")
+        assert "manual" in s.extension.receipts
+        # 9b: no frame, screen content or input text comes back. The receipt
+        # names the frame's ID, an identifier the machine issued.
+        for body in (status.text, settled.text):
+            for withheld in ('"frame"', '"image_base64"', '"observation"', '"text"',
+                             typed_input["action"]["action"]["text"]):
+                assert withheld not in body
+        # 9c: neither read sent an input, nor re-sent the one in doubt.
+        assert len(sent) == 1 and s.extension.effects == 1
 
 
 @pytest.mark.asyncio

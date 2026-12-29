@@ -13,10 +13,10 @@ Two keys decide, and both are required. The host must list ``remote`` in
 refusal names its own reason, which is how these tests tell the keys apart:
 the HTTP body carries only ``visual_access_denied`` for either.
 
-Not pinned here: stop, takeover and the human channel do not re-check the
-destination (only handback to the agent does), so a person can still drive an
-admitted remote session after processing leaves ``cloud``. Whether that is
-intended is a question for the architect on #3712.
+Not pinned here: the human channel's own checks. Since #4774 (rv-3712-5,
+rv-3712-6), lease activation, manual view, manual input and handback need the
+location granted at each use; stop, takeover and release never check it.
+``test_human_channel_destination_3712.py`` pins those.
 """
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
