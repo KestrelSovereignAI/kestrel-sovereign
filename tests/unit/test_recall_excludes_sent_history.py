@@ -32,9 +32,9 @@ async def chat(tmp_path):
         yield opened
 
 
-async def say(chat, text: str, session_id: str | None = None) -> int:
+async def say(chat, text: str, session_id: str | None = None, role: str = "assistant") -> int:
     await chat.privacy_agent.add_conversation(
-        "assistant", text, session_id=session_id or chat.session_id)
+        role, text, session_id=session_id or chat.session_id)
     return (await chat.stored_rows())[-1][0]
 
 
@@ -87,7 +87,8 @@ async def test_a_row_pruned_from_the_window_is_still_recalled(chat, monkeypatch)
     small_window(chat)
     fact = await say(chat, FACT)
     for n in range(8):
-        await say(chat, f"Filler {n}: " + "routine logistics talk about nothing. " * 120)
+        await say(chat, f"Filler {n}: " + "routine logistics talk about nothing. " * 120,
+                  role=("user", "assistant")[n % 2])
     excluded = spy(chat, monkeypatch)
 
     assembly = (await plan(chat, asks_for("amber"))).assembly
@@ -119,8 +120,8 @@ async def test_an_unknown_window_excludes_nothing(chat, monkeypatch):
 
 async def test_the_planner_passes_exactly_the_ids_of_the_window_it_sends(chat, monkeypatch):
     small_window(chat)
-    ids = [await say(chat, f"Row {n}: " + "routine logistics talk about nothing. " * 60)
-           for n in range(12)]
+    ids = [await say(chat, f"Row {n}: " + "routine logistics talk about nothing. " * 60,
+                     role=("user", "assistant")[n % 2]) for n in range(12)]
     excluded = spy(chat, monkeypatch)
     assembly = (await plan(chat, "Please describe the routine logistics talk.")).assembly
     sent = {i for n, i in enumerate(ids) if f"Row {n}:" in sent_history(assembly)}

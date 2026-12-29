@@ -1389,6 +1389,9 @@ def test_the_serving_prune_keeps_the_slot_over_a_reply_whose_question_it_cut():
     for replayed, kept in (([slot], [slot, history[1]]), ([], [notice, history[1]])):
         messages = around(*replayed, asked, notice, history[1])
         assert prune(messages, 299, len(messages) - 2)[1:-1] == kept
+    # Where only one of the two fits, the slot stays: the exchange would not be whole.
+    notice["content"] = "n" * 50
+    assert prune(around(slot, asked, notice, history[1]), 199, 4)[1:-1] == [slot]
 
 
 # --- What is left of a history that was cut ----------------------------------
@@ -1400,7 +1403,7 @@ TOOL_RESULTS = ReplayedMessage(role="user", content=[
 
 @pytest.mark.parametrize("roles, kept, kept_after_slot", [
     ("qa", 2, 2), ("aqa", 2, 3), ("saqa", 2, 3), ("raqa", 2, 3), ("rqa", 2, 2), ("tqa", 2, 2),
-    ("nqa", 3, 3), ("bqa", 3, 3), ("a", 0, 1), ("ta", 0, 1), ("r", 0, 0), ("s", 0, 0), ("", 0, 0)])
+    ("nqa", 3, 3), ("bqa", 3, 3), ("a", 0, 1), ("aaa", 0, 3), ("ta", 0, 1), ("r", 0, 0), ("s", 0, 0), ("", 0, 0)])
 def test_a_cut_history_opens_on_a_user_message_or_on_a_reply_behind_the_slot(
     roles, kept, kept_after_slot,
 ):
@@ -1896,6 +1899,21 @@ async def test_a_slot_the_plan_gave_up_is_taken_back_only_when_it_fits(monkeypat
         await prepared.accept()
         assert context.pinned_summary_calls[-1][1] is (kept == [slot])
         assert served_pinned_summary_metadata(context) == {PINNED_SUMMARY_SENT_KEY: recorded}
+
+
+async def test_a_prompt_that_holds_the_slot_is_not_offered_it_again(monkeypatch):
+    """Dropping the second copy would count as a cut, and cost the reply the load opens on."""
+    slot, history = slot_and_history(4_000)
+    loaded = [replayed_message("assistant", "Synthetic reply."), *history[:2]]
+    attempt = PromptAttempt("synthetic:api", "synthetic", "scripted")
+    _, prompt, messages = serving_turn(
+        monkeypatch, attempt, 1, slot=slot, history=loaded, spare=slot)
+    monkeypatch.setitem(
+        _discovered_context_limits, attempt.budget_model, RESPONSE_RESERVE + get_token_counter(
+            attempt.budget_model).count_rendered_messages([messages[0], *loaded, messages[-1]]))
+    prepared = await prompt.prepare(
+        attempt, {"name": attempt.route, "adapter": object()}, messages, None)
+    assert prepared.messages[1:-1] == loaded
 
 
 def test_a_call_is_recorded_with_the_slot_only_when_its_prompt_held_it():
