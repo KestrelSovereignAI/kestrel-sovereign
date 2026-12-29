@@ -850,6 +850,54 @@ async def test_shared_provider_limit_cannot_reset_at_restart_or_change_of_turn(l
         )
 
 
+async def test_reviewed_delivery_requires_the_original_authorized_upper_bound(ledger):
+    pool, budget, window = ledger
+    priced = SponsorBudget(budget.campaign, delivery_rate_micros=5)
+    async with pool.acquire() as conn, conn.transaction():
+        assert await priced.reserve(conn, window, b"key", b"owner", CostCeiling(0, 5, 0))
+        assert not await priced.claim(
+            conn, window, b"key", b"owner", Expense.DELIVERY, 4, expires_at=window.ends_at
+        )
+        assert not await priced.claim(
+            conn, window, b"key", b"wrong", Expense.DELIVERY, 5, expires_at=window.ends_at
+        )
+        assert await priced.claim(
+            conn, window, b"key", b"owner", Expense.DELIVERY, 5, expires_at=window.ends_at
+        )
+        await priced.record_pending(conn, b"key", Expense.DELIVERY, b"receipt")
+        await priced.pause(conn)
+        assert await budget.confirm_delivery(conn, b"receipt")
+        assert (await budget.snapshot(conn)).committed == 5
+
+
+@pytest.mark.parametrize("rate", [0, 2])
+@pytest.mark.parametrize("check", ["statement", "reconcile"])
+async def test_pending_delivery_cannot_exceed_its_claimed_rate(ledger, rate, check):
+    pool, restarted, window = ledger
+    sender = SponsorBudget(restarted.campaign, delivery_rate_micros=rate)
+    async with pool.acquire() as conn, conn.transaction():
+        assert await sender.reserve(conn, window, b"key", b"owner", CostCeiling(0, 5, 0))
+        assert await sender.claim(
+            conn, window, b"key", b"owner", Expense.DELIVERY, 5, expires_at=window.ends_at
+        )
+        await sender.record_pending(conn, b"key", Expense.DELIVERY, b"receipt")
+    async with pool.acquire() as conn, conn.transaction():
+        if check == "statement":
+            assert await restarted.audit_statement(
+                conn, fixed_micros=0, charges={(b"key", Expense.DELIVERY): rate}
+            )
+            assert not await restarted.audit_statement(
+                conn, fixed_micros=0, charges={(b"key", Expense.DELIVERY): rate + 1}
+            )
+            assert (await restarted.snapshot(conn)).paused
+        else:
+            with pytest.raises(BudgetConflict, match="authorized upper bound"):
+                await restarted.reconcile(conn, b"key", Expense.DELIVERY, rate + 1)
+        assert (await restarted.snapshot(conn)).held == 5
+        assert await restarted.confirm_delivery(conn, b"receipt")
+        assert (await restarted.snapshot(conn)).committed == rate
+
+
 async def test_pre_dispatch_schema_upgrades_on_old_host_restart(ledger):
     pool, budget, window = ledger
     async with pool.acquire() as conn, conn.transaction():
