@@ -87,7 +87,6 @@ class _HostedEphemeralRetirement:
 
     async def audit(self, *, failed: bool):
         """Separate bounded audit after a leak or failed sweep, with no payload."""
-        from kestrel_sovereign.audit_time import utc_now_iso
         from kestrel_sovereign.features.security.permission_storage import PermissionTransaction
 
         if not self.started or self.audited:
@@ -99,12 +98,7 @@ class _HostedEphemeralRetirement:
                 await self.scope.fence.lock_and_validate(connection)
                 db = _EphemeralCleanupDatabase(self.backend, connection)
                 await db.fetchone("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (self.audit_scope,))
-                await PermissionTransaction(db, self.audit_scope).insert(
-                    "security_audit_log",
-                    "feature_name, tool_name, action, decision, created_at, folded_args, folded_tool",
-                    ("ephemeral_purge", "hard_purge_guard", "ephemeral_session_close",
-                     "purge_failed" if failed else "leak_purged", utc_now_iso(), "", "hard_purge_guard"),
-                )
+                await PermissionTransaction(db, self.audit_scope).record_retired_purge(failed=failed)
                 self.validate(check_cutoff=False)
 
 
@@ -148,7 +142,7 @@ class _EphemeralCleanupDatabase(AsyncDatabase):
 
 
 async def _purge_original_ephemeral_session(
-    backend, connection, wrapper, *, reason, agent_id, since, hosted=False,
+    backend, connection, wrapper, *, reason, agent_id, since, borrowed_observability=False,
 ):
     # Shallow copies preserve the canonical purge algorithms and destructive
     # audit sink without mutating a backend or replacing any runtime authority.
@@ -168,7 +162,7 @@ async def _purge_original_ephemeral_session(
     cleanup = copy(wrapper)
     cleanup._storage = storage
     cleanup._entered_ephemeral_at = since
-    if hosted:
+    if borrowed_observability:
         # Never pass the private adapter to a callback on the live instance.
         from kestrel_sovereign.a2a.stores.unified.observability_store import ObservabilityStore
         cleanup.set_observability_purge(partial(

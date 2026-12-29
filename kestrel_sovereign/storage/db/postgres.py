@@ -2740,7 +2740,9 @@ class PostgresBackend(DatabaseBackend):
             raise ExecutionAuthorityError('Original acquisition result profile required')
         return await self._write_original_result(journal)
 
-    async def purge_retired_ephemeral_session(self, wrapper, *, reason: str, retirement=None):
+    async def purge_retired_ephemeral_session(
+        self, wrapper, *, reason: str, retirement=None, process_observability=None,
+    ):
         """Run only the original retired runtime's mandatory privacy purge.
 
         The fixed operation cannot supply SQL, replace authority, initialize
@@ -2756,6 +2758,7 @@ class PostgresBackend(DatabaseBackend):
         from .ephemeral_cleanup import _HostedEphemeralRetirement, _purge_original_ephemeral_session
 
         scope = getattr(self, "_execution_custody", None)
+        borrowed_observability = retirement is not None
         if retirement is not None:
             if type(retirement) is not _HostedEphemeralRetirement or retirement.scope is not scope:
                 raise ExecutionAuthorityError("privacy cleanup requires the original tenant retirement")
@@ -2763,6 +2766,14 @@ class PostgresBackend(DatabaseBackend):
             owner = retirement.did
         elif isinstance(scope, ExecutionCustody) and isinstance(scope.fence, ProcessRuntimeExecutionFence) and scope.fence._retired:
             owner = scope.fence.agent_id
+            if process_observability is not None:
+                from kestrel_sovereign.a2a.stores.unified.observability_store import ObservabilityStore
+
+                borrowed_observability = (
+                    type(process_observability) is ObservabilityStore
+                    and process_observability.backend is self
+                    and not process_observability._owns_backend
+                )
         else:
             raise ExecutionAuthorityError("privacy cleanup requires the original retired process runtime")
         if type(wrapper) is not PrivacyEnforcingStorage or type(wrapper._storage) is not AsyncStorage:
@@ -2784,7 +2795,7 @@ class PostgresBackend(DatabaseBackend):
                         retirement.validate()
                     report, watermark = await _purge_original_ephemeral_session(
                         self, connection, wrapper, reason=reason, agent_id=agent_id, since=since,
-                        hosted=retirement is not None,
+                        borrowed_observability=borrowed_observability,
                     )
                     if retirement is not None:
                         retirement.validate()

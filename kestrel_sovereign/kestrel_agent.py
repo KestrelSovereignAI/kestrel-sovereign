@@ -6356,7 +6356,20 @@ class KestrelAgent(
             )
             scope = getattr(self, "_execution_custody", None)
             native = getattr(getattr(self.storage, "_storage", None), "_backend", None)
-            if retirement is not None:
+            if (reason == "ephemeral-agent-shutdown" and isinstance(scope, ExecutionCustody)
+                    and isinstance(scope.fence, ProcessRuntimeExecutionFence) and scope.fence._retired
+                    and getattr(native, "backend_type", None) == "postgres"):
+                from kestrel_sovereign.features.security.permission_storage import _RetiredProcessAudit
+                if retirement is None:
+                    retirement = _RetiredProcessAudit(self)
+                if (type(retirement) is not _RetiredProcessAudit or retirement.agent is not self
+                        or retirement.started or native._execution_custody is not scope):
+                    raise ExecutionAuthorityError("invalid standalone privacy shutdown")
+                retirement.started = True
+                report = await native.purge_retired_ephemeral_session(
+                    self.storage, reason=reason, process_observability=getattr(self, "observability_store", None),
+                )
+            elif retirement is not None:
                 from kestrel_sovereign.storage.db.ephemeral_cleanup import _HostedEphemeralRetirement
                 if (type(retirement) is not _HostedEphemeralRetirement or retirement.agent is not self
                         or retirement.backend is not native or reason != "ephemeral-agent-shutdown"):
@@ -6364,10 +6377,6 @@ class KestrelAgent(
                 report = await native.purge_retired_ephemeral_session(
                     self.storage, reason=reason, retirement=retirement,
                 )
-            elif (reason == "ephemeral-agent-shutdown" and isinstance(scope, ExecutionCustody)
-                    and isinstance(scope.fence, ProcessRuntimeExecutionFence) and scope.fence._retired
-                    and getattr(native, "backend_type", None) == "postgres"):
-                report = await native.purge_retired_ephemeral_session(self.storage, reason=reason)
             else:
                 report = await self.storage.purge_ephemeral_session(reason=reason)
         except BaseException as e:
@@ -6425,6 +6434,15 @@ class KestrelAgent(
         # unbounded tail bolted onto the deadline (#2673).
         reserve = budget * KESTREL_SHUTDOWN_AUDIT_TAIL_FRACTION
         purge_timeout = max(0.0, budget - reserve)
+
+        # The sweep and its timeout tail must share one audit attempt. A
+        # retired process can no longer enter an ordinary permission writer.
+        from kestrel_sovereign.execution_custody import ExecutionCustody, ProcessRuntimeExecutionFence
+        scope = getattr(self, "_execution_custody", None)
+        if (retirement is None and isinstance(scope, ExecutionCustody)
+                and isinstance(scope.fence, ProcessRuntimeExecutionFence) and scope.fence._retired):
+            from kestrel_sovereign.features.security.permission_storage import _RetiredProcessAudit
+            retirement = _RetiredProcessAudit(self)
 
         try:
             report = await asyncio.wait_for(
@@ -6491,6 +6509,12 @@ class KestrelAgent(
         unbounded. ``CancelledError`` propagates so the shutdown durable tail is
         preserved.
         """
+        if retirement is not None and (not retirement.started or retirement.audited):
+            logging.error(
+                "[ephemeral-purge] SECURITY: retirement audit unavailable or already attempted. "
+                "Durable evidence is unconfirmed (reason=%s failure=%s)", reason, failure,
+            )
+            return
         remaining = max(0.0, deadline - loop.time())
         try:
             await asyncio.wait_for(
@@ -6509,6 +6533,13 @@ class KestrelAgent(
                 "(reason=%s failure=%s) — durable evidence was not persisted "
                 "before exit; the session must be treated as potentially leaked",
                 remaining, reason, failure,
+            )
+        except Exception as error:
+            if is_execution_control_error(error):
+                raise
+            logging.error(
+                "[ephemeral-purge] SECURITY: shutdown purge-failure audit write failed: %s "
+                "(reason=%s failure=%s)", error, reason, failure,
             )
 
     async def _record_ephemeral_leak_audit(
@@ -11189,12 +11220,17 @@ Expected Duration: {expected_duration}
             # restart. Shutdown stays bounded, but a failed or timed-out purge is
             # reported at ERROR severity with durable audit evidence rather than
             # swallowed as a best-effort success.
-            if isinstance(_ephemeral_retirement, BaseException):
-                raise _ephemeral_retirement
-            if _ephemeral_retirement is not None or getattr(self, "_privacy_mode", None) == PrivacyMode.EPHEMERAL:
-                await self._purge_ephemeral_on_shutdown(
-                    timeout=_step_budget(), retirement=_ephemeral_retirement,
-                )
+            try:
+                if isinstance(_ephemeral_retirement, BaseException):
+                    raise _ephemeral_retirement
+                if _ephemeral_retirement is not None or getattr(self, "_privacy_mode", None) == PrivacyMode.EPHEMERAL:
+                    await self._purge_ephemeral_on_shutdown(
+                        timeout=_step_budget(), retirement=_ephemeral_retirement,
+                    )
+            except BaseException as purge_failure:
+                # Keep the original result for the caller after releasing the
+                # remaining worker, feature and transport owners.
+                remember_finite(purge_failure, retain_ordinary=True)
 
             if hasattr(self, 'heartbeat_runner') and self.heartbeat_runner:
                 await _release_within(

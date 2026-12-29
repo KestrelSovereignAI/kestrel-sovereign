@@ -22,11 +22,14 @@ from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError,
     ExecutionCustody,
     ProcessRuntimeExecutionFence,
+    execution_commit_outcome,
+    is_execution_control_error,
 )
 from kestrel_sovereign.features.storage_access import (
     resolve_feature_database,
     resolve_scoped_agent_did,
 )
+from kestrel_sovereign.security.host_authority import HostAuthorityError
 
 
 async def lock_permission_schema(db: Any) -> None:
@@ -43,6 +46,10 @@ class AuditPrivacyError(PermissionError):
 
 class PermissionChangeRefused(ValueError):
     """A named permission edit cannot be reviewed or no longer matches."""
+
+
+class PeerFeatureChangeRefused(ValueError):
+    """A peer edit diagnostic safe to share in the requesting chat."""
 
 
 def requires_host_scope(agent: Any) -> bool:
@@ -226,6 +233,7 @@ class PermissionDatabase:
         if write and db.owns_open_transaction is not False:
             # Never publish an in-memory grant before the owning commit.
             raise RuntimeError("Permission updates require their own commit boundary")
+        refusal = None
         try:
             async with db.transaction():
                 if write:
@@ -238,19 +246,91 @@ class PermissionDatabase:
                             "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (self.scope,)
                         )
                 tx = PermissionTransaction(db, self.scope)
-                yield tx
+                try:
+                    yield tx
+                except (PeerFeatureChangeRefused, HostAuthorityError) as denied:
+                    refusal = denied
+                    raise
                 self.validate()
                 if tx.raw_audit:
                     self.require_raw_audit()
         except TransactionError as error:
-            # Keep a peer review refusal distinguishable from a database error.
-            # Never unwrap commit-outcome failures or groups of control errors.
+            # Only the original body refusal under the plain rollback wrapper
+            # proves the edit was not applied. Keep control and ACK evidence.
+            if (type(error) is TransactionError and refusal is not None
+                    and error.__cause__ is refusal and not is_execution_control_error(error)
+                    and execution_commit_outcome(error) is None):
+                raise refusal from None
             if type(error) is TransactionError and isinstance(
                 error.__cause__,
                 (PermissionChangeRefused, ExecutionAuthorityError, AuditPrivacyError),
             ):
                 raise error.__cause__ from None
             raise
+
+
+class _RetiredProcessAudit:
+    """One fixed shutdown decision on an existing standalone profile.
+
+    No general transaction, reader, callback or new file is available after
+    retirement. Missing audit storage must not prevent the purge itself.
+    """
+
+    def __init__(self, agent: Any):
+        self.agent = agent
+        self.store = self._store()
+        self.binding = getattr(self.store, "_database", None)
+        self.started = False
+        self.audited = False
+
+    def _store(self):
+        features = getattr(self.agent, "features", None) or {}
+        feature = features.get("SecurityFeature") or features.get("Security")
+        return getattr(feature, "permission_store", None)
+
+    def _validate(self):
+        from kestrel_sovereign.features.security.permissions import PermissionStore
+        from kestrel_sovereign.privacy import PrivacyMode
+
+        agent, binding = self.agent, self.binding
+        custody = getattr(agent, "_execution_custody", None)
+        db = resolve_feature_database(agent)
+        if not isinstance(custody, ExecutionCustody):
+            raise ExecutionAuthorityError("missing original process custody")
+        if custody._uncertain_commit is not None:
+            custody.require_work()
+        if (
+            type(custody.fence) is not ProcessRuntimeExecutionFence
+            or not custody.fence._retired
+            or getattr(db, "backend_type", None) != "postgres"
+            or db.backend._execution_custody is not custody
+            or agent._privacy_mode is not PrivacyMode.EPHEMERAL
+            or agent.storage._storage is not agent._raw_storage
+            or agent.storage.agent_id != custody.fence.agent_id
+            or resolve_scoped_agent_did(agent) != custody.fence.agent_id
+            or type(self.store) is not PermissionStore
+            or self._store() is not self.store or not self.store._initialized
+            or self.store._database is not binding or type(binding) is not PermissionDatabase
+            or binding.custody is not custody or binding.did != custody.fence.agent_id
+            or binding.native is not None or binding.scope is not None
+            or binding.path != agent.storage_path
+        ):
+            raise ExecutionAuthorityError("original process privacy binding changed")
+
+    async def audit(self, *, failed: bool) -> None:
+        if not self.started or self.audited:
+            raise ExecutionAuthorityError("unavailable process privacy retirement audit")
+        self.audited = True
+        if self.store is None:
+            raise RuntimeError("process retirement audit store unavailable")
+        self._validate()
+        uri = Path(self.binding.path).resolve().as_uri() + "?mode=rw"
+        # Do not allow SQLite's default lock wait to outlive the shutdown tail.
+        async with aiosqlite.connect(uri, uri=True, timeout=0) as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            await PermissionTransaction(conn, None).record_retired_purge(failed=failed)
+            self._validate()
+            await conn.commit()
 
 
 class PermissionTransaction:
@@ -346,6 +426,20 @@ class PermissionTransaction:
             return int(await self._db.fetchval(query + " RETURNING id", params))
         async with self._db.execute(query, params) as cursor:
             return int(cursor.lastrowid)
+
+    async def record_retired_purge(self, *, failed: bool) -> None:
+        """Content-free terminal evidence. No ordinary audit payload is accepted."""
+        from kestrel_sovereign.audit_time import utc_now_iso
+
+        columns = "feature_name, tool_name, action, decision, created_at"
+        values = (
+            "ephemeral_purge", "hard_purge_guard", "ephemeral_session_close",
+            "purge_failed" if failed else "leak_purged", utc_now_iso(),
+        )
+        if self.hosted:
+            columns += ", folded_args, folded_tool"
+            values += ("", "hard_purge_guard")
+        await self.insert("security_audit_log", columns, values)
 
     async def register_dispatch_entries(self, names: list[str]) -> None:
         if not names:

@@ -8,13 +8,18 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from kestrel_sdk.storage.database import TransactionError
 
 from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError,
+    ExecutionCommitOutcomeError,
     ExecutionCustody,
     ProcessRuntimeExecutionFence,
+    execution_commit_outcome,
+    is_execution_control_error,
 )
 from kestrel_sovereign.features.audit_anchor.feature import AuditAnchorFeature
+from kestrel_sovereign.features.peer_administration import PeerFeatureChangeRefused
 from kestrel_sovereign.features.security.feature import SecurityFeature
 from kestrel_sovereign.features.security.permissions import (
     PermissionChangeRefused,
@@ -23,6 +28,7 @@ from kestrel_sovereign.features.security.permissions import (
 )
 from kestrel_sovereign.features.wellness.feature import WellnessFeature
 from kestrel_sovereign.privacy import get_privacy_preset
+from kestrel_sovereign.security.host_authority import HostAuthorityError
 from kestrel_sovereign.storage.async_database import AsyncDatabase
 from kestrel_sovereign.storage.async_storage import AsyncStorage
 from kestrel_sovereign.storage.db.postgres import PostgresBackend
@@ -621,6 +627,82 @@ async def test_same_did_new_owner_cannot_replay_an_identical_review(hosted):
             await second.get_permission("PhotoFeature", "share") == PermissionLevel.ASK
         )
         assert not await second.get_audit_log()
+
+
+@pytest.mark.parametrize("refusal", [PeerFeatureChangeRefused, HostAuthorityError])
+@pytest.mark.parametrize("validation", [1, 2])
+async def test_hosted_peer_revalidation_refusal_survives_clean_rollback(
+    hosted, refusal, validation,
+):
+    host, owner, _ = hosted
+    async with _store(host, owner) as writer, _store(host, owner) as reader:
+        for store in (writer, reader):
+            await store.register_tool("PhotoFeature", "share")
+        proposal = {"share": "allow"}
+        plan = await writer.preview_permission_changes("PhotoFeature", proposal)
+        original = refusal("Authority changed during peer review")
+        validations = 0
+
+        def validate():
+            nonlocal validations
+            validations += 1
+            if validations == validation:
+                raise original
+
+        with pytest.raises(refusal) as caught:
+            await writer.apply_permission_changes(plan, {}, validate=validate)
+        assert caught.value is original
+        assert validations == validation
+        # The second validation follows both writes. Neither can survive.
+        assert await reader.preview_permission_changes("PhotoFeature", proposal) == plan
+        assert not await reader.get_audit_log()
+
+
+@pytest.mark.parametrize("cause", ["other", "control", "unknown", "rollback"])
+async def test_hosted_peer_revalidation_never_normalizes_control_or_storage_errors(
+    hosted, cause, monkeypatch,
+):
+    import asyncpg
+
+    from tests.unit.test_execution_custody_review43_native import carries
+
+    host, owner, _ = hosted
+    async with _store(host, owner) as store:
+        await store.register_tool("PhotoFeature", "share")
+        plan = await store.preview_permission_changes("PhotoFeature", {"share": "allow"})
+        original = PeerFeatureChangeRefused("Refused")
+        if cause == "rollback":
+            native_exit = asyncpg.transaction.Transaction.__aexit__
+            lost = OSError("Lost rollback acknowledgement")
+
+            async def lose_ack(tx, kind, error, traceback):
+                result = await native_exit(tx, kind, error, traceback)
+                if error is original and not tx._nested:
+                    raise lost
+                return result
+
+            monkeypatch.setattr(asyncpg.transaction.Transaction, "__aexit__", lose_ack)
+
+        def validate():
+            if cause == "other":
+                raise ValueError("Unclassified application failure")
+            if cause == "control":
+                raise original from ExecutionAuthorityError("Original custody denied")
+            if cause == "rollback":
+                raise original
+            raise original from ExecutionCommitOutcomeError("unknown")
+
+        with pytest.raises(TransactionError) as caught:
+            await store.apply_permission_changes(plan, {}, validate=validate)
+        if cause == "other":
+            assert type(caught.value.__cause__) is ValueError
+        elif cause == "rollback":
+            assert carries(caught.value, original) and carries(caught.value, lost)
+            assert is_execution_control_error(caught.value)
+        else:
+            assert caught.value.__cause__ is original
+            assert is_execution_control_error(caught.value)
+            assert execution_commit_outcome(caught.value) == ("unknown" if cause == "unknown" else None)
 
 
 async def test_cancelled_batch_and_competing_revisions_keep_one_atomic_audit(hosted):
