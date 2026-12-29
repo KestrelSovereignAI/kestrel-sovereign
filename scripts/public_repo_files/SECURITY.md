@@ -17,6 +17,16 @@ When reporting, please include:
 3. Potential impact
 4. Suggested fix (if any)
 
+## Payment
+
+We don't pay for security reports, and no one can promise payment on our
+behalf. Kestrel is self-funded and has no budget for it. If that changes, the
+terms will be announced in this file first.
+
+Only the copy of this file on the `main` branch states our terms. Copies in
+older releases, other branches, forks or other websites are out of date and
+are not offers.
+
 ## Response Timeline
 
 * **Acknowledgment**: Within 48 hours

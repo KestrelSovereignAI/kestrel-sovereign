@@ -43,3 +43,17 @@ def test_no_public_policy_file_offers_payment(path):
 @pytest.mark.parametrize("name", VERBATIM_MIRRORS)
 def test_the_public_mirror_matches_its_root_copy(name):
     assert (MIRROR / name).read_bytes() == (ROOT / name).read_bytes()
+
+
+def test_the_security_policy_says_no_payment_and_disowns_old_copies():
+    """Old copies still carry the withdrawn bounty, so the live policy must say so.
+
+    Hundreds of public branches and release tags predate the withdrawal and
+    still show the bounty. Saying nothing about payment leaves those copies
+    as the only statement a researcher finds; the policy has to say that no
+    payment is offered and that only the copy on ``main`` states our terms.
+    """
+    policy = " ".join((ROOT / "SECURITY.md").read_text().split())
+    assert "We don't pay for security reports" in policy
+    assert "Only the copy of this file on the `main` branch states our terms." in policy
+    assert "are not offers" in policy
