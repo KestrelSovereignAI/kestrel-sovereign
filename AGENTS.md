@@ -95,7 +95,8 @@ Run tests in order: Unit → Integration → E2E. Fix failures before moving up.
 If you dispatched the work, you own it to merge. Nobody is watching the PR for
 you, and an agent that stops at "pushed, awaiting review" has handed its work to
 a queue with no reader. This is the standing procedure, and it needs no
-permission each time.
+permission each time, unless Jason has said he keeps the decision (see § Keep
+going; take questions to the right Kestrel agent).
 
 ### 1. Review your own full diff before asking anyone else to
 
@@ -282,10 +283,6 @@ Merge your own PR when **all** of these hold:
   with **a printed verdict** and no unaddressed P1
 - every finding you fixed has a test that fails without the fix
 
-Two exceptions come before the gates: a decision Jason has said he keeps, and a
-fix whose disclosure needs a ruling (see § Keep going; take questions to the
-right Kestrel agent).
-
 Choose the merge method based on the commits. Squash exploratory commits that
 form one change. To preserve meaningful, tested commits, use GitHub's default
 merge commit; `scripts/docs_verify.py audit --activity` reads its PR number.
@@ -326,9 +323,7 @@ Ask one agent, the right one. Don't fan a question out to the whole team.
 
 **Finished work does not wait on Jason.** Unless he has said he keeps the
 decision, pushing, opening and merging your own PR need no one's permission:
-the gates in § Closing your own loop are the approval. A fix for a privately
-reported vulnerability is the exception: ask Meridian how and when it is
-disclosed before anything about it is pushed to a public repo. Beyond
+the gates in § Closing your own loop are the approval. Beyond
 your own PR, a decision with an owner other than Jason in this table is not
 his, even when it publishes a package or puts a fix on prod, unless he has said
 he keeps it. Ask the owner, act on the answer, and tell Jason what was done. A
@@ -616,6 +611,8 @@ require the feature-owned consent and evidence gates.
 2. Build: `uv run kestrel deploy build --tag <tag>` (builds + pushes both images to GCR; `latest` is refused)
 3. Deploy: `uv run kestrel deploy dev --tag <tag>` or `uv run kestrel deploy prod --tag <tag>`
 4. Or push a `v*` tag to trigger `.github/workflows/deploy.yml` automatically (which calls the same Python entry points)
+
+Whether a deploy to prod happens is Emma's decision (§ Keep going; take questions to the right Kestrel agent).
 
 Profiles, secrets, and env vars are configured in `deploy_config.toml`. See `docs/deployment/README.md` for the operator runbook.
 
