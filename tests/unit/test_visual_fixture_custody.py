@@ -1102,10 +1102,11 @@ async def test_a_moved_tag_is_reported_alone_and_the_image_s_other_references_ar
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("tick_ns", "zone"), [
-    (10**7, UTC),
-    (10**9, UTC),
+    # One nanosecond to a second a tick: the start, ticks 14 in, prints 9 fraction digits down to none.
+    *((10**exponent, UTC) for exponent in range(10)),
     (10**7, timezone(timedelta(hours=-7))),
-], ids=["trimmed-fraction", "no-fraction", "offset"])
+    (10**7, timezone(timedelta(hours=5, minutes=30))),
+], ids=[*(f"{9 - exponent}-digit-fraction" for exponent in range(10)), "offset-west", "offset-east-half-hour"])
 async def test_the_window_starts_where_the_daemon_s_clock_says_in_every_shape_it_prints(tick_ns, zone):
     """#4777: Docker prints ``SystemTime`` as Go does, dropping a fraction's trailing zeros (``.07``), the
     point with them when none is left, and printing the daemon's zone. Another client's untag from just
@@ -1126,6 +1127,28 @@ async def test_the_window_starts_where_the_daemon_s_clock_says_in_every_shape_it
         await _retire(daemon, custody, window)
     assert custody["cleanup_refusals"][-1] == _moved(final, other)
     assert custody["image_removal"]["kept"]["events"]["untag"] == [{"id": other, "name": other}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("printed", [
+    b"2026-12-28T00:00:00Z and more\n",
+    b"2026-12-28T00:00:00.1234567890Z\n",
+    b"2026-12-28T00:00:00.Z\n",
+    b"2026-12-28T00:00:00.5\n",
+    b"2026-12-28T00:00:00+0700\n",
+    b"2026-12-28T00:00Z\n",
+    b"2026-13-28T00:00:00Z\n",
+], ids=["trailing-text", "ten-digit-fraction", "empty-fraction", "no-zone", "offset-without-colon", "no-seconds",
+        "no-such-month"])
+async def test_a_clock_that_prints_a_malformed_time_is_unread_and_changes_nothing(printed):
+    """#4777: each part of the time is checked; one the daemon could not have printed bounds no window."""
+    daemon, window, step, final = _built()
+    daemon.clock_output = printed
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is True
+    assert custody["cleanup_refusals"] == [] and custody["image_removal"]["removed"] == sorted([final, step])
+    assert custody["image_removal"]["events_since"]["unread"].startswith("the daemon's clock could not be read (ValueError(")
 
 
 @pytest.mark.asyncio
