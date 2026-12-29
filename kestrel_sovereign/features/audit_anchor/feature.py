@@ -78,35 +78,53 @@ class AuditAnchorFeature(Feature):
                 )
                 return
 
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS audit_anchors (
-                    id TEXT PRIMARY KEY,
-                    agent_id TEXT,
-                    anchor_hash TEXT NOT NULL,
-                    storage_ref TEXT,
-                    entries_count INTEGER NOT NULL,
-                    first_entry_at TEXT,
-                    last_entry_at TEXT,
-                    created_at TEXT NOT NULL
-                )
-            """)
             if hosted:
-                # A DID survives an owner transfer. The ordinary files and graph
-                # belong to that DID and must never contain hosted audit data.
-                await db.execute("""
-                    CREATE TABLE IF NOT EXISTS hosted_audit_archives (
-                        owner_scope TEXT NOT NULL,
-                        anchor_id TEXT NOT NULL REFERENCES audit_anchors(id)
-                            ON DELETE CASCADE,
-                        ciphertext BYTEA NOT NULL,
-                        PRIMARY KEY (owner_scope, anchor_id)
-                    )
-                """)
+                await self._initialize_hosted_schema(db)
+            else:
+                await self._create_tables(db, hosted=False)
             logger.info("AuditAnchorFeature initialized - audit_anchors table ready")
         except Exception as e:
             if hosted or is_execution_control_error(e):
                 raise
             logger.warning(f"AuditAnchorFeature initialization warning: {e}")
+
+    async def _initialize_hosted_schema(self, db) -> None:
+        from kestrel_sovereign.features.security.permission_storage import (
+            lock_permission_schema,
+        )
+
+        async with db.transaction():
+            # SQLite already serializes DDL writes.
+            if db.backend_type == "postgres":
+                await lock_permission_schema(db)
+            await self._create_tables(db, hosted=True)
+
+    @staticmethod
+    async def _create_tables(db, *, hosted: bool) -> None:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS audit_anchors (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT,
+                anchor_hash TEXT NOT NULL,
+                storage_ref TEXT,
+                entries_count INTEGER NOT NULL,
+                first_entry_at TEXT,
+                last_entry_at TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        if hosted:
+            # A DID survives an owner transfer. The ordinary files and graph
+            # belong to that DID and must never contain hosted audit data.
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS hosted_audit_archives (
+                    owner_scope TEXT NOT NULL,
+                    anchor_id TEXT NOT NULL REFERENCES audit_anchors(id)
+                        ON DELETE CASCADE,
+                    ciphertext BYTEA NOT NULL,
+                    PRIMARY KEY (owner_scope, anchor_id)
+                )
+            """)
 
     # =========================================================================
     # Tools
@@ -141,9 +159,19 @@ class AuditAnchorFeature(Feature):
                 data={"status": "nothing_to_anchor", "message": "No new audit entries since last anchor"},
             )
 
-        # Compute deterministic hash
-        anchor_hash = AuditHasher.hash_entries(entries)
         serialized = AuditHasher.serialize_entries(entries)
+        pending = 0
+        if hosted and len(serialized) > MAX_FILE_SIZE:
+            total = len(entries)
+            entries = self._archive_prefix(entries, MAX_FILE_SIZE)
+            if not entries:
+                return ToolResult.failed(
+                    "A single audit timestamp group exceeds the archive limit. "
+                    "No entries were skipped."
+                )
+            pending = total - len(entries)
+            serialized = AuditHasher.serialize_entries(entries)
+        anchor_hash = AuditHasher.hash_entries(entries)
 
         anchor_id = str(uuid.uuid4())
         storage_ref = f"hosted-audit:{anchor_id}" if hosted else None
@@ -223,6 +251,14 @@ class AuditAnchorFeature(Feature):
         logger.info(
             f"Audit trail anchored: {len(entries)} entries, hash={anchor_hash[:16]}..."
         )
+
+        if pending:
+            result["entries_remaining"] = pending
+            return ToolResult.partial(
+                confirmation=f"Anchored {len(entries)} entries",
+                error=f"{pending} entries remain. Run audit_anchor again to continue.",
+                data=result,
+            )
 
         # Honesty: when file-storage attached but failed, the anchor
         # still exists (hash recorded in audit_anchors) but the
@@ -485,6 +521,27 @@ class AuditAnchorFeature(Feature):
         store.require_owner(self.agent)
         if not store.allows_raw_audit():
             raise ExecutionAuthorityError("Current privacy mode prevents raw audit access")
+
+    @staticmethod
+    def _archive_prefix(entries: list, limit: int) -> list:
+        """Fit complete UTC timestamp groups. Verification uses an inclusive range."""
+        def stamp(row):
+            return normalize_audit_timestamp(row.get("created_at") or row.get("timestamp"))
+
+        ordered = sorted(entries, key=stamp)
+        # Sizes use the canonical JSON serializer. Each row adds its own bytes
+        # and one separator, except that the first needs no leading comma.
+        used = 1
+        group_start = 0
+        previous = None
+        for index, row in enumerate(ordered):
+            current = stamp(row)
+            if current != previous:
+                group_start, previous = index, current
+            used += len(AuditHasher.serialize_entries([row])) - 1
+            if used > limit:
+                return ordered[:group_start]
+        return ordered
 
     async def _record_hosted_anchor(self, db, store, metadata, serialized: bytes):
         """Commit the encrypted archive and its cursor together, or neither."""

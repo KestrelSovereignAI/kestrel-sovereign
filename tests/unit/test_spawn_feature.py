@@ -687,8 +687,9 @@ class TestSpawnFeatureAutoManager:
         assert envelope.status is ToolResultStatus.ERROR
 
     @pytest.mark.asyncio
-    async def test_terminate_without_manager(self):
+    async def test_terminate_without_manager(self, tmp_path):
         feature = _make_spawn_feature(manager=None)
+        feature.agent.storage_path = str(tmp_path / "Parent" / "kestrel_prime.db")
         envelope = await feature.terminate_child(child_name="child1")
         assert envelope.status is ToolResultStatus.ERROR
 
@@ -3418,8 +3419,9 @@ class TestAgentManagerSpawn:
     @pytest.mark.asyncio
     async def test_persistent_child_offboard_removes_startup_registration_first(
         self,
+        tmp_path,
     ):
-        manager = AgentManager()
+        manager = AgentManager(base_data_dir=tmp_path)
         child = _make_mock_agent("did:child:persistent-offboard")
         manager._agents["helper"] = child
         manager._agent_names[child.agent_id] = "helper"
@@ -3594,8 +3596,9 @@ class TestAgentManagerSpawn:
     @pytest.mark.asyncio
     async def test_failed_persistence_rollback_discards_exact_unregistered_child(
         self,
+        tmp_path,
     ):
-        manager = AgentManager()
+        manager = AgentManager(base_data_dir=tmp_path)
         child = _make_mock_agent("did:child:never-registered")
         manager._agents["helper"] = child
         manager._agent_names[child.agent_id] = "helper"

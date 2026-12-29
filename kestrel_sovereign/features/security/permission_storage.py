@@ -29,6 +29,14 @@ from kestrel_sovereign.features.storage_access import (
 )
 
 
+async def lock_permission_schema(db: Any) -> None:
+    """Serialize first-use DDL for hosted policy and audit tables in a transaction."""
+    await db.fetchone(
+        "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+        ("kestrel.permission.schema",),
+    )
+
+
 class AuditPrivacyError(PermissionError):
     """Current storage policy does not authorize access to raw audit content."""
 
@@ -223,10 +231,12 @@ class PermissionDatabase:
                 if write:
                     # Serialize compare-and-apply with every writer in this owner,
                     # and serialize concurrent CREATE IF NOT EXISTS on first boot.
-                    lock = "kestrel.permission.schema" if schema else self.scope
-                    await db.fetchone(
-                        "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (lock,)
-                    )
+                    if schema:
+                        await lock_permission_schema(db)
+                    else:
+                        await db.fetchone(
+                            "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (self.scope,)
+                        )
                 tx = PermissionTransaction(db, self.scope)
                 yield tx
                 self.validate()

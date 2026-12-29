@@ -1,5 +1,6 @@
 """Native audit anchoring boundaries, not Agent/LLM readiness acceptance."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from uuid import uuid4
@@ -143,12 +144,9 @@ async def test_native_audit_control_is_not_fallback_or_anchor_success(
         monkeypatch.setattr(backend, name, track(name, getattr(backend, name)))
     for name in ("store_file", "add_node"):
         monkeypatch.setattr(storage, name, track(name, getattr(storage, name)))
-    # Hosted release occurs when the transaction exits, after both inserts.
-    monkeypatch.setattr(
-        feature,
-        "_record_hosted_anchor",
-        track("_record_hosted_anchor", feature._record_hosted_anchor),
-    )
+    # Hosted schema creation and archival release the checkout at transaction exit.
+    for name in ("_initialize_hosted_schema", "_record_hosted_anchor"):
+        monkeypatch.setattr(feature, name, track(name, getattr(feature, name)))
     monkeypatch.setattr(asyncpg.pool.PoolAcquireContext, "__aexit__", lose_actual_ack)
     failure, result = None, None
     try:
@@ -191,7 +189,7 @@ async def test_native_audit_control_is_not_fallback_or_anchor_success(
 
 
 @asynccontextmanager
-async def _hosted_anchor(host, owner):
+async def _hosted_anchor(host, owner, *, before_initialize=None):
     custody = ExecutionCustody(_Fence(owner))
     backend = PostgresBackend.from_pool(
         host.operational_pool, execution_custody=custody
@@ -202,6 +200,8 @@ async def _hosted_anchor(host, owner):
         await permissions.initialize()
         runtime.features["SecurityFeature"] = SecurityFeature(permissions)
         feature = AuditAnchorFeature(runtime)
+        if before_initialize is not None:
+            await before_initialize.wait()
         await feature.initialize()
         yield feature, permissions
 
@@ -439,3 +439,57 @@ async def test_hosted_archive_rechecks_privacy_after_native_io(
             await host.fetch_val("SELECT COUNT(*) FROM hosted_audit_archives")
             == persisted
         )
+
+
+@pytest.mark.asyncio
+async def test_first_hosted_anchors_share_the_schema_lock(hosted):
+    host, first, second = hosted
+    # Both original databases are ready before either tries the new DDL.
+    bootstrap = PostgresBackend.from_pool(
+        host.operational_pool, execution_custody=ExecutionCustody(_Fence(first))
+    )
+    async with AsyncStorage.from_backend(bootstrap, agent_id=first.agent_id):
+        pass
+    barrier = asyncio.Barrier(2)
+
+    async def boot(owner):
+        async with _hosted_anchor(host, owner, before_initialize=barrier):
+            pass
+
+    async with asyncio.timeout(15), asyncio.TaskGroup() as group:
+        for owner in (first, second):
+            group.create_task(boot(owner))
+    assert await host.fetch_val("SELECT COUNT(*) FROM hosted_audit_archives") == 0
+
+
+@pytest.mark.asyncio
+async def test_hosted_archive_drains_whole_timestamp_groups_under_limit(hosted, monkeypatch):
+    host, owner, _ = hosted
+    monkeypatch.setenv("KESTREL_DATA_KEY", Fernet.generate_key().decode())
+    async with _hosted_anchor(host, owner) as (feature, permissions):
+        for _ in range(3):
+            await _seed(permissions)
+        rows = await permissions.audit_rows_for_anchor()
+        for index, row in enumerate(rows):
+            await host.execute(
+                """UPDATE hosted_security_audit_log SET created_at=?
+                   WHERE owner_scope=? AND id=?""",
+                (f"2026-01-01T00:00:0{min(index, 1)}+00:00", permissions.owner_scope, row["id"]),
+            )
+        rows = await permissions.audit_rows_for_anchor()
+        size = len(AuditHasher.serialize_entries(rows[:2]))
+        limit = "kestrel_sovereign.features.audit_anchor.feature.MAX_FILE_SIZE"
+        monkeypatch.setattr(limit, size)
+        first = await feature.anchor_audit()
+        assert first.status == ToolResultStatus.PARTIAL
+        assert first.data["entries_count"] == 1
+        assert (await feature.anchor_status()).data["entries_since_last"] == 2
+        monkeypatch.setattr(limit, size // 2)
+        assert (await feature.anchor_audit()).status == ToolResultStatus.ERROR
+        assert await feature._count_anchors() == 1
+        monkeypatch.setattr(limit, len(AuditHasher.serialize_entries(rows[1:])))
+        last = await feature.anchor_audit()
+        assert last.status == ToolResultStatus.OK
+        assert last.data["entries_count"] == 2
+        assert (await feature.anchor_status()).data["entries_since_last"] == 0
+        assert (await feature.verify_audit()).data["passed"] == 2
