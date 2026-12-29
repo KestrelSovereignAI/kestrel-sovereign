@@ -28,7 +28,13 @@ from kestrel_sovereign.identity.succession_chain import (
     resolve_active_identity,
     verify_artifact_against_chain,
 )
-from kestrel_sovereign.security.verify_policy import VerifyPolicy
+from kestrel_sovereign.security.signature_verification import (
+    policy_for_trusted_methods,
+)
+from kestrel_sovereign.security.verify_policy import (
+    VerifyPolicy,
+    evaluate_signatures,
+)
 
 
 PORTABLE_TRUST_VERSION = "1.0"
@@ -190,14 +196,29 @@ def _parse_bundle(package) -> tuple[
     return root_did, list(root_vms), tuple(statements)
 
 
-def verify_portable_package(package, policy: Optional[IdentityTrustPolicy] = None):
+def verify_portable_package(
+    package,
+    policy: Optional[IdentityTrustPolicy] = None,
+    *,
+    minimum_policy: VerifyPolicy = VerifyPolicy.LEGACY_ALLOWED,
+    minimum_policy_source: str = "",
+):
     """Verify a signed package using only public, chain-bound evidence.
 
     Returns the usual ``(ok, message)`` verifier contract.  The success
     message names both the root and the succession statement IDs used.
+
+    ``minimum_policy`` is a floor the receiver's own evidence sets (for
+    example a stored DID document that holds a post-quantum key), named by
+    ``minimum_policy_source``. The package's chain can raise the policy
+    above it, never lower it.
     """
     try:
-        return _verify_portable_package(package, policy)
+        return _verify_portable_package(
+            package, policy,
+            minimum_policy=minimum_policy,
+            minimum_policy_source=minimum_policy_source,
+        )
     except Exception as exc:
         # This is a public verifier over attacker-controlled package data.
         # Malformed collections must produce a structured rejection rather
@@ -208,6 +229,9 @@ def verify_portable_package(package, policy: Optional[IdentityTrustPolicy] = Non
 def _verify_portable_package(
     package,
     policy: Optional[IdentityTrustPolicy] = None,
+    *,
+    minimum_policy: VerifyPolicy,
+    minimum_policy_source: str,
 ):
     try:
         root_did, root_vms, statements = _parse_bundle(package)
@@ -310,11 +334,32 @@ def _verify_portable_package(
             entry["kid"] = kid.rsplit("#", 1)[-1]
         artifact_signatures.append(entry)
 
-    has_hybrid = any(
-        isinstance(sig, Mapping)
-        and sig.get("alg") in ("ed25519", "ml-dsa-65")
-        for sig in artifact_signatures
+    # The policy comes from the chain's head, the identity the chain says is
+    # current. It does not come from the signatures the package carries, and
+    # not from the identity active at ``export_timestamp``: the signer picks
+    # that timestamp, so a holder of a pre-rotation legacy key could backdate
+    # a package until the legacy root is active again.
+    #
+    # The chain is evidence the package brings. What binds a package to a
+    # rotation the receiver already knows about is the receiver's own
+    # evidence: ``minimum_policy`` here, and pins in ``IdentityTrustPolicy``.
+    head_vms = (
+        root_vms
+        if chain.is_empty()
+        else chain.statements[-1].successor_verification_methods
     )
+    head_policy = policy_for_trusted_methods(head_vms)
+    evidence = "The portable trust chain's current identity"
+    if head_policy is VerifyPolicy.LEGACY_ALLOWED:
+        head_policy, evidence = minimum_policy, minimum_policy_source
+    # A classical-only package cannot meet a hybrid policy. Say so, with the
+    # remedy, rather than as a bare missing-algorithm failure. This only
+    # refuses earlier: every other package still meets ``head_policy`` in the
+    # verifier below.
+    if head_policy is not VerifyPolicy.LEGACY_ALLOWED and _classical_only(
+        artifact_signatures
+    ):
+        return False, legacy_package_refusal(package.did, evidence)
     try:
         result = verify_artifact_against_chain(
             root_did=root_did,
@@ -323,11 +368,7 @@ def _verify_portable_package(
             artifact_timestamp=package.export_timestamp,
             artifact_payload=package.content_hash.encode("utf-8"),
             artifact_signatures=artifact_signatures,
-            policy=(
-                VerifyPolicy.HYBRID_REQUIRED
-                if has_hybrid
-                else VerifyPolicy.LEGACY_ALLOWED
-            ),
+            policy=head_policy,
             require_archival=policy.require_archival,
             trusted_archival_multibase=policy.trusted_archival_multibase,
             did_web_resolver=offline_resolver,
@@ -345,6 +386,29 @@ def _verify_portable_package(
     )
 
 
+def legacy_package_refusal(did: str, trusted: str) -> str:
+    """The refusal for a legacy-only package of an identity that is hybrid.
+
+    ``trusted`` names the receiver's evidence that the identity requires a
+    hybrid signature. The remedy matters: when the live agent is gone, the
+    refused package may be the only copy of the identity.
+    """
+    return (
+        f"{trusted} for {did!r} requires a hybrid signature: it holds a "
+        "post-quantum key, or a key this verifier cannot read. A "
+        "legacy-only signature is refused. If the package is genuine, "
+        "re-export it from the live agent to get a hybrid-signed copy."
+    )
+
+
+def _classical_only(signatures: Sequence[Mapping[str, object]]) -> bool:
+    """Whether every entry names a known classical algorithm."""
+    return (
+        evaluate_signatures(signatures, VerifyPolicy.LEGACY_ALLOWED).ok
+        and not evaluate_signatures(signatures, VerifyPolicy.PQ_REQUIRED).ok
+    )
+
+
 def _raise_unresolved(did: str):
     raise ValueError(f"portable trust resolver has no evidence for {did!r}")
 
@@ -354,5 +418,6 @@ __all__ = [
     "MAX_SUCCESSION_LINKS",
     "PORTABLE_TRUST_VERSION",
     "build_identity_trust_bundle",
+    "legacy_package_refusal",
     "verify_portable_package",
 ]
