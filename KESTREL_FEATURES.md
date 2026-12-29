@@ -733,7 +733,7 @@ Runtime security policy can still deny a discovered tool at call time; static ge
 | `strategy_add_pattern` |  | `system` | `pattern`, `source`, `implication` | 110 | `enabled` |
 | `strategy_reconcile_blockers` | `!strategy-reconcile` | `system` | `apply` | 90 | `enabled` |
 | `strategy_resolve_blocker` |  | `system` | `issue`, `resolution` | 114 | `enabled` |
-| `strategy_search` | `!strategy-search` | `memory` | `query`, `kind`, `limit`, `include_retired` | 182 | `enabled` |
+| `strategy_search` | `!strategy-search` | `memory` | `query`, `kind`, `limit`, `include_retired` | 200 | `enabled` |
 | `strategy_supersede_pattern` |  | `system` | `pattern_id`, `reason`, `superseded_by` | 140 | `enabled` |
 | `strategy_view` | `!strategy` | `system` | `section` | 82 | `enabled` |
 
@@ -1237,7 +1237,7 @@ Runtime security policy can still deny a discovered tool at call time; static ge
 | `!sessionlog` | `strategic_memory` | `[session_id] [focus]` | End-of-day session log collector. Scans all repos for today's activity (issues closed, PRs merged, comments, commits) and generates a structured session summary with outcomes and metrics. |
 | `!strategy` | `strategic_memory` | `[section]` | View the current strategic context: vision, milestones, stakeholders, decisions, blockers, and patterns. |
 | `!strategy-reconcile` | `strategic_memory` | `[apply]` | Check each active blocker against live GitHub issue state and report which reference already-closed issues. Pass apply='yes' to resolve the stale rows. |
-| `!strategy-search` | `strategic_memory` | `<query> [kind] [limit] [include_retired]` | Search the strategy ledger (learned patterns and blockers) by keyword. This is the query path that replaced dumping the whole log into the system prompt. |
+| `!strategy-search` | `strategic_memory` | `<query> [kind] [limit] [include_retired]` | Search the strategy ledger (learned patterns and blockers) by keyword. A match's recall_get arguments request a scoped read, subject to projection and permissions. Use its row id for edits. Retired reads need include_retired. |
 | `!a2a attach` | `tasks` | `<task_id> <name> <content> [artifact_id] [last_chunk]` | Attach text output to an incoming task. The first call returns an artifact_id. For longer output, pass that same artifact_id with each later chunk; set last_chunk=False until the final chunk. Finish the task with respond_to_a2a_task. |
 | `!a2a respond` | `tasks` | `<task_id> <content> [state]` | Respond to an incoming A2A task in your inbox by transitioning it to a terminal state with your reply text. Use this when another agent sent you a task via send_a2a_question (fire-and-resume — sender's turn ended, they wake on the a2a.question_answered signal when you transition), send_a2a_message (FYI, brief receipt), or send_a2a_task (delegated work, full result). The sender's resident question recovery reads your native result and queues a durable resumption signal after your terminal reply. Unanswered questions use their recorded deadline; a later reply produces a late-answer wake. |
 | `!cancel-task` | `tasks` | `<task_id> [reason]` | Cancel a pending or running task. |
