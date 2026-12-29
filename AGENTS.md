@@ -316,19 +316,21 @@ Agent".
 | How a Talon job the fleet dispatched is implemented: its run state, its branch | **Claw** (dispatches the fleet's Talon work on Emma's orders) |
 | An independent second opinion: auditing evidence, a ruling that loosens a fence, whether a finding is real | **Nellie** (critic) |
 | Fleet health, restarts, daily operations | **Vigil** |
-| Money, accounts, signatures, consent to share private data, a decision Jason has said he keeps | Jason, through the operator session, which keeps the list of what he has kept |
+| Money, accounts, signatures, consent to share private data, a decision Jason has said he keeps | Jason, through the operator session, which holds the list of what he has kept: ask it before treating a decision as his |
 
 Ask one agent, the right one. Don't fan a question out to the whole team.
 
-**Finished work does not wait on Jason.** Pushing, opening and merging your own
-PR need no one's permission: the gates in § Closing your own loop are the
-approval. Beyond that, a decision with an owner in this table is not Jason's,
-even when it publishes a package or puts a fix on prod, unless he has said he
-keeps it. Ask the owner, act on the answer, and tell Jason what was done. A
-list of yes-or-no questions for Jason about pushes, releases or deploys is the
-failure this section exists to prevent: on 2026-12-28 an operator session held
-a dozen reviewed changes for him that he could not answer and had never asked
-to decide.
+**Finished work does not wait on Jason.** Unless he has said he keeps the
+decision, pushing, opening and merging your own PR need no one's permission:
+the gates in § Closing your own loop are the approval. A fix for a privately
+reported vulnerability follows SECURITY.md before anything goes public. Beyond
+your own PR, a decision with an owner other than Jason in this table is not
+his, even when it publishes a package or puts a fix on prod, unless he has said
+he keeps it. Ask the owner, act on the answer, and tell Jason what was done. A
+list of yes-or-no questions for Jason about pushes, releases or deploys he has
+not kept is the failure this section exists to prevent: on 2026-12-28 an
+operator session held a dozen reviewed changes for him that he could not
+answer and had never asked to decide.
 
 ### How to ask
 
@@ -461,7 +463,7 @@ GITHUB_HUMAN_REVIEWER=username    # Human for blocked issues (optional)
 
 ### Refreshing your dev checkout
 
-After someone else lands a PR you need locally — or after your own PR merges and you want the agents to pick it up — run a single verb:
+After someone else lands a PR you need locally — or after your own PR merges and you want the agents on a dev host you own to pick it up — run a single verb. On the shared production host, a fix reaches the fleet only as § Keep going says: Emma decides, and Vigil runs the update and the restart.
 
 ```bash
 kestrel update                    # git pull + install + reconcile + feature sync + restart all agents
