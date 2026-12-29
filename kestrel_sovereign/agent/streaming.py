@@ -38,6 +38,7 @@ from kestrel_sovereign.agent.invocation import (
     current_invocation_effect_checkpoint,
     current_invocation_id,
     mark_current_invocation_effect_checkpointed,
+    set_current_invocation_context,
 )
 from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT, ContextResult
 from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
@@ -52,8 +53,12 @@ from kestrel_sovereign.agent.token_counter import get_token_counter
 from kestrel_sovereign.llm.error_handling import LLMError
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.llm.streaming import PromptAttempt
-from kestrel_sovereign.agent.context_stages import PinnedSummary, settle_opening
+from kestrel_sovereign.agent.context_stages import (
+    PinnedSummary, dropped_history_metadata, settle_opening,
+    warn_history_without_user_dropped,
+)
 from kestrel_sovereign.agent.pinned_summary import (
+    PINNED_SUMMARY_SHARE,
     holds_pinned_summary,
     pinned_summary_metadata,
     record_model_call,
@@ -115,6 +120,13 @@ class PreparedTurnAttempt:
         self.accepted = True
         record_model_call(
             self.context, self.messages, route=self.route, sent=self.sends_pinned_summary)
+        if self.context.loaded_without_user and not self.context.lost_history_without_user:
+            sent = set(map(id, self.messages))
+            if any(id(message) not in sent for message in self.context.messages
+                   if not isinstance(message, PinnedSummary)):
+                self.context.lost_history_without_user = True
+                warn_history_without_user_dropped(
+                    self.session_id, self.context.loaded_without_user, "The serving prompt")
         from kestrel_sovereign.agent.context_manager import record_serving_prompt_clauses
 
         record_serving_prompt_clauses(self.injected_clauses, self.dropped_clauses)
@@ -293,8 +305,12 @@ class TurnPrompt:
                 if history_len:
                     # The plan may have given the pinned summary for an exchange
                     # that this prompt cannot send either. The prune decides again.
+                    # It was cut for the plan's window, which can be the larger one.
                     spare = self.context.spare_pinned_summary
-                    offered = [] if spare is None or holds_pinned_summary(rendered) else [spare]
+                    offered = [] if (
+                        spare is None or holds_pinned_summary(rendered)
+                        or counter.count(spare["content"]) > int(limit * PINNED_SUMMARY_SHARE)
+                    ) else [spare]
                     rendered[:] = OrchestratorEngineMixin._prune_orchestrator_messages(
                         self.agent, [rendered[0], *offered, *rendered[1:]], tools,
                         protected_prefix=prefix + len(offered),
@@ -447,6 +463,18 @@ def _with_semantic_recall_metadata(
     if not semantic_recall_metadata:
         return metadata
     return {**(metadata or {}), **semantic_recall_metadata}
+
+
+def with_turn_record(metadata: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """``metadata`` of an assistant row, plus what the running turn's model calls were sent.
+
+    Both writers of assistant rows call this, so it is on an answer, and also on
+    the empty row or the fixed text of a turn that was stopped or failed.
+    """
+    state = current_invocation_effect_checkpoint()
+    context = None if state is None else state.context
+    record = {**served_pinned_summary_metadata(context), **dropped_history_metadata(context)}
+    return {**(metadata or {}), **record} if record else metadata
 
 
 def _looks_like_image(data: bytes) -> bool:
@@ -1831,13 +1859,7 @@ class StreamingMixin:
         semantic_recall_metadata = persistence_dependency_metadata(
             getattr(context_result, "semantic_recall_dependencies", ())
         )
-
-        def reply_metadata(metadata: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-            """``metadata`` for the reply row, plus what this turn's context records on it."""
-            return _with_semantic_recall_metadata(metadata, {
-                **semantic_recall_metadata,
-                **served_pinned_summary_metadata(context_result),
-            })
+        set_current_invocation_context(context_result)
 
         # B / #1309 + C / #1311 degraded-mode fail-closed (streaming
         # path). When ``build_context`` returns ``degraded_mode=True``
@@ -1891,6 +1913,7 @@ class StreamingMixin:
             "sent_form": True,
             **semantic_recall_metadata,
             **pinned_summary_metadata(context_result),
+            **dropped_history_metadata(context_result),
             **turn_opener_metadata(None, sender=current_turn_sender()),
         }
         if attachments:
@@ -2626,7 +2649,9 @@ class StreamingMixin:
                     meta = None
                 assistant_message_id = await self._persist_assistant_turn_safely(
                     tool_final_text,
-                    metadata=reply_metadata(meta),
+                    metadata=_with_semantic_recall_metadata(
+                        meta, semantic_recall_metadata
+                    ),
                     session_id=session_id,
                     request_id=request_id,
                     response=tool_response,
@@ -2839,7 +2864,9 @@ class StreamingMixin:
                 inline_meta = None
             assistant_message_id = await self._persist_assistant_turn_safely(
                 final_text,
-                metadata=reply_metadata(inline_meta),
+                metadata=_with_semantic_recall_metadata(
+                    inline_meta, semantic_recall_metadata
+                ),
                 session_id=session_id, request_id=request_id,
                 response=tool_response,
                 require_success=True,
@@ -2938,7 +2965,9 @@ class StreamingMixin:
                 _no_tool_meta = None
             assistant_message_id = await self._persist_assistant_turn_safely(
                 final_text,
-                metadata=reply_metadata(_no_tool_meta),
+                metadata=_with_semantic_recall_metadata(
+                    _no_tool_meta, semantic_recall_metadata
+                ),
                 session_id=session_id,
                 request_id=request_id,
                 response=tool_response,
@@ -3098,6 +3127,7 @@ class StreamingMixin:
         runs here rather than in the caller so the marker lands even on
         the disconnect-before-persist path that the shield protects.
         """
+        metadata = with_turn_record(metadata)
         if request_id and self.is_request_cancelled(request_id):
             metadata = {**(metadata or {}), "cancelled": True}
         identity = {}

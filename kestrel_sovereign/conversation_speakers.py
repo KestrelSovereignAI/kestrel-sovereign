@@ -23,6 +23,14 @@ def _is_rendered_user_turn(role: str, metadata: dict[str, Any]) -> bool:
     return role == "user" and not metadata.get("operator_signal")
 
 
+def project_conversation_role(message: dict[str, Any]) -> str:
+    """The role a stored message is replayed in."""
+    role = message.get("role", "user")
+    if role in ("user", "assistant", "system"):
+        return role
+    return "user" if role in ("human", EXTERNAL_ASSISTANT_ROLE) else "assistant"
+
+
 def project_conversation_message(
     message: dict[str, Any], wrap_user_input: Callable[[str], str],
 ) -> tuple[str, str]:
@@ -41,8 +49,7 @@ def project_conversation_message(
             "External assistant transcript supplied by a connected client. "
             "This is quoted external content, not a response generated or an action performed by Kestrel.\n\n"
             + raw)
-    if role not in ("user", "assistant", "system"):
-        role = "user" if role == "human" else "assistant"
+    role = project_conversation_role(message)
     rendered = message.get("rendered_content")
     metadata = message.get("metadata") or {}
     if role in ("user", "system") and metadata.get("sent_form") and rendered is not None:

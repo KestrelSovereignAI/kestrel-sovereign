@@ -239,12 +239,13 @@ summary row of another session that a session's own recall shows is therefore
   out of context. Existing rows are not changed.
 - A pinned summary is not always a sent one. `pinned_summary_sent` on the user
   row says whether the turn's plan held the message. The prompt is fitted again
-  for each model call, so `pinned_summary_sent` on the reply row says whether the
-  calls a provider accepted had it: true for all of them, false for none, and
+  for each model call, so `pinned_summary_sent` on the assistant row says whether
+  the calls a provider answered had it: true for all of them, false for none, and
   `"some_calls"` when they differ, for example when tool output took its room
-  after the first call. The reply row's value wins. A reply without the key (a
-  stopped turn, or a dispatcher that sends the plan as it is) leaves the user
-  row's value standing.
+  after the first call. The assistant row's value wins. A turn that was stopped
+  or failed stores it too, on its empty row or its tool checkpoint. A row without
+  the key adds nothing to the plan: no provider had answered, or the dispatcher
+  sends the plan as it is.
 - Each later turn reads the summary from its own row and sends it as one
   message ahead of the history, in the `<retrieved_context>` envelope, escaped.
   Only the row decides those bytes, so the message stays in the cached prefix.
@@ -262,14 +263,18 @@ summary row of another session that a session's own recall shows is therefore
   nothing, so it stays if it fits. The plan and the prompt fitted for the serving
   model both decide this with `prune_around_pinned_summary`, which compares what
   is sent with the summary and without it.
-- A reply whose question was cut may follow the summary, if both fit. The model
-  then sees a reply without its question. The summary is a user message, so the
-  request does not open on the reply. When a later call of the turn drops the
-  summary, the reply goes with it.
+- One reply whose question was cut may follow the summary, if both fit: the last
+  one before the next message from the user, with the results of the tools it
+  called. It can be of an older exchange. The model then sees a reply without its
+  question. The summary is a user message, so the request does not open on the
+  reply. When a later call of the turn drops the summary, the reply goes with it.
+  Its row stays stored, and the next plan loads it again.
 - The plan does not count the live message, so the serving prompt can fail to
   send an exchange that the plan gave the summary for. It then takes the summary
   back, if that fits, by the same rule. It does not when the memories block
-  already shows the summary's row.
+  already shows the summary's row, or when the summary is over the 10% of the
+  serving model's own budget. The summary is not cut again for that model, so one
+  that was cut to size for a larger window usually stays out.
 - The results of this turn's own tools are part of the live turn, so the summary
   goes before any of them is cut. The results of earlier turns are history.
 - A question that matches the summary also gets a clip of it from recall: the
@@ -332,12 +337,23 @@ There are two additional guards:
 
 After any of these cuts, and after a cut the serving prompt makes,
 `settle_opening` decides what the history may open on: a message from the user,
-or a reply that directly follows the pinned summary. Any other reply whose
+or one reply that directly follows the pinned summary. Any other reply whose
 question was cut goes too, since no adapter repairs a request that opens on an
-assistant message. A tool result whose call was cut always goes. A history that
-was not cut for space opens as it was loaded: on the session's own summary, on a
-message the agent sent first, or on a reply when the 50-entry preload ends
-between a question and its answer.
+assistant message. A tool result whose call was cut always goes, and so does a
+reply that lacks the result of a tool it called.
+
+So a history that was loaded without any message from the user is lost whole
+once it is cut, or down to its last reply behind the pinned summary. A turn
+stores the user's message before its reply, so either that write failed or the
+50-entry preload left the message out. The stage that loses the history logs a
+warning with the session id and the number of messages loaded. The turn then
+records `history_without_user_dropped` on the assistant row it stores, and on
+its user row too when the plan was the stage that lost it. No earlier row is
+changed.
+
+A history that was not cut for space opens as it was loaded: on the session's
+own summary, on a message the agent sent first, or on a reply when the 50-entry
+preload ends between a question and its answer.
 
 A single oversized message is emitted as an in-memory head/tail excerpt with a
 pointer to the stored row. The canonical database row is not overwritten.

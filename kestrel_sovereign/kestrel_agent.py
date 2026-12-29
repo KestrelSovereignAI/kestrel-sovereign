@@ -277,6 +277,7 @@ from kestrel_sovereign.agent.event_manager import EventManagerMixin
 from kestrel_sovereign.agent.invocation import (
     bind_async_invocation,
     mark_current_invocation_effect_checkpointed,
+    set_current_invocation_context,
 )
 from kestrel_sovereign.tools.effect_invocation import journal_async_invocation
 from kestrel_sovereign.agent.model_preference import ModelPreferenceMixin
@@ -296,6 +297,7 @@ from kestrel_sovereign.agent.streaming import (
     TurnPrompt,
     _snapshot_post_response_hooks,
     resolve_turn_invocation_context,
+    with_turn_record,
 )
 from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
 from kestrel_sovereign.agent.tool_allowlist import bump_registry_generation
@@ -8866,6 +8868,7 @@ Expected Duration: {expected_duration}
             use_last_identity=use_last_identity or response is not None,
         )
         kwargs = {"session_id": session_id}
+        metadata = with_turn_record(metadata)
         if wake_reply is not None:
             metadata = {**(metadata or {}), **wake_reply_metadata(wake_reply.signal_id)}
         if metadata:
@@ -9177,9 +9180,9 @@ Expected Duration: {expected_duration}
             # already done — ``conversation_history`` above is the session's.
             session_id=session_id,
         )
+        from kestrel_sovereign.agent.context_stages import dropped_history_metadata
         from kestrel_sovereign.agent.pinned_summary import (
             pinned_summary_metadata,
-            served_pinned_summary_metadata,
             unprepared_call_recorder,
         )
         from kestrel_sovereign.agent.semantic_recall import (
@@ -9189,6 +9192,7 @@ Expected Duration: {expected_duration}
         semantic_recall_metadata = persistence_dependency_metadata(
             getattr(context_result, "semantic_recall_dependencies", ())
         )
+        set_current_invocation_context(context_result)
 
         # B / #1309 + C / #1311: degraded-mode fail-closed.
         # ``build_context`` returns ``degraded_mode=True`` when (1) the
@@ -9271,6 +9275,7 @@ Expected Duration: {expected_duration}
             "sent_form": True,
             **semantic_recall_metadata,
             **pinned_summary_metadata(context_result),
+            **dropped_history_metadata(context_result),
             **turn_opener_metadata(signal_wake, sender=current_turn_sender()),
         }
         user_message_id = None
@@ -9578,7 +9583,6 @@ Expected Duration: {expected_duration}
             session_id=session_id,
             metadata={
                 **(semantic_recall_metadata or {}),
-                **served_pinned_summary_metadata(context_result),
                 **({"tool_results": stop_tool_results}
                    if stop_tool_results and not audit_enforcing else {}),
             } or None,

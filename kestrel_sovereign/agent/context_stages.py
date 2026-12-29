@@ -27,7 +27,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from kestrel_sovereign.conversation_speakers import project_conversation_message
+from kestrel_sovereign.conversation_speakers import (
+    project_conversation_message, project_conversation_role,
+)
 from kestrel_sovereign.llm.adapter import LLMAdapter
 
 from .system_prompt_assembler import PromptPreamble
@@ -161,6 +163,28 @@ def latest_exchange(
     return messages[-1:]
 
 
+def _is_from_user(message: Dict[str, Any]) -> bool:
+    """Whether a request may open on it. Tool results come in the user's role, and may not."""
+    return project_conversation_role(message) == "user" and (
+        not LLMAdapter._is_tool_result_turn(message))
+
+
+def _answers_every_tool_call(messages: List[Dict[str, Any]]) -> bool:
+    """Whether each tool call in ``messages`` has its result there, in either wire form."""
+    called, answered = set(), set()
+    for message in messages:
+        called.update(call.get("id") for call in message.get("tool_calls") or ())
+        answered.add(message.get("tool_call_id"))
+        content = message.get("content")
+        for block in content if isinstance(content, list) else ():
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                called.add(block.get("id"))
+            answered.add(block.get("tool_use_id"))
+    return called <= answered
+
+
 def settle_opening(
     history: List[Dict[str, Any]], *, cut: bool, after_slot: bool,
 ) -> List[Dict[str, Any]]:
@@ -169,10 +193,12 @@ def settle_opening(
     Every stage that cuts a history calls this, with whether it did (``cut``)
     and whether the pinned summary goes right before it (``after_slot``). The
     history then opens on a message from the user. Behind the summary, which is
-    a user message, it may open on a reply whose question was cut. Such a reply
-    goes as soon as the summary does: no adapter repairs a request that opens on
-    an assistant message, and providers may refuse it. A tool result opens
-    nothing, because the call it answers is gone.
+    a user message, it may open on one reply whose question was cut: the last
+    before the next message from the user, with the results of the tools it
+    called, if none is missing. Such a reply goes as soon as the summary does:
+    no adapter repairs a request that opens on an assistant message, and
+    providers may refuse it. A tool result opens nothing, because the call it
+    answers is gone.
 
     A history that lost nothing opens as it was loaded, for example on the
     session's own summary.
@@ -180,16 +206,47 @@ def settle_opening(
     if not cut and not (history and getattr(history[0], "question_cut", False)):
         return []
 
-    def opens(message: Dict[str, Any]) -> bool:
-        if message.get("role") == "user":
-            return not LLMAdapter._is_tool_result_turn(message)
-        return after_slot and message.get("role") == "assistant"
-
-    start = next((n for n, message in enumerate(history) if opens(message)), len(history))
+    start = next((n for n, message in enumerate(history) if _is_from_user(message)), len(history))
+    if after_slot:
+        reply = max((n for n in range(start) if history[n].get("role") == "assistant"),
+                    default=start)
+        if _answers_every_tool_call(history[reply:start]):
+            start = reply
     dropped, history[:start] = history[:start], []
     if history and history[0].get("role") == "assistant":
         history[0].question_cut = True
     return dropped
+
+
+#: Metadata key of the rows a turn stores after it lost messages of a history that
+#: was loaded without any from the user.
+HISTORY_WITHOUT_USER_DROPPED_KEY = "history_without_user_dropped"
+
+
+def loaded_without_user(history: List[Dict[str, Any]]) -> int:
+    """How many messages a ``history`` was loaded with, if none is from the user, else 0.
+
+    It has no message to open on, so a cut takes all of it, or all but the reply
+    behind the pinned summary. A turn stores the user's message before its reply,
+    so either that write failed or the load limit left the message out. It is
+    told from the history as loaded: a reply whose question a stage cut is an
+    ordinary one.
+    """
+    return 0 if any(map(_is_from_user, history)) else len(history)
+
+
+def warn_history_without_user_dropped(
+    session_id: Optional[str], loaded: int, stage: str,
+) -> None:
+    logger.warning(
+        "%s dropped history of session %s: %d messages were loaded, none of them from the user",
+        stage, session_id, loaded)
+
+
+def dropped_history_metadata(context: Any) -> Dict[str, bool]:
+    """What a stored user or assistant row records about such a loss."""
+    lost = getattr(context, "lost_history_without_user", False) is True
+    return {HISTORY_WITHOUT_USER_DROPPED_KEY: True} if lost else {}
 
 
 def prune_around_pinned_summary(
@@ -326,6 +383,9 @@ class ContextAssembly:
     #: The same message, when the plan gave it up for the latest exchange.
     spare_pinned_summary: Optional[PinnedSummary] = None
     formatted_history: List[Dict[str, str]] = field(default_factory=list)
+    #: :func:`loaded_without_user`, and whether the plan then cut that history.
+    loaded_without_user: int = 0
+    lost_history_without_user: bool = False
     warnings: List[str] = field(default_factory=list)
     episode_count: int = 0
     memory_count: int = 0

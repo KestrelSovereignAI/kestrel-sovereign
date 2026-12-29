@@ -15,12 +15,14 @@ recall applies.
 A pinned summary is not always a sent one: a turn keeps its pin when the slot
 did not fit. ``pinned_summary_sent`` records which it was. The user row, stored
 before the model is called, says whether the turn's plan held the slot. The
-prompt is fitted again for each model call, so the reply row says whether the
-calls a provider accepted had it, and it overrides the user row: true when all
-of them did, false when none did, and ``some_calls`` when they differ, as when
-tool output takes its room. It is false for a reused Codex thread, which is
-sent only the live message, unless this turn sent it there. A reply stored
-without the key leaves the user row's answer standing.
+prompt is fitted again for each model call, so the assistant row says whether
+the calls a provider answered had it, and it overrides the user row: true when
+all of them did, false when none did, and ``some_calls`` when they differ, as
+when tool output takes its room. It is false for a reused Codex thread, which
+is sent only the live message, unless this turn sent it there. The row of a
+turn that was stopped or failed says so too. An assistant row without the key
+knows nothing beyond the plan: no provider had answered, or the dispatcher
+sends the prompt as planned.
 """
 
 from __future__ import annotations
@@ -35,10 +37,10 @@ from .token_budget import DEFAULT_ALLOCATION
 #: User-turn metadata key naming the summary row pinned for the session.
 PINNED_SUMMARY_KEY = "pinned_summary_id"
 
-#: Metadata key saying whether the turn sent it, on the user and the reply row.
+#: Metadata key saying whether the turn sent it, on the user and the assistant row.
 PINNED_SUMMARY_SENT_KEY = "pinned_summary_sent"
 
-#: Its value on a reply row when the turn's model calls differ.
+#: Its value on an assistant row when the turn's model calls differ.
 SENT_ON_SOME_CALLS = "some_calls"
 
 #: Most of the whole payload budget the slot may take: the standard memories
@@ -94,7 +96,7 @@ def unprepared_call_recorder(context: Any) -> Dict[str, Callable[[List[Dict[str,
 
 
 def served_pinned_summary_metadata(context: Any) -> Dict[str, Union[bool, str]]:
-    """What a stored reply records about the slot, once the turn made a call it knows of."""
+    """What an assistant row records about the slot, once the turn made a call it knows of."""
     if not pinned_summary_metadata(context) or not context.pinned_summary_calls:
         return {}
     had_it = {had for _, had in context.pinned_summary_calls}

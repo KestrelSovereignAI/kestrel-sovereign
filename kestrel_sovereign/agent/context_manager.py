@@ -46,10 +46,12 @@ from .context_stages import (
     emit_content_for_msg,
     finalize_section,
     latest_exchange,
+    loaded_without_user,
     microcompact_tool_results,
     opens_exchange,
     prune_around_pinned_summary,
     settle_opening,
+    warn_history_without_user_dropped,
 )
 from .token_counter import _MODEL_FOR_BUDGET, TokenCounter, get_token_counter
 from .token_budget import TokenBudget, create_budget, DegradedModeError
@@ -244,6 +246,11 @@ class ContextResult:
     # The summary's message, when the plan gave it up for the latest exchange. A
     # serving prompt that cannot send that exchange either takes it back.
     spare_pinned_summary: Optional[PinnedSummary] = None
+    # How many messages were loaded, if none was from the user, and whether a
+    # stage then dropped any. The rows the turn stores record the loss
+    # (``context_stages.dropped_history_metadata``).
+    loaded_without_user: int = 0
+    lost_history_without_user: bool = False
     budget_model: Optional[str] = None
     budgeted_plan_model: Optional[str] = None
     prompt_preamble: Optional[PromptPreamble] = None
@@ -547,6 +554,9 @@ class ContextManager:
             result = await self._commit_and_render_plan(plan)
         finally:
             _MODEL_FOR_BUDGET.reset(token)
+        if result.lost_history_without_user:
+            warn_history_without_user_dropped(
+                session_id, result.loaded_without_user, "The context plan")
         result.budget_model = budget_model
         result.budgeted_plan_model = budgeted_plan_model
         return result
@@ -1100,6 +1110,9 @@ class ContextManager:
             self._final_prune_to_payload_budget(assembly, budget, extra_tokens=tools_tokens)
             if not defer_history_budget else 0
         )
+        assembly.loaded_without_user = loaded_without_user(history)
+        assembly.lost_history_without_user = (
+            len(assembly.formatted_history) < assembly.loaded_without_user)
         if rendered_payload_tokens > budget.total_budget and not window_is_estimated:
             reason = (
                 "rendered non-history context does not fit the model payload "
@@ -1407,6 +1420,8 @@ class ContextManager:
             messages=assembly.messages,
             pinned_summary_id=plan.pinned_summary_id,
             spare_pinned_summary=assembly.spare_pinned_summary,
+            loaded_without_user=assembly.loaded_without_user,
+            lost_history_without_user=assembly.lost_history_without_user,
             total_tokens=plan.total_tokens,
             budget_summary=plan.budget_summary,
             episode_count=assembly.episode_count,
