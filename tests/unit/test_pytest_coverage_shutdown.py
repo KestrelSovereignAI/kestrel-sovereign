@@ -38,14 +38,18 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # the case where the subprocess never returns at all, which is why it is sized
 # for liveness (~7x a healthy run) rather than for performance.
 #
-# The healthy run has since grown. On 2026-12-29 the call took 78-120s in nine
-# CI unit jobs across main and six branches, and went over the old 120s bound
-# once (#3276). The bound is now 3x the slowest of those runs.
+# The healthy run has since grown, and the ~7x above no longer applies. On
+# 2026-12-29 the call took 78-119s in eight CI unit jobs across main and six
+# branches, and a ninth reached the old 120s bound and was killed, so its true
+# duration is unknown (#3276). The bound is now 285s: about 2.4x the slowest
+# completed run, and the most the unit tier allows, since the marker below
+# (bound + 15s) must stay within the tier's longest-test ceiling of 300s
+# (`budget-basis(unit)` in ci.yml, enforced by tests/unit/conftest.py).
 #
 # LINGERING_THREAD_SECONDS only has to outlast SUBPROCESS_TIMEOUT_SECONDS so a
 # genuinely wedged subprocess is still bounded rather than hanging CI.
-LINGERING_THREAD_SECONDS = 900.0
-SUBPROCESS_TIMEOUT_SECONDS = 360
+LINGERING_THREAD_SECONDS = 600.0
+SUBPROCESS_TIMEOUT_SECONDS = 285
 
 
 @pytest.mark.parametrize("plugin_autoload", [False, True])
