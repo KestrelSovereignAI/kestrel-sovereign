@@ -282,6 +282,10 @@ Merge your own PR when **all** of these hold:
   with **a printed verdict** and no unaddressed P1
 - every finding you fixed has a test that fails without the fix
 
+Two exceptions come before the gates: a decision Jason has said he keeps, and a
+fix whose disclosure needs a ruling (see § Keep going; take questions to the
+right Kestrel agent).
+
 Choose the merge method based on the commits. Squash exploratory commits that
 form one change. To preserve meaningful, tested commits, use GitHub's default
 merge commit; `scripts/docs_verify.py audit --activity` reads its PR number.
@@ -323,7 +327,8 @@ Ask one agent, the right one. Don't fan a question out to the whole team.
 **Finished work does not wait on Jason.** Unless he has said he keeps the
 decision, pushing, opening and merging your own PR need no one's permission:
 the gates in § Closing your own loop are the approval. A fix for a privately
-reported vulnerability follows SECURITY.md before anything goes public. Beyond
+reported vulnerability is the exception: ask Meridian how and when it is
+disclosed before anything about it is pushed to a public repo. Beyond
 your own PR, a decision with an owner other than Jason in this table is not
 his, even when it publishes a package or puts a fix on prod, unless he has said
 he keeps it. Ask the owner, act on the answer, and tell Jason what was done. A
@@ -463,7 +468,7 @@ GITHUB_HUMAN_REVIEWER=username    # Human for blocked issues (optional)
 
 ### Refreshing your dev checkout
 
-After someone else lands a PR you need locally — or after your own PR merges and you want the agents on a dev host you own to pick it up — run a single verb. On the shared production host, a fix reaches the fleet only as § Keep going says: Emma decides, and Vigil runs the update and the restart.
+After someone else lands a PR you need locally — or after your own PR merges and you want the agents on a dev host you own to pick it up — run a single verb. On the shared production host, don't run it: every update there is a prod update, so Emma decides and Vigil runs it.
 
 ```bash
 kestrel update                    # git pull + install + reconcile + feature sync + restart all agents
