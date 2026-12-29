@@ -436,12 +436,11 @@ leaves that retirement to a Stop, takeover, handback, release or revocation
 that has fenced the session since the refused request read it. A Stop,
 takeover or handback that fenced just before the refused request read it, and
 has not yet recorded itself, can still be superseded by that retirement. It
-returns 409 `visual_conflict` before it records anything, and the lease is
-retired either way. Sending the same request again is safe and completes it.
-The console reports that the operation did not complete; it sends a Stop again
-only as a new request once status is refreshed, and resends a takeover or
-handback as the original request (rv-3712-8; #4781 tracks closing the window).
-Stop, takeover
+fails with 409 `visual_conflict`, or with 503 `visual_outcome_unknown` when its
+own call to the machine was in flight, and the lease is retired either way.
+Sending the same Stop or takeover again is safe and completes it; a handback
+is refused again while the location is not granted (rv-3712-8; #4781 tracks
+closing the window). Stop, takeover
 and release do not need the location to be granted: each only reduces what the
 remote machine receives, and refusing one would strand a paid remote machine.
 Release of an admitted session is never refused because its location is no
