@@ -1,12 +1,33 @@
 """One speaker and byte projection for stored conversation history."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from kestrel_sovereign.prompt_templates import user_prompt_template
 from kestrel_sovereign.security.input_guardrails import strip_user_input_wrapper
 
 EXTERNAL_ASSISTANT_ROLE = "external_assistant"
+
+
+class ContextHistory(list[dict[str, Any]]):
+    """Chronological history with evidence of older replayable rows.
+
+    Keep the evidence on the window, never in a stored message or its metadata.
+    An exactly full window alone says nothing about who opened the session.
+    """
+
+    def __init__(
+        self, rows: Iterable[dict[str, Any]] = (), *, load_cut: bool = False,
+    ):
+        super().__init__(rows)
+        self.load_cut = load_cut
+
+    @classmethod
+    def window(cls, rows: Sequence[dict[str, Any]], limit: int) -> "ContextHistory":
+        """Bound an already-visible in-memory history."""
+        if limit <= 0:
+            return cls()
+        return cls(rows[-limit:], load_cut=limit < len(rows))
 
 
 def is_untrusted_conversation_speaker(role: str) -> bool:

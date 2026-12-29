@@ -13,7 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT, ContextManager
+from kestrel_sovereign.agent.context_manager import (
+    CONTEXT_HISTORY_LIMIT, ContextManager, load_context_history,
+)
 from kestrel_sovereign.agent.context_stages import (
     ContextAssembly,
     ContextBuildMode,
@@ -40,8 +42,8 @@ async def say(chat, text: str, session_id: str | None = None, role: str = "assis
 
 
 async def plan(chat, query: str, **kwargs):
-    history = await chat.privacy_agent.get_conversation_history(
-        limit=CONTEXT_HISTORY_LIMIT, session_id=chat.session_id)
+    history = await load_context_history(
+        chat.privacy_agent.get_conversation_history, session_id=chat.session_id)
     return await chat.manager.build_context_plan(
         query=query, constitution="Synthetic constitution.", include_rag=False,
         conversation_history=history, session_id=chat.session_id,
@@ -99,6 +101,20 @@ async def test_a_row_pruned_from_the_window_is_still_recalled(chat, monkeypatch)
     assert CODE in assembly.dynamic_user_context
     assert len(excluded) == 1, "the estimate already left the pruned row alone"
     assert excluded[0] and fact not in excluded[0]
+
+
+async def test_a_reply_detached_by_loading_can_still_be_recalled(chat):
+    await say(chat, "An earlier question.", role="user")
+    fact = await say(chat, FACT)
+    for n in range(CONTEXT_HISTORY_LIMIT - 1):
+        await chat.privacy_agent.add_conversation(
+            ("user", "assistant")[n % 2], f"Local row {n}", session_id=chat.session_id)
+
+    built = await plan(chat, asks_for("amber"))
+    assert CODE not in sent_history(built.assembly)
+    assert CODE in built.assembly.dynamic_user_context
+    assert built.pruned_span.dropped_ids == [fact]
+    assert fact in built.memory_access_ids
 
 
 async def test_a_row_cut_to_fit_the_window_is_still_recalled(chat, monkeypatch):
