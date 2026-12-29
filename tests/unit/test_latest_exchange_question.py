@@ -16,7 +16,8 @@ from kestrel_sovereign.security.input_guardrails import strip_user_input_wrapper
 from tests.unit.test_continuity_sent_form_follow_ups import asks_for
 from tests.unit.test_pinned_summary_slot import (  # noqa: F401 (fixture)
     FACT, FOLLOW_UP, LARGE_EXCHANGES, OVER_THE_PLANS_SLICE, add_summary, assert_sendable,
-    chat, large_exchange, replayed_message, served, stored_history, tool_call, words,
+    chat, fill_live_tokens, large_exchange, live_message, replayed_message, served,
+    stored_history, tool_call, words,
 )
 from tests.unit.test_replay_without_retrieved_context import long_summary
 
@@ -67,7 +68,7 @@ def assert_history(history, expected, slot, whole):
 
 
 async def check_served(monkeypatch, planned, text, expected, slot, whole, *, raw=False):
-    live = {"role": "user", "content": text}
+    live = live_message(text, planned.assembly.dynamic_user_context)
     uncut = [slot, *whole] if slot is not None else whole
     prepared, recorded = await served(
         monkeypatch, planned, live, history=uncut if raw else None)
@@ -140,8 +141,7 @@ async def test_last_token_that_leaves_the_mark_or_the_reply(
     room = planned.total_budget - counter.count_messages(around)
     assert room > 0
     tokens = room + counter.count(FOLLOW_UP) + extra
-    text = " word" * tokens
-    assert counter.count(text) == tokens
+    text = fill_live_tokens(counter, tokens)
     sent = await check_served(monkeypatch, planned, text, expected, slot, whole)
     if system == 0.7:
         assert sent == await check_served(
@@ -170,7 +170,7 @@ async def test_a_cut_question_preserves_escaped_ends_and_original_row(chat, monk
     body = strip_user_input_wrapper(text)
     assert body.startswith(strip_user_input_wrapper(wrap_user_input(start)))
     assert body.endswith(strip_user_input_wrapper(wrap_user_input(end)))
-    live = {"role": "user", "content": assembly.dynamic_user_context + FOLLOW_UP}
+    live = live_message(FOLLOW_UP, assembly.dynamic_user_context)
     prepared, _ = await served(monkeypatch, chat.built, live)
     assert_sendable(prepared.messages)
     assert prepared.messages[1:-1] == assembly.messages

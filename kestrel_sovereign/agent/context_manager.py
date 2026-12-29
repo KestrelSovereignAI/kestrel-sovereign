@@ -24,6 +24,8 @@ from functools import partial
 from typing import Awaitable, Callable, Collection, List, Dict, Any, Optional, Tuple, TYPE_CHECKING
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.prompt_templates import user_prompt_template
+from kestrel_sovereign.security.input_guardrails import wrap_user_input
 from kestrel_sovereign.storage.db.interface import DatabaseError
 
 from .context_builder import ContextBuilder, _count_tool_schema_tokens
@@ -2398,7 +2400,11 @@ class ContextManager:
         count = self.counter.count_messages
         fixed = tokens - count(assembly.messages)
         system = {"role": "system", "content": assembly.system_prompt}
-        live = {"role": "user", "content": assembly.dynamic_user_context + query}
+        # Serving cannot shed history again after a durable commit. Charge
+        # the same template, escaped user boundaries and retrieved context
+        # as the streaming and non-streaming paths before accepting the fit.
+        live = {"role": "user", "content": user_prompt_template().format(
+            context=assembly.dynamic_user_context, query=wrap_user_input(query))}
 
         def fits(candidate: List[Dict]) -> bool:
             return (count(candidate) <= ceiling
@@ -3017,8 +3023,6 @@ class ContextManager:
         counts the SAME bytes the LLM will see. Retained as a method for the
         lumpy-anchor tests that call it directly.
         """
-        from kestrel_sovereign.security.input_guardrails import wrap_user_input
-
         return emit_content_for_msg(msg, wrap_user_input)
 
     def _lumpy_anchor(

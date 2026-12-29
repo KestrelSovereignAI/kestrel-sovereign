@@ -52,6 +52,7 @@ from kestrel_sovereign.llm.codex_app_server import CodexAppServerRuntimeChanged
 from kestrel_sovereign.llm.gemini_contents import to_gemini_contents
 from kestrel_sovereign.llm.output_ceiling import attach_stop_reason
 from kestrel_sovereign.llm.streaming import PromptAttempt, StreamingMixin as LLMStreamingMixin
+from kestrel_sovereign.prompt_templates import user_prompt_template
 from kestrel_sovereign.security.input_guardrails import append_security_addendum, wrap_user_input
 from kestrel_sovereign.storage.db import QueryError
 from kestrel_sovereign.storage.session_grouping import shared_session_id
@@ -909,6 +910,21 @@ SENT_OF_THEM = {
 #: The plan holds history to a smaller slice than a serving prompt does. These two
 #: exchanges are over that slice and fit the payload once the summary goes.
 OVER_THE_PLANS_SLICE = {(0.3, (0.02, 0.6)), (0.3, (0.6, 0.02))}
+
+
+def live_message(query: str, context: str = "") -> dict:
+    """Use the same wrapper and template as streaming and non-streaming turns."""
+    return {"role": "user", "content": user_prompt_template().format(
+        context=context, query=wrap_user_input(query))}
+
+
+def fill_live_tokens(counter, tokens: int) -> str:
+    """Measure the complete rendered turn, including both boundary tags."""
+    unit = " word"
+    framing = counter.count(live_message(unit)["content"]) - 1
+    query = unit * (tokens - framing)
+    assert counter.count(live_message(query)["content"]) == tokens
+    return query
 
 
 def stored_history(chat, monkeypatch) -> list:
@@ -2008,11 +2024,11 @@ async def test_a_reply_that_goes_with_the_slot_stays_stored_and_is_planned_again
     count = chat.manager.counter.count_messages
     fixed = count([{"role": "system", "content": trial.system_prompt},
                    trial.pinned_summary, trial.messages[-1], {"role": "user", "content": ""}])
-    query = " word" * (chat.built.total_budget - fixed)
+    query = fill_live_tokens(chat.manager.counter, chat.built.total_budget - fixed)
     first = await chat.plan(query)
     assert named(first.messages) == "Sa"
     slot, reply = first.messages
-    live = {"role": "user", "content": query + " word"}
+    live = live_message(query + " word")
 
     prepared, recorded = await served(monkeypatch, chat.built, live)
 
