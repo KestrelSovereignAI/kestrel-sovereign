@@ -312,21 +312,23 @@ Agent".
 |---|---|
 | Strategy, product direction, architecture, a design or policy ruling, a choice between options | **Meridian** (architect) |
 | Development management for Kestrel and Frinz: priorities, who owns what, which lane or session takes a job, dispatch | **Emma** |
-| Whether reviewed work goes out: push a branch, open a PR, file issues, publish a package, put a fix on prod, change an agent's tool permissions | **Emma** (with Nellie's audit when it loosens a fence) |
+| Whether work goes out beyond your own PR: publish a package, put a fix on prod, change an agent's tool permissions (this row, not Meridian's, covers permission changes) | **Emma**, who gets Nellie's audit when it loosens a fence. Vigil runs the update and restart that a prod fix needs |
 | How a Talon job the fleet dispatched is implemented: its run state, its branch | **Claw** (dispatches the fleet's Talon work on Emma's orders) |
 | An independent second opinion: auditing evidence, a ruling that loosens a fence, whether a finding is real | **Nellie** (critic) |
 | Fleet health, restarts, daily operations | **Vigil** |
-| Money, accounts, signatures, consent to share private data | Jason, through the operator session |
+| Money, accounts, signatures, consent to share private data, a decision Jason has said he keeps | Jason, through the operator session, which keeps the list of what he has kept |
 
 Ask one agent, the right one. Don't fan a question out to the whole team.
 
-**Finished work does not wait on Jason.** If a decision has an owner in this
-table, it is not his, even when it ships code, publishes a package or restarts
-prod. Ask the owner, act on the answer, and tell Jason what was done. A list of
-yes-or-no questions for Jason about pushes, releases or deploys is the failure
-this section exists to prevent: on 2026-12-28 an operator session held a dozen
-reviewed changes for him that he could not answer and had never asked to
-decide.
+**Finished work does not wait on Jason.** Pushing, opening and merging your own
+PR need no one's permission: the gates in § Closing your own loop are the
+approval. Beyond that, a decision with an owner in this table is not Jason's,
+even when it publishes a package or puts a fix on prod, unless he has said he
+keeps it. Ask the owner, act on the answer, and tell Jason what was done. A
+list of yes-or-no questions for Jason about pushes, releases or deploys is the
+failure this section exists to prevent: on 2026-12-28 an operator session held
+a dozen reviewed changes for him that he could not answer and had never asked
+to decide.
 
 ### How to ask
 
