@@ -1817,18 +1817,15 @@ async def test_codex_gets_the_slot_on_a_fresh_thread_and_not_on_a_reused_one(cha
     assert fresh.index(HEAD) < fresh.index(asks_for("amber")) < fresh.index("Current message:")
 
 
-#: Nine facts at the head of a long summary, as a summarizer that lists them writes it.
-VAULT_CODES = [f"SYN-{vault}{vault}{vault}{vault}" for vault in range(1, 10)]
+def vault_facts(first: int, last: int) -> tuple[list[str], str]:
+    """Synthetic codes, and a sentence that states them."""
+    codes = [f"SYN-{n}{n}{n}{n}" for n in range(first, last + 1)]
+    return codes, "; ".join(
+        f"synthetic vault {n} uses code {code}" for n, code in enumerate(codes, start=first)) + "."
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the turn that surfaces the summary shows a 200-character clip of it, and a reused "
-    "thread is sent no slot, so the thread never holds the whole summary"))
-async def test_a_reused_codex_thread_holds_every_summary_fact_after_the_first_turn(chat):
-    """What the adapter put on one thread over two turns, without a reset."""
-    facts = "; ".join(f"synthetic vault {n} uses code {code}"
-                      for n, code in enumerate(VAULT_CODES, start=1))
-    await add_summary(chat, f"[COMPACTED CONTEXT] {facts}. {long_summary()}"[:SUMMARY_CHARS])
+async def held_by_one_codex_thread(chat, codes: list[str]) -> list[str]:
+    """Which codes the adapter put on one thread over two turns, without a reset."""
     adapter = _adapter_with(_TEXT_TURN)
     for query in ("What code does synthetic vault 1 use?", FOLLOW_UP):
         assembly, sent = await chat.turn(query)
@@ -1840,8 +1837,28 @@ async def test_a_reused_codex_thread_holds_every_summary_fact_after_the_first_tu
     if sum(method == "thread/start" for method, _ in calls) != 1:
         pytest.fail("the second turn must reuse the thread", pytrace=False)
     on_thread = str([params["input"] for method, params in calls if method == "turn/start"])
-    held = [code for code in VAULT_CODES if code in on_thread]
-    assert held == VAULT_CODES, f"the thread holds {len(held)} of {len(VAULT_CODES)}: {held}"
+    return [code for code in codes if code in on_thread]
+
+
+async def test_a_reused_codex_thread_holds_every_summary_fact_after_the_first_turn(chat):
+    """Nine facts at the head of a long summary, as a summarizer that lists them writes it."""
+    codes, facts = vault_facts(1, 9)
+    await add_summary(chat, f"[COMPACTED CONTEXT] {facts} {long_summary()}"[:SUMMARY_CHARS])
+    assert await held_by_one_codex_thread(chat, codes) == codes
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "the turn that recalls a summary shows as much of it as the memories budget holds, and a "
+    "reused thread is sent no slot, so the thread never holds a fact past that cut (#4800)"))
+async def test_a_reused_codex_thread_holds_a_summary_fact_past_the_cut(chat):
+    """One fact at the head, so that recall finds the summary, and one at its tail."""
+    (head, tail), _ = vault_facts(1, 2)
+    text = f"[COMPACTED CONTEXT] synthetic vault 1 uses code {head}. {long_summary()}"
+    await add_summary(chat, f"{text[:SUMMARY_CHARS]} synthetic vault 2 uses code {tail}.")
+    held = await held_by_one_codex_thread(chat, [head, tail])
+    if head not in held:
+        pytest.fail("recall must show the head of the summary", pytrace=False)
+    assert held == [head, tail]
 
 
 # --- What the stored turn says was sent -------------------------------------

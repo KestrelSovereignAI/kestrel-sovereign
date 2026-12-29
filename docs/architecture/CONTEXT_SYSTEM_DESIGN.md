@@ -220,6 +220,35 @@ the serving model's window is unknown, no history row is excluded: showing a row
 twice is better than losing it. A prune at serving time, for example after a
 fallback to a smaller model, is not seen by this check.
 
+The memories block shows up to five recalled rows. Each shows at most its first
+200 characters, except a summary row: the system row that compaction, a
+conversation summary or a durable salvage leaves in place of the rows it takes
+out of context. That row is the only way those rows come back without a search,
+so it is shown whole when it fits. Every cut is marked with how much is shown
+(`... [cut: 200 of 1,340 characters shown]`), and made before escaping. Summary
+text is escaped as user text is, because a summarizer can copy a forged
+delimiter out of a user turn.
+
+A long summary does not push the other memories out. It is cut until the first
+three of the others that would show without it still do, or all of them if there
+are fewer. Three things follow in a small window:
+
+- A summary is never cut below 200 characters. When that and three others do not
+  fit, others give way. For another session's summary that is one turn, since
+  once it is pinned (below) it takes no memory's place. One that is not pinned,
+  such as the session's own, takes the place on every turn that matches it, as
+  any other row of 200 characters would. This starts at a recall budget of about
+  390 tokens when the other rows are long, which is a window of 8k in a new
+  session.
+- If not even one other memory would be left, the summary is left out instead.
+  It is not pinned then, so a session with a recall budget that small goes
+  without it on every turn that also matches another memory.
+- A second summary keeps room for 200 characters of its own, so a longer or
+  better match does not hide it. When there is no room for that beside the first
+  and the three others, it is left out of that turn. If the first is then
+  pinned, it no longer competes. If not (it is the session's own, or the session
+  already has a pin), the second shows only for a question it matches better.
+
 The memory retriever is invoked read-only from context assembly. Retrieval
 results are transport material for this turn; they do not mutate the user's
 canonical utterance.
@@ -286,14 +315,15 @@ summary row of another session that a session's own recall shows is therefore
   goes before any of them is cut. The results of earlier turns are history.
 - A question that matches the summary also gets a clip of it from recall: the
   row's first 200 characters, marked `[clip of pinned summary <row id>]`, with
-  the row's own time. The summary's message does not reach the model on every
+  the row's own time and the mark of any cut. The summary's message does not reach the model on every
   route: a reused Codex thread is sent only the live message, and a smaller
   serving window can drop it. The clip shows only when recall would have
   returned the row had it not been left out, after the same withheld and
   superseded checks. It has a place on top of the usual five memories and comes
   last, so those stay byte for byte as they are without it, and when recall's
-  tokens run out the clip is what is left out. It costs about 90 tokens for
-  English prose. A question that does not match gets no clip.
+  tokens run out the clip is what is left out. That includes every turn on which
+  another summary is recalled and cut, since that one uses the room that is left.
+  The clip costs about 100 tokens for English prose. A question that does not match gets no clip.
 - With an embedding service, recall asks the answerability judge about the
   pinned row in a call of its own, after the call for the other rows. The
   judge reads the same text of it as of any row, its first 1,200 characters.
@@ -314,9 +344,10 @@ summary row of another session that a session's own recall shows is therefore
 
 A resumed Codex thread is sent only the live message, so it does not get this
 message, and `pinned_summary_sent` is false, unless an earlier call of the same
-turn sent the summary to that thread. It holds only what the recalling
-turn showed, a 200-character excerpt of the summary. A fresh thread is reseeded
-with the pinned summary and the history.
+turn sent the summary to that thread. It holds only what the recalling turn
+showed: the whole summary, or its beginning when it was cut to fit. A fact past
+that cut does not reach the thread, except through `search_memory`. A fresh
+thread is reseeded with the pinned summary and the history.
 
 ### 6. Select cache-stable history with lumpy pruning
 
