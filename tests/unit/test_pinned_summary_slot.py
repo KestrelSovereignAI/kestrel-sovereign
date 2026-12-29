@@ -1800,9 +1800,6 @@ async def test_codex_gets_the_slot_on_a_fresh_thread_and_not_on_a_reused_one(cha
 VAULT_CODES = [f"SYN-{vault}{vault}{vault}{vault}" for vault in range(1, 10)]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the turn that surfaces the summary shows a 200-character clip of it, and a reused "
-    "thread is sent no slot, so the thread never holds the whole summary"))
 async def test_a_reused_codex_thread_holds_every_summary_fact_after_the_first_turn(chat):
     """What the adapter put on one thread over two turns, without a reset."""
     facts = "; ".join(f"synthetic vault {n} uses code {code}"
@@ -1998,23 +1995,27 @@ async def test_a_reply_that_goes_with_the_slot_stays_stored_and_is_planned_again
     monkeypatch.setattr(serving_module, "is_durable_salvage_enabled", lambda: True)
     await add_summary(chat, FACT + long_summary() * 5)
     await chat.turn(asks_for("amber"))
-    chat.constitution = words(chat, 0.6)
-    for row in large_exchange(chat, 0.4, 0.02):
+    chat.constitution = words(chat, 0.3)
+    for row in large_exchange(chat, 0.02, 0.6):
         await chat.privacy_agent.add_conversation(
             row["role"], row["content"], session_id=chat.session_id)
-    stored, first = await chat.stored_rows(), await chat.plan(FOLLOW_UP)
+    # Leave room for the whole reply behind the slot, but not even a cut
+    # question's mark. One more token then costs the slot and its reply.
+    stored, trial = await chat.stored_rows(), await chat.plan(FOLLOW_UP)
+    count = chat.manager.counter.count_messages
+    fixed = count([{"role": "system", "content": trial.system_prompt},
+                   trial.pinned_summary, trial.messages[-1], {"role": "user", "content": ""}])
+    query = " word" * (chat.built.total_budget - fixed)
+    first = await chat.plan(query)
     assert named(first.messages) == "Sa"
     slot, reply = first.messages
-    count = chat.manager.counter.count_messages
-    live = {"role": "user", "content": FOLLOW_UP + " word" * (
-        chat.built.total_budget - count([slot, reply]) - count(
-            [{"role": "system", "content": first.system_prompt}]) + 50)}
+    live = {"role": "user", "content": query + " word"}
 
     prepared, recorded = await served(monkeypatch, chat.built, live)
 
     assert prepared.messages[1:-1] == [] and recorded is False
     assert await chat.stored_rows() == stored
-    assert (await chat.plan(FOLLOW_UP)).messages == [slot, reply]
+    assert (await chat.plan(query)).messages == [slot, reply]
 
 
 # --- A history with no message from the user ----------------------------------
