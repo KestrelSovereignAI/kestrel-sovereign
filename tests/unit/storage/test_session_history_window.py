@@ -23,10 +23,12 @@ from pathlib import Path
 
 import pytest
 
-from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT
+from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT, load_context_history
+from kestrel_sovereign.features.privacy.feature import PrivacyAgent
 from kestrel_sovereign.privacy import PrivacyMode
 from kestrel_sovereign.storage.async_conversation_store import AsyncConversationStore
 from kestrel_sovereign.storage.async_database import AsyncDatabase
+from kestrel_sovereign.storage.encryption import DecryptionError
 from kestrel_sovereign.storage.privacy_wrapper import PrivacyEnforcingStorage
 from kestrel_sovereign.storage.session_id_column import column_session_id
 
@@ -82,6 +84,57 @@ async def _insert_run(store, minutes, session_id=None) -> list[int]:
 async def _history_ids(store, session_id, limit) -> list[int]:
     history = await store.get_conversation_history(limit, session_id=session_id)
     return [entry["id"] for entry in history]
+
+
+@pytest.mark.asyncio
+class TestOpeningBoundary:
+    @pytest.mark.parametrize("session", [UUID_A, None])
+    async def test_unreadable_lookbehind_is_never_decrypted(self, store, session):
+        await _insert(store, 0, UUID_A, enc=True)
+        ids = await _insert_run(store, range(1, 1 + CONTEXT_HISTORY_LIMIT), UUID_A)
+        with pytest.raises(DecryptionError):
+            await store.get_conversation_history(CONTEXT_HISTORY_LIMIT + 1, session_id=session)
+        history = await load_context_history(store.get_conversation_history, session_id=session)
+        assert history.load_cut is True
+        assert [row["id"] for row in history] == ids
+
+    @pytest.mark.parametrize("session", [UUID_A, None])
+    @pytest.mark.parametrize("visible", [False, True])
+    async def test_only_older_visible_members_count_as_a_cut(self, store, session, visible):
+        await _insert(store, 0, UUID_A, excluded_from_context=not visible)
+        await _insert(store, 1, UUID_A, excluded_from_context=True)
+        await _insert(store, 2, UUID_A, excluded_from_context=True)
+        last = await _insert(store, 3, UUID_A)
+        history = await store.get_conversation_history(2, session_id=session)
+        assert history.load_cut is visible
+        assert [row["id"] for row in history] == [last]
+
+    @pytest.mark.parametrize("reader", [PrivacyAgent, PrivacyEnforcingStorage])
+    async def test_isolated_load_measures_its_own_buffer_only(self, store, reader):
+        await _insert_run(store, range(CONTEXT_HISTORY_LIMIT + 1), UUID_A)
+        isolated = reader(store, PrivacyMode.ISOLATED)
+        for n in range(CONTEXT_HISTORY_LIMIT):
+            await isolated.add_conversation("user", f"local {n}", session_id=UUID_A)
+        read = isolated.get_conversation_history
+        assert await read(limit=0, session_id=UUID_A) == []
+        whole = await load_context_history(read, session_id=UUID_A)
+        assert not whole.load_cut and whole[0]["content"] == "local 0"
+        await isolated.add_conversation("assistant", "latest", session_id=UUID_A)
+        tail = await load_context_history(read, session_id=UUID_A)
+        assert tail.load_cut and tail[:-1] == whole[1:]
+        assert tail[-1]["content"] == "latest"
+
+    @pytest.mark.parametrize("size", [49, 50, 51])
+    async def test_plain_list_readers_keep_the_same_session_and_limit(self, store, size):
+        ids = await _insert_run(store, range(size), UUID_A)
+        await _insert(store, size, UUID_B)
+
+        async def legacy_read(*, limit, session_id):
+            return list(await store.get_conversation_history(limit, session_id=session_id))
+
+        history = await load_context_history(legacy_read, session_id=UUID_A)
+        assert history.load_cut is (size > CONTEXT_HISTORY_LIMIT)
+        assert [row["id"] for row in history] == ids[-CONTEXT_HISTORY_LIMIT:]
 
 
 class TestALongSessionYieldsItsNewestRows:

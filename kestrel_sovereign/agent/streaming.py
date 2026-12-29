@@ -40,7 +40,7 @@ from kestrel_sovereign.agent.invocation import (
     mark_current_invocation_effect_checkpointed,
     set_current_invocation_context,
 )
-from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT, ContextResult
+from kestrel_sovereign.agent.context_manager import ContextResult, load_context_history
 from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
 from kestrel_sovereign.agent.salvage import is_durable_salvage_enabled
 from kestrel_sovereign.agent.system_prompt_assembler import (
@@ -1790,8 +1790,8 @@ class StreamingMixin:
         await show_record_change_on_turn(self, session_id=session_id)
 
         # Get session-filtered conversation history
-        history = await self.privacy_agent.get_conversation_history(
-            limit=CONTEXT_HISTORY_LIMIT,
+        history = await load_context_history(
+            self.privacy_agent.get_conversation_history,
             session_id=session_id,
         )
 

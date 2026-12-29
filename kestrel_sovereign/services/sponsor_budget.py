@@ -29,10 +29,23 @@ class SponsorSnapshot(BudgetSnapshot):
 
 
 class SponsorBudget:
-    def __init__(self, campaign: str):
+    # A receipt may reach a host before its first schema upgrade. A zero
+    # dispatched amount alone does not distinguish a free send from an
+    # older full-price claim. Only an explicit delivery deadline binds it.
+    _CLAIM_LIMITS = """
+        ceiling, (to_jsonb(e)->>'dispatched')::bigint AS dispatched,
+        (to_jsonb(e)->>'dispatch_until') IS NOT NULL AS has_deadline
+    """
+
+    def __init__(self, campaign: str, *, delivery_rate_micros: int | None = None):
         if not campaign.strip():
             raise ValueError("Missing campaign")
         self.campaign = campaign
+        # Only a reviewed, fixed tariff can settle below the positive hold.
+        # Missing evidence keeps the original full-ceiling behavior.
+        self.delivery_rate_micros = (
+            None if delivery_rate_micros is None else validate_micros(delivery_rate_micros)
+        )
 
     @staticmethod
     async def install(conn: asyncpg.Connection) -> None:
@@ -307,6 +320,9 @@ class SponsorBudget:
         """Recheck a fresh upper bound and the route's deadline immediately before each effect."""
         if not validate_micros(required):
             raise ValueError("Positive upper bound required")
+        rate = self.delivery_rate_micros if item is Expense.DELIVERY else None
+        if rate is not None and rate > required:
+            return False
         await self.lock(conn)
         view = await self.snapshot(conn)
         now = await conn.fetchval("SELECT clock_timestamp()")
@@ -328,18 +344,21 @@ class SponsorBudget:
             )
         )
 
-        if (
-            claimed
-            and item is Expense.MODEL
-            and await self.provider_limit(conn) is not None
+        if claimed and (
+            rate is not None
+            or (item is Expense.MODEL and await self.provider_limit(conn) is not None)
         ):
+            # A delivery is a single dispatch. Bind its reviewed amount and
+            # deadline inside this claim, before any send or later restart.
             await conn.execute(
-                """UPDATE kestrel_sponsor_expenses SET dispatch_until=$4
+                """UPDATE kestrel_sponsor_expenses
+                      SET dispatch_until=$4, dispatched=COALESCE($5, dispatched)
                      WHERE campaign=$1 AND operation=$2 AND component=$3""",
                 self.campaign,
                 operation,
                 item.value,
                 min(expires_at, window.ends_at),
+                rate,
             )
         return claimed
 
@@ -449,6 +468,10 @@ class SponsorBudget:
 
     @staticmethod
     def _authorized_maximum(row, item: Expense, provider_limit: int | None) -> int:
+        if item is Expense.DELIVERY and row["has_deadline"]:
+            if row["dispatched"] is None or not 0 <= row["dispatched"] <= row["ceiling"]:
+                raise BudgetConflict("Invalid delivery authorization")
+            return row["dispatched"]
         if item is Expense.MODEL and provider_limit is not None:
             return min(provider_limit, row["dispatched"])
         return row["ceiling"]
@@ -456,12 +479,12 @@ class SponsorBudget:
     async def reconcile(
         self, conn: asyncpg.Connection, operation: bytes, item: Expense, actual: int
     ) -> bool:
-        """Settle a known result once. Zero releases unclaimed work or a confirmed no-charge failure."""
+        """Settle a known result once. Zero releases unclaimed work or a confirmed no-charge result."""
         validate_micros(actual)
         await self.lock(conn)
         row = await conn.fetchrow(
-            """
-            SELECT ceiling,actual,claimed_at,(to_jsonb(e)->>'dispatched')::bigint AS dispatched
+            f"""
+            SELECT actual,claimed_at,{self._CLAIM_LIMITS}
               FROM kestrel_sponsor_expenses e
              WHERE campaign=$1 AND operation=$2 AND component=$3 FOR UPDATE
         """,
@@ -475,8 +498,6 @@ class SponsorBudget:
             if row["actual"] != actual:
                 raise BudgetConflict("Conflicting settlement")
             return False
-        # A receipt can arrive on an older database before the first model
-        # host upgrades it. Delivery uses only its original claimed ceiling.
         provider_limit = (
             await self.provider_limit(conn) if item is Expense.MODEL else None
         )
@@ -507,11 +528,12 @@ class SponsorBudget:
         return True
 
     async def confirm_delivery(self, conn: asyncpg.Connection, receipt: bytes) -> bool:
-        """Charge the full reserved delivery bound on definitive delivery evidence."""
+        """Settle a matched receipt at the rate authorized by the sending host."""
         self._transaction(conn)
         row = await conn.fetchrow(
-            """
-            SELECT operation,ceiling FROM kestrel_sponsor_expenses
+            f"""
+            SELECT operation,{self._CLAIM_LIMITS}
+              FROM kestrel_sponsor_expenses e
              WHERE campaign=$1 AND receipt=$2 AND component=$3
         """,
             self.campaign,
@@ -520,9 +542,8 @@ class SponsorBudget:
         )
         if row is None:
             return False
-        return await self.reconcile(
-            conn, row["operation"], Expense.DELIVERY, row["ceiling"]
-        )
+        charge = self._authorized_maximum(row, Expense.DELIVERY, None)
+        return await self.reconcile(conn, row["operation"], Expense.DELIVERY, charge)
 
     async def audit_statement(
         self,
@@ -548,9 +569,8 @@ class SponsorBudget:
         await self.lock(conn)
         view = await self.snapshot(conn)
         rows = await conn.fetch(
-            """
-            SELECT operation,component,ceiling,actual,claimed_at,
-                   (to_jsonb(e)->>'dispatched')::bigint AS dispatched
+            f"""
+            SELECT operation,component,actual,claimed_at,{self._CLAIM_LIMITS}
               FROM kestrel_sponsor_expenses e WHERE campaign=$1
         """,
             self.campaign,
