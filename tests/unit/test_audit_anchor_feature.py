@@ -5,7 +5,7 @@ Tests the AuditHasher for deterministic hashing and the AuditAnchorFeature
 for anchoring, verifying, and reporting on audit trail integrity.
 """
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -101,22 +101,11 @@ class TestAuditHasher:
 
 
 async def _setup_audit_db(db_path: str, audit_entries: list):
-    """Create a real SQLite DB with security_audit_log entries."""
+    """Create a real SQLite DB with security_audit_log entries, in the schema the PermissionStore creates."""
     import aiosqlite
 
+    await PermissionStore(db_path).initialize()
     async with aiosqlite.connect(db_path) as conn:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS security_audit_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                feature_name TEXT,
-                tool_name TEXT,
-                action TEXT,
-                decision TEXT,
-                user_choice TEXT,
-                args_summary TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
         for entry in audit_entries:
             await conn.execute(
                 """INSERT INTO security_audit_log
@@ -129,7 +118,7 @@ async def _setup_audit_db(db_path: str, audit_entries: list):
                     entry.get("decision", "allowed"),
                     entry.get("user_choice"),
                     entry.get("args_summary"),
-                    entry.get("created_at", datetime.now(timezone.utc).isoformat()),
+                    entry.get("created_at", datetime.now(UTC).isoformat()),
                 ),
             )
         await conn.commit()

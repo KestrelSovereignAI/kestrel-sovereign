@@ -118,6 +118,11 @@ class AuditLogEntry(BaseModel):
     user_choice: Optional[str]
     args_summary: Optional[str]
     timestamp: str
+    # The stored row that resolved a declared inner gate (#4737); null on
+    # every row but a ``tool_grant_allowed`` one.
+    grant_key: Optional[str]
+    grant_level: Optional[str]
+    grant_source: Optional[str]
 
 
 class AuditLogResponse(BaseModel):
@@ -608,7 +613,10 @@ async def get_audit_log(request: Request, limit: int = Query(50, ge=1, le=500)):
                 decision=log["decision"],
                 user_choice=log["user_choice"],
                 args_summary=log["args_summary"],
-                timestamp=log["timestamp"]
+                timestamp=log["timestamp"],
+                grant_key=log["grant_key"],
+                grant_level=log["grant_level"],
+                grant_source=log["grant_source"],
             )
             for log in logs
         ]

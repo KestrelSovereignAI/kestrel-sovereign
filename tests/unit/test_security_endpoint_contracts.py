@@ -66,6 +66,9 @@ def _make_security_feature():
                 "user_choice": "session",
                 "args_summary": "path=/tmp/demo",
                 "timestamp": "2026-03-17T12:00:00+00:00",
+                "grant_key": None,
+                "grant_level": None,
+                "grant_source": None,
             }
         ]
     )

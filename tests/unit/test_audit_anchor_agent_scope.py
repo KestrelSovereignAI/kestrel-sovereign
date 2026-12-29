@@ -65,18 +65,11 @@ class _Agent:
 async def _add_audit_entries(db_path, created_ats):
     """Append rows to this agent's own security_audit_log file.
 
-    Same schema as the PermissionStore creates; this file is per agent,
+    The PermissionStore creates the schema; this file is per agent,
     which is exactly why a foreign anchor can never verify against it.
     """
+    await PermissionStore(str(db_path)).initialize()
     async with aiosqlite.connect(db_path) as conn:
-        await conn.execute(
-            """CREATE TABLE IF NOT EXISTS security_audit_log (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   feature_name TEXT, tool_name TEXT, action TEXT,
-                   decision TEXT, user_choice TEXT, args_summary TEXT,
-                   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-               )"""
-        )
         for created_at in created_ats:
             await conn.execute(
                 """INSERT INTO security_audit_log
@@ -122,7 +115,7 @@ async def features(db, identities, tmp_path):
 async def test_a_foreign_newer_anchor_does_not_suppress_local_anchoring(
     db, features, identities
 ):
-    mine, theirs = identities
+    mine, _ = identities
     mine_feature, theirs_feature, mine_audit, theirs_audit = features
 
     await _add_audit_entries(mine_audit, ["2026-01-15T10:00:00", "2026-01-15T10:01:00"])
@@ -214,6 +207,41 @@ async def test_verify_checks_only_the_calling_agents_anchors(features):
     assert tampered.status == ToolResultStatus.ERROR, tampered
     assert tampered.data["status"] == "integrity_failure"
     assert (await theirs_feature.verify_audit()).data["status"] == "verified"
+
+
+@pytest.mark.asyncio
+async def test_anchor_inputs_omit_only_completely_absent_grants(sqlite_backend, tmp_path):
+    """Both anchor reads retain partial grants, including their explicit NULLs."""
+    path = str(tmp_path / "permissions.db")
+    grants = (
+        (None, None, None),
+        ("WalletAgent.get_balance", None, None),
+        (None, "allow", None),
+        (None, None, "operator_edit"),
+        ("WalletAgent.get_balance", "auto", "approval_prompt"),
+    )
+    stamps = [f"2026-01-15T10:00:0{i}" for i in range(len(grants))]
+    await _add_audit_entries(path, stamps)
+    async with aiosqlite.connect(path) as conn:
+        await conn.executemany(
+            """UPDATE security_audit_log SET grant_key=?, grant_level=?, grant_source=?
+               WHERE created_at=?""",
+            [(*grant, stamp) for grant, stamp in zip(grants, stamps, strict=True)],
+        )
+        await conn.commit()
+
+    agent = _Agent("did:test:grant-owner", AsyncDatabase(sqlite_backend), path)
+    feature = AuditAnchorFeature(agent)
+    await feature.initialize()
+    rows = await agent.features["SecurityFeature"].permission_store.audit_rows_for_anchor()
+    assert rows == await feature._get_audit_entries_since(None)
+    assert rows == await feature._get_audit_entries_range(stamps[0], stamps[-1])
+    assert set(rows[0]) == {
+        "id", "feature_name", "tool_name", "action", "decision", "user_choice",
+        "args_summary", "created_at",
+    }
+    for row, grant in zip(rows[1:], grants[1:], strict=True):
+        assert (row["grant_key"], row["grant_level"], row["grant_source"]) == grant
 
 
 @pytest.mark.asyncio

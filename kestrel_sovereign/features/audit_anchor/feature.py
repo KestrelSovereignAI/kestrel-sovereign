@@ -17,7 +17,7 @@ import uuid
 from datetime import UTC, datetime
 
 from kestrel_sdk.security.encryption import decrypt, encrypt
-from kestrel_sdk.security.exceptions import EncryptionError
+from kestrel_sdk.security.exceptions import DecryptionError, MasterKeyNotConfiguredError
 from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
 
@@ -321,6 +321,7 @@ class AuditAnchorFeature(Feature):
 
         results = []
         all_passed = True
+        unreadable = 0
 
         for anchor in anchors:
             anchor_id = anchor["id"]
@@ -361,7 +362,19 @@ class AuditAnchorFeature(Feature):
                 continue
 
             if hosted and passed:
-                archive = await self._read_hosted_archive(anchor["storage_ref"])
+                try:
+                    archive = await self._read_hosted_archive(anchor["storage_ref"])
+                except (MasterKeyNotConfiguredError, DecryptionError) as error:
+                    if is_execution_control_error(error):
+                        raise
+                    self._require_hosted_archive(store)
+                    if isinstance(error, MasterKeyNotConfiguredError):
+                        reason = "Audit verification unavailable. The data key is not configured."
+                        return ToolResult.failed(reason, data={"status": "error", "message": reason})
+                    # A changed key and damaged ciphertext are indistinguishable.
+                    # Neither demonstrates that the live audit rows changed.
+                    unreadable += 1
+                    archive = None
                 passed = (
                     anchor["storage_ref"] == f"hosted-audit:{anchor_id}"
                     and anchor["entries_count"] == len(entries)
@@ -403,8 +416,13 @@ class AuditAnchorFeature(Feature):
         # anchor's hash diverged. ERROR routes the failure summary
         # into the agent's ear.
         if not all_passed:
+            archive_error = (
+                f"{unreadable} unreadable archive(s) (check the data key and archive integrity), "
+                if unreadable else ""
+            )
             return ToolResult.failed(
-                f"Audit integrity check failed: {failed_count} anchor mismatch(es), "
+                f"Audit integrity check failed: {failed_count - unreadable} anchor mismatch(es), "
+                f"{archive_error}"
                 f"{warnings_count} warning(s) across {len(anchors)} anchor(s)",
                 data=data,
             )
@@ -586,12 +604,7 @@ class AuditAnchorFeature(Feature):
         self._require_hosted_archive(store)
         if ciphertext is None:
             return None
-        try:
-            return decrypt(scope, "backup", ciphertext)
-        except EncryptionError as error:
-            if is_execution_control_error(error):
-                raise
-            return None
+        return decrypt(scope, "backup", ciphertext)
 
     async def _get_audit_entries_since(
         self, since: str | None

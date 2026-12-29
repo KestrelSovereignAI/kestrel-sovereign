@@ -24,7 +24,9 @@ from kestrel_sovereign.features.security.feature import SecurityFeature
 from kestrel_sovereign.features.security.permissions import (
     PermissionChangeRefused,
     PermissionLevel,
+    PermissionOrigin,
     PermissionStore,
+    ToolGrant,
 )
 from kestrel_sovereign.features.wellness.feature import WellnessFeature
 from kestrel_sovereign.privacy import get_privacy_preset
@@ -180,6 +182,54 @@ async def test_concurrent_boot_and_reopen_keep_policy_and_decisions_scoped(hoste
             (decision,) = await store.get_audit_log()
             assert decision["id"] == audit_id
             assert decision["decision"] == expected.value
+
+
+async def test_grant_provenance_and_legacy_anchor_survive_hosted_upgrade(hosted):
+    host, first, second = hosted
+    key = ("PhotoFeature", "share")
+    async with _store(host, first) as store:
+        await store.set_permission(*key, PermissionLevel.ALLOW)
+        await store.log_decision(*key, "tool_execution", "allowed")
+        legacy = await store.audit_rows_for_anchor()
+        assert "grant_key" not in legacy[0]
+
+    # A database initialized by the hosted release before grant provenance.
+    await host.execute("ALTER TABLE hosted_security_permissions DROP COLUMN origin")
+    await host.execute(
+        "ALTER TABLE hosted_security_audit_log DROP COLUMN grant_key, "
+        "DROP COLUMN grant_level, DROP COLUMN grant_source"
+    )
+    async with _store(host, first) as a, _store(host, second) as b:
+        assert await a.audit_rows_for_anchor() == legacy
+        (old,) = await a.permission_settings(*key)
+        assert old.origin is None
+        assert not await b.permission_settings(*key)
+        await a.set_permission(*key, PermissionLevel.ALLOW, operator_edit=True)
+        await b.set_permission(*key, PermissionLevel.DENY, approval_prompt=True)
+        (grant,) = await a.permission_settings(*key)
+        (prompt,) = await b.permission_settings(*key)
+        assert grant.origin is PermissionOrigin.OPERATOR_EDIT
+        assert prompt.origin is PermissionOrigin.APPROVAL_PROMPT
+        assert prompt.level is PermissionLevel.DENY
+        await a.log_decision(
+            *key, "tool_execution", "tool_grant_allowed",
+            grant=ToolGrant(grant.key, grant.level.value, grant.origin.value),
+        )
+        assert not await b.audit_rows_for_anchor()
+
+    async with _store(host, first) as store:
+        original, granted = await store.audit_rows_for_anchor()
+        assert [original] == legacy
+        latest = (await store.get_audit_log())[0]
+        hits, more = await store.search_audit_log("share", limit=2)
+        assert not more and len(hits) == 2
+        for row in (granted, latest, hits[0]):
+            assert row["grant_key"] == grant.key
+            assert row["grant_level"] == "allow"
+            assert row["grant_source"] == "operator_edit"
+        await store.set_permission(*key, PermissionLevel.ASK)
+        (cleared,) = await store.permission_settings(*key)
+        assert cleared.origin is None
 
 
 async def test_legacy_proxy_revision_reconciles_once_per_owner(hosted):
@@ -879,3 +929,37 @@ async def test_active_security_reinitialization_and_policy_readback(hosted):
             await get_auto_mode(request)
         with pytest.raises(ExecutionAuthorityError):
             await feature.initialize()
+
+
+async def test_peer_review_detects_new_operator_grant_at_the_same_level(hosted):
+    host, owner, _ = hosted
+    key = ("PhotoFeature", "share")
+    async with _store(host, owner) as reviewer, _store(host, owner) as operator:
+        await reviewer.register_tool(*key, PermissionLevel.ALLOW)
+        plan = await reviewer.preview_permission_changes("PhotoFeature", {"share": "ask"})
+        await operator.set_permission(*key, PermissionLevel.ALLOW, operator_edit=True)
+        with pytest.raises(PermissionChangeRefused, match="changed during review"):
+            await reviewer.apply_permission_changes(plan, {}, validate=lambda: None)
+        (preserved,) = await reviewer.permission_settings(*key)
+        assert preserved.origin is PermissionOrigin.OPERATOR_EDIT
+        assert not await reviewer.get_audit_log()
+
+
+@pytest.mark.parametrize("tier", ["session", "always"])
+async def test_rejected_auto_disable_still_revokes_local_authority(hosted, tier):
+    host, owner, _ = hosted
+    async with _runtime(host, owner) as agent:
+        store = await _open_store(agent)
+        await store.set_global_auto_mode_scope(tier)
+        assert store.get_global_auto_mode()
+        async with agent._raw_storage.db.transaction():
+            with pytest.raises(RuntimeError, match="commit boundary"):
+                await store.set_global_auto_mode_scope("off")
+        assert not store.get_global_auto_mode()
+
+        # The failed transaction never changed persistent policy. A fresh
+        # read must distinguish that condition from a successful revocation.
+        persisted = "always" if tier == "always" else "off"
+        assert await store.read_global_auto_mode_scope() == persisted
+        await store.set_global_auto_mode_scope("off")
+        assert await store.read_global_auto_mode_scope() == "off"

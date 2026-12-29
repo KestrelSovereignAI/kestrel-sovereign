@@ -324,6 +324,35 @@ async def test_hosted_archive_failure_preserves_cursor_and_verification_checks_b
 
 
 @pytest.mark.asyncio
+async def test_hosted_verification_distinguishes_missing_key_from_unreadable_archive(
+    hosted, monkeypatch
+):
+    host, owner, _ = hosted
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv("KESTREL_DATA_KEY", key)
+    async with _hosted_anchor(host, owner) as (feature, permissions):
+        await _seed(permissions)
+        assert (await feature.anchor_audit()).status == ToolResultStatus.OK
+        monkeypatch.delenv("KESTREL_DATA_KEY")
+        missing = await feature.verify_audit()
+        assert missing.status == ToolResultStatus.ERROR
+        assert missing.data["status"] == "error"
+        assert "data key is not configured" in missing.error
+        assert "mismatch" not in missing.error
+
+        monkeypatch.setenv("KESTREL_DATA_KEY", Fernet.generate_key().decode())
+        unreadable = await feature.verify_audit()
+        assert unreadable.status == ToolResultStatus.ERROR
+        assert unreadable.data["failed"] == 1
+        assert "1 unreadable archive" in unreadable.error
+        assert "0 anchor mismatch" in unreadable.error
+
+        monkeypatch.setenv("KESTREL_DATA_KEY", key)
+        assert (await feature.verify_audit()).data["status"] == "verified"
+        assert await feature._count_anchors() == 1
+
+
+@pytest.mark.asyncio
 async def test_hosted_archive_needs_encryption_and_full_persistence(
     hosted, monkeypatch
 ):

@@ -529,6 +529,9 @@ class PermissionEdit:
     enforced_default: PermissionLevel | None
     effective: PermissionLevel
     effective_after: PermissionLevel
+    # A same-level operator edit changes the authority of a stored row.
+    # Compare the exact origins in the same alias order as rows.
+    origins: tuple[str | None, ...]
 
 
 @dataclass(frozen=True)
@@ -550,6 +553,98 @@ class PermissionPlan:
             }
             for edit in self.edits
         ]
+
+
+class PermissionOrigin(Enum):
+    """Who wrote a stored permission row (#4737, rv-4737-2 objection 2).
+
+    Every write to ``security_permissions`` sets ``origin``, and a write that is
+    none of these sets NULL. Only ``OPERATOR_EDIT`` is a grant at a declared
+    inner gate: ``set_permission(operator_edit=True)`` alone writes it, and its
+    callers are the Sovereign-only permission routes and the ``set_permission``
+    tool behind a one-time Sovereign approval.
+    """
+    OPERATOR_EDIT = "operator_edit"
+    APPROVAL_PROMPT = "approval_prompt"
+    REGISTERED_DEFAULT = "registered_default"
+
+
+#: ``PermissionSetting.source`` values.
+SESSION_OVERRIDE = "session_override"
+STORED_ROW = "stored_row"
+
+@dataclass(frozen=True)
+class PermissionSetting:
+    """One place a level is set for a key: a session override or a stored row, spelled as it is there.
+
+    ``level`` is None for a stored value no current level names. ``origin`` is
+    None for a row whose writer was not recorded (written before the column
+    existed, or by a write with no origin), and always None for a session
+    override: only a stored row records who wrote it, so a session override is
+    never an ``operator_edit`` grant (#4737, rv-4737-2 objection 2).
+    """
+    feature_name: str
+    tool_name: str
+    level: Optional[PermissionLevel]
+    source: str
+    origin: Optional[PermissionOrigin]
+
+    def __post_init__(self) -> None:
+        if self.source not in (SESSION_OVERRIDE, STORED_ROW):
+            raise ValueError(
+                f"A permission setting is a session override or a stored row, not {self.source!r}"
+            )
+        if self.source == SESSION_OVERRIDE and self.origin is not None:
+            raise ValueError(
+                f"A session override records no origin; {self.key} was given {self.origin.value!r}"
+            )
+
+    @property
+    def key(self) -> str:
+        return f"{self.feature_name}.{self.tool_name}"
+
+
+@dataclass(frozen=True)
+class ToolGrant:
+    """The stored row that resolved a declared inner gate, as its audit row records it (#4737).
+
+    ``key`` is the row's key as stored, ``level`` its level and ``source`` its
+    origin. An audit row records all three or none.
+    """
+    key: str
+    level: str
+    source: str
+
+    def __post_init__(self) -> None:
+        for name in ("key", "level", "source"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(
+                    f"A tool grant records its key, level and source together; {name} is {value!r}"
+                )
+
+
+def _grant_fields(row: Any) -> Dict[str, Optional[str]]:
+    """An audit row's three grant fields, as both audit readers return them (NULL for most rows)."""
+    return {
+        "grant_key": row["grant_key"],
+        "grant_level": row["grant_level"],
+        "grant_source": row["grant_source"],
+    }
+
+
+def _stored_level(raw: Any) -> Optional[PermissionLevel]:
+    try:
+        return PermissionLevel(raw)
+    except ValueError:
+        return None
+
+
+def _stored_origin(raw: Any) -> Optional[PermissionOrigin]:
+    try:
+        return PermissionOrigin(raw)
+    except ValueError:
+        return None
 
 
 class PermissionStore:
@@ -730,17 +825,18 @@ class PermissionStore:
                         if winner == existing:
                             continue
                         await db.update(
-                            "security_permissions", "level = ?, updated_at = CURRENT_TIMESTAMP",
+                            "security_permissions", "level = ?, origin = NULL, updated_at = CURRENT_TIMESTAMP",
                             (winner.value,), "feature_name = ? AND tool_name = ?", (canonical, tool_name),
                         )
                     else:
                         await db.insert(
-                            "security_permissions", "feature_name, tool_name, level, reason",
+                            "security_permissions", "feature_name, tool_name, level, reason, origin",
                             (
                                 canonical,
                                 tool_name,
                                 alias_level.value,
                                 f"Migrated from legacy alias '{alias}' (#1427)",
+                                None,
                             ),
                         )
                     upserts += 1
@@ -785,7 +881,7 @@ class PermissionStore:
                 if (not any(value == PermissionLevel.DENY.value for _, value in stored)
                         and dict(stored).get(feature_name) != legacy_level.value):
                     await self._write_permission(
-                        db, feature_name, tool, legacy_level, "Migrated isolated tool permission", [],
+                        db, feature_name, tool, legacy_level, "Migrated isolated tool permission", [], None,
                     )
                 await self._record_legacy_proxy_revisions(db, [feature_name], tool)
 
@@ -925,6 +1021,39 @@ class PermissionStore:
                 continue
         return levels
 
+    async def permission_settings(
+        self,
+        feature_name: str,
+        tool_name: str,
+    ) -> List[PermissionSetting]:
+        """Every session override and every stored row for one key, under every recognised spelling.
+
+        Nothing is resolved here, unlike :meth:`get_permission`: no override
+        hides a row, no code default or demo default is added, and global auto
+        mode is not applied. A declared inner gate reads this (#4737,
+        rv-4737-2 objection 3), so a fence set anywhere on the key holds and a
+        grant is told apart from a row anything else left.
+        """
+        names = sorted(self.feature_name_variants(feature_name))
+        settings = [
+            PermissionSetting(name, tool_name, self._session_overrides[f"{name}.{tool_name}"],
+                              SESSION_OVERRIDE, None)
+            for name in names
+            if f"{name}.{tool_name}" in self._session_overrides
+        ]
+        placeholders = ",".join("?" for _ in names)
+        async with self._database.transaction(readonly=True) as db:
+            rows = await db.select(
+                "security_permissions", "feature_name, level, origin",
+                f"feature_name IN ({placeholders}) AND tool_name = ?",
+                (*names, tool_name), tail="ORDER BY feature_name",
+            )
+        settings.extend(
+            PermissionSetting(name, tool_name, _stored_level(level), STORED_ROW, _stored_origin(origin))
+            for name, level, origin in rows
+        )
+        return settings
+
     def declare_code_default(
         self,
         feature_name: str,
@@ -978,6 +1107,7 @@ class PermissionStore:
         reason: Optional[str] = None,
         *,
         operator_edit: bool = False,
+        approval_prompt: bool = False,
     ) -> None:
         """
         Set permission for a tool.
@@ -988,9 +1118,26 @@ class PermissionStore:
             level: Permission level to set
             scope: "always" (persistent), "session" (in-memory only), "once" (no storage)
             reason: Optional reason for the permission change
-            operator_edit: Replace the prior policy for all aliases and
-                supersede old shared proxy rules in the same transaction.
+            operator_edit: The Sovereign's own edit. Replace the prior policy
+                for all aliases and supersede old shared proxy rules in the
+                same transaction, and record the rows' origin as
+                ``operator_edit``: the only origin a declared inner gate
+                accepts as a grant (#4737). Pass it only from a caller the
+                Sovereign authenticated or approved.
+            approval_prompt: The write records a choice made at an approval
+                prompt; its origin is ``approval_prompt``.
+
+        A stored write that is neither records no origin.
         """
+        if operator_edit and approval_prompt:
+            raise ValueError(
+                "A permission write has one origin: operator_edit and approval_prompt are exclusive"
+            )
+        origin = (
+            PermissionOrigin.OPERATOR_EDIT if operator_edit
+            else PermissionOrigin.APPROVAL_PROMPT if approval_prompt
+            else None
+        )
         variants = self.feature_name_variants(feature_name)
         _require_editable_permission_group(variants)
         key = f"{feature_name}.{tool_name}"
@@ -1004,7 +1151,7 @@ class PermissionStore:
         elif scope == "always":
             aliases = sorted(variants) if operator_edit else []
             async with self._database.transaction(write=True) as db:
-                await self._write_permission(db, feature_name, tool_name, level, reason, aliases)
+                await self._write_permission(db, feature_name, tool_name, level, reason, aliases, origin)
 
 
             for name in aliases:
@@ -1016,18 +1163,23 @@ class PermissionStore:
     async def _write_permission(
         self, db: PermissionTransaction, feature_name: str, tool_name: str,
         level: PermissionLevel, reason: str | None, aliases: list[str],
+        origin: Optional[PermissionOrigin],
     ) -> None:
-        """Write one decision on the caller's transaction, including operator aliases."""
+        """Replace both decision and origin on the caller's scoped transaction."""
+        origin_value = origin.value if origin is not None else None
         await db.insert(
-            "security_permissions", "feature_name, tool_name, level, reason",
-            (feature_name, tool_name, level.value, reason), conflict="feature_name, tool_name",
-            assignments="level = excluded.level, reason = excluded.reason, updated_at = CURRENT_TIMESTAMP",
+            "security_permissions", "feature_name, tool_name, level, reason, origin",
+            (feature_name, tool_name, level.value, reason, origin_value), conflict="feature_name, tool_name",
+            assignments=(
+                "level = excluded.level, reason = excluded.reason, origin = excluded.origin, "
+                "updated_at = CURRENT_TIMESTAMP"
+            ),
         )
         if aliases:
             placeholders = ",".join("?" for _ in aliases)
             await db.update(
-                "security_permissions", "level = ?, reason = ?, updated_at = CURRENT_TIMESTAMP",
-                (level.value, reason), f"feature_name IN ({placeholders}) AND tool_name = ?",
+                "security_permissions", "level = ?, reason = ?, origin = ?, updated_at = CURRENT_TIMESTAMP",
+                (level.value, reason, origin_value), f"feature_name IN ({placeholders}) AND tool_name = ?",
                 (*aliases, tool_name),
             )
             await self._record_legacy_proxy_revisions(db, aliases, tool_name)
@@ -1066,12 +1218,14 @@ class PermissionStore:
         groups = ",".join("?" for _ in aliases)
         tools = ",".join("?" for _ in proposed)
         stored = await db.select(
-            "security_permissions", "feature_name, tool_name, level",
+            "security_permissions", "feature_name, tool_name, level, origin",
             f"feature_name IN ({groups}) AND tool_name IN ({tools})",
             (*aliases, *proposed), tail="ORDER BY feature_name",
         )
         rows = {name: {} for name in proposed}
-        for owner, name, level in stored:
+        origins = {name: [] for name in proposed}
+        for owner, name, level, origin in stored:
+            origins[name].append(origin)
             try:
                 rows[name][owner] = PermissionLevel(level)
             except ValueError:
@@ -1090,6 +1244,7 @@ class PermissionStore:
                 name, tuple(levels.items()), level, enforced,
                 self._apply_global_auto_mode(_resolve_levels(list(levels.values()))),
                 self._apply_global_auto_mode(level),
+                tuple(origins[name]),
             ))
         plan = PermissionPlan(feature, aliases, self.get_global_auto_mode_scope(), tuple(edits), self.owner_scope)
         self._check_permission_context(plan)
@@ -1122,13 +1277,14 @@ class PermissionStore:
             for edit in plan.edits:
                 await self._write_permission(
                     db, plan.feature, edit.tool, edit.proposed,
-                    "Sovereign-approved peer permission change", list(plan.aliases),
+                    "Sovereign-approved peer permission change", list(plan.aliases), None,
                 )
             applied = await self._permission_plan(db, plan.feature, proposed)
             for original, edit in zip(plan.edits, applied.edits, strict=True):
                 if (
                     tuple(owner for owner, _ in original.rows) != tuple(owner for owner, _ in edit.rows)
                     or any(level != edit.proposed for _, level in edit.rows)
+                    or any(origin is not None for origin in edit.origins)
                     or edit.effective != original.effective_after
                 ):
                     raise PermissionChangeRefused("The permission change could not be verified.")
@@ -1355,14 +1511,15 @@ class PermissionStore:
                 name_placeholders = ",".join(["?"] * len(names))
                 preserved_placeholders = ",".join(["?"] * len(preserved))
                 await db.update(
-                    "security_permissions", "level = ?, updated_at = CURRENT_TIMESTAMP",
-                    (default_level.value,),
+                    "security_permissions", "level = ?, origin = ?, updated_at = CURRENT_TIMESTAMP",
+                    (default_level.value, PermissionOrigin.REGISTERED_DEFAULT.value),
                     f"feature_name IN ({name_placeholders}) AND tool_name = ? "
                     f"AND level NOT IN ({preserved_placeholders})", (*names, tool_name, *preserved),
                 )
             await db.insert(
-                "security_permissions", "feature_name, tool_name, level",
-                (feature_name, tool_name, default_level.value), ignore=True,
+                "security_permissions", "feature_name, tool_name, level, origin",
+                (feature_name, tool_name, default_level.value, PermissionOrigin.REGISTERED_DEFAULT.value),
+                ignore=True,
             )
         self._registered_defaults[feature_name, tool_name] = default_level if hardened else None
 
@@ -1374,6 +1531,8 @@ class PermissionStore:
         decision: str,
         user_choice: Optional[str] = None,
         args_summary: Optional[str] = None,
+        *,
+        grant: Optional[ToolGrant] = None,
     ) -> int:
         """
         Log a permission decision to the audit log.
@@ -1385,10 +1544,13 @@ class PermissionStore:
             decision: Decision made (e.g., "allowed", "denied", "user_approved")
             user_choice: User's choice if they were asked (once/session/always)
             args_summary: Summary of tool arguments (truncated for privacy)
+            grant: The stored row that resolved a declared inner gate (#4737),
+                written to the row's ``grant_key``, ``grant_level`` and
+                ``grant_source``. None leaves all three NULL.
         """
         async with self._audit_writer() as db:
             row_id = await self._insert_decision(
-                db, feature_name, tool_name, action, decision, user_choice, args_summary,
+                db, feature_name, tool_name, action, decision, user_choice, args_summary, grant,
             )
 
             return row_id
@@ -1414,6 +1576,7 @@ class PermissionStore:
     async def _insert_decision(
         self, db: PermissionTransaction, feature_name: str, tool_name: str, action: str,
         decision: str, user_choice: str | None, args_summary: str | None,
+        grant: Optional[ToolGrant] = None,
     ) -> int:
         db.raw_audit = self.allows_raw_audit()
         if not db.raw_audit:
@@ -1424,15 +1587,20 @@ class PermissionStore:
         # on the column's CURRENT_TIMESTAMP default (which is space-separated,
         # offset-less, and sorts incorrectly against the ISO timestamps other
         # audit sources emit — F092).
-        fields = "feature_name, tool_name, action, decision, user_choice, args_summary, created_at"
+        fields = self._DECISION_FIELDS
         values = (feature_name, tool_name, action, decision, user_choice, args_summary, utc_now_iso())
+        values += (grant.key, grant.level, grant.source) if grant is not None else (None, None, None)
         if db.hosted:
             # Same masked projection as the SQLite scalar. Never fold unredacted input.
             fields += ", folded_args, folded_tool"
             values += (fold_stored_summary(args_summary), fold_stored_summary(tool_name))
         return await db.insert("security_audit_log", fields, values, returning=True)
 
-    _AUDIT_FIELDS = "id, feature_name, tool_name, action, decision, user_choice, args_summary, created_at"
+    _DECISION_FIELDS = (
+        "feature_name, tool_name, action, decision, user_choice, args_summary, created_at, "
+        "grant_key, grant_level, grant_source"
+    )
+    _AUDIT_FIELDS = "id, " + _DECISION_FIELDS
 
     async def audit_row_count(self, since: str | None = None) -> int:
         """Count entries after the cursor without fetching any user content."""
@@ -1449,7 +1617,15 @@ class PermissionStore:
     async def audit_rows_for_anchor(self) -> list[dict]:
         """Raw, ordered input for the internal anchor. Preserve existing timestamp bytes."""
         async with self._audit_reader() as db:
-            return await db.records("security_audit_log", self._AUDIT_FIELDS, tail="ORDER BY id")
+            rows = await db.records("security_audit_log", self._AUDIT_FIELDS, tail="ORDER BY id")
+        # Pre-grant anchors covered the original field set. Include all three
+        # fields if any is populated so partial evidence cannot disappear.
+        for row in rows:
+            grant = _grant_fields(row)
+            if all(value is None for value in grant.values()):
+                for key in grant:
+                    del row[key]
+        return rows
 
     async def audit_decisions_since(self, cutoff: str) -> list[str]:
         """Expose decisions alone to the wellness checkpoint."""
@@ -1490,6 +1666,7 @@ class PermissionStore:
                 # store" is only true if both doors mask (round 17 review).
                 "args_summary": remask_summary(row["args_summary"]),
                 "timestamp": row["created_at"],
+                **_grant_fields(row),
             }
             for row in rows
         ]
@@ -1681,7 +1858,7 @@ class PermissionStore:
             await db.enable_search(fold_stored_summary)
             rows = await db.records(
                 "security_audit_log",
-                "feature_name, tool_name, action, decision, user_choice, args_summary, created_at",
+                self._DECISION_FIELDS,
                 where, tuple(params), tail="ORDER BY id DESC LIMIT ?",
             )
 
@@ -1705,6 +1882,7 @@ class PermissionStore:
                 # get_audit_log applies the same re-mask.
                 "args_summary": remask_summary(row["args_summary"]),
                 "timestamp": row["created_at"],
+                **_grant_fields(row),
             }
             for row in rows
         ], has_more
@@ -1840,6 +2018,14 @@ class PermissionStore:
             raise ValueError(
                 f"Invalid global Auto scope '{scope}'. Use: off, session, always"
             )
+
+        if scope == "off":
+            # Withdraw local authority before waiting for storage. Neither
+            # an older observation nor a late writer return may resurrect it.
+            # A failed delete still raises and needs a persistent retry.
+            self._global_auto_session = False
+            self._auto_committed = next(self._auto_sequence)
+            self._publish_global_auto_always(self._auto_committed, False)
 
         async with self._database.transaction(write=True) as db:
             if scope == "always":

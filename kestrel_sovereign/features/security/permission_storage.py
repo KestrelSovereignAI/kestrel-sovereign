@@ -333,6 +333,15 @@ class _RetiredProcessAudit:
             await conn.commit()
 
 
+#: Columns added to tables a database may have been created without. Applied
+#: on every ``initialize``, guarded by what each table actually has, so a new
+#: database and a migrated one end with the same schema.
+_ADDITIVE_COLUMNS = {
+    "security_permissions": ("origin",),
+    "security_audit_log": ("grant_key", "grant_level", "grant_source"),
+}
+
+
 class PermissionTransaction:
     """Only constant schema identifiers and built-in predicates come from callers.
 
@@ -548,6 +557,23 @@ class PermissionTransaction:
                 created_at {timestamp}
             )
         """)
+
+        # Schema setup holds the global schema lock (SQLite BEGIN IMMEDIATE
+        # or PostgreSQL transaction lock). Avoid ALTER locks on ordinary boots.
+        for table, columns in _ADDITIVE_COLUMNS.items():
+            name = self._name(table)
+            if self.hosted:
+                existing = {row[0] for row in await db.fetchall(
+                    "SELECT attname FROM pg_catalog.pg_attribute "
+                    "WHERE attrelid = to_regclass(?) AND attnum > 0 AND NOT attisdropped",
+                    (name,),
+                )}
+            else:
+                async with db.execute(f"PRAGMA table_info({name})") as cursor:
+                    existing = {row[1] for row in await cursor.fetchall()}
+            for column in columns:
+                if column not in existing:
+                    await db.execute(f"ALTER TABLE {name} ADD COLUMN {column} TEXT")
 
         # Index for faster permission lookups
         await db.execute(f"""
