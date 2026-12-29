@@ -36,10 +36,10 @@ async def store(tmp_path):
     return permissions
 
 
-async def _inner_gate(store):
+async def _inner_gate(store, **declared):
     """The inner gate as an unattended turn reaches it: nobody can answer the queue."""
     queue = ApprovalQueue(permission_store=store)
-    return await queue.request_approval(*INNER, ARGS, allow_blocking=False)
+    return await queue.request_approval(*INNER, ARGS, allow_blocking=False, **declared)
 
 
 async def _outer_gate(store):
@@ -51,7 +51,7 @@ async def _outer_gate(store):
     return output
 
 
-# --- The defect, as reported: these fail today -------------------------------------------------------------
+# --- The defect (rv-4737-1): the declared tool's grant must reach its inner gate --------------------------
 
 
 async def test_an_explicit_auto_on_the_tool_is_honoured_at_its_outer_gate_with_global_auto_off(store):
@@ -61,16 +61,18 @@ async def test_an_explicit_auto_on_the_tool_is_honoured_at_its_outer_gate_with_g
     assert output.permission_decision == PermissionDecision.ALLOW, output.to_dict()
 
 
-async def test_an_explicit_auto_on_the_inner_key_is_honoured_at_the_inner_gate_with_global_auto_off(store):
-    """Even a grant written under the inner gate's own key does not reach it today."""
+@pytest.mark.parametrize("declared", [{}, {"on_behalf_of": OUTER}], ids=["undeclared", "declared"])
+async def test_an_auto_on_the_inner_key_alone_still_asks_with_global_auto_off(store, declared):
+    """rv-4737-1 condition 2: past "always" and "session" approvals wrote ALLOW on inner keys and were inert;
+    honouring the inner key would make them live grants with no fresh authorization."""
     await store.set_permission(*INNER, PermissionLevel.AUTO)
-    assert await _inner_gate(store) == (True, "auto")
+    assert await _inner_gate(store, **declared) == (False, "no_approver")
 
 
-async def test_an_explicit_auto_on_the_tool_is_honoured_at_its_inner_gate_with_global_auto_off(store):
-    """The reported case: the grant is on the tool, and its inner gate asks under another key."""
+async def test_an_explicit_auto_on_the_declared_tool_is_honoured_at_its_inner_gate_with_global_auto_off(store):
+    """rv-4737-1 condition 1: the gate names the one tool whose grant may resolve it."""
     await store.set_permission(*OUTER, PermissionLevel.AUTO)
-    assert await _inner_gate(store) == (True, "auto")
+    assert await _inner_gate(store, on_behalf_of=OUTER) == (True, "tool_grant")
 
 
 # --- What must not widen: these pass today and must keep passing -------------------------------------------
