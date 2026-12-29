@@ -38,15 +38,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # the case where the subprocess never returns at all, which is why it is sized
 # for liveness (~7x a healthy run) rather than for performance.
 #
+# The healthy run has since grown. On 2026-12-29 the call took 78-120s in nine
+# CI unit jobs across main and six branches, and went over the old 120s bound
+# once (#3276). The bound is now 3x the slowest of those runs.
+#
 # LINGERING_THREAD_SECONDS only has to outlast SUBPROCESS_TIMEOUT_SECONDS so a
 # genuinely wedged subprocess is still bounded rather than hanging CI.
-LINGERING_THREAD_SECONDS = 300.0
-SUBPROCESS_TIMEOUT_SECONDS = 120
+LINGERING_THREAD_SECONDS = 900.0
+SUBPROCESS_TIMEOUT_SECONDS = 360
 
 
 @pytest.mark.parametrize("plugin_autoload", [False, True])
-# The outer suite's 60s default must not preempt this probe's own bounded 120s
-# hang guard. Coverage/branch completeness assertions remain unchanged.
+# The outer suite's 60s default must not preempt this probe's own bounded hang
+# guard. Coverage/branch completeness assertions remain unchanged.
 @pytest.mark.timeout(SUBPROCESS_TIMEOUT_SECONDS + 15)
 def test_xdist_worker_can_finalize_coverage_before_lingering_thread_guard(
     tmp_path, plugin_autoload
