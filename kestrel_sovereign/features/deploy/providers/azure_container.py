@@ -312,6 +312,8 @@ def _job_identity(profile: DeploymentProfile, app_identity: str) -> str:
     """An omitted binding shares the app identity. A supplied one must be distinct."""
     identity = profile.job_managed_identity
     if identity is None:
+        if profile.job_secret_keys is not None:
+            raise DeployManagerError("job_secret_keys requires job_managed_identity")
         return app_identity
     if (
         not isinstance(identity, str)
@@ -2288,7 +2290,9 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         pinned = {key: _key_vault_secret_url(vault_url, ref) for key, ref in refs.items()}
         job_secrets = list(configuration.secrets or [])
         if profile.job_managed_identity is not None:
-            self._require_job_pins(where, profile, refs, job_secrets, set(pinned.values()))
+            keys = self._job_secret_keys(where, profile, refs)
+            pinned = {key: pinned[key] for key in keys}
+            self._require_job_pins(where, job_secrets, set(pinned.values()))
         for key, url in pinned.items():
             names = [
                 secret.name
@@ -2350,20 +2354,29 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             raise DeployManagerError(f"{where} must pull only with job_managed_identity")
 
     @staticmethod
-    def _require_job_pins(
-        where: str,
-        profile: DeploymentProfile,
-        refs: Mapping[str, VersionedSecretRef],
-        secrets: list[Any],
-        urls: set[str],
-    ) -> None:
-        """A dedicated job exposes only the release's pinned environment secrets."""
+    def _job_secret_keys(
+        where: str, profile: DeploymentProfile, refs: Mapping[str, VersionedSecretRef],
+    ) -> list[str]:
+        """Validate the full release, then select the job inputs by environment name."""
         if set(refs) != set(profile.secrets):
             raise DeployManagerError(f"{where} pins must cover exactly the [secrets] entries")
         for key, ref in refs.items():
             name, version = parse_secret_reference(profile.secrets[key])
             if name != ref.name or (version is not None and version != ref.version):
                 raise DeployManagerError(f"{where} has a pin inconsistent with [secrets].{key}")
+        keys = profile.job_secret_keys
+        if (
+            not isinstance(keys, list)
+            or any(not isinstance(key, str) or not key or key not in refs for key in keys)
+            or len(set(keys)) != len(keys)
+        ):
+            raise DeployManagerError(
+                f"{where} job_secret_keys must list distinct [secrets] environment names"
+            )
+        return keys
+
+    @staticmethod
+    def _require_job_pins(where: str, secrets: list[Any], urls: set[str]) -> None:
         # Multiple environment names can reference the same Key Vault version.
         # The common lookup below checks every URL and identity.
         if (

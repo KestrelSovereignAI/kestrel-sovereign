@@ -91,6 +91,7 @@ def separate(seeded):
 
     identity = f"{seeded.identity.rsplit('/', 1)[0]}/{seeded.job}"
     seeded.profile.job_managed_identity = identity
+    seeded.profile.job_secret_keys = ["DATABASE_URL"]
     found = seeded.provider._get_identity_client.return_value.user_assigned_identities.get.return_value
     found.id = identity
     found.principal_id = "a1111111-2222-3333-4444-555555555555"
@@ -107,6 +108,7 @@ async def test_dedicated_job_rechecks_arm_and_pins_aliases_without_touching_app(
     s = separate
     s.profile.secrets["CATALOG_URL"] = "db-url"
     s.refs["CATALOG_URL"] = s.refs["DATABASE_URL"]
+    s.profile.job_secret_keys.append("CATALOG_URL")
     await _check(s)
     assert not s.fake.starts
     await _run(s)
@@ -118,6 +120,42 @@ async def test_dedicated_job_rechecks_arm_and_pins_aliases_without_touching_app(
     assert [v.name for v in template.containers[0].env if v.secret_ref] == [
         "DATABASE_URL", "CATALOG_URL"
     ]
+
+
+async def test_dedicated_job_gets_only_selected_keys_even_when_versions_are_shared(separate):
+    s = separate
+    s.profile.secrets["APP_ALIAS"] = "db-url"
+    s.refs["APP_ALIAS"] = s.refs["DATABASE_URL"]
+    s.profile.secrets["APP_TOKEN"] = "app-token"
+    s.refs["APP_TOKEN"] = VersionedSecretRef(SecretStoreKind.KEY_VAULT, "app-token", "b" * 32)
+    before = dict(s.refs)
+    await _check(s)
+    await _run(s)
+    [(_, template, _)] = s.fake.starts
+    assert [v.name for v in template.containers[0].env if v.secret_ref] == ["DATABASE_URL"]
+    assert s.refs == before
+    assert s.provider.preflight(s.profile, s.new_image, s.refs) == s.identity
+
+
+@pytest.mark.parametrize("keys", [
+    None, False, "DATABASE_URL", {"DATABASE_URL": True}, ["DATABASE_URL", "DATABASE_URL"],
+    ["UNKNOWN"], ["DATABASE_URL "], [None], [[]], [""],
+])
+async def test_dedicated_job_rejects_invalid_selection_before_intent(separate, keys):
+    separate.profile.job_secret_keys = keys
+    with pytest.raises(DeployManagerError, match="job_secret_keys"):
+        await _check(separate)
+    recorder = Recorder()
+    with pytest.raises(JobSubmitError) as refused:
+        await _run(separate, recorder)
+    assert refused.value.phase is JobSubmissionPhase.NOT_SUBMITTED
+    assert not recorder.intents and not separate.fake.starts and not _job_writes(separate)
+
+
+async def test_dedicated_selection_cannot_be_ignored_by_shared_job(seeded):
+    seeded.profile.job_secret_keys = []
+    with pytest.raises(DeployManagerError, match="job_secret_keys"):
+        await _check(seeded)
 
 
 @pytest.mark.parametrize("value", [
@@ -143,6 +181,7 @@ async def test_dedicated_job_cannot_substitute_pins_from_another_profile(separat
 async def test_dedicated_job_with_no_secrets_still_rejects_surplus_references(separate):
     separate.profile.secrets = {}
     separate.refs = {}
+    separate.profile.job_secret_keys = []
     with pytest.raises(DeployManagerError, match="exactly its pinned"):
         await _check(separate)
     separate.job_resource().configuration.secrets.clear()
@@ -150,6 +189,7 @@ async def test_dedicated_job_with_no_secrets_still_rejects_surplus_references(se
 
 
 async def test_dedicated_job_rejects_one_secret_name_bound_to_two_pins(separate):
+    separate.profile.job_secret_keys.append("SECOND")
     separate.profile.secrets["SECOND"] = "db-url:" + "b" * 32
     separate.refs["SECOND"] = VersionedSecretRef(SecretStoreKind.KEY_VAULT, "db-url", "b" * 32)
     secrets = separate.job_resource().configuration.secrets
