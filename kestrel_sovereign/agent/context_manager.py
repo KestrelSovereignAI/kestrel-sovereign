@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Awaitable, Callable, Collection, List, Dict, Any, Optional, Tuple, TYPE_CHECKING
 
+from kestrel_sovereign.conversation_speakers import ContextHistory
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.storage.db.interface import DatabaseError
 
@@ -89,6 +90,24 @@ logger = logging.getLogger(__name__)
 # The model-bound turn paths and read-only status acquisition must read the
 # same history window before handing it to the canonical planner.
 CONTEXT_HISTORY_LIMIT = 50
+
+
+async def load_context_history(
+    reader: Callable[..., Awaitable[List[Dict[str, Any]]]], *, session_id: Optional[str],
+) -> ContextHistory:
+    """Load a turn through its privacy-aware reader, including cut evidence.
+
+    Native readers know whether older rows exist before decrypting any text.
+    A plain-list reader needs one extra row only at the ambiguous full boundary.
+    Use one snapshot for both the evidence and the rows handed to the planner.
+    """
+    limit = CONTEXT_HISTORY_LIMIT
+    rows = await reader(limit=limit, session_id=session_id)
+    if isinstance(rows, ContextHistory):
+        return rows
+    if len(rows) == limit:
+        rows = await reader(limit=limit + 1, session_id=session_id)
+    return ContextHistory.window(rows, limit)
 
 
 # Per-async-task tracking of constitutional-injection clauses for the
@@ -674,9 +693,16 @@ class ContextManager:
             )
         from kestrel_sovereign.agent.operator_signals import strip_replayed_governance_notices
 
-        history = strip_replayed_governance_notices(history)
+        load_cut = isinstance(history, ContextHistory) and history.load_cut
+        loaded_history = strip_replayed_governance_notices(history)
+        # Settle the load boundary before recall and before deciding on a
+        # pin (which can later be lost). Rows outside this opening still
+        # count in the load diagnostics. They are not budget evictions:
+        # salvaging them would write markers that shift the next window.
+        history = loaded_history.copy()
+        omitted_at_load = len(settle_opening(history, cut=load_cut, after_slot=False))
         message_count = (
-            len(history)
+            len(loaded_history)
             if message_count_override is None
             else message_count_override
         )
@@ -1110,7 +1136,7 @@ class ContextManager:
             self._final_prune_to_payload_budget(assembly, budget, extra_tokens=tools_tokens)
             if not defer_history_budget else 0
         )
-        assembly.loaded_without_user = loaded_without_user(history)
+        assembly.loaded_without_user = loaded_without_user(loaded_history)
         assembly.lost_history_without_user = (
             len(assembly.formatted_history) < assembly.loaded_without_user)
         if rendered_payload_tokens > budget.total_budget and not window_is_estimated:
@@ -1160,7 +1186,7 @@ class ContextManager:
                 memory_result, pin_session, replaces=recorded_pin)
 
         raw_history_tokens = sum(
-            self.counter.count(m.get("content", "") or "") for m in history
+            self.counter.count(m.get("content", "") or "") for m in loaded_history
         )
         history_tokens = self.counter.count_messages(assembly.formatted_history)
         sections["history"] = ContextSectionPlan(
@@ -1179,7 +1205,8 @@ class ContextManager:
             provenance=("conversation_history", "lumpy_anchor", "final_prune"),
             raw_tokens=raw_history_tokens,
             details={
-                "messages_total": len(history),
+                "messages_total": len(loaded_history),
+                "messages_omitted_at_load": omitted_at_load,
                 "messages_kept_after_pruning": len(assembly.formatted_history),
             },
         )

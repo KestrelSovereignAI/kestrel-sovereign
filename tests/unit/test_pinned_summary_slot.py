@@ -1094,19 +1094,21 @@ async def test_a_reply_that_called_tools_keeps_its_results_or_goes_with_them(
     assert ("Sa?" in sent_as) is pinned
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the 50-message load limit can fall between a question and its reply, and the load "
-    "does not say that it cut anything"))
 async def test_a_session_over_the_load_limit_does_not_open_on_a_reply(chat, monkeypatch):
     """One stray message shifts every later turn. Nothing here is cut for tokens."""
     await add_messages(chat, [f"message {n}" for n in range(64)])
     await chat.privacy_agent.add_conversation(
         "user", "Synthetic notice.", session_id=chat.session_id, metadata={"operator_signal": True})
     await add_messages(chat, ["question", "reply"])
-    assert len(await chat.stored_rows()) == 67
+    stored = await chat.stored_rows()
+    assert len(stored) == 67
     assembly = await chat.plan(FOLLOW_UP)
-    if assembly.pinned_summary is not None or len(assembly.formatted_history) != CONTEXT_HISTORY_LIMIT:
-        pytest.fail("the case must have no pin and a full load", pytrace=False)
+    assert assembly.pinned_summary is None
+    assert chat.built.sections["history"].details["messages_total"] == CONTEXT_HISTORY_LIMIT
+    assert len(assembly.formatted_history) == CONTEXT_HISTORY_LIMIT - 1
+    assert assembly.formatted_history[0].row_id == stored[-CONTEXT_HISTORY_LIMIT + 1][0]
+    assert chat.built.sections["history"].details["messages_omitted_at_load"] == 1
+    assert chat.built.pruned_span is None
     prepared, _ = await served(monkeypatch, chat.built, {"role": "user", "content": FOLLOW_UP})
     assert_sendable(prepared.messages)
 
@@ -1501,7 +1503,7 @@ def test_a_reply_kept_behind_the_slot_goes_when_a_later_pass_drops_the_slot():
 
 
 def test_a_load_that_opens_on_a_reply_keeps_it_when_only_the_slot_goes():
-    """The load limit cut its question, and not a prune. This is what is sent without a pin."""
+    """A genuine session opener needs no pin in front of it."""
     slot, history = slot_and_history()
     slot["content"] = "S" * 300
     loaded = history[1:]
@@ -2165,7 +2167,7 @@ async def test_a_turn_whose_history_must_be_salvaged_goes_without_the_slot(monke
         assert [m["content"] for m in prepared.messages[1:]] == [m["content"] for m in sent[1:]]
 
     # A reply that only the slot let in goes with it. Its row stays in the session's history.
-    # One that the load limit left in front was not cut here, and stays.
+    # A genuine first reply in an uncut session stays.
     detached, loaded = slot_and_history(2_000)[1][1:2], slot_and_history(2_000)[1][1:2]
     settle_opening(detached, cut=True, after_slot=True)
     for replayed, kept in ((detached, []), (loaded, loaded)):
