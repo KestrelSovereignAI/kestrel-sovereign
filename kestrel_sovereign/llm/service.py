@@ -7812,8 +7812,11 @@ No other text or formatting.
                 try:
                     model = self._scrub_auto(model_override) or remote_route.model
                     attempt = PromptAttempt(REMOTE_ROUTE_NAME, REMOTE_ROUTE_NAME, model)
+                    # The SDK binds a statement to the lease's own model; a
+                    # call that sends another model has none (#4698).
                     capabilities = {"supports_vision": "vision" in remote_route.capabilities,
-                                    LEASE_IMAGE_STATEMENT: remote_route.accepts_image}
+                                    LEASE_IMAGE_STATEMENT: (
+                                        remote_route.accepts_image if model == remote_route.model else None)}
                     provider = {"name": REMOTE_ROUTE_NAME, "adapter": remote_route.adapter,
                                 "capabilities": capabilities}
                     admission = VisionAdmission() if images and require_images else None

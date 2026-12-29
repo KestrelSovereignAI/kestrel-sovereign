@@ -957,6 +957,8 @@ class InferenceLeaseCoordinator:
                 state=InferenceLeaseState.RELEASING,
                 route=None,
                 failure=None,
+                # Only a READY lease may carry a model statement (#4698).
+                model_statement=None,
                 updated_at=datetime.now(UTC),
             )
             releasing_record = replace(record, lease=releasing)

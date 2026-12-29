@@ -226,6 +226,23 @@ async def test_a_lease_that_is_not_exactly_the_sdk_type_is_refused_as_without_ev
 
 
 @pytest.mark.asyncio
+async def test_a_statement_about_the_lease_model_admits_no_other_model(lease_service):
+    # The SDK binds a statement to the lease's own model. A call overriding
+    # the model sends another one, about which the provider stated nothing.
+    service = lease_service.service
+    adapter = await _activate(lease_service, _stated(_lease()))
+    with pytest.raises(VisionAdmissionRefused) as excinfo:
+        await service.generate_with_messages(
+            messages=copy.deepcopy(QUESTION), images=[PNG], model_override="another-lease-model")
+    assert _refusal(excinfo).check == LEASE_MODEL_EVIDENCE
+    assert adapter.sent == [] and lease_service.cloud.calls == 0
+    # The lease's own model, named explicitly, is still admitted.
+    await service.generate_with_messages(
+        messages=copy.deepcopy(QUESTION), images=[PNG], model_override=LEASE_MODEL)
+    assert len(adapter.sent) == 1
+
+
+@pytest.mark.asyncio
 async def test_an_admitted_lease_request_that_drops_the_image_is_refused_before_sending(lease_service):
     # The payload check the lease branch skipped while every lease was refused
     # (#4706's note on #4698) runs again once a lease can be admitted.
@@ -520,3 +537,19 @@ async def test_a_restore_that_finds_the_lease_ended_records_no_difference(caplog
     assert restored.state is InferenceLeaseState.FAILED and llm.activated is None
     assert not [r for r in caplog.records if "model statement" in r.getMessage()]
     assert saved[-1]["lease"]["model_statement"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_lease_whose_provider_stated_its_model_can_still_be_released():
+    # Only a READY lease may carry a statement: the releasing record drops it,
+    # or the release could never reach the provider and capacity keeps billing.
+    provider = _StatingProvider("runpod", total="0.20", ready_seconds=10)
+    provider.acquire_state = InferenceLeaseState.READY
+    coordinator, persisted = _coordinator({"runpod": provider})
+    ready = await coordinator.acquire(_request())
+    assert ready.model_statement is not None
+    released = await coordinator.release(ready.lease_id)
+    assert released.state is InferenceLeaseState.RELEASED and provider.release_calls == 1
+    releasing = [payload["lease"] for payload in persisted
+                 if payload and payload["lease"] and payload["lease"]["state"] == "releasing"]
+    assert releasing and releasing[-1]["model_statement"] is None

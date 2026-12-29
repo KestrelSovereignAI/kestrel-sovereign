@@ -408,7 +408,7 @@ def request_rejected(error: BaseException) -> bool:
     the request (#4714, ruling rv-4714-1).
 
     True only for an exact ``LLMServiceError`` that
-    :func:`mark_request_rejected` marked, at either of its raises. The
+    :func:`mark_request_rejected` marked, at any of its raises. The
     marker's presence counts, not its value. A subclass, a wrapper of a
     marked error, and an error whose text merely names a rejection are not;
     nothing is read from the message or the cause.
