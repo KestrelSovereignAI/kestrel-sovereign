@@ -966,6 +966,12 @@ class SecurityFeature(Feature):
                 "The Sovereign declined this change. Nothing was changed.",
                 data={"change": change, "sovereign_approval": "declined"},
             )
+        if denial is not None and denial.reason == "unverified_turn":
+            return ToolResult.failed(
+                f"This change needs the Sovereign, and {denial.description}. "
+                "Nothing was changed.",
+                data={"change": change, "sovereign_approval": denial.reason},
+            )
         reason = denial.description if denial is not None else (
             "the approval was not recorded as a one-time Sovereign decision"
         )

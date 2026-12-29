@@ -33,6 +33,7 @@ class AuthMethod(str, Enum):
     A2A_TRANSPORT = "a2a_transport"
     MCP_TRANSPORT = "mcp_transport"
     MCP_OAUTH = "mcp_oauth"
+    BRIDGE_RELAY = "bridge_relay"  # A message a gateway relays for someone else
     INTERNAL = "internal"  # Agent-to-agent or system calls
 
 
@@ -87,6 +88,21 @@ class CallerContext:
             role=CallerRole.AUTHENTICATED,
             auth_method=AuthMethod.A2A_TRANSPORT,
             identity="a2a_transport",
+        )
+
+    @staticmethod
+    def bridge_relay() -> "CallerContext":
+        """The caller of a turn a gateway relays through the bridge.
+
+        The gateway's key proves who carried the message, never who wrote it,
+        so the turn gets transport admission only, whatever key the gateway
+        presented, the host key included (rv-bridge-authority-1).
+        """
+
+        return CallerContext(
+            role=CallerRole.AUTHENTICATED,
+            auth_method=AuthMethod.BRIDGE_RELAY,
+            identity="bridge_relay",
         )
 
     @staticmethod
@@ -251,6 +267,28 @@ def typed_command_caller() -> Optional[CallerContext]:
     """The caller :func:`typed_command_scope` bound, or ``None``."""
     bound = _typed_command.get()
     return bound.caller if bound is not None else None
+
+
+def turn_author(caller: Optional[CallerContext]) -> Optional[CallerContext]:
+    """``caller``, if it wrote the turn it opened; else ``None``.
+
+    A key proves the carrier, never the author (rv-bridge-authority-1). The
+    one turn here whose caller only carried its text is a message a gateway
+    relays through the bridge, which opens as :meth:`CallerContext.bridge_relay`.
+    """
+    if caller is None or caller.auth_method is AuthMethod.BRIDGE_RELAY:
+        return None
+    return caller
+
+
+def turn_may_ask_the_sovereign() -> bool:
+    """Whether the live turn may raise a request for the Sovereign to decide.
+
+    Only a turn its caller wrote may ask (rv-bridge-authority-2): a relayed
+    turn and one with no caller raise nothing, and are pointed at the direct
+    path instead.
+    """
+    return turn_author(current_caller_context()) is not None
 
 
 @contextmanager

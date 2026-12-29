@@ -1083,6 +1083,7 @@ export function createApiClient({
                 if (
                     response.status === 403
                     && failure.code === SOVEREIGN_AUTHORITY_REQUIRED
+                    && options.sovereignStepUp === true
                     && onAuthPrepared === null
                     && typeof auth.requestSovereignKey === 'function'
                 ) {
@@ -1095,7 +1096,10 @@ export function createApiClient({
     }
 
     // A security route refused a lasting change for want of the Sovereign's
-    // own key (rv-security-routes-2, item 2). Ask for it once and retry once
+    // own key (rv-security-routes-2, item 2). Only a change the operator just
+    // made asks (`sovereignStepUp: true` at its call site): other routes send
+    // the same code, and a background read must never open a key prompt.
+    // Ask for it once and retry once
     // with it. Whatever the retry answers is final: a rejected key is never
     // asked for again, never recovered through the 401 path, and never kept.
     async function performSovereignStepUp(url, options, refusal, readBody) {
