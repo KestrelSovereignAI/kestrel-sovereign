@@ -552,9 +552,11 @@ a lease only on its provider's statement on the READY lease the call pinned
   `lease_model_evidence`;
 - the statement leaves images out: `lease_model_statement`.
 
-The statement's basis is recorded with the lease and not weighed. Each renewal
-replaces the lease the route holds, so a READY lease that no longer states
-images admits none. A statement persisted with the lease never admits: on
+The statement's basis is recorded with the lease and not weighed. It covers
+only the lease's own model: a call that overrides the model sends one the
+provider stated nothing about, and is refused as `lease_model_evidence`. Each
+renewal replaces the lease the route holds, so a READY lease that no longer
+states images admits none; a released lease drops its statement. A statement persisted with the lease never admits: on
 restore, the provider's re-fetched READY lease governs, and a difference from
 the persisted one is logged by kind (`added`, `withdrawn`, `changed`). A stored
 statement that cannot be rebuilt counts as absent.
