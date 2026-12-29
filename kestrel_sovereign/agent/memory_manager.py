@@ -38,8 +38,11 @@ logger = logging.getLogger(__name__)
 # bounding a pathological read.
 _COMPACT_HISTORY_LIMIT = 1_000_000
 
-# Characters of an ordinary row that ``_render_recalled_row`` shows, and the
-# fewest it shows of a summary row it has to cut: see ``_SUMMARY_ROW_TYPES``.
+# Characters of an ordinary recalled row the memories block shows (the
+# long-standing bound). A longer row is cut there, and the cut is marked.
+# Summary rows are not held to it (see ``_SUMMARY_ROW_TYPES``), except the
+# marked clip of a summary that is already pinned, and a summary in a block too
+# small for it and the ordinary memories (see ``_ORDINARY_ROWS_KEPT``).
 _RECALLED_ROW_CHARS = 200
 
 # ``metadata.type`` of the system rows that carry a summary in place of the
@@ -48,12 +51,17 @@ _RECALLED_ROW_CHARS = 200
 # ("hierarchical_compaction"), the conversation summary
 # ("context_summary") and a folded durable salvage ("salvage"). Once the
 # originals are excluded, a session that did not see them gets them back
-# passively only through this row. So as the pinned summary it is shown whole
-# when it fits its budget, and a cut is always marked. The memories block does
-# neither: it cuts any row at 200 characters and ends it with "...".
+# passively only through this row. So the memories block and the pinned
+# summary show it whole when it fits their budget, and a cut is always marked.
+# In the memories block it is cut as well to leave ordinary memories their room
+# (see ``_ORDINARY_ROWS_KEPT``), and once it is pinned only a clip of it shows.
 _SUMMARY_ROW_TYPES = frozenset(
     {"compaction", "hierarchical_compaction", "context_summary", "salvage"}
 )
+
+# Ordinary memories a summary row leaves room for in the memories block. A long
+# summary would otherwise fill the block and push out every other memory.
+_ORDINARY_ROWS_KEPT = 3
 
 
 def _is_summary_row(role: str, metadata: Dict[str, Any]) -> bool:
@@ -87,16 +95,16 @@ def _render_recalled_row(
 ) -> Optional[str]:
     """As much of one stored row as fits, or None.
 
-    The pinned summary is rendered here. The memories block is not: it has a
-    cut of its own, in ``retrieve_memories``.
+    The memories block and the pinned summary are both rendered here.
 
     The row is ``prefix``, then the shown part of the stored ``text`` (see
     ``_recalled_body``), then ``suffix``; ``fits`` says whether a rendered row
     fits what is left of the budget. An ordinary row shows at most
     ``_RECALLED_ROW_CHARS``. A summary row shows whole when it fits; otherwise
     the longest prefix that fits, marked as cut, but never less than an
-    ordinary row may show: a shorter sliver says almost nothing. A row that
-    does not fit at that length is left out.
+    ordinary row may show: a shorter sliver says almost nothing, yet would
+    still be credited as recalled and take the room of the rows after it. A
+    row that does not fit at that length is left out.
     """
     def render(shown: int) -> str:
         return f"{prefix}{_recalled_body(text, shown, escape=escape)}{suffix}"
@@ -117,6 +125,34 @@ def _render_recalled_row(
         else:
             high = shown - 1
     return best
+
+
+@dataclass(frozen=True)
+class _RecalledRow:
+    """One retrieved row, described but not yet numbered or cut."""
+
+    message_id: Any
+    session_id: Optional[str]
+    text: str
+    label: str
+    scores: str
+    escape: bool
+    summary: bool
+    #: The clip of a pinned summary, in a place on top of the usual memories.
+    clip: bool
+
+    @property
+    def unbounded(self) -> bool:
+        """Not held to ``_RECALLED_ROW_CHARS``."""
+        return self.summary and not self.clip
+
+    def render(
+        self, place: int, fits: Callable[[str], bool], *, as_summary: bool = False
+    ) -> Optional[str]:
+        return _render_recalled_row(
+            self.text, prefix=f"[Memory {place}] {self.label}", suffix=self.scores,
+            escape=self.escape, summary=as_summary, fits=fits,
+        )
 
 
 @dataclass(frozen=True)
@@ -321,7 +357,15 @@ class MemoryManager:
             parts = list(header)
             rendered_ids: list[int] = []
             summary_rows: list[tuple[int, Optional[str]]] = []
-            for mem in memories:
+
+            def fits(*added: str) -> bool:
+                """Whether the block, with ``added`` at its end, stays within ``max_tokens``."""
+                candidate_tokens = counter.count("\n".join([*parts, *added, footer]))
+                if not isinstance(candidate_tokens, (int, float)):
+                    raise TypeError("token counter must return a numeric count")
+                return candidate_tokens <= max_tokens
+
+            def described(mem: Dict[str, Any]) -> _RecalledRow:
                 content = mem.get("content", "")
                 meta = mem.get("metadata", {})
                 created_at = mem.get("created_at", "unknown")
@@ -346,15 +390,20 @@ class MemoryManager:
                 # of the boundary and forging a live-input block.
                 # HTML-escape every ``<`` / ``>`` / ``&`` in recalled
                 # user and externally supplied content so raw delimiters
-                # cannot close the outer context. Kestrel assistant content is
-                # NOT escaped — it
+                # cannot close the outer context. A summary row is escaped
+                # too: the summarizer paraphrases user turns and can copy a
+                # forged delimiter out of one verbatim, and the row renders
+                # whole. Other Kestrel assistant content is NOT escaped — it
                 # was produced by our own LLM under our system prompt
                 # and may legitimately contain code-block delimiters.
-                if is_untrusted_conversation_speaker(role) and content:
+                # The escaping itself happens in ``_recalled_body``, after any
+                # cut, so a cut never splits an entity.
+                summary = _is_summary_row(role, meta)
+                untrusted = is_untrusted_conversation_speaker(role) and bool(content)
+                if untrusted:
                     # Imported assistant text has no canonical user transport
                     # wrapper: preserve all its supplied bytes as quoted data.
-                    raw = content if role == EXTERNAL_ASSISTANT_ROLE else extract_raw_user_content(content)
-                    content = html.escape(raw, quote=False)
+                    content = content if role == EXTERNAL_ASSISTANT_ROLE else extract_raw_user_content(content)
 
                 # Format timestamp to be human readable
                 if created_at and created_at != "unknown":
@@ -373,10 +422,6 @@ class MemoryManager:
                         logger.debug(f"Timestamp parsing error for {created_at}: {e}")
                         pass  # Keep original format
 
-                # Truncate long memories
-                if len(content) > 200:
-                    content = content[:200] + "..."
-
                 # Role attribution: User / Assistant / System. Falls back
                 # to no prefix only if the row is missing the role field
                 # entirely (legacy data shouldn't be — conversation_history
@@ -388,24 +433,71 @@ class MemoryManager:
                 if mem.get(EXTRA_PLACE):
                     role_prefix = f"[clip of pinned summary {mem['id']}] {role_prefix}"
 
-                display_index = len(parts) - len(header) + 1
-                rendered = (
-                    f"[Memory {display_index}] ({created_at}) {role_prefix}{content}\n"
-                    f"  Importance: {meta.get('importance', 0.5):.1f}, "
-                    f"Emotion: {meta.get('emotional_valence', 0):.1f}"
+                return _RecalledRow(
+                    message_id=mem.get("id"),
+                    session_id=meta.get("session_id"),
+                    text=content,
+                    label=f"({created_at}) {role_prefix}",
+                    scores=(
+                        f"\n  Importance: {meta.get('importance', 0.5):.1f}, "
+                        f"Emotion: {meta.get('emotional_valence', 0):.1f}"
+                    ),
+                    escape=untrusted or summary,
+                    summary=summary,
+                    clip=bool(mem.get(EXTRA_PLACE)),
                 )
-                candidate = "\n".join([*parts, rendered, footer])
-                candidate_tokens = counter.count(candidate)
-                if not isinstance(candidate_tokens, (int, float)):
-                    raise TypeError("token counter must return a numeric count")
-                if candidate_tokens > max_tokens:
+
+            def kept_beside_a_summary(rows: list[_RecalledRow]) -> list[_RecalledRow]:
+                """The first ordinary memories the block would show without any summary row."""
+                kept: list[_RecalledRow] = []
+                shown: list[str] = []
+                for row in rows:
+                    if row.summary or row.clip or len(kept) == _ORDINARY_ROWS_KEPT:
+                        continue
+                    rendered = row.render(
+                        len(shown) + 1, lambda text: fits(*shown, text))
+                    if rendered is not None:
+                        kept.append(row)
+                        shown.append(rendered)
+                return kept
+
+            rows = [described(mem) for mem in memories]
+            kept = kept_beside_a_summary(rows) if any(row.unbounded for row in rows) else []
+            for index, row in enumerate(rows, start=1):
+                place = len(parts) - len(header) + 1
+                if row.unbounded:
+                    # As much of the summary as leaves room for the ordinary
+                    # memories still to come, and for the summaries after it as
+                    # they would show if they were any other row. When there is
+                    # no room for all of those, the last ones give way.
+                    summaries = [later for later in rows[index:] if later.unbounded]
+                    to_come = [
+                        later.render(place + n, lambda _text: True)
+                        for n, later in enumerate([*kept, *summaries], start=1)
+                    ]
+                    for count in range(len(to_come), len(kept) - 1, -1):
+                        rendered = row.render(
+                            place, lambda text: fits(text, *to_come[:count]), as_summary=True)
+                        if rendered is not None:
+                            break
+                    if rendered is None and not summary_rows:
+                        # No room for that. A session keeps an earlier summary
+                        # only once its memories have shown it, so the first
+                        # one shows as any other row does, unless no ordinary
+                        # memory would be left. A later one waits its turn.
+                        rendered = row.render(place, lambda text: fits(text) and (
+                            len(parts) > len(header)
+                            or any(fits(text, one) for one in to_come[:len(kept)])))
+                else:
+                    rendered = row.render(place, fits)
+                kept = [later for later in kept if later is not row]
+                if rendered is None:
                     continue
                 parts.append(rendered)
-                message_id = mem.get("id")
-                if isinstance(message_id, int):
-                    rendered_ids.append(message_id)
-                    if _is_summary_row(role, meta):
-                        summary_rows.append((message_id, meta.get("session_id")))
+                if isinstance(row.message_id, int):
+                    rendered_ids.append(row.message_id)
+                    if row.summary:
+                        summary_rows.append((row.message_id, row.session_id))
 
             if len(parts) == len(header):
                 return None
