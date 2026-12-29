@@ -636,9 +636,13 @@ continue under their own supported contracts.
 Overlapping foreground RELEASE operations or withdrawal may leave the original
 DELETE outcome uncertain. A later 404 is not an authenticated physical-destruction
 or final-billing receipt; the original resource identity, intent and cost debt
-remain. A fresh RELEASE also requires the current destination/privacy policy. If
-remote processing has been disabled, Core does not bypass that policy to delete;
-recovery needs a fresh permitted RELEASE or a separately authorized operator path.
+remain. A fresh RELEASE checks no location (#3712, rulings rv-3712-5 and
+rv-3712-6): disabling remote processing, or withdrawing `remote` from the
+operator's permitted locations, never stops a Pod being deleted, since refusing
+the release would leave a paid Pod running. A grant governs admission and new
+data going out, not teardown. The release's other currentness checks (the
+original activation, lease and provider identity, execution custody and host
+configuration) are unchanged.
 
 The sealed native Acquisition receipt has no original no-send attestation. A
 failure without a known Pod ID therefore retains charged UNKNOWN debt even when
