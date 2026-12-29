@@ -151,6 +151,11 @@ class DeployManagerCore:
                     logger.warning(f"Unknown provider '{provider_str}' in profile '{key}', skipping")
                     continue
 
+                if provider != DeployProviderType.AZURE_CONTAINER_APPS and (
+                    "job_managed_identity" in data or "job_secret_keys" in data
+                ):
+                    raise DeployManagerError("Dedicated job identity and job_secret_keys require Azure")
+
                 # Expand environment variables in env_vars. ``[secrets]``
                 # entries are never expanded: each names a secret in the
                 # backend's store, and ``${VAR}`` there would be a value
@@ -192,6 +197,8 @@ class DeployManagerCore:
                     registry=data.get("registry"),
                     key_vault_url=data.get("key_vault_url"),
                     managed_identity=data.get("managed_identity"),
+                    job_managed_identity=data.get("job_managed_identity"),
+                    job_secret_keys=data.get("job_secret_keys"),
                     managed_environment=data.get("managed_environment"),
                     maintenance_image=data.get("maintenance_image"),
                     deploy_lock=data.get("deploy_lock", {}),

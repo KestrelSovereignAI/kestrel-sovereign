@@ -195,6 +195,8 @@ missing:
 | `region` | The Azure region. There is no default region. |
 | `registry` | The Azure Container Registry login server (`<name>.azurecr.io`, public cloud). Images push and pull here. Any other host is refused, because the push and the read-back present an Entra ID token to it. |
 | `managed_identity` | The resource id of the user-assigned managed identity the app runs as. It pulls from the registry and reads the vault. |
+| `job_managed_identity` | Optional resource ID of a separate user-assigned identity for this profile's migration job. If omitted, the job shares `managed_identity`. |
+| `job_secret_keys` | Azure requires this array of distinct environment names from `[secrets]` for a dedicated job identity. Use `[]` for no credentials. Omit it for shared identities. |
 | `key_vault_url` | The Key Vault (`https://<vault>.vault.azure.net`) holding the profile's `[secrets]`. It is required when the profile names any. |
 | `managed_environment` | The resource id of the Container Apps environment (`/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<name>`) the app and its jobs run in. It must be in the provider's subscription. Every deploy and release operation reads it first and refuses by name when it is missing or unreadable (#4412 L3, C2). |
 | `maintenance_image` | Only for a stop-the-world release: the digest-pinned image (`<registry>/<repo>@sha256:<digest>`) that quiesce routes traffic to. It should answer every request with 503. See "Azure release operations" below. |
@@ -240,9 +242,10 @@ identities: a `RevisionId`, a `JobExecutionId`, an `ImageDigestRef`.
 - The migration job, a Container Apps job in the same environment. It is
   manually triggered, runs one task (`parallelism` 1 and replica
   completion count 1), never retries (`replicaRetryLimit` 0), and has one
-  container and no init container. It runs as `managed_identity` and pulls
-  from `registry` as that identity. Its `replicaTimeout` is set and no
-  longer than the release's job timeout. It references each pinned secret
+  container and no init container. It runs and pulls from `registry` as
+  `job_managed_identity` when set, otherwise as `managed_identity`.
+  Its `replicaTimeout` is set and no
+  longer than the release's job timeout. It references each selected secret
   version itself (see below).
 - `maintenance_image`, pushed to `registry`, for quiesce.
 
@@ -435,14 +438,27 @@ nothing was submitted.
 
 The execution template replaces the job's container settings. The
 execution runs exactly the release image, the given command, the given
-environment, the pinned secrets and the release id.
+environment, the selected pinned secrets and the release id.
 
-The job's secrets are **verified, never updated**. Every pinned version
+The job's secrets are **verified, never updated**. Every selected version
 must already be a job secret referencing that exact Key Vault version as
-`managed_identity`. Updating the job would rewrite every secret it holds,
+the job identity. Updating the job would rewrite every secret it holds,
 and the read model carries no value to send back for a secret that holds
 one. After a rotation, reference the new version on the job
 (`az containerapp job secret set`) before releasing.
+
+**Dedicated job identity.** Set `job_managed_identity` and
+`job_secret_keys = ["DATABASE_URL", "DB_PASSWORD"]` next to
+`managed_identity` for a migration that needs those two variables.
+Grant the job identity registry pull and read access to just those
+Key Vault secrets. Keep all app-only grants off that identity.
+Selection uses environment names, even when two names share a version.
+Before quiescing and again before submission, Kestrel checks the job's
+principal against the identity resource, requires a single registry using
+that identity, and verifies one named job secret per distinct selected Key
+Vault version. Extra credentials or identities stop the release. The
+release notes record the checked job identity. Each release profile can
+name a separate migration identity.
 
 `job_outcome` reads the execution by its exact id. Succeeded, Failed and
 Stopped (`CANCELLED`) are terminal, and Running and Processing are
@@ -454,7 +470,7 @@ the replica, and the execution reads Failed. The release's own wait on
 `job_outcome` is the caller's limit. `run_job` refuses a job whose
 `replicaTimeout` is unset or longer than the timeout it is given.
 
-**Grants not yet checked.** Kestrel does not check that `managed_identity`
+**Grants not yet checked.** Kestrel does not check that either identity
 can read each Key Vault reference before it creates a revision or starts a
 job (#4506). A missing grant surfaces when the revision or the execution
 starts.
@@ -1265,8 +1281,8 @@ name before anything is read from the backend.
 Every `[secrets]` and `[secret_files]` entry is pinned to one version
 before the lock, and both maps are recorded. The new revision gets the
 image digest, the `[secrets]` refs and the `[secret_files]` mounts. The
-migration job gets only the `[secrets]` refs, as environment variables: it
-mounts no files.
+migration job gets the selected `[secrets]` refs as environment variables.
+A shared job gets every such ref. Jobs mount no files.
 
 ### What a release does
 
