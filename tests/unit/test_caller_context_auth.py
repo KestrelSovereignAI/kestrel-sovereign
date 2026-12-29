@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from kestrel_sovereign.auth import CallerContext, CallerRole, AuthMethod
 from kestrel_sovereign.kestrel_agent import KestrelAgent
 from kestrel_sovereign.command_handler import CommandHandler
+from tests.shared.caller_turn import handle_as
 
 
 # --- CallerContext dataclass ---
@@ -53,7 +54,7 @@ async def test_sovereign_can_run_safe_mode_exit():
     agent.exit_safe_mode = MagicMock(return_value="Safe mode deactivated.")
     agent._safe_mode = True
 
-    result = await handler.handle("!safe-mode exit", caller=CallerContext.sovereign())
+    result = await handle_as(handler, "!safe-mode exit", CallerContext.sovereign())
 
     assert "deactivated" in result.lower()
 
@@ -64,7 +65,7 @@ async def test_oauth_user_rejected_from_safe_mode_exit():
     agent._safe_mode = True
 
     caller = CallerContext.authenticated("user@example.com")
-    result = await handler.handle("!safe-mode exit", caller=caller)
+    result = await handle_as(handler, "!safe-mode exit", caller)
 
     assert "unauthorized" in result.lower()
     assert "sovereign" in result.lower()
@@ -76,7 +77,7 @@ async def test_no_caller_rejected_from_safe_mode_exit():
     handler, agent = _make_handler()
     agent._safe_mode = True
 
-    result = await handler.handle("!safe-mode exit", caller=None)
+    result = await handle_as(handler, "!safe-mode exit", None)
 
     assert "unauthorized" in result.lower()
 
@@ -86,9 +87,7 @@ async def test_sovereign_can_run_reanchor():
     handler, agent = _make_handler()
     agent.reanchor_constitution = AsyncMock(return_value="Constitution re-anchored successfully.\n  Old hash: abc...\n  New hash: def...")
 
-    result = await handler.handle(
-        "!reanchor-constitution artifact.json abcdef12",
-        caller=CallerContext.sovereign(),
+    result = await handle_as(handler, "!reanchor-constitution artifact.json abcdef12", CallerContext.sovereign(),
     )
 
     assert "re-anchored" in result.lower()
@@ -100,7 +99,7 @@ async def test_oauth_user_rejected_from_reanchor():
     handler, agent = _make_handler()
 
     caller = CallerContext.authenticated("hacker@evil.com", auth_method=AuthMethod.JWT)
-    result = await handler.handle("!reanchor-constitution abcdef12", caller=caller)
+    result = await handle_as(handler, "!reanchor-constitution abcdef12", caller)
 
     assert "unauthorized" in result.lower()
     assert "hacker@evil.com" in result
@@ -110,7 +109,7 @@ async def test_oauth_user_rejected_from_reanchor():
 async def test_anonymous_rejected_from_reanchor():
     handler, agent = _make_handler()
 
-    result = await handler.handle("!reanchor-constitution abcdef12", caller=CallerContext.anonymous())
+    result = await handle_as(handler, "!reanchor-constitution abcdef12", CallerContext.anonymous())
 
     assert "unauthorized" in result.lower()
 
@@ -120,8 +119,7 @@ async def test_sovereign_can_create_trusted_agent():
     handler, agent = _make_handler()
     agent.create_trusted_agent = AsyncMock(return_value="created")
 
-    result = await handler.handle(
-        "!create-agent child", caller=CallerContext.sovereign()
+    result = await handle_as(handler, "!create-agent child", CallerContext.sovereign()
     )
 
     assert result == "created"
@@ -144,7 +142,7 @@ async def test_non_sovereign_caller_cannot_create_trusted_agent(caller):
     handler, agent = _make_handler()
     agent.create_trusted_agent = AsyncMock(return_value="created")
 
-    result = await handler.handle("!create-agent child", caller=caller)
+    result = await handle_as(handler, "!create-agent child", caller)
 
     assert "unauthorized" in result.lower()
     assert "sovereign" in result.lower()
@@ -158,8 +156,7 @@ async def test_a_delegated_key_keeps_sovereign_standing_on_its_own_agent():
     agent.exit_safe_mode = MagicMock(return_value="Safe mode deactivated.")
     agent._safe_mode = True
 
-    result = await handler.handle(
-        "!safe-mode exit", caller=CallerContext.delegated_operator("codex", "ab" * 32)
+    result = await handle_as(handler, "!safe-mode exit", CallerContext.delegated_operator("codex", "ab" * 32)
     )
 
     assert "deactivated" in result.lower()
@@ -172,7 +169,7 @@ async def test_non_governance_command_works_for_oauth_user():
     handler, agent = _make_handler()
 
     caller = CallerContext.authenticated("user@example.com")
-    result = await handler.handle("!help", caller=caller)
+    result = await handle_as(handler, "!help", caller)
 
     assert "agent" in result.lower()
 
@@ -181,7 +178,7 @@ async def test_non_governance_command_works_for_oauth_user():
 async def test_non_governance_command_works_with_no_caller():
     handler, agent = _make_handler()
 
-    result = await handler.handle("!help", caller=None)
+    result = await handle_as(handler, "!help", None)
 
     assert "agent" in result.lower()
 
@@ -196,6 +193,6 @@ async def test_safe_mode_check_allowed_for_any_caller():
     # This is intentional: the command is gated as a whole.
     # Non-sovereign callers cannot check safe-mode status via command.
     caller = CallerContext.authenticated("user@example.com")
-    result = await handler.handle("!safe-mode", caller=caller)
+    result = await handle_as(handler, "!safe-mode", caller)
 
     assert "unauthorized" in result.lower()

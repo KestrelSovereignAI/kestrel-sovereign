@@ -37,6 +37,7 @@ from kestrel_sovereign.auth import (
 )
 from kestrel_sovereign.llm.adapter import LLMResponse, ToolCall
 from tests.shared.booted_agent import booted_agent
+from tests.shared.caller_turn import in_turn
 
 SOVEREIGN = CallerContext.sovereign()
 CONSOLE = CallerContext(
@@ -511,10 +512,10 @@ async def test_a_console_login_deciding_a_sovereign_only_request_gets_the_step_u
     monkeypatch.setenv("JWT_SECRET_KEY", uuid4().hex)
     async with _auto_agent(tmp_path) as (agent, security):
         queue = security.approval_queue
-        waiter = asyncio.create_task(queue.request_approval(
+        waiter = asyncio.create_task(in_turn(CallerContext.sovereign(), queue.request_approval(
             "SecurityFeature", "set_permission", {"change": "tool permission"},
             timeout=60, sovereign_once=True,
-        ))
+        )))
         request = await _until_pending(queue)
         app = authenticated_agent_app(agent, session_secret=uuid4().hex)
         app.include_router(router)

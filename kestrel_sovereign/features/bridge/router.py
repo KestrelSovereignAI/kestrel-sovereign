@@ -29,6 +29,7 @@ import sys
 import time
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.rate_limit import limiter
 from kestrel_sovereign.execution_custody import (
     execution_observation_error, execution_terminal_error,
@@ -37,7 +38,6 @@ from kestrel_sovereign.execution_custody import (
 from kestrel_sovereign.endpoints.agent_helpers import (
     cancelled_invocation_http_error,
     get_agent,
-    get_caller,
     prime_durable_stop_fence,
     request_invocation_provenance,
     resolve_request_invocation_id,
@@ -238,7 +238,7 @@ def get_router() -> APIRouter:
                     user_input,
                     model_override=body.model_override,
                     session_id=session.id,
-                    caller=get_caller(request),
+                    caller=CallerContext.bridge_relay(),
                     invocation_id=request_id,
                     invocation_provenance=invocation_provenance,
                     turn_sender=relayed_sender(),
@@ -445,7 +445,7 @@ def get_router() -> APIRouter:
                         user_input,
                         model_override=body.model_override,
                         session_id=session.id,
-                        caller=get_caller(request),
+                        caller=CallerContext.bridge_relay(),
                         request_id=request_id,
                         invocation_provenance=invocation_provenance,
                         turn_sender=relayed_sender(),

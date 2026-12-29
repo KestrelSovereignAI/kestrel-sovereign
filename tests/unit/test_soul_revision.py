@@ -55,6 +55,7 @@ from kestrel_sovereign.storage.agent_resource_store import (
 from kestrel_sovereign.storage.async_graph_store import GraphNode
 from kestrel_sovereign.storage.db.interface import TransactionError
 from kestrel_sovereign.storage.privacy_wrapper import PrivacyEnforcingStorage
+from tests.shared.caller_turn import handle_as
 
 AGENT_ID = "did:test:soul-revision"
 ORIGINAL = "# SOUL.md - You Are Claw\n\n## Role\nAccept work orders from did:pkh only.\n"
@@ -1019,7 +1020,7 @@ def _command_agent(outcome: SoulRevisionOutcome):
 async def test_revise_soul_command_requires_sovereign_authority(caller):
     agent, service, _ = _command_agent(SoulRevisionOutcome(revised=True, message="done"))
     handler = CommandHandler(agent, task_manager=MagicMock())
-    message = await handler.handle("!revise-soul fix role", caller=caller)
+    message = await handle_as(handler, "!revise-soul fix role", caller)
     assert "Unauthorized" in message
     service.revise_soul.assert_not_awaited()
 
@@ -1031,7 +1032,7 @@ async def test_revise_soul_command_records_the_gated_caller_and_reloads():
     )
     caller = CallerContext.sovereign()
     handler = CommandHandler(agent, task_manager=MagicMock())
-    message = await handler.handle("!revise-soul  accept Emma's signing DID ", caller=caller)
+    message = await handle_as(handler, "!revise-soul  accept Emma's signing DID ", caller)
     service.revise_soul.assert_awaited_once_with(
         reason="accept Emma's signing DID", revised_by=caller
     )
@@ -1043,7 +1044,7 @@ async def test_revise_soul_command_records_the_gated_caller_and_reloads():
 async def test_revise_soul_command_without_a_reason_shows_usage():
     agent, service, _ = _command_agent(SoulRevisionOutcome(revised=True, message="done"))
     handler = CommandHandler(agent, task_manager=MagicMock())
-    message = await handler.handle("!revise-soul", caller=CallerContext.sovereign())
+    message = await handle_as(handler, "!revise-soul", CallerContext.sovereign())
     assert message.startswith("Usage: !revise-soul <reason>")
     service.revise_soul.assert_not_awaited()
 
@@ -1054,7 +1055,7 @@ async def test_revise_soul_command_reports_a_refusal_as_a_failure():
         SoulRevisionOutcome(revised=False, skipped_privacy=True, message="Not revised")
     )
     handler = CommandHandler(agent, task_manager=MagicMock())
-    message = await handler.handle("!revise-soul fix", caller=CallerContext.sovereign())
+    message = await handle_as(handler, "!revise-soul fix", CallerContext.sovereign())
     assert message == "❌ Not revised"
     builder.load_canonical_soul_resource.assert_not_awaited()
 
@@ -1070,7 +1071,7 @@ async def test_revise_soul_command_reloads_the_session_when_unchanged(session_lo
     )
     builder.load_canonical_soul_resource.return_value = session_loads
     handler = CommandHandler(agent, task_manager=MagicMock())
-    message = await handler.handle("!revise-soul fix", caller=CallerContext.sovereign())
+    message = await handle_as(handler, "!revise-soul fix", CallerContext.sovereign())
     builder.load_canonical_soul_resource.assert_awaited_once()
     if session_loads:
         assert message.startswith("✅ SOUL.md already is the canonical SOUL (v1)")
@@ -1105,8 +1106,9 @@ async def test_an_unchanged_revision_still_reloads_a_divergent_session(
         assert builder._soul_content == REVISED
         (agent_dir / "SOUL.md").write_text(ORIGINAL, encoding="utf-8")
 
-        message = await _real_command_handler(raw, builder, agent_dir).handle(
-            "!revise-soul restore the canonical role", caller=CallerContext.sovereign()
+        message = await handle_as(
+            _real_command_handler(raw, builder, agent_dir),
+            "!revise-soul restore the canonical role", CallerContext.sovereign(),
         )
 
         assert message.startswith("✅"), message
@@ -1125,8 +1127,9 @@ async def test_revise_soul_command_end_to_end_survives_a_restart(tmp_path, agent
     try:
         (agent_dir / "SOUL.md").write_text(REVISED, encoding="utf-8")
         await _reload_feature(builder.storage, builder, agent_dir).bootstrap_reload()
-        message = await _real_command_handler(raw, builder, agent_dir).handle(
-            "!revise-soul accept Emma's signing DID", caller=CallerContext.sovereign()
+        message = await handle_as(
+            _real_command_handler(raw, builder, agent_dir),
+            "!revise-soul accept Emma's signing DID", CallerContext.sovereign(),
         )
         assert message.startswith("✅ SOUL.md is now canonical SOUL v2 (was v1)"), message
         assert builder._soul_content == REVISED

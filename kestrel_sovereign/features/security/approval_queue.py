@@ -174,6 +174,12 @@ _NON_USER_DENIAL_SCOPES: Dict[str, tuple] = {
         "no interactive approver is available (headless/test instance)",
     ),
     "timeout": ("timeout", "the approval request timed out"),
+    "unverified_turn": (
+        "unverified_turn",
+        "this turn's message was relayed or its sender is not verified, so it "
+        "cannot ask the Sovereign; make the change directly in the console, "
+        "signed in with the host key",
+    ),
     "cancelled": ("cancelled", "the approval request was cancelled"),
     "cancelled_all": ("cancelled", "the approval request was cancelled"),
 }
@@ -479,6 +485,19 @@ class ApprovalQueue:
               as a user denial (#1542).
         """
         from kestrel_sovereign.services.sponsor_dispatch import current_dispatch
+        from kestrel_sovereign.verified_senders.standing import turn_may_ask_the_sovereign
+
+        # Only a turn its caller wrote may put a decision before the
+        # Sovereign; anything else raises no request and writes no row
+        # (rv-bridge-authority-2). Checked first, so nothing below runs.
+        if sovereign_once and not turn_may_ask_the_sovereign():
+            logger.info(
+                "ApprovalQueue raised no Sovereign request for %s.%s: the turn "
+                "was not written by its caller",
+                feature_name,
+                tool_name,
+            )
+            return False, "unverified_turn"
 
         sponsor = current_dispatch()
         if (

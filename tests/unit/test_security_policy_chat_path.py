@@ -22,6 +22,8 @@ import pytest
 from kestrel_sovereign.auth import caller_context_scope, CallerContext
 from kestrel_sovereign.features.security.permissions import PermissionLevel
 from kestrel_sovereign.llm.adapter import LLMResponse, ToolCall
+from kestrel_sovereign.verified_senders.resolution import api_key_sender
+from kestrel_sovereign.verified_senders.standing import describe_turn_sender
 from tests.unit.test_security_decider_authority import (
     CONSOLE,
     RISKY,
@@ -104,6 +106,7 @@ async def test_the_model_changes_a_permission_only_when_the_sovereign_approves_i
             assert request.tool_args == {
                 "change": "tool permission", "feature": RISKY[0], "tool": RISKY[1],
                 "from": "always_ask", "to": "allow",
+                "requested_in": describe_turn_sender(api_key_sender(sovereign)),
             }
             # Auto ran the tool without a prompt; the change still waits.
             assert await _exec_level(security) == PermissionLevel.ALWAYS_ASK
@@ -173,6 +176,7 @@ async def test_a_feature_wide_change_asks_the_sovereign_too(tmp_path, monkeypatc
             assert request.sovereign_once
             assert request.tool_args == {
                 "change": "every tool in a feature", "feature": RISKY[0], "to": "allow",
+                "requested_in": describe_turn_sender(api_key_sender(sovereign)),
             }
             assert await _exec_level(security) == PermissionLevel.ALWAYS_ASK
         finally:

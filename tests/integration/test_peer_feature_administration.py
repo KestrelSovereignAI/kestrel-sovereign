@@ -18,6 +18,7 @@ import pytest
 
 from kestrel_sovereign.cli_demo import _build_smoke_env, _ephemeral_data_key
 from scripts.setup_demo_agent import build_demo_kestrel_toml
+from tests.shared.caller_turn import caller_turn
 from tests.shared.genesis_audit import deterministic_safe_genesis_auditor
 
 
@@ -460,7 +461,7 @@ async def test_peer_permission_outcome_at_admission(tmp_path, monkeypatch, case)
     admin_module = pytest.importorskip(
         "kestrel_feature_kestrel_admin.feature", exc_type=ImportError
     )
-    from kestrel_sovereign.auth import CallerContext, caller_context_scope
+    from kestrel_sovereign.auth import CallerContext
     from kestrel_sovereign.features.model.feature import ModelAgent
     from kestrel_sovereign.features.peer_administration import (
         request_peer_feature_change,
@@ -521,7 +522,8 @@ async def test_peer_permission_outcome_at_admission(tmp_path, monkeypatch, case)
     )
 
     async def propose():
-        with caller_context_scope(operator):
+        # The operator writes this turn; a Sovereign request needs that.
+        with caller_turn(operator):
             return await request_peer_feature_change(
                 admin,
                 "kestrel_admin_set_permissions",

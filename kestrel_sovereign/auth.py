@@ -34,6 +34,7 @@ class AuthMethod(str, Enum):
     A2A_TRANSPORT = "a2a_transport"
     MCP_TRANSPORT = "mcp_transport"
     MCP_OAUTH = "mcp_oauth"
+    BRIDGE_RELAY = "bridge_relay"  # A message a gateway relays for someone else
     INTERNAL = "internal"  # Agent-to-agent or system calls
 
 
@@ -126,6 +127,21 @@ class CallerContext:
             role=CallerRole.AUTHENTICATED,
             auth_method=AuthMethod.A2A_TRANSPORT,
             identity="a2a_transport",
+        )
+
+    @staticmethod
+    def bridge_relay() -> "CallerContext":
+        """The caller of a turn a gateway relays through the bridge.
+
+        The gateway's key proves who carried the message, never who wrote it,
+        so the turn gets transport admission only, whatever key the gateway
+        presented, the host key included (rv-bridge-authority-1).
+        """
+
+        return CallerContext(
+            role=CallerRole.AUTHENTICATED,
+            auth_method=AuthMethod.BRIDGE_RELAY,
+            identity="bridge_relay",
         )
 
     @staticmethod
