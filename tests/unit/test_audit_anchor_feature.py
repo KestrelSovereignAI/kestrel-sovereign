@@ -100,22 +100,13 @@ class TestAuditHasher:
 
 
 async def _setup_audit_db(db_path: str, audit_entries: list):
-    """Create a real SQLite DB with security_audit_log entries."""
+    """Create a real SQLite DB with security_audit_log entries, in the schema the PermissionStore creates."""
     import aiosqlite
 
+    from kestrel_sovereign.features.security.permissions import PermissionStore
+
+    await PermissionStore(db_path).initialize()
     async with aiosqlite.connect(db_path) as conn:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS security_audit_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                feature_name TEXT,
-                tool_name TEXT,
-                action TEXT,
-                decision TEXT,
-                user_choice TEXT,
-                args_summary TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
         for entry in audit_entries:
             await conn.execute(
                 """INSERT INTO security_audit_log

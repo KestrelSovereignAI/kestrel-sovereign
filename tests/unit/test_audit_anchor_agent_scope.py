@@ -27,6 +27,7 @@ import pytest
 from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.storage.async_database import AsyncDatabase
 from kestrel_sovereign.features.audit_anchor.feature import AuditAnchorFeature
+from kestrel_sovereign.features.security.permissions import PermissionStore
 
 
 class SecurityFeature:
@@ -66,18 +67,11 @@ class _Agent:
 async def _add_audit_entries(db_path, created_ats):
     """Append rows to this agent's own security_audit_log file.
 
-    Same schema as the PermissionStore creates; this file is per agent,
+    The PermissionStore creates the schema; this file is per agent,
     which is exactly why a foreign anchor can never verify against it.
     """
+    await PermissionStore(str(db_path)).initialize()
     async with aiosqlite.connect(db_path) as conn:
-        await conn.execute(
-            """CREATE TABLE IF NOT EXISTS security_audit_log (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   feature_name TEXT, tool_name TEXT, action TEXT,
-                   decision TEXT, user_choice TEXT, args_summary TEXT,
-                   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-               )"""
-        )
         for created_at in created_ats:
             await conn.execute(
                 """INSERT INTO security_audit_log

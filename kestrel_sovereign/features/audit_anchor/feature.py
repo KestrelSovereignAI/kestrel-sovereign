@@ -31,6 +31,29 @@ from kestrel_sovereign.features.storage_access import (
 
 logger = logging.getLogger(__name__)
 
+#: The one statement both anchor reads use, so an anchor and its verification
+#: always hash the same columns.
+_AUDIT_ROWS_FOR_HASHING = """SELECT id, feature_name, tool_name, action, decision,
+                                  user_choice, args_summary, created_at,
+                                  grant_key, grant_level, grant_source
+                           FROM security_audit_log
+                           ORDER BY id ASC"""
+
+#: Columns added after anchors already existed (#4737). A row hashes them only
+#: when at least one is set, so a row without a grant hashes exactly as it did
+#: before they were added and every older anchor still verifies.
+_GRANT_COLUMNS = ("grant_key", "grant_level", "grant_source")
+
+
+def _hashed_audit_row(row) -> dict:
+    """One ``security_audit_log`` row as the audit hasher reads it."""
+    entry = dict(row)
+    if all(entry[column] is None for column in _GRANT_COLUMNS):
+        for column in _GRANT_COLUMNS:
+            del entry[column]
+    return entry
+
+
 # Auto-anchor threshold: anchor automatically after this many unanchored entries
 AUTO_ANCHOR_THRESHOLD = 50
 
@@ -502,10 +525,7 @@ class AuditAnchorFeature(Feature):
                 async with aiosqlite.connect(permission_store.db_path) as db:
                     db.row_factory = aiosqlite.Row
                     cursor = await db.execute(
-                        """SELECT id, feature_name, tool_name, action, decision,
-                                  user_choice, args_summary, created_at
-                           FROM security_audit_log
-                           ORDER BY id ASC"""
+                        _AUDIT_ROWS_FOR_HASHING
                     )
                     rows = await cursor.fetchall()
                     for row in rows:
@@ -520,7 +540,7 @@ class AuditAnchorFeature(Feature):
                             continue
                         if since_norm and ts <= since_norm:
                             continue
-                        entries.append(dict(row))
+                        entries.append(_hashed_audit_row(row))
             except Exception as e:
                 logger.warning(f"Could not read audit log entries: {e}")
 
@@ -595,14 +615,11 @@ class AuditAnchorFeature(Feature):
                 async with aiosqlite.connect(permission_store.db_path) as db:
                     db.row_factory = aiosqlite.Row
                     cursor = await db.execute(
-                        """SELECT id, feature_name, tool_name, action, decision,
-                                  user_choice, args_summary, created_at
-                           FROM security_audit_log
-                           ORDER BY id ASC"""
+                        _AUDIT_ROWS_FOR_HASHING
                     )
                     rows = await cursor.fetchall()
                     entries.extend(
-                        dict(row) for row in rows if _in_range(row["created_at"])
+                        _hashed_audit_row(row) for row in rows if _in_range(row["created_at"])
                     )
             except Exception as e:
                 logger.warning(f"Could not read audit log entries for range: {e}")
