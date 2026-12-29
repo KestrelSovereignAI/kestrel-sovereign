@@ -94,3 +94,57 @@ async def test_an_explicit_always_ask_on_the_inner_key_still_asks_at_the_inner_g
     await store.set_permission(*OUTER, PermissionLevel.AUTO)
     await store.set_permission(*INNER, PermissionLevel.ALWAYS_ASK)
     assert await _inner_gate(store) == (False, "no_approver")
+
+
+# --- Nellie's audit of rv-4737-1, objection 1: the declared tool is bound to its own gate ------------------
+#
+# The binding mechanism (the active tool owner, checked against the live tool inventory) is pending the
+# amended ruling. When it lands, these two tests and the honoured-grant test above must share one setup that
+# makes OUTER the live, active tool, so each refusal here is about the property it names and not about a
+# missing registration. Not yet covered: a subclass naming its base class's tool, which depends on that
+# mechanism.
+
+
+async def test_a_gate_in_another_feature_naming_the_tool_is_not_resolved_by_the_tool_s_grant(store):
+    """Naming a granted tool is not enough: only the gate the ruling opted in may be resolved by it."""
+    await store.set_permission(*OUTER, PermissionLevel.AUTO)
+    queue = ApprovalQueue(permission_store=store)
+    assert await queue.request_approval(
+        "code", "edit", {"path": "README.md"}, allow_blocking=False, on_behalf_of=OUTER,
+    ) == (False, "no_approver")
+
+
+async def test_a_declared_key_with_a_stored_grant_but_no_live_tool_grants_nothing(store):
+    """A persisted row for a key no loaded feature serves is not a tool's grant."""
+    ghost = ("GhostFeature", "ghost_tool")
+    await store.set_permission(*ghost, PermissionLevel.AUTO)
+    assert await _inner_gate(store, on_behalf_of=ghost) == (False, "no_approver")
+
+
+# --- Objection 3: a session ALLOW never hides a stored DENY or ALWAYS_ASK -----------------------------------
+
+
+@pytest.mark.parametrize("global_auto", [False, True], ids=["global-auto-off", "global-auto-on"])
+@pytest.mark.parametrize(("fence", "expected"), [
+    (PermissionLevel.DENY, (False, "denied")),
+    (PermissionLevel.ALWAYS_ASK, (False, "no_approver")),
+], ids=["deny", "always-ask"])
+@pytest.mark.parametrize("fenced", ["tool-key", "tool-key-alias", "inner-key"])
+async def test_a_session_allow_does_not_hide_a_stored_fence_on_either_key(store, global_auto, fence, expected, fenced):
+    """The Sovereign's stored DENY or ALWAYS_ASK holds at the inner gate even under a session ALLOW on the same
+    key, and still holds once the session is reset."""
+    store.set_global_auto_mode(global_auto)
+    if fenced == "inner-key":
+        await store.set_permission(*OUTER, PermissionLevel.AUTO)
+        await store.set_permission(*INNER, fence)
+        await store.set_permission(*INNER, PermissionLevel.ALLOW, scope="session")
+    else:
+        stored_under = OUTER[0]
+        if fenced == "tool-key-alias":
+            stored_under = next(name for name in sorted(store.feature_name_variants(OUTER[0])) if name != OUTER[0])
+        await store.set_permission(stored_under, OUTER[1], fence)
+        await store.set_permission(*OUTER, PermissionLevel.ALLOW, scope="session")
+
+    assert await _inner_gate(store, on_behalf_of=OUTER) == expected
+    store.clear_session_overrides()
+    assert await _inner_gate(store, on_behalf_of=OUTER) == expected
