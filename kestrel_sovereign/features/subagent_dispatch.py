@@ -40,10 +40,11 @@ import inspect
 from typing import Any, Callable, Type
 
 # The complete transitive closure of methods the subagent-dispatch loop needs
-# that the lean SDK Feature base does NOT provide. (``to_orchestrator_tool``,
-# ``get_agent_card``, and ``get_skill_for_command`` already exist on the SDK
-# base, so external features have them.) Keep this in sync with the dispatch
-# cluster in ``kestrel_sovereign/features/base.py``; the test
+# that the lean SDK Feature base does NOT provide. (``get_agent_card`` and
+# ``get_skill_for_command`` already exist on the SDK base, so external features
+# have them; ``to_orchestrator_tool`` does too, but Core supersedes it, see
+# ``_SUPERSEDED_SDK_METHODS``.) Keep this in sync with the dispatch cluster in
+# ``kestrel_sovereign/features/base.py``; the test
 # ``test_subagent_dispatch_closure_is_complete`` guards it.
 _DISPATCH_METHODS: tuple[str, ...] = (
     "execute_as_subagent",
@@ -72,6 +73,29 @@ _DISPATCH_METHODS: tuple[str, ...] = (
     "_signals_unfinished_tool_work",
     "_append_missing_tool_call_repair",
 )
+
+# Methods the lean SDK base defines but Core's base supersedes for subagent
+# dispatch. An external feature that still resolves one to the SDK base's own
+# definition gets Core's instead; one that overrides it keeps its override.
+#
+# ``to_orchestrator_tool`` is the schema the orchestrator model sees for the
+# feature. Core's version describes ``task`` as the question to answer, which
+# the borrowed subagent prompt then answers rather than re-typing what its
+# tools read (#4582). Without it an SDK-based feature, such as GitHub's,
+# would keep asking the orchestrator only "what you want this agent to do".
+_SUPERSEDED_SDK_METHODS: tuple[str, ...] = ("to_orchestrator_tool",)
+
+
+def _resolved_definition(klass: Type, name: str) -> Any:
+    """The ``__dict__`` entry ``klass`` resolves ``name`` to, or ``None``.
+
+    Read along the MRO rather than through ``getattr`` so a staticmethod or
+    classmethod descriptor is returned as itself and compared by identity.
+    """
+    for owner in klass.__mro__:
+        if name in owner.__dict__:
+            return owner.__dict__[name]
+    return None
 
 
 def _outcome_reporting_tool(
@@ -150,8 +174,11 @@ def ensure_subagent_dispatch(feature_class: Type) -> Type:
     report from their own wrapper.
 
     Injection never overrides a method the feature already defines, so a feature
-    is free to supply its own ``execute_as_subagent`` / ``handle_task``.
+    is free to supply its own ``execute_as_subagent`` / ``handle_task``. A
+    method in ``_SUPERSEDED_SDK_METHODS`` that the feature still inherits from
+    the SDK base is replaced by Core's (#4582); an override is kept.
     """
+    from kestrel_sdk.features.base import Feature as _SdkFeature
     from kestrel_sovereign.features.base import Feature as _SovereignFeature
     from kestrel_sovereign.features.base import report_flattened_outcome_unknown
 
@@ -165,10 +192,13 @@ def ensure_subagent_dispatch(feature_class: Type) -> Type:
             continue
         # Resolve via __dict__ along the MRO so staticmethod/classmethod
         # descriptors are preserved (two of these are @staticmethod).
-        for klass in _SovereignFeature.__mro__:
-            if name in klass.__dict__:
-                mixin_ns[name] = klass.__dict__[name]
-                break
+        borrowed = _resolved_definition(_SovereignFeature, name)
+        if borrowed is not None:
+            mixin_ns[name] = borrowed
+    for name in _SUPERSEDED_SDK_METHODS:
+        inherited = _resolved_definition(feature_class, name)
+        if inherited is not None and inherited is _resolved_definition(_SdkFeature, name):
+            mixin_ns[name] = _resolved_definition(_SovereignFeature, name)
 
     if not mixin_ns:
         return feature_class

@@ -38,7 +38,6 @@ reads them. Sizing a read to the room its turn has left is #3851.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -53,6 +52,7 @@ from kestrel_sovereign.features.base import (
     orchestrator_result_cap,
     serialized_result_len,
 )
+from kestrel_sovereign.features.result_refs import text_sha256
 
 _INTEGER_TEXT = re.compile(r"\s*[+-]?\d+\s*")
 
@@ -157,7 +157,7 @@ def paged_text_result(
     any larger result with its preview.
     """
     total = len(text)
-    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    digest = text_sha256(text)
     start = page.offset
     if start > total:
         return ToolResult.failed(

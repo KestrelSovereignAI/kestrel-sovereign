@@ -23,6 +23,7 @@ from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sovereign.features.base import Feature as SovereignFeature
 from kestrel_sovereign.features.subagent_dispatch import (
     _DISPATCH_METHODS,
+    _SUPERSEDED_SDK_METHODS,
     ensure_subagent_dispatch,
 )
 
@@ -133,7 +134,9 @@ def test_subagent_dispatch_closure_is_complete():
     ``self`` to be provided by the SDK base (external features already have it)
     or to be borrowed too.
     """
-    pending = list(_DISPATCH_METHODS)
+    # The superseded SDK methods are borrowed too (#4582), so what they
+    # touch must be borrowable as well.
+    pending = list(_DISPATCH_METHODS) + list(_SUPERSEDED_SDK_METHODS)
     checked: set[str] = set()
     unborrowable: dict[str, str] = {}
     while pending:

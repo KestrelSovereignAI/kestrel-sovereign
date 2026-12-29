@@ -77,13 +77,20 @@ NATURAL_STOP_REASONS = frozenset({
     "completed",
 })
 
-#: Terminal stop reasons for a response cut at an output limit: the request's
-#: output budget, the model's own maximum, or its context window.
-OUTPUT_LIMIT_STOP_REASONS = frozenset({
+#: Terminal stop reasons for a response cut at its output budget: the
+#: request's ``max_tokens``, or the model's own maximum when the request sent
+#: none. A caller that chose a budget reads a stop for one of these reasons as
+#: a cut at that budget (#4582).
+OUTPUT_BUDGET_STOP_REASONS = frozenset({
     "max_tokens",
-    "model_context_window_exceeded",
     "length",
     "MAX_TOKENS",
+})
+
+#: Terminal stop reasons for a response cut at an output limit: the request's
+#: output budget, the model's own maximum, or its context window.
+OUTPUT_LIMIT_STOP_REASONS = OUTPUT_BUDGET_STOP_REASONS | frozenset({
+    "model_context_window_exceeded",
 })
 
 

@@ -144,3 +144,29 @@ def test_register_after_dispatch_skips_every_failure_shape():
 ])
 def test_is_failure_envelope(result, failed):
     assert is_failure_envelope(result) is failed
+
+
+def test_a_reply_cut_at_the_output_cap_still_mounts_the_tools():
+    """Its refs name a tool the turn reads itself (#4582)."""
+    host = SimpleNamespace(_register_explored_feature_tools=MagicMock())
+    from kestrel_sovereign.agent.orchestrator_engine import OrchestratorEngineMixin
+
+    register = OrchestratorEngineMixin._register_explored_feature_tools_after_dispatch
+    feature = SimpleNamespace(tool_name="probe_feature")
+    register(host, feature, {"success": False, "incomplete": True, "reason": "other"})
+    host._register_explored_feature_tools.assert_not_called()
+
+    register(host, feature, {"success": False, "incomplete": True, "reason": "output_cap",
+                             "error": "cut", "refs": []})
+    host._register_explored_feature_tools.assert_called_once_with(feature)
+
+
+@pytest.mark.asyncio
+async def test_an_output_cap_dispatch_mounts_on_the_chat_path(native_tool_effect_agent):
+    agent, feature = await _agent_with_feature(
+        native_tool_effect_agent, "did:test:mount-output-cap",
+        {"success": False, "incomplete": True, "reason": "output_cap", "error": "cut"})
+
+    await _dispatch_chat_path(agent, feature)
+
+    assert "probe_list" in agent._direct_tools
