@@ -154,9 +154,10 @@ async def _a_lease_call_failing_with(lease_service, error):
 @pytest.mark.parametrize("basis", list(InferenceModelStatementBasis))
 async def test_a_stated_image_admits_a_lease_visual_call_and_records_it(lease_service, basis):
     # Either basis admits alike: core records the basis and never weighs it.
-    # Discovery entries saying the model is blind change nothing: the lease
-    # route never reads the shared cache (rv-4698-2 item 1).
-    _seed_blind((LEASE_MODEL, None), (LEASE_MODEL, "openai"))
+    # Discovery entries saying the model is blind change nothing, even the
+    # one in the lease route's own name: the lease route never reads the
+    # shared cache (rv-4698-2 item 1).
+    _seed_blind((LEASE_MODEL, None), (LEASE_MODEL, "openai"), (LEASE_MODEL, REMOTE_ROUTE_NAME))
     service = lease_service.service
     adapter = await _activate(lease_service, _stated(_lease(), basis=basis))
     store = _store(service)
@@ -175,9 +176,10 @@ async def test_a_stated_image_admits_a_lease_visual_call_and_records_it(lease_se
 
 @pytest.mark.asyncio
 async def test_a_statement_that_leaves_images_out_refuses_by_its_own_check(lease_service):
-    # Discovery entries that would admit the model id elsewhere change nothing:
-    # the lease route never reads the shared cache.
-    _seed((LEASE_MODEL, None), (LEASE_MODEL, "openai"))
+    # Discovery entries saying the model takes images change nothing, even
+    # the one in the lease route's own name: the lease route never reads the
+    # shared cache.
+    _seed((LEASE_MODEL, None), (LEASE_MODEL, "openai"), (LEASE_MODEL, REMOTE_ROUTE_NAME))
     service = lease_service.service
     adapter = await _activate(lease_service, _stated(_lease(), TEXT_ONLY))
     store = _store(service)
@@ -195,7 +197,7 @@ async def test_a_statement_that_leaves_images_out_refuses_by_its_own_check(lease
 
 @pytest.mark.asyncio
 async def test_a_lease_that_stated_nothing_is_refused_as_without_evidence(lease_service):
-    _seed((LEASE_MODEL, None), (LEASE_MODEL, "openai"))
+    _seed((LEASE_MODEL, None), (LEASE_MODEL, "openai"), (LEASE_MODEL, REMOTE_ROUTE_NAME))
     service = lease_service.service
     adapter = await _activate(lease_service, _stated(_lease(), None))
     with pytest.raises(VisionAdmissionRefused) as excinfo:
