@@ -433,7 +433,12 @@ because processing no longer permits it or because the operator withdrew
 input are refused with the agent path's destination error, and the session's
 live lease is first retired through the owned fence-and-drain path. A refusal
 leaves that retirement to a Stop, takeover, handback, release or revocation
-that has fenced the session since the refused request read it. Stop, takeover
+that has fenced the session since the refused request read it. A Stop,
+takeover or handback that fenced just before the refused request read it, and
+has not yet recorded itself, can still be superseded by that retirement: it
+returns 409 `visual_conflict`, the lease is retired either way, and retrying
+the same request is safe and completes it (rv-3712-8; #4781 tracks closing the
+window). Stop, takeover
 and release do not need the location to be granted: each only reduces what the
 remote machine receives, and refusing one would strand a paid remote machine.
 Release of an admitted session is never refused because its location is no
