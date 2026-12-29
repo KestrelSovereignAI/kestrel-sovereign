@@ -2020,6 +2020,25 @@ async def test_a_reply_that_goes_with_the_slot_stays_stored_and_is_planned_again
     assert await chat.stored_rows() == stored
     assert (await chat.plan(query)).messages == [slot, reply]
 
+    # Commit the original plan. Only the displaced older exchange can be
+    # retired. Otherwise the next load would start on this reply alone.
+    monkeypatch.setenv("KESTREL_CONTEXT_C_DURABLE_SALVAGE", "true")
+
+    async def reload_session():
+        return await chat.privacy_agent.get_conversation_history(
+            limit=CONTEXT_HISTORY_LIMIT, session_id=chat.session_id)
+
+    committed = await chat.manager.build_context(
+        query=query, constitution=chat.constitution, include_rag=False,
+        conversation_history=await reload_session(), session_id=chat.session_id)
+    assert committed.messages == [slot, reply]
+    after = await chat.stored_rows()
+    assert len(after) == len(stored) + 1
+    marker = json.loads(after[-1][3])
+    assert marker["original_message_ids"] == [row[0] for row in stored[-4:-2]]
+    assert after[-3:-1] == stored[-2:]
+    assert [r["id"] for r in (await reload_session())[:2]] == [r[0] for r in stored[-2:]]
+
 
 # --- A history with no message from the user ----------------------------------
 
