@@ -39,7 +39,7 @@ from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE, create_budget
 from kestrel_sovereign.agent.token_counter import _discovered_context_limits, get_token_counter
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.features.memory.feature import MemoryFeature
-from kestrel_sovereign.llm.adapter import LLMResponse, ToolCall
+from kestrel_sovereign.llm.adapter import LLMResponse, RepairInstruction, ToolCall
 from kestrel_sovereign.llm.output_ceiling import attach_stop_reason
 from kestrel_sovereign.llm.streaming import PromptAttempt
 from kestrel_sovereign.security.input_guardrails import append_security_addendum, wrap_user_input
@@ -1279,26 +1279,46 @@ async def test_growing_tool_output_takes_the_slot_before_any_tool_result(
 
 
 class ToolLoop(OrchestratorEngineMixin):
-    """The tool loop over a scripted model, for a dispatcher that prepares no attempt.
+    """The tool loop over a scripted model service, for one that prepares no attempt.
 
-    ``results`` holds the size of the tool result of each pass. ``sent`` and
-    ``repaired`` record the messages of each call, and ``noted`` what the loop reports.
+    ``results`` holds the size of the tool result of each pass. ``calls`` records
+    the messages of each model call, and ``noted`` those the loop reports. A
+    repair's call ends with the text it answers and the repair instruction.
     """
 
-    llm_service = SimpleNamespace(_context_limit=200)  # 700 characters, with no reserve.
-
-    def __init__(self, results, *, repair_first=False, repair_last=False):
+    def __init__(self, results, *, repair_first=False, repair_last=False, finished=False, fails=None):
         self.results, self.repair_first, self.repair_last = list(results), repair_first, repair_last
-        self.sent, self.repaired, self.noted = [], [], []
+        self.finished, self.fails = finished, fails
+        self.calls, self.noted = [], []
+        self.llm_service = SimpleNamespace(
+            _context_limit=200,  # 700 characters, with no reserve.
+            generate_with_messages=self._generate, stream_with_tool_detection=self._stream)
 
     @staticmethod
     def calls_tool() -> LLMResponse:
         return LLMResponse(content="", tool_calls=[ToolCall(id="call", name="lookup", arguments={})])
 
-    def _reply(self) -> LLMResponse:
+    def _reply(self, messages) -> LLMResponse:
         if self.results:
             return self.calls_tool()
-        return LLMResponse(content="Let me check." if self.repair_last else "Noted.")
+        repairing = isinstance(messages[-1], RepairInstruction)
+        return LLMResponse(
+            content="Let me check." if self.repair_last and not repairing else "Noted.")
+
+    async def _generate(self, *, messages, **_options):
+        self.calls.append(list(messages))
+        if self.fails:
+            raise RuntimeError("synthetic")
+        return self._reply(messages)
+
+    async def _stream(self, *, messages, **_options):
+        self.calls.append(list(messages))
+        if self.fails == "at once":
+            raise RuntimeError("synthetic")
+        if self.fails:
+            yield "Not"
+            raise RuntimeError("synthetic")
+        yield self._reply(messages)
 
     def _build_all_tools(self):
         return [{}] if self.repair_last else []
@@ -1318,36 +1338,25 @@ class ToolLoop(OrchestratorEngineMixin):
     async def _execute_tool_batch_at_stop_boundary(self, _calls, _features, _known, messages, *_a, **_k):
         messages.append({"role": "tool", "tool_call_id": "call", "content": "t" * self.results.pop(0)})
 
-    async def _repair_premature_turn_yield(self, *, messages, **_options):
-        self.repaired.append(list(messages))
-        return self.calls_tool() if self.results else "Noted."
-
-    async def run(self, monkeypatch, history, *, streaming: bool) -> None:
-        async def generate(_self, *, messages, **_options):
-            self.sent.append(list(messages))
-            return self._reply()
-
-        async def stream(_self, _watchdog, *, messages, **_options):
-            self.sent.append(list(messages))
-            yield self._reply()
+    async def run(self, monkeypatch, history, *, streaming: bool) -> str:
+        async def confirm_unfinished(*_args, **_options) -> bool:
+            return not self.finished
 
         engine._init_constants()  # Its first call would undo the next line.
         monkeypatch.setattr(engine, "CONTEXT_RESERVE_FRACTION", 0.0)
-        for name, scripted in (("_generate_with_messages_bounded", generate),
-                               ("_stream_with_tool_detection_bounded", stream)):
-            monkeypatch.setattr(OrchestratorEngineMixin, name, scripted)
+        monkeypatch.setattr(engine, "confirm_unfinished", confirm_unfinished)
         monkeypatch.setattr(OrchestratorEngineMixin, "_signals_unfinished_tool_work",
                             staticmethod(lambda text: text == "Let me check."))
         turn = dict(
             response=LLMResponse(content="Let me check.") if self.repair_first else self.calls_tool(),
             feature_tools=[{}] if self.repair_first else [], system_prompt="s" * 40,
             force_local_only=False, effective_model="synthetic", user_message="u" * 40,
-            session_id="synthetic", conversation_history=history, note_call=self.noted.append)
+            session_id="synthetic", conversation_history=history,
+            note_call=lambda messages: self.noted.append(list(messages)))
         if streaming:
-            async for _ in self._handle_orchestrator_response_streaming(**turn):
-                pass
-        else:
-            await self._handle_orchestrator_response(**turn)
+            return "".join([item async for item in self._handle_orchestrator_response_streaming(**turn)
+                            if isinstance(item, str)])
+        return await self._handle_orchestrator_response(**turn)
 
 
 def replayed_in(messages) -> list:
@@ -1365,8 +1374,8 @@ async def test_a_later_pass_gives_back_the_messages_an_earlier_one_dropped_for_t
     slot["content"] = "S" * 300
     loop = ToolLoop([160] if repair_first else [10, 150], repair_first=repair_first)
     await loop.run(monkeypatch, [slot, *history], streaming=streaming)
-    first, last = [*loop.repaired, *loop.sent]
-    assert loop.noted == [first, last]
+    first, last = loop.noted
+    assert loop.noted == loop.calls
     assert replayed_in(first) == [slot, *history[2:]]
     assert replayed_in(last) == history
     assert [len(m["content"]) for m in last if m["role"] == "tool"] == (
@@ -1379,8 +1388,34 @@ async def test_a_repair_in_the_loop_is_sent_what_its_pass_was_sent(monkeypatch, 
     slot["content"] = "S" * 300
     loop = ToolLoop([10], repair_last=True)
     await loop.run(monkeypatch, [slot, *history], streaming=streaming)
-    (sent,), (repaired,) = loop.sent, loop.repaired
-    assert repaired == sent and replayed_in(sent) == [slot, *history[2:]]
+    sent, repaired = loop.noted
+    assert loop.noted == loop.calls and isinstance(repaired[-1], RepairInstruction)
+    assert repaired[:-2] == sent and replayed_in(sent) == [slot, *history[2:]]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_a_repair_that_asks_the_model_nothing_is_not_a_call(monkeypatch, streaming):
+    """The check of the message found that it was the answer. Its prompt had no slot."""
+    slot, history = slot_and_history()
+    slot["content"] = "S" * 700
+    loop = ToolLoop([], repair_first=True, finished=True)
+    assert await loop.run(monkeypatch, [slot, *history], streaming=streaming) == "Let me check."
+    assert loop.calls == [] and loop.noted == []
+
+
+@pytest.mark.parametrize("streaming, fails, noted", [
+    (False, "at once", 0), (True, "at once", 0), (True, "after some output", 1)])
+@pytest.mark.parametrize("repair_first", [False, True])
+async def test_a_call_that_fails_before_any_output_is_not_recorded(
+    monkeypatch, streaming, fails, noted, repair_first,
+):
+    """As with a prepared attempt, which a provider accepts with its first output."""
+    slot, history = slot_and_history()
+    loop = ToolLoop([] if repair_first else [10], repair_first=repair_first, fails=fails)
+    with pytest.raises(RuntimeError):
+        await loop.run(monkeypatch, [slot, *history], streaming=streaming)
+    # The repair is never streamed, so it has no output before it fails.
+    assert len(loop.calls) == 1 and len(loop.noted) == (0 if repair_first else noted)
 
 
 # --- Codex ------------------------------------------------------------------

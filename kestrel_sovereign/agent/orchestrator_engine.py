@@ -1460,6 +1460,7 @@ class OrchestratorEngineMixin:
         request: Optional[str] = None,
         images: Optional[list[bytes]] = None,
         prepare_attempt=None,
+        note_call=None,
     ) -> Union[str, LLMResponse]:
         """Give the model one more step when it narrates continuing but emits no tool call.
 
@@ -1512,6 +1513,7 @@ class OrchestratorEngineMixin:
                 if request_id else None
             ),
             invocation_context=invocation_context,
+            note_call=note_call,
             **({"images": images, "require_images": False} if images else {}),
             **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
         )
@@ -1678,6 +1680,7 @@ class OrchestratorEngineMixin:
         self,
         *,
         executor_session_id: Optional[str],
+        note_call: Optional[Callable[[list], None]] = None,
         **call_kwargs: Any,
     ) -> Union[str, LLMResponse]:
         """``llm_service.generate_with_messages`` under the turn's inactivity bound.
@@ -1687,6 +1690,8 @@ class OrchestratorEngineMixin:
         premature-yield repair all go through here, so none can hold the turn
         lock indefinitely. The call's inline tool executor, built for
         ``executor_session_id``, suspends the bound while a tool runs.
+
+        ``note_call`` is told the messages of a call that the model answered.
         """
         from kestrel_sovereign.tools.effect_journal import tool_input_suspension
         watchdog = LLMCallWatchdog.for_call(
@@ -1696,7 +1701,7 @@ class OrchestratorEngineMixin:
             streaming=False,
         )
         try:
-            return await watchdog.call(self.llm_service.generate_with_messages(
+            response = await watchdog.call(self.llm_service.generate_with_messages(
                 tool_executor=self._make_inline_tool_executor(
                     executor_session_id, watchdog=watchdog,
                 ),
@@ -1710,10 +1715,14 @@ class OrchestratorEngineMixin:
                 self, exc, session_id=call_kwargs.get("session_id"),
             )
             raise
+        if note_call is not None:
+            note_call(call_kwargs["messages"])
+        return response
 
     async def _stream_with_tool_detection_bounded(
         self,
         watchdog: LLMCallWatchdog,
+        note_call: Optional[Callable[[list], None]] = None,
         **call_kwargs: Any,
     ) -> AsyncIterator[Any]:
         """``llm_service.stream_with_tool_detection`` under ``watchdog``.
@@ -1722,7 +1731,8 @@ class OrchestratorEngineMixin:
         the turn's first streamed call and each tool-loop follow-up go through
         here, bounded by the same inactivity watchdog (#3552), and a call that
         raises is settled by :meth:`_settle_failed_generation` before the
-        error reaches the turn.
+        error reaches the turn. ``note_call`` is told the messages of a call
+        at its first output.
         """
         from kestrel_sovereign.tools.effect_journal import tool_input_suspension
         try:
@@ -1730,6 +1740,9 @@ class OrchestratorEngineMixin:
                 self.llm_service.stream_with_tool_detection(**call_kwargs)
             )) as stream:
                 async for item in stream:
+                    if note_call is not None:
+                        note_call(call_kwargs["messages"])
+                        note_call = None
                     yield item
         except Exception as exc:
             suspension = tool_input_suspension(exc)
@@ -4494,13 +4507,12 @@ class OrchestratorEngineMixin:
                         bool(continuation_user_content or user_message),
                         effective_model, invocation_context=invocation_context,
                     )
-                    if note_call is not None:
-                        note_call(sent)
                 response = await self._repair_premature_turn_yield(
                     response=response,
                     request=continuation_user_content or user_message,
                     messages=sent,
                     tools=feature_tools,
+                    note_call=note_call,
                     force_local_only=force_local_only,
                     effective_model=effective_model,
                     session_id=session_id,
@@ -4576,8 +4588,6 @@ class OrchestratorEngineMixin:
                     messages, all_tools, protected_prefix=protected_prefix,
                     history_len=history_len, model=effective_model,
                 )
-                if note_call is not None:
-                    note_call(sent)
 
             logging.info(f"[ORCHESTRATOR] Calling LLM with {len(sent)} messages, {len(all_tools)} tools")
             # #2614: propagate the caller's explicit invocation_context (if
@@ -4586,6 +4596,7 @@ class OrchestratorEngineMixin:
             response = await OrchestratorEngineMixin._generate_with_messages_bounded(
                 self,
                 executor_session_id=session_id,
+                note_call=note_call,
                 messages=sent,
                 tools=all_tools or None,
                 force_local_only=force_local_only,
@@ -4613,6 +4624,7 @@ class OrchestratorEngineMixin:
                         request=continuation_user_content or user_message,
                         messages=sent,
                         tools=all_tools,
+                        note_call=note_call,
                         force_local_only=force_local_only,
                         effective_model=effective_model,
                         session_id=session_id,
@@ -5022,13 +5034,12 @@ class OrchestratorEngineMixin:
                         bool(continuation_user_content or user_message),
                         effective_model, invocation_context=invocation_context,
                     )
-                    if note_call is not None:
-                        note_call(sent)
                 response = await self._repair_premature_turn_yield(
                     response=response,
                     request=continuation_user_content or user_message,
                     messages=sent,
                     tools=feature_tools,
+                    note_call=note_call,
                     force_local_only=force_local_only,
                     effective_model=effective_model,
                     session_id=session_id,
@@ -5192,8 +5203,6 @@ class OrchestratorEngineMixin:
                     messages, all_tools, protected_prefix=protected_prefix,
                     history_len=history_len, model=effective_model,
                 )
-                if note_call is not None:
-                    note_call(sent)
 
             logging.info(f"[ORCHESTRATOR-STREAM] Checking for more tool calls with {len(sent)} messages, {len(all_tools)} tools")
             # Replaced the prior generate_with_messages → stream_with_messages
@@ -5244,6 +5253,7 @@ class OrchestratorEngineMixin:
                     OrchestratorEngineMixin._stream_with_tool_detection_bounded(
                         self,
                         watchdog,
+                        note_call=note_call,
                         messages=sent,
                         tools=all_tools or None,
                         force_local_only=force_local_only,
@@ -5370,6 +5380,7 @@ class OrchestratorEngineMixin:
                             request=continuation_user_content or user_message,
                             messages=sent,
                             tools=all_tools,
+                            note_call=note_call,
                             force_local_only=force_local_only,
                             effective_model=effective_model,
                             session_id=session_id,
