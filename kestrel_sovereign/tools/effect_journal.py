@@ -24,11 +24,15 @@ from kestrel_sovereign.tool_effect_errors import (
     ToolEffectJournalUnavailable as ToolEffectJournalUnavailable,
     ToolEffectOutcomeUnconfirmed as ToolEffectOutcomeUnconfirmed,
     ToolEffectPrivacyRefused as ToolEffectPrivacyRefused,
+    ToolEffectUncertaintySite,
     ToolInputSuspended as ToolInputSuspended,
 )
 from kestrel_sovereign.tool_effect_store import (
     ClaimFreeReadmission, ToolEffectAttempt, ToolEffectClaim,
     ToolEffectReconciliationRequired, ToolEffectStore,
+)
+from kestrel_sovereign.tools.effect_failures import (
+    carried_uncertainty_sites, tool_registration_name,
 )
 from kestrel_sovereign.tools.execution_outcome import TOOL_OUTCOME_UNCONFIRMED
 from kestrel_sovereign.turn_scope import turn_scoped
@@ -138,22 +142,72 @@ def refused_before_effect(boundary: ToolEffectBoundary | None, error: BaseExcept
         and not requires_tool_effect_reconciliation(error))
 
 
-def _record_uncertain_effect(turn, error: BaseException, *,
+def _record_uncertainty_site(turn, phase: str, *, claim: ToolEffectClaim | None = None,
+        claim_state: str | None = None, registration: object = None) -> ToolEffectUncertaintySite:
+    """Keep where an uncertainty was recorded beside the turn's fence (#4712)."""
+    site = ToolEffectUncertaintySite(
+        phase, turn.attempt.attempt_id,
+        claim.claim_id if claim is not None else None, claim_state,
+        tool_registration_name(registration),
+    )
+    turn.uncertainty_sites.append(site)
+    return site
+
+
+def _record_uncertain_effect(turn, error: BaseException, *, phase: str,
+        claim: ToolEffectClaim | None = None, claim_state: str | None = None,
+        registration: object = None,
         message: str = 'tool_effect_outcome_unconfirmed') -> BaseException:
-    """Retain the original cause once, independently of acknowledged claims."""
+    """Retain the original cause once, independently of acknowledged claims.
+
+    Each newly recorded uncertainty also records its site (#4712), whether or
+    not the error is wrapped, so the invoke endpoint can name it without
+    reading the error's content. A claimed effect always records its claim's
+    site, even when its error is already recorded or carries the sites of a
+    nested turn it ran: the claim itself settles uncertain. A wrapper carries
+    its own site. An original terminal error is retained unwrapped and
+    undecorated: its site reaches the invoke log only on an instance the
+    journal raises later to end the turn (``require_confirmed``, or the close
+    of a turn without an original terminal), which carries every site
+    recorded so far.
+    """
+    wrapper = None
     if not _requires_original_terminal_error(error):
         original = error
-        error = ToolEffectOutcomeUnconfirmed(message)
+        error = wrapper = ToolEffectOutcomeUnconfirmed(message)
         error.__cause__ = original
-    if not any(item is error for item in turn.unconfirmed):
+    recorded = any(item is error for item in turn.unconfirmed)
+    if not recorded:
         turn.unconfirmed.append(error)
+    # Without a claim, an error already recorded or the journal's own end of a
+    # turn observed again (its turn_terminal) is no new uncertainty: the sites
+    # it carries are this turn's own, already recorded.
+    if claim is not None or not (recorded or _carries_recorded_sites(turn, error)):
+        site = _record_uncertainty_site(turn, phase, claim=claim, claim_state=claim_state,
+            registration=registration)
+        if wrapper is not None:
+            wrapper.sites = (site,)
     return error
+
+
+def _carries_recorded_sites(turn, error: BaseException) -> bool:
+    """Whether ``error`` carries sites, every one already recorded by this turn."""
+    carried = carried_uncertainty_sites(error)
+    return bool(carried) and all(
+        any(site is recorded for recorded in turn.uncertainty_sites) for site in carried)
+
+
+def _turn_outcome_unconfirmed(turn) -> ToolEffectOutcomeUnconfirmed:
+    """The journal's own end of an uncertain turn, naming every recorded site."""
+    unconfirmed = ToolEffectOutcomeUnconfirmed('tool_effect_outcome_unconfirmed')
+    unconfirmed.sites = tuple(turn.uncertainty_sites)
+    return unconfirmed
 
 
 def _record_terminal_uncertainty(turn, error: BaseException | None) -> None:
     """Publish this journal's own terminal to its original input's live fence."""
     if requires_tool_effect_reconciliation(error):
-        _record_uncertain_effect(turn, error)
+        _record_uncertain_effect(turn, error, phase='turn_terminal')
 
 
 def record_tool_effect_completion_failure(owner, error: BaseException) -> BaseException:
@@ -161,7 +215,8 @@ def record_tool_effect_completion_failure(owner, error: BaseException) -> BaseEx
     turn = current_tool_effect_turn(owner)
     if turn is None:
         raise ToolEffectJournalUnavailable('tool_effect_attempt_unavailable') from error
-    return _record_uncertain_effect(turn, error, message=TOOL_OUTCOME_UNCONFIRMED)
+    return _record_uncertain_effect(turn, error, phase='completion_failure',
+        message=TOOL_OUTCOME_UNCONFIRMED)
 
 
 def capture_tool_effect_completion_failure():
@@ -175,7 +230,8 @@ def capture_tool_effect_completion_failure():
         return None
 
     def record(error):
-        return _record_uncertain_effect(turn, error, message=TOOL_OUTCOME_UNCONFIRMED)
+        return _record_uncertain_effect(turn, error, phase='completion_failure',
+            message=TOOL_OUTCOME_UNCONFIRMED)
 
     return record
 
@@ -212,6 +268,8 @@ class ToolEffectTurn:
     closing: bool = False
     pending: dict[asyncio.Future, asyncio.Task] = field(default_factory=dict)
     unconfirmed: list[BaseException] = field(default_factory=list)
+    # Where each uncertainty was recorded (#4712); shared like ``unconfirmed``.
+    uncertainty_sites: list[ToolEffectUncertaintySite] = field(default_factory=list)
     operator_input_refs: list[str] = field(default_factory=list)
 
     privacy_lock: Any = field(init=False, repr=False)
@@ -245,9 +303,9 @@ class ToolEffectTurn:
             control = self.privacy_lock.native_scope_control(
                 self.privacy_scope, root=self.native_root)
             if requires_tool_effect_reconciliation(control):
-                _record_uncertain_effect(self, control)
+                _record_uncertain_effect(self, control, phase='native_scope')
         if self.unconfirmed:
-            raise ToolEffectOutcomeUnconfirmed("tool_effect_outcome_unconfirmed") from self.unconfirmed[0]
+            raise _turn_outcome_unconfirmed(self) from self.unconfirmed[0]
 
     def require_effect_admission(self) -> None:
         self.require_confirmed()
@@ -305,7 +363,7 @@ class ToolEffectTurn:
                     terminal = execution_observation_error(terminal, *self.unconfirmed,
                         prefer_cancellation=isinstance(terminal, asyncio.CancelledError))
                 if self.unconfirmed and not protected:
-                    unknown = ToolEffectOutcomeUnconfirmed('tool_effect_outcome_unconfirmed')
+                    unknown = _turn_outcome_unconfirmed(self)
                     unknown.__cause__ = execution_observation_error(terminal, *self.unconfirmed,
                         prefer_cancellation=isinstance(terminal, asyncio.CancelledError))
                     terminal = unknown
@@ -528,6 +586,7 @@ async def admit_tool_effect_turn(
         # direction. Native membership was checked before admission above.
         return ToolEffectTurn(owner, store, attempt, invocation_id,
             unconfirmed=parent.unconfirmed if parent is not None else [],
+            uncertainty_sites=parent.uncertainty_sites if parent is not None else [],
             operator_input_refs=parent.operator_input_refs if parent is not None else [])
 
 
@@ -592,7 +651,8 @@ async def execute_tool_effect(
                 )
             except BaseException as admission_error:
                 if requires_tool_effect_reconciliation(admission_error):
-                    _record_uncertain_effect(turn, admission_error)
+                    _record_uncertain_effect(turn, admission_error, phase='claim_admission',
+                        registration=registration)
                 raise
             started = False
             result = None
@@ -659,7 +719,8 @@ async def execute_tool_effect(
                 "RETURNED_ERROR" if returned_error else "RETURNED_OK"
             )
             if started and error is not None and not known_failure:
-                error = _record_uncertain_effect(turn, error)
+                error = _record_uncertain_effect(turn, error, phase='claimed_effect', claim=claim,
+                    claim_state=state, registration=registration)
             try:
                 # Ordinary SQL authority is required. A revoked runtime may
                 # refuse settlement; the original STARTED row then fences
@@ -667,6 +728,8 @@ async def execute_tool_effect(
                 await store.settle(claim, state=state)
             except BaseException as settlement_error:
                 turn.unconfirmed.append(settlement_error)
+                _record_uncertainty_site(turn, 'claim_settlement', claim=claim,
+                    claim_state='STARTED', registration=registration)
                 error = execution_observation_error(error, settlement_error,
                     prefer_cancellation=isinstance(error, asyncio.CancelledError))
             if error is not None:
