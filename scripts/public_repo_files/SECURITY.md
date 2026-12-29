@@ -19,9 +19,9 @@ When reporting, please include:
 
 ## Payment
 
-We don't pay for security reports, and no one can promise payment on our
-behalf. Kestrel is self-funded and has no budget for it. If that changes, the
-terms will be announced in this file first.
+We don't currently offer payment for security reports, and no one can promise
+payment on our behalf. Any thank-you we choose to send is at our discretion. If
+we start a program, its terms will be published in this file.
 
 Only the copy of this file on the `main` branch states our terms. Copies in
 older releases, other branches, forks or other websites are out of date and

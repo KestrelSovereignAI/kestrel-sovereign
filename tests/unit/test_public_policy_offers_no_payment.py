@@ -54,6 +54,21 @@ def test_the_security_policy_says_no_payment_and_disowns_old_copies():
     payment is offered and that only the copy on ``main`` states our terms.
     """
     policy = " ".join((ROOT / "SECURITY.md").read_text().split())
-    assert "We don't pay for security reports" in policy
+    assert "We don't currently offer payment for security reports" in policy
     assert "Only the copy of this file on the `main` branch states our terms." in policy
     assert "are not offers" in policy
+
+
+def test_the_security_policy_names_no_amount_of_money():
+    """The policy now says "payment" on purpose, so the word list can't catch an offer.
+
+    A sentence such as "we pay $500 for critical issues" would pass the
+    PAYMENT_OFFER pattern; no amount of money belongs in this file while no
+    program exists.
+    """
+    hits = [
+        f"SECURITY.md:{number}: {line.strip()}"
+        for number, line in enumerate((ROOT / "SECURITY.md").read_text().splitlines(), start=1)
+        if re.search(r"[$€£]\s?\d|\b\d+\s?(?:USD|USDC|dollars?)\b", line, re.IGNORECASE)
+    ]
+    assert hits == []
