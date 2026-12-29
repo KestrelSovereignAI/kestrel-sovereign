@@ -25,11 +25,14 @@ runs them, as for the fixture. Two checks:
   uses ``--no-prune`` when a parent is unproven), so this check issues it
   through ``remove_and_compare``, the check the helper runs.
 
-A second test gives ruling rv-4670-1's condition 4 evidence. Another client
-moves the run's tag, or adds a reference to the run's image, from the
-``before_removal`` hook, so between the helper's inspection and its removal,
-using the docker CLI as such a client would. It runs after the first test,
-which needs a daemon that has not yet pulled the base.
+A second test gives the evidence of rulings rv-4670-1 (condition 4) and
+rv-4770-1 (condition 7). Another client moves the run's tag, or adds a
+reference to the run's image, from the ``before_removal`` hook, so between
+the helper's inspection and its removal, using the docker CLI as such a
+client would; where it must act inside the window whose events the helper
+reads, it acts just before the run's ``image rm``, through a wrapper around
+the boundary that also injects an unreadable event stream. It runs after the
+first test, which needs a daemon that has not yet pulled the base.
 """
 import json
 import os
@@ -96,6 +99,8 @@ async def test_the_removal_check_on_a_real_daemon(tmp_path):
     assert confirmed is True
     assert custody["cleanup_refusals"] == []
     assert custody["image_removal"]["removed"] == custody["image_removal"]["proven"]
+    assert isinstance(custody["image_removal"]["events_since"], str)  # rv-4770-1: the daemon's clock.
+    assert "kept" not in custody["image_removal"]
     assert custody["image_id"] in custody["image_removal"]["removed"]
     assert custody["build_orphan_candidates"] == {}
     [base] = custody["referenced_images_arrived_during_build"]
@@ -144,6 +149,43 @@ async def _build_run(boundary, context):
     return identity, tag, window
 
 
+class _InsideTheEventWindow:
+    """The boundary, with another client acting just before the run's ``image rm``.
+
+    That is inside the window of events the helper reads (from its clock read
+    before the removal to its refusal). ``events_failure``, when set, is
+    raised in place of reading the daemon's events.
+    """
+
+    def __init__(self, boundary, tag, act=None, events_failure=None):
+        self.boundary, self.tag, self.act, self.events_failure = boundary, tag, act, events_failure
+
+    async def invoke(self, arguments, **options):
+        if arguments[:2] == ["image", "rm"] and arguments[-1] == self.tag and self.act is not None:
+            act, self.act = self.act, None
+            act()
+        if arguments[0] == "events" and self.events_failure is not None:
+            raise self.events_failure
+        return await self.boundary.invoke(arguments, **options)
+
+
+async def _daemon_time(boundary):
+    return (await boundary.invoke(["info", "--format", "{{.SystemTime}}"])).decode().strip()
+
+
+async def _events(boundary, since, until):
+    output = await boundary.invoke(["events", "--since", since, "--until", until, "--format", "{{json .}}"])
+    return [json.loads(line) for line in output.decode().splitlines() if line.strip()]
+
+
+def _moved(image_id, other):
+    return (f"the run's tag is gone, its image {image_id} is still present, and nothing was deleted: the daemon's"
+            f" untag event shows the tag had moved to image {other}, which lost it (#4770)")
+
+
+STILL_NAMED = "the daemon's untag event shows the tag still named it when removed, and the daemon kept it"
+
+
 async def _retire_refused(boundary, identity, tag, window, as_the_removal_starts, record, custody):
     """Retire into ``custody``, already in the evidence, so each write while it runs records it."""
     from kestrel_sovereign.visual_computer.docker import LABEL
@@ -165,7 +207,7 @@ async def _retire_refused(boundary, identity, tag, window, as_the_removal_starts
 
 @pytest.mark.asyncio
 async def test_a_moved_tag_on_a_real_daemon(tmp_path):
-    """rv-4670-1, condition 4, and what tells a moved tag apart from the other causes (condition 3)."""
+    """rv-4670-1 condition 4 and rv-4770-1 condition 7: what tells a moved tag apart from the other causes."""
     socket = os.environ.get("KESTREL_VISUAL_TEST_DOCKER_SOCKET")
     destination = os.environ.get("KESTREL_VISUAL_TEST_EVIDENCE")
     if not socket or not destination:
@@ -185,21 +227,87 @@ async def test_a_moved_tag_on_a_real_daemon(tmp_path):
     context = tmp_path / "context"
     context.mkdir()
     (context / "Dockerfile").write_text(DOCKERFILE)
-    moved = "consistent with the tag having moved to another image, which lost it; that image cannot be named (#4670)"
+    containerd = evidence["image_store"]["driver_type"] == "io.containerd.snapshotter.v1"
 
-    # The tag moves to an image that keeps another tag: nothing is deleted.
+    # rv-4770-1 condition 7, last case: moving the tag emits a tag event for the image that receives it,
+    # and no untag for the run's image, so the "sole untag" rule holds.
+    identity, tag, window = await _build_run(boundary, context)
+    run_image = (await _inspect(boundary, tag))["Id"]
+    keep = "kestrel-custody-keep:" + identity
+    _another_client(socket, config, "tag", BASE, keep)
+    receiving = (await _inspect(boundary, keep))["Id"]
+    since = await _daemon_time(boundary)
+    _another_client(socket, config, "tag", keep, tag)
+    until = await _daemon_time(boundary)
+    moving = evidence["events_of_moving_the_tag"] = {"run_image": run_image, "receiving_image": receiving,
+                                                       "events": await _events(boundary, since, until)}
+    record()
+    assert [(event["Type"], event["Action"], event["Actor"]["ID"]) for event in moving["events"]
+            if event["Type"] == "image"] == [("image", "tag", receiving)]
+
+    # The tag moves to an image that keeps another tag: nothing is deleted, and the untag event names that image.
     identity, tag, window = await _build_run(boundary, context)
     keep = "kestrel-custody-keep:" + identity
     _another_client(socket, config, "tag", BASE, keep)
+    keeping = (await _inspect(boundary, keep))["Id"]
     custody = evidence["moved_to_an_image_that_keeps_another_tag"] = {}
     await _retire_refused(boundary, identity, tag, window, lambda: _another_client(socket, config, "tag", keep, tag),
                           record, custody)
     record()
     assert custody["image_removal"]["removed"] == []
-    assert custody["image_removal"]["kept"] == {"references": [], "children": []}
-    assert custody["cleanup_refusals"][-1].endswith(moved)
+    kept = custody["image_removal"]["kept"]
+    assert (kept["references"], kept["children"], kept["events"]["attributed"]) == ([], [], keeping)
+    assert custody["cleanup_refusals"][-1] == _moved(custody["image_id"], keeping)
     assert custody["owned_images_left"] == [custody["image_id"]]
     assert keep in (await _inspect(boundary, keep))["RepoTags"]
+
+    # Another client untags an image of its own inside the window. On containerd the events tell its untag
+    # apart by name; on classic both untags are named by ID, so none is attributed and both are listed.
+    identity, tag, window = await _build_run(boundary, context)
+    keep = "kestrel-custody-keep:" + identity
+    _another_client(socket, config, "tag", BASE, keep)
+    keeping = (await _inspect(boundary, keep))["Id"]
+    theirs_context = tmp_path / ("theirs-" + identity)
+    theirs_context.mkdir()
+    (theirs_context / "Dockerfile").write_text(f"FROM {BASE}\nRUN echo theirs > /theirs\n")
+    theirs_tag = "kestrel-custody-theirs:" + identity
+    await boundary.invoke(["build", "--force-rm", "--no-cache", "--tag", theirs_tag, str(theirs_context)], timeout=600)
+    theirs = (await _inspect(boundary, theirs_tag))["Id"]
+    _another_client(socket, config, "tag", theirs_tag, theirs_tag + "-b")
+
+    def another_client_inside_the_window():
+        _another_client(socket, config, "tag", keep, tag)
+        _another_client(socket, config, "image", "rm", theirs_tag + "-b")
+
+    custody = evidence["another_clients_untag_inside_the_window"] = {}
+    await _retire_refused(_InsideTheEventWindow(boundary, tag, another_client_inside_the_window), identity, tag,
+                          window, lambda: None, record, custody)
+    record()
+    events = custody["image_removal"]["kept"]["events"]
+    if containerd:
+        assert events["attributed"] == keeping
+        assert custody["cleanup_refusals"][-1] == _moved(custody["image_id"], keeping)
+    else:
+        assert events["attributed"] is None
+        assert custody["cleanup_refusals"][-1].endswith(
+            "the run could not name that image: no untag event named the run's tag, and 2 fell in the window, so"
+            f" none was the only one; candidates {sorted([keeping, theirs])} (#4770)")
+
+    # The daemon's events cannot be read (injected): today's "possible" wording, and the same outcome.
+    from kestrel_sdk.resources import ResourceOutcomeUnknown
+
+    identity, tag, window = await _build_run(boundary, context)
+    keep = "kestrel-custody-keep:" + identity
+    _another_client(socket, config, "tag", BASE, keep)
+    custody = evidence["events_unreadable"] = {}
+    unreadable = _InsideTheEventWindow(boundary, tag, events_failure=ResourceOutcomeUnknown("injected"))
+    await _retire_refused(unreadable, identity, tag, window, lambda: _another_client(socket, config, "tag", keep, tag),
+                          record, custody)
+    record()
+    assert len(custody["cleanup_refusals"]) == 2 and custody["image_removal"]["removed"] == []
+    assert custody["cleanup_refusals"][-1].endswith(
+        ": consistent with the tag having moved to another image, which lost it; the run could not name that image:"
+        " the daemon's events could not be read (ResourceOutcomeUnknown('injected')) (#4770)")
 
     # The tag moves to an image with no other tag: Docker deletes it, and the list check names it.
     identity, tag, window = await _build_run(boundary, context)
@@ -230,7 +338,8 @@ async def test_a_moved_tag_on_a_real_daemon(tmp_path):
     record()
     assert custody["image_removal"]["removed"] == []
     assert extra in custody["image_removal"]["kept"]["references"]
-    assert "it has other references" in custody["cleanup_refusals"][-1]
+    assert custody["image_removal"]["kept"]["events"]["attributed"] == custody["image_id"]
+    assert f"{STILL_NAMED}; it has other references" in custody["cleanup_refusals"][-1]
 
     # An image built from the run's image. Measured: the classic store deletes nothing and keeps the
     # run's image for it; the containerd store also keeps it but deletes its parent step.
@@ -251,4 +360,8 @@ async def test_a_moved_tag_on_a_real_daemon(tmp_path):
         assert "kept" not in custody["image_removal"]
     else:
         assert custody["image_removal"]["removed"] == []
-        assert custody["image_removal"]["kept"] == {"references": [], "children": [child]}
+        kept = custody["image_removal"]["kept"]
+        assert (kept["references"], kept["children"], kept["events"]["attributed"]) == ([], [child],
+                                                                                     custody["image_id"])
+        assert custody["cleanup_refusals"][-1].endswith(f"{STILL_NAMED}; it has images built from it {[child]},"
+                                                        " which can keep it")
