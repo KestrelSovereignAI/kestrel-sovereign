@@ -16,13 +16,13 @@ from kestrel_sovereign.security.input_guardrails import append_security_addendum
 from tests.unit.test_continuity_sent_form_follow_ups import asks_for
 from tests.unit.test_latest_exchange_addendum import _ServingAgent
 from tests.unit.test_pinned_summary_clip import note
-from tests.unit.test_pinned_summary_slot import (  # noqa: F401 (fixture)
-    FACT, add_summary, assert_sendable, chat, large_exchange, live_message, served, words,
+from tests.unit.test_pinned_summary_slot import (
+    FACT, add_summary, assert_sendable, chat as chat, large_exchange, live_message, served, words,
 )
 from tests.unit.test_replay_without_retrieved_context import long_summary
 
 
-async def test_durable_second_recall_respects_the_served_exchange(chat, monkeypatch):  # noqa: F811
+async def test_durable_second_recall_respects_the_served_exchange(chat, monkeypatch):
     monkeypatch.setenv("KESTREL_CONTEXT_C_DURABLE_SALVAGE", "true")
     pin = await add_summary(chat, long_summary() * 5)
     # The reply outranks the four short notes. The longer note takes
