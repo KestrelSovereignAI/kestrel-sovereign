@@ -32,9 +32,32 @@ if TYPE_CHECKING:
     from kestrel_sovereign._async_ownership import OwnedOperation
     from kestrel_sovereign.security.auto_approve import AutoApprovePolicy
 
-    from .permissions import PermissionStore
+    from .permissions import PermissionStore, ToolGrant
 
 logger = logging.getLogger(__name__)
+
+#: The inner gates a tool's own grant may resolve, each opted in by ruling
+#: (#4737: rv-4737-1 section 3, rv-4737-2 objection 1). An entry is the inner
+#: key, the owner's ``agent.features`` key, the owner's class as
+#: ``module.qualname``, and the tool. The class is named by module and
+#: qualified name, so an unrelated class that shares the bare name never
+#: matches. ``request_approval(..., on_behalf_of=...)`` grants nothing for a
+#: declaration outside this set.
+DECLARED_TOOL_GATES = frozenset({
+    ("talon", "setup_workspace", "TalonCoordinatorFeature",
+     "kestrel_feature_talon.feature.TalonCoordinatorFeature", "talon_setup_workspace"),
+})
+
+
+@dataclass(frozen=True)
+class _DeclaredGate:
+    """What both keys of a declared inner gate say (#4737).
+
+    ``grant`` is set only when nothing on either key denies or asks.
+    """
+    denies: bool
+    asks: bool
+    grant: Optional["ToolGrant"]
 
 
 class ApprovalStatus(Enum):
@@ -443,6 +466,7 @@ class ApprovalQueue:
         native_action: NativeActionContext | None = None,
         audit_evidence: ApprovalAuditEvidence | None = None,
         sovereign_once: bool = False,
+        on_behalf_of: tuple[object, str] | None = None,
     ) -> tuple[bool, str]:
         """
         Queue a request and wait for user decision.
@@ -469,6 +493,22 @@ class ApprovalQueue:
                 headless-test guard gives, generalized to any non-interactive
                 caller regardless of ``is_test_instance``. The AUTO fast-path and
                 policy ALLOW/DENY still resolve normally before this applies.
+            on_behalf_of: ``(owner feature instance, tool name)``: the gate
+                asks the same question as that tool's own permission, and the
+                Sovereign's grant on the tool resolves it (#4737). The key is
+                derived here, from the owner's key in the live
+                ``agent.features``; the declaration binds only when the owner
+                is that very instance, the tool is in its own ``get_tools()``,
+                and the gate is in ``DECLARED_TOOL_GATES``. A declared gate
+                reads every session override and stored row, under every
+                spelling, on both keys: DENY anywhere denies, ALWAYS_ASK (or a
+                level it cannot read) anywhere asks and skips the scoped
+                allowlist. Only a stored AUTO or ALLOW on the tool's key whose
+                origin is an operator edit grants; the call is then allowed as
+                ``(True, "tool_grant")`` after a ``tool_grant_allowed`` audit
+                row naming that row. A declaration that does not bind grants
+                nothing and asks. Combining it with ``sovereign_once`` or a
+                ``native_action`` raises ``ValueError``.
 
         Returns:
             Tuple of (approved: bool, scope: str)
@@ -486,6 +526,12 @@ class ApprovalQueue:
         """
         from kestrel_sovereign.services.sponsor_dispatch import current_dispatch
         from kestrel_sovereign.verified_senders.standing import turn_may_ask_the_sovereign
+
+        if on_behalf_of is not None and (sovereign_once or native_action is not None):
+            raise ValueError(
+                "on_behalf_of cannot be combined with sovereign_once or native_action: "
+                "a tool's grant never resolves a Sovereign decision or a native action"
+            )
 
         # Only a turn its caller wrote may put a decision before the
         # Sovereign; anything else raises no request and writes no row
@@ -526,8 +572,15 @@ class ApprovalQueue:
                     feature_name,
                     tool_name,
                 )
-                always_ask = level == PermissionLevel.ALWAYS_ASK
-                if level == PermissionLevel.DENY:
+                declared = (
+                    await self._read_declared_gate(feature_name, tool_name, on_behalf_of)
+                    if on_behalf_of is not None
+                    else None
+                )
+                always_ask = level == PermissionLevel.ALWAYS_ASK or (
+                    declared is not None and declared.asks
+                )
+                if level == PermissionLevel.DENY or (declared is not None and declared.denies):
                     await self._permission_store.log_decision(
                         feature_name=feature_name,
                         tool_name=tool_name,
@@ -541,10 +594,30 @@ class ApprovalQueue:
                         tool_name,
                     )
                     return (False, "denied")
+                if declared is not None and declared.grant is not None:
+                    # Committed before the gate returns: a failed write raises
+                    # into the fail-closed handler below and the call asks.
+                    row_id = await self._permission_store.log_decision(
+                        feature_name=feature_name,
+                        tool_name=tool_name,
+                        action=audit_action,
+                        decision="tool_grant_allowed",
+                        args_summary=summarize_args(tool_args, audit_action=audit_action),
+                        grant=declared.grant,
+                    )
+                    if audit_evidence is not None:
+                        audit_evidence.row_id = row_id
+                    logger.info(
+                        "ApprovalQueue allowed %s.%s on the grant %s",
+                        feature_name,
+                        tool_name,
+                        declared.grant.key,
+                    )
+                    return (True, "tool_grant")
                 # Global auto mode resolves ASK/SESSION to AUTO but leaves an
                 # explicit ALLOW as ALLOW (#3503); both skip the human here,
                 # and the audit row says which grant allowed the call.
-                if not sovereign_once and self._permission_store.get_global_auto_mode() and level in (
+                if not sovereign_once and not always_ask and self._permission_store.get_global_auto_mode() and level in (
                     PermissionLevel.AUTO,
                     PermissionLevel.ALLOW,
                 ):
@@ -928,6 +1001,77 @@ class ApprovalQueue:
             if terminal is not None:
                 raise terminal
 
+    def _declared_tool_key(
+        self, feature_name: str, tool_name: str, on_behalf_of: tuple[object, str],
+    ) -> tuple[str, str] | None:
+        """The declared tool's key, or None when the declaration does not bind (#4737).
+
+        The key is derived from the live owner, never taken from the caller:
+        the owner must be, by identity, a value in ``agent.features`` (its key
+        there is the grant key's feature), the tool must be in the owner's own
+        ``get_tools()``, and the gate must be in ``DECLARED_TOOL_GATES``.
+        """
+        owner, declared_tool = on_behalf_of
+        features = getattr(self._agent, "features", None)
+        owner_key = (
+            next((key for key, feature in features.items() if feature is owner), None)
+            if isinstance(features, dict)
+            else None
+        )
+        if owner_key is None:
+            refusal = "its owner is not a feature this agent has loaded"
+        elif declared_tool not in {served.name for served in owner.get_tools()}:
+            refusal = f"{owner_key} does not serve {declared_tool}"
+        elif (
+            feature_name, tool_name, owner_key,
+            f"{type(owner).__module__}.{type(owner).__qualname__}", declared_tool,
+        ) not in DECLARED_TOOL_GATES:
+            refusal = "no ruling opted this gate in"
+        else:
+            return owner_key, declared_tool
+        logger.warning(
+            "ApprovalQueue: %s.%s declared %s, which grants nothing (%s); the gate asks",
+            feature_name, tool_name, declared_tool, refusal,
+        )
+        return None
+
+    async def _read_declared_gate(
+        self, feature_name: str, tool_name: str, on_behalf_of: tuple[object, str],
+    ) -> _DeclaredGate:
+        """Read both keys of a declared inner gate (#4737, rv-4737-2 objections 1 to 3)."""
+        from .permissions import (
+            STORED_ROW,
+            PermissionLevel,
+            PermissionOrigin,
+            ToolGrant,
+        )
+
+        tool_key = self._declared_tool_key(feature_name, tool_name, on_behalf_of)
+        settings = await self._permission_store.permission_settings(feature_name, tool_name)
+        tool_settings = (
+            await self._permission_store.permission_settings(*tool_key) if tool_key is not None else []
+        )
+        levels = {setting.level for setting in (*settings, *tool_settings)}
+        denies = PermissionLevel.DENY in levels
+        asks = tool_key is None or PermissionLevel.ALWAYS_ASK in levels or None in levels
+        if denies or asks:
+            return _DeclaredGate(denies=denies, asks=asks, grant=None)
+        granting = sorted(
+            (
+                setting for setting in tool_settings
+                if setting.source == STORED_ROW
+                and setting.origin is PermissionOrigin.OPERATOR_EDIT
+                and setting.level in (PermissionLevel.AUTO, PermissionLevel.ALLOW)
+            ),
+            key=lambda setting: setting.feature_name != tool_key[0],
+        )
+        grant = (
+            ToolGrant(key=granting[0].key, level=granting[0].level.value, source=granting[0].origin.value)
+            if granting
+            else None
+        )
+        return _DeclaredGate(denies=False, asks=False, grant=grant)
+
     async def _persist_decision(
         self,
         *,
@@ -970,6 +1114,7 @@ class ApprovalQueue:
                     PermissionLevel.ALLOW,
                     scope="always",
                     reason="User approved with 'always' scope",
+                    approval_prompt=True,
                 )
             elif approved and scope == "session":
                 await self._permission_store.set_permission(
