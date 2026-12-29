@@ -12,6 +12,7 @@ from kestrel_sovereign.services.private_channel import (
     PrivateRoute,
     TurnRefused,
 )
+from kestrel_sovereign.services.sponsor_budget import BudgetConflict, SponsorBudget
 from tests.integration import test_sponsor_budget
 from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
@@ -45,7 +46,7 @@ async def channel(ledger):
 
     key = os.urandom(32)
 
-    def restart(policy=None):
+    def restart(policy=None, *, rate=None):
         return PrivateInbox(
             pool=pool,
             account="channel",
@@ -54,7 +55,7 @@ async def channel(ledger):
             resolve=resolve,
             quote=CostCeiling(100, 20, 5),
             window=window,
-            budget=budget,
+            budget=budget if rate is None else SponsorBudget(budget.campaign, delivery_rate_micros=rate),
         )
 
     return restart
@@ -146,6 +147,67 @@ async def test_media_early_receipt_and_ambiguous_claim(channel):
         assert work is None
 
 
+@pytest.mark.parametrize("rate", [0, 7])
+@pytest.mark.parametrize("early", [False, True])
+async def test_confirmed_delivery_rate_keeps_the_hold_until_matching_evidence(channel, rate, early):
+    box = channel(rate=rate)
+    assert await submit(box, b"a", "one", media=True)
+    async with box.next() as work:
+        assert work.turn.model_dump()["delivery_rate_micros"] == rate
+        await work.claim(Expense.DELIVERY)
+        with pytest.raises(TurnRefused):
+            await work.claim(Expense.DELIVERY)
+        if early:
+            async with work.conn.transaction():
+                assert not await box.delivered(work.conn, b"receipt")
+        reserved = await box.budget.snapshot(work.conn)
+        assert (reserved.held, reserved.committed) == (20, 5)
+        await work.accepted(b"receipt")
+    # A receipt-only worker need not know which rate applied at dispatch.
+    cold = channel()
+    async with box.pool.acquire() as conn, conn.transaction():
+        if not early:
+            assert not await cold.delivered(conn, b"wrong")
+            assert (await box.budget.snapshot(conn)).held == 20
+            assert await cold.delivered(conn, b"receipt")
+        assert not await cold.delivered(conn, b"receipt")
+        status = await box.budget.snapshot(conn)
+        assert (status.held, status.committed) == (0, 5 + rate)
+        assert await conn.fetchval("SELECT state FROM kestrel_private_inbox") == "delivered"
+        assert await box.budget.audit_statement(
+            conn, fixed_micros=0,
+            charges={(b"a" * 32, Expense.DELIVERY): rate, (b"a" * 32, Expense.OVERHEAD): 5},
+        )
+        with pytest.raises(BudgetConflict, match="Conflicting settlement"):
+            await box.budget.reconcile(conn, b"a" * 32, Expense.DELIVERY, 20)
+        assert not await box.budget.audit_statement(
+            conn, fixed_micros=0,
+            charges={(b"a" * 32, Expense.DELIVERY): 20, (b"a" * 32, Expense.OVERHEAD): 5},
+        )
+        assert (await box.budget.snapshot(conn)).paused
+
+
+async def test_explicit_rate_requires_valid_bounds_and_cannot_reprice_paid_work(channel):
+    for rate in (-1, False, 21):
+        with pytest.raises(ValueError):
+            channel(rate=rate)
+    box = channel()
+    assert await submit(box, b"a", "one", media=True)
+    free = channel(rate=0)
+    async with free.next() as work:
+        # Existing paid turns remain readable by a prior host on rollback.
+        assert "delivery_rate_micros" not in work.turn.model_dump()
+        with pytest.raises(TurnRefused):
+            await work.claim(Expense.DELIVERY)
+    async with box.next() as work:
+        await work.claim(Expense.DELIVERY)
+        await work.accepted(b"receipt")
+        async with work.conn.transaction():
+            assert await free.delivered(work.conn, b"receipt")
+            assert not await box.delivered(work.conn, b"receipt")
+            assert (await box.budget.snapshot(work.conn)).committed == 25
+
+
 async def test_discard_releases_only_unclaimed_after_offline_deletion(channel):
     box = channel()
     assert await submit(box, b"a", "one")
@@ -189,7 +251,8 @@ async def test_rollback_and_erasure_after_acceptance(channel):
 
 @pytest.mark.parametrize("approve", [True, False])
 @pytest.mark.parametrize("early", [None, b"receipt", b"wrong"])
-async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channel, approve, early):
+@pytest.mark.parametrize("rate", [None, 0])
+async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channel, approve, early, rate):
     import time
     from datetime import timedelta
 
@@ -202,7 +265,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
         record_selection,
     )
 
-    box = channel()
+    box = channel(rate=rate)
     queue = ApprovalQueue()
     policy = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=30), 0.05)
     assert await submit(box, b"a", "one")
@@ -226,7 +289,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
                     in_reply_to="original",
                     choice_id=reply.buttons[index].choice_id,
                 )
-                replica = channel()
+                replica = channel(rate=rate)
                 async with replica.pool.acquire() as conn, conn.transaction():
                     selected = await record_selection(replica, conn, event, receipt)
                     assert await conn.fetchval(
@@ -250,7 +313,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
             async with work.conn.transaction():
                 assert await DeliveryEvidence(box.budget, box.account).delivered(work.conn, b"receipt")
                 assert not await box.delivered(work.conn, b"receipt")
-            assert (await box.budget.snapshot(work.conn)).committed == 30
+            assert (await box.budget.snapshot(work.conn)).committed == (30 if rate is None else 10)
 
         with queue.channel_approvals(ChannelListener(notify, 5)):
             result = await queue.request_approval("TaskFeature", "list_my_tasks", {}, timeout=5)

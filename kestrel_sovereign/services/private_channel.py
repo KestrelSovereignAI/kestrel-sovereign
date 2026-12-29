@@ -48,6 +48,9 @@ class PrivateTurn(BaseModel):
     event: IncomingText | UnsupportedMedia = Field(discriminator="kind", repr=False)
     reply: str | None = Field(default=None, min_length=1, repr=False)
     quote: CostCeiling
+    delivery_rate_micros: int | None = Field(
+        default=None, strict=True, ge=0, exclude_if=lambda rate: rate is None
+    )
 
 
 class TurnRefused(RuntimeError):
@@ -124,6 +127,8 @@ class PrivateInbox(DeliveryEvidence):
     ):
         if len(key) != 32 or not account or not quote.model or not quote.delivery:
             raise ValueError("Require an account, independent 256-bit key, and both costs")
+        if budget.delivery_rate_micros is not None and budget.delivery_rate_micros > quote.delivery:
+            raise ValueError("Reviewed delivery rate exceeds the reservation")
         super().__init__(budget, account)
         self.pool, self.cipher = pool, AESGCM(key)
         self.window, self.resolve = window, resolve
@@ -199,7 +204,9 @@ class PrivateInbox(DeliveryEvidence):
             quote = CostCeiling(0, quote.delivery, quote.overhead)
         if not await self.budget.reserve(conn, self.window, operation, route.session.bytes, quote):
             return False
-        turn = PrivateTurn(route=route, event=event, quote=quote)
+        turn = PrivateTurn(
+            route=route, event=event, quote=quote, delivery_rate_micros=self.budget.delivery_rate_micros
+        )
         if not await conn.fetchval(
             """
             UPDATE kestrel_private_inbox SET state='queued',session=$2,sealed=$3
@@ -423,6 +430,7 @@ class ChannelWork:
                 or self.state != previous
                 or (model and not isinstance(turn.event, IncomingText))
                 or turn.quote.delivery != box.quote.delivery
+                or turn.delivery_rate_micros != box.budget.delivery_rate_micros
                 or turn.quote.overhead != box.quote.overhead
                 or (isinstance(turn.event, IncomingText) and turn.quote.model != box.quote.model)
             ):
