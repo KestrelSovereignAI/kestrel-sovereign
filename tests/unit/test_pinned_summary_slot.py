@@ -949,7 +949,7 @@ def named(messages) -> str:
         else "a" if m["content"].endswith("newest reply") else "?" for m in messages)
 
 
-async def served(monkeypatch, planned, live, *, history=None, after=()):
+async def served(monkeypatch, planned, live, *, history=None, after=(), security=False):
     """The prompt sent of a plan, or of ``history`` in its place, and what the reply records.
 
     ``after`` follows the live message: the calls and results of this turn's tools.
@@ -963,7 +963,10 @@ async def served(monkeypatch, planned, live, *, history=None, after=()):
         context, budget_model=attempt.budget_model,
         messages=context.messages if history is None else history,
         prompt_preamble=PromptPreamble.from_sections(text, [("constitution", text)]))
-    prompt = TurnPrompt.for_context(serving_agent(), context, "", "synthetic")
+    agent = serving_agent()
+    if security:
+        agent._assemble_post_build_system_prompt = lambda base, *a, **kw: append_security_addendum(base)
+    prompt = TurnPrompt.for_context(agent, context, "", "synthetic")
     prepared = await prompt.prepare(
         attempt, {"name": attempt.route, "adapter": object()},
         [{"role": "system", "content": text}, *context.messages, live, *after], None)
@@ -2011,10 +2014,13 @@ async def test_a_reply_that_goes_with_the_slot_stays_stored_and_is_planned_again
     chat, monkeypatch,
 ):
     """Its row is not salvaged, so nothing else would bring it back."""
-    monkeypatch.setattr(serving_module, "is_durable_salvage_enabled", lambda: True)
+    monkeypatch.setenv("KESTREL_CONTEXT_C_DURABLE_SALVAGE", "true")
     await add_summary(chat, FACT + long_summary() * 5)
     await chat.turn(asks_for("amber"))
-    chat.constitution = words(chat, 0.3)
+    # The 30% system allocation includes the mandatory addendum.
+    security = chat.manager.counter.count(append_security_addendum(""))
+    total = create_budget(chat.manager.model, elastic=True).total_budget
+    chat.constitution = words(chat, 0.3 - security / total)
     for row in large_exchange(chat, 0.02, 0.6):
         await chat.privacy_agent.add_conversation(
             row["role"], row["content"], session_id=chat.session_id)
@@ -2022,7 +2028,7 @@ async def test_a_reply_that_goes_with_the_slot_stays_stored_and_is_planned_again
     # question's mark. One more token then costs the slot and its reply.
     stored, trial = await chat.stored_rows(), await chat.plan(FOLLOW_UP)
     count = chat.manager.counter.count_messages
-    fixed = count([{"role": "system", "content": trial.system_prompt},
+    fixed = count([{"role": "system", "content": append_security_addendum(trial.system_prompt)},
                    trial.pinned_summary, trial.messages[-1], {"role": "user", "content": ""}])
     query = fill_live_tokens(chat.manager.counter, chat.built.total_budget - fixed)
     first = await chat.plan(query)
@@ -2030,7 +2036,7 @@ async def test_a_reply_that_goes_with_the_slot_stays_stored_and_is_planned_again
     slot, reply = first.messages
     live = live_message(query + " word")
 
-    prepared, recorded = await served(monkeypatch, chat.built, live)
+    prepared, recorded = await served(monkeypatch, chat.built, live, security=True)
 
     assert prepared.messages[1:-1] == [] and recorded is False
     assert await chat.stored_rows() == stored
@@ -2038,7 +2044,6 @@ async def test_a_reply_that_goes_with_the_slot_stays_stored_and_is_planned_again
 
     # Commit the original plan. Only the displaced older exchange can be
     # retired. Otherwise the next load would start on this reply alone.
-    monkeypatch.setenv("KESTREL_CONTEXT_C_DURABLE_SALVAGE", "true")
 
     async def reload_session():
         return await chat.privacy_agent.get_conversation_history(

@@ -489,6 +489,10 @@ class ContextAssembly:
     rag_chunks: int = 0
     injected_clauses: Optional[List[str]] = None
     dropped_clauses: Optional[List[str]] = None
+    # Before durable salvage, reserve the required wire additions around a
+    # fitted question. None means the serving attempt may still prune history.
+    extension_prefix: Optional[str] = field(default=None, repr=False)
+    live_suffix: str = field(default="", repr=False)
 
     @property
     def dynamic_user_context(self) -> str:

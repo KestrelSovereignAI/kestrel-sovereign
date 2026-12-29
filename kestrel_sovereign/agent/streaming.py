@@ -54,7 +54,7 @@ from kestrel_sovereign.llm.error_handling import LLMError
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.llm.streaming import PromptAttempt
 from kestrel_sovereign.agent.context_stages import (
-    PinnedSummary, dropped_history_metadata, settle_opening,
+    ClippedQuestion, PinnedSummary, dropped_history_metadata, fit_latest_reply, settle_opening,
     warn_history_without_user_dropped,
 )
 from kestrel_sovereign.agent.pinned_summary import (
@@ -160,6 +160,14 @@ class TurnPrompt:
     history_ids: frozenset[int]
 
     @staticmethod
+    def snapshot_prefix(extension: Any) -> str:
+        """Read the extension once, before committing the turn's history."""
+        if not extension:
+            return ""
+        prefix = extension.get_system_prompt_prefix()
+        return f"{prefix}\n" if prefix else ""
+
+    @staticmethod
     def supports_dispatchers(*dispatchers: Optional[Callable[..., Any]]) -> bool:
         # A legacy dispatch that does not accept the preparation callback
         # still needs both planning and the orchestrator to budget its prompt.
@@ -241,6 +249,27 @@ class TurnPrompt:
                 payload = [image_message if message is human else message for message in payload]
             return counter.count_rendered_messages(project(payload)) + tools_tokens
 
+        def fit_committed_clip() -> int:
+            """A late route, image or tool may leave less room for the same two rows."""
+            tokens = measure(rendered)
+            if not durable_replay or known_window is None or tokens <= limit or len(rendered) < 3:
+                return tokens
+            start = 2 if isinstance(rendered[1], PinnedSummary) else 1
+            pair = rendered[start:start + 2]
+            if len(pair) != 2 or not isinstance(pair[0], ClippedQuestion):
+                return tokens
+
+            def fits(candidate):
+                return measure([*rendered[:start], *candidate, *rendered[start + 2:]]) <= limit
+
+            # A shorter excerpt still represents the committed question.
+            # Never detach or mutate the original reply in a candidate.
+            kept = fit_latest_reply(pair, pair, after_slot=False, fits=fits)
+            if len(kept) == 2:
+                rendered[start] = kept[0]
+                return measure(rendered)
+            return tokens
+
         def sends_pinned_summary(payload):
             """Whether the slot is in what the adapter sends, not only in the prompt."""
             if not holds_pinned_summary(payload):
@@ -284,7 +313,7 @@ class TurnPrompt:
                 base, snapshot, measure_payload=measure_system,
             )
             rendered[0] = {"role": "system", "content": system_prompt}
-            tokens = measure(rendered)
+            tokens = fit_committed_clip()
             if known_window is not None and tokens > limit and durable_replay:
                 # History that must be salvaged is not cut here. The pinned
                 # summary is no part of it, and the turn can go without it. A
@@ -297,7 +326,7 @@ class TurnPrompt:
                 history = rendered[1:1 + history_len]
                 settle_opening(history, cut=False, after_slot=False)
                 rendered[1:1 + history_len] = history
-                tokens = measure(rendered)
+                tokens = fit_committed_clip()
             if known_window is not None and tokens > limit and not durable_replay:
                 prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
                     rendered, self.history_ids, True,
@@ -1837,7 +1866,11 @@ class StreamingMixin:
             getattr(self.llm_service, "stream_with_tool_detection", None),
             getattr(self.llm_service, "generate_with_messages", None),
         )
+        extension_prefix = TurnPrompt.snapshot_prefix(self.extension)
+        lazy_hint = self._lazy_attachment_hint(attachments)
         context_result = await self.context_manager.build_context(
+            extension_prefix=extension_prefix,
+            live_suffix=lazy_hint,
             query=user_input,
             constitution=constitution,
             include_briefing=not getattr(self, "_session_briefed", False),
@@ -1925,16 +1958,6 @@ class StreamingMixin:
             rendered_content=prompt,
         )
         assistant_message_id = None
-        extension_prefix = ""
-        if self.extension:
-            try:
-                prefix = self.extension.get_system_prompt_prefix()
-                if prefix:
-                    extension_prefix = f"{prefix}\n"
-            except Exception as exc:
-                if is_execution_control_error(exc):
-                    raise
-
         attempt_prompt = TurnPrompt.for_context(self, context_result, extension_prefix, session_id)
         system_prompt = extension_prefix + (
             context_result.system_prompt if attempt_prompt else self._assemble_post_build_system_prompt(
@@ -1965,7 +1988,6 @@ class StreamingMixin:
         # the LLM-bound user content, NOT the persisted prompt (keeps sent-form
         # cache stability and the raw-user extraction clean). Inline (eager)
         # image attachments are folded as vision downstream and aren't listed.
-        lazy_hint = self._lazy_attachment_hint(attachments)
         messages.append({"role": "user", "content": prompt + lazy_hint})
 
         # Single streaming call with tool detection

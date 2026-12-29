@@ -25,7 +25,7 @@ from typing import Awaitable, Callable, Collection, List, Dict, Any, Optional, T
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.prompt_templates import user_prompt_template
-from kestrel_sovereign.security.input_guardrails import wrap_user_input
+from kestrel_sovereign.security.input_guardrails import append_security_addendum, wrap_user_input
 from kestrel_sovereign.storage.db.interface import DatabaseError
 
 from .context_builder import ContextBuilder, _count_tool_schema_tokens
@@ -498,6 +498,8 @@ class ContextManager:
         prepare_attempts: bool = False,
         streaming: bool = False,
         force_local_only: bool = False,
+        extension_prefix: str = "",
+        live_suffix: str = "",
     ) -> ContextResult:
         """Plan, commit, and render the production context for one turn."""
 
@@ -527,6 +529,8 @@ class ContextManager:
                     session_id=session_id,
                     model_attempt=attempt,
                     capture_preamble=prepare_attempts,
+                    extension_prefix=extension_prefix,
+                    live_suffix=live_suffix,
                 )
             finally:
                 _MODEL_FOR_BUDGET.reset(token)
@@ -588,6 +592,8 @@ class ContextManager:
         session_id: Optional[str] = None,
         model_attempt: Optional["PromptAttempt"] = None,
         capture_preamble: bool = False,
+        extension_prefix: str = "",
+        live_suffix: str = "",
     ) -> ContextBuildPlan:
         """
         Build the canonical read-only plan for an LLM request.
@@ -973,6 +979,9 @@ class ContextManager:
         # checked once it is final. While the serving model's window is
         # unknown, so is what will be sent, and nothing is excluded.
         durable_salvage_enabled = is_durable_salvage_enabled()
+        if durable_salvage_enabled:
+            assembly.extension_prefix = extension_prefix
+            assembly.live_suffix = live_suffix
         defer_history_budget = window_is_estimated and not durable_salvage_enabled
         recall = partial(
             self._produce_memories, budget, query, emotional_context, retrieval_cfg,
@@ -1148,10 +1157,18 @@ class ContextManager:
             # Beside its own message, the pinned row is recalled only as a clip.
             twice = sent_rows.intersection(shown) - {slot.row_id if slot else None}
             if twice or not estimated_rows <= sent_rows:
+                def measured_total(trial: ContextAssembly) -> int:
+                    measure = self._pair_measurement(trial, query, tools_tokens)
+                    return measure(trial.messages)
+
+                fitted = any(isinstance(row, ClippedQuestion) or getattr(row, "question_cut", False)
+                             for row in assembly.formatted_history)
+                reserved = measured_total(assembly) if fitted else rendered_payload_tokens
                 memory_result = await self._recall_again(
                     recall, assembly, budget, memory_result, sent_rows,
                     slice_tokens=recall_slice,
-                    spare_tokens=budget.total_budget - rendered_payload_tokens,
+                    spare_tokens=budget.total_budget - reserved,
+                    measure=measured_total if fitted else None,
                 )
                 sections["memories"] = memory_section(memory_result)
         memory_access_ids = (
@@ -2369,10 +2386,30 @@ class ContextManager:
         """The real history stage on copies: what it would send, and the payload's tokens."""
         trial = ContextAssembly(
             system_prompt=assembly.system_prompt, pinned_summary=assembly.pinned_summary,
-            dynamic_blocks=list(assembly.dynamic_blocks))
+            dynamic_blocks=list(assembly.dynamic_blocks),
+            extension_prefix=assembly.extension_prefix, live_suffix=assembly.live_suffix)
         trial_budget = deepcopy(budget)
         return trial, self._fit_history(
             trial, trial_budget, history, query=query, extra_tokens=extra_tokens)
+
+    def _pair_measurement(
+        self, assembly: ContextAssembly, query: str, extra_tokens: int,
+    ) -> Callable[[List[Dict]], int]:
+        """Measure a replay between the mandatory prompt and the actual live turn.
+
+        A durable commit cannot release more history later. Include the same
+        security blocks, extension and attachment hint as the admitted turn.
+        These are wire costs only. Do not append them to stored prompt text.
+        """
+        base = assembly.system_prompt
+        if assembly.extension_prefix is not None:
+            base = assembly.extension_prefix + append_security_addendum(base)
+        system = {"role": "system", "content": base}
+        live = {"role": "user", "content": user_prompt_template().format(
+            context=assembly.dynamic_user_context,
+            query=wrap_user_input(query)) + assembly.live_suffix}
+        return lambda messages: extra_tokens + self.counter.count_rendered_messages(
+            [system, *messages, live])
 
     def _fit_history(
         self, assembly: ContextAssembly, budget: TokenBudget, history: List[Dict], *,
@@ -2399,16 +2436,10 @@ class ContextManager:
         slot = [] if assembly.pinned_summary is None else [assembly.pinned_summary]
         count = self.counter.count_messages
         fixed = tokens - count(assembly.messages)
-        system = {"role": "system", "content": assembly.system_prompt}
-        # Serving cannot shed history again after a durable commit. Charge
-        # the same template, escaped user boundaries and retrieved context
-        # as the streaming and non-streaming paths before accepting the fit.
-        live = {"role": "user", "content": user_prompt_template().format(
-            context=assembly.dynamic_user_context, query=wrap_user_input(query))}
+        measure = self._pair_measurement(assembly, query, extra_tokens)
 
         def fits(candidate: List[Dict]) -> bool:
-            return (count(candidate) <= ceiling
-                    and extra_tokens + count([system, *slot, *candidate, live]) <= budget.total_budget)
+            return count(candidate) <= ceiling and measure([*slot, *candidate]) <= budget.total_budget
 
         kept = [] if drop_chain else fit_latest_reply(sent, exchange, after_slot=bool(slot), fits=fits)
         if kept is sent:
@@ -2430,6 +2461,7 @@ class ContextManager:
         *,
         slice_tokens: int,
         spare_tokens: int,
+        measure: Optional[Callable[[ContextAssembly], int]] = None,
     ) -> Optional[SectionResult]:
         """Replace the memories block with one that excludes ``sent_rows``.
 
@@ -2447,15 +2479,24 @@ class ContextManager:
             if replaces:
                 return first  # A row shown twice is better than one lost.
             return again
+        # Check the proposed wrapped block before changing the recorded
+        # allocation. The live message and fitted pair still need their room.
+        trial = copy(assembly)
+        trial.dynamic_blocks = list(assembly.dynamic_blocks)
+        if replaces:
+            trial.dynamic_blocks.remove(first.dynamic_block)
+        if again is not None:
+            trial.dynamic_blocks.insert(0, again.dynamic_block)
+            if measure is not None and measure(trial) > budget.total_budget:
+                return first
+
+        assembly.dynamic_blocks = trial.dynamic_blocks
         allocation = budget.allocations["memories"]
         if replaces:
-            assembly.dynamic_blocks.remove(first.dynamic_block)
             assembly.memory_count = 0
             allocation.used -= first.tokens
             allocation.items -= 1
         if again is not None:
-            # Memories precede RAG in the block.
-            assembly.dynamic_blocks.insert(0, again.dynamic_block)
             assembly.memory_count = again.items
             allocation.used += again.tokens
             allocation.items += 1
