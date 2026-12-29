@@ -498,6 +498,88 @@ async def test_ambient_transaction_cannot_publish_an_uncommitted_auto_grant(host
         assert reopened.get_global_auto_mode_scope() == "off"
 
 
+@pytest.mark.parametrize("older", ["permission", "plan"])
+@pytest.mark.parametrize("newer", ["disable", "refresh"])
+async def test_delayed_auto_read_cannot_restore_a_superseded_grant(
+    hosted, monkeypatch, older, newer,
+):
+    host, owner, _ = hosted
+    async with _store(host, owner) as store, _store(host, owner) as other:
+        await store.register_tool("PhotoFeature", "share")
+        await store.set_global_auto_mode_scope("always")
+        read = store._read_global_auto_always
+        captured, resume = asyncio.Event(), asyncio.Event()
+
+        async def delay_first_result(db):
+            # Hold the first *real* SELECT result, without changing it. Another
+            # pool connection can commit the disable while this result waits.
+            enabled = await read(db)
+            if not captured.is_set():
+                assert enabled is True
+                captured.set()
+                await resume.wait()
+            return enabled
+
+        monkeypatch.setattr(store, "_read_global_auto_always", delay_first_result)
+        operation = (
+            store.get_permission("PhotoFeature", "share")
+            if older == "permission"
+            else store.preview_permission_changes("PhotoFeature", {"share": "ask"})
+        )
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            pending = group.create_task(operation)
+            await captured.wait()
+            if newer == "disable":
+                await store.set_global_auto_mode_scope("off")
+            else:
+                await other.set_global_auto_mode_scope("off")
+                assert await store.read_global_auto_mode_scope() == "off"
+            assert store.get_global_auto_mode() is False
+            resume.set()
+
+        # ApprovalQueue uses this synchronous value without another SELECT.
+        assert store.get_global_auto_mode() is False
+        if older == "permission":
+            assert pending.result() == PermissionLevel.ASK
+        else:
+            assert pending.result().global_auto == "off"
+            assert pending.result().edits[0].effective == PermissionLevel.ASK
+        assert await other.read_global_auto_mode_scope() == "off"
+
+
+@pytest.mark.parametrize("newer", ["write", "refresh"])
+@pytest.mark.parametrize("first, last", [("always", "off"), ("off", "always")])
+async def test_late_auto_writer_return_cannot_reverse_a_newer_commit(
+    hosted, monkeypatch, newer, first, last,
+):
+    host, owner, _ = hosted
+    async with _store(host, owner) as store, _store(host, owner) as other:
+        database = type(store._database)
+        transaction = database.transaction
+        committed, resume = asyncio.Event(), asyncio.Event()
+
+        @asynccontextmanager
+        async def delay_first_return(self, **options):
+            async with transaction(self, **options) as db:
+                yield db
+            if self is store._database and options.get("write") and not committed.is_set():
+                committed.set()
+                await resume.wait()
+
+        monkeypatch.setattr(database, "transaction", delay_first_return)
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            group.create_task(store.set_global_auto_mode_scope(first))
+            await committed.wait()
+            if newer == "write":
+                await store.set_global_auto_mode_scope(last)
+            else:
+                await other.set_global_auto_mode_scope(last)
+                assert await store.read_global_auto_mode_scope() == last
+            resume.set()
+        assert store.get_global_auto_mode_scope() == last
+        assert await store.read_global_auto_mode_scope() == last
+
+
 async def test_approval_rechecks_persistent_auto_after_review_in_another_runtime(
     hosted,
 ):

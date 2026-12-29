@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from itertools import count
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -626,6 +627,11 @@ class PermissionStore:
         # two, so all existing read sites keep working unchanged.
         self._global_auto_session = False
         self._global_auto_always = False
+        # A native read can return after a newer policy refresh or commit.
+        # Sequence observations locally without taking a mutex around DB I/O.
+        self._auto_sequence = count(1)
+        self._auto_published = 0
+        self._auto_committed = 0
         self._initialized = False
         # Bidirectional alias map populated by ``migrate_legacy_feature_aliases``.
         # Used by ``_lookup_rows`` to translate between the snake-case alias an
@@ -1049,7 +1055,8 @@ class PermissionStore:
         self, db: PermissionTransaction, feature: str, proposed: dict[str, PermissionLevel],
     ) -> PermissionPlan:
         if db.hosted:
-            self._global_auto_always = await self._read_global_auto_always(db)
+            revision = next(self._auto_sequence)
+            self._publish_global_auto_always(revision, await self._read_global_auto_always(db))
         variants = self.feature_name_variants(feature)
         try:
             _require_editable_permission_group(variants)
@@ -1842,8 +1849,21 @@ class PermissionStore:
                 )
             else:
                 await db.delete("security_global_settings", "key = ?", ("global_auto_always",))
+            # Capture writer order while the DB still holds the owner lock.
+            # Pool release can return in a different order than commit.
+            revision = next(self._auto_sequence)
+        if revision < self._auto_committed:
+            return
+        self._auto_committed = revision
         self._global_auto_session = scope == "session"
-        self._global_auto_always = scope == "always"
+        enabled = scope == "always"
+        # An intervening refresh may have seen the pre-commit value or a
+        # newer write from another runtime. Resolve disagreement from storage
+        # after releasing the writer lock. Never grant Auto while uncertain.
+        conflict = self._auto_published > revision and self._global_auto_always != enabled
+        self._publish_global_auto_always(next(self._auto_sequence), enabled and not conflict)
+        if conflict:
+            await self._load_global_auto_always()
 
         logger.warning("Global security Auto mode set to scope=%s", scope)
 
@@ -1872,7 +1892,14 @@ class PermissionStore:
     async def _load_global_auto_always(self) -> None:
         """Rehydrate the persistent global Auto tier from storage."""
         async with self._database.transaction() as db:
+            revision = next(self._auto_sequence)
             enabled = await self._read_global_auto_always(db)
+        self._publish_global_auto_always(revision, enabled)
+
+    def _publish_global_auto_always(self, revision: int, enabled: bool) -> None:
+        if revision <= self._auto_published:
+            return
+        self._auto_published = revision
         self._global_auto_always = enabled
         if self._global_auto_always and not self._initialized:
             logger.warning("Persistent global security Auto mode rehydrated (always)")

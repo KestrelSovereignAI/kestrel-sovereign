@@ -3269,7 +3269,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         return getattr(self, "_mandate_change_holder", None)
 
     @asynccontextmanager
-    async def mandate_change(self) -> AsyncIterator[None]:
+    async def mandate_change(self, *, settle_on_exit: bool = False) -> AsyncIterator[None]:
         """Hold the model mandate for one change, from planning to persistence.
 
         A model selection holds it around setting the mandate, and a privacy
@@ -3287,6 +3287,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         refuse any caller outside it. Not reentrant: the task holding it that
         asks again is a bug, and raises rather than waiting on itself; a task
         it started waits like any other.
+
+        A privacy transition also settles the writes it starts before releasing
+        the mandate. Their embedding-profile check borrows that invocation's
+        authority, which can expire immediately on return or withdrawal.
+        Ordinary selections retain their asynchronous persistence contract.
         """
         task = asyncio.current_task()
         if task is not None and getattr(self, "_mandate_change_task", None) is task:
@@ -3298,7 +3303,27 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             token = _MANDATE_CHANGE_HELD.set(holder)
             try:
                 await self._settle_preference_persistence()
-                yield
+                if not settle_on_exit:
+                    yield
+                    return
+                body_error = None
+                try:
+                    yield
+                except BaseException as exc:
+                    # Keep the original withdrawal or failure until the writer
+                    # has settled, including when both report native control.
+                    body_error = exc
+                try:
+                    await self._settle_preference_persistence()
+                except BaseException as writer_error:
+                    if body_error is None:
+                        raise
+                    raise execution_terminal_error(
+                        body_error, writer_error, retain_originals=True,
+                        isolate_control_originals=True, prefer_cancellation=True,
+                    )
+                if body_error is not None:
+                    raise body_error
             finally:
                 self._mandate_change_holder = None
                 self._mandate_change_task = None

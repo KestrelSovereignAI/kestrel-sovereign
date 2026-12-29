@@ -5664,13 +5664,20 @@ class KestrelAgent(
             self._withdraw_mcp_apps_for_privacy_transition()
             self._withdraw_mcp_oauth_for_privacy_transition()
 
-        # Record agent consent before applying the change
+        previous_mode = self._privacy_mode
+        previous_config = privacy_mode_to_config(previous_mode)
+        config = privacy_mode_to_config(mode)
+        # Reflection runs under the outgoing policy and can persist the raw
+        # response or a timeout. Both policies must permit those effects.
         consent = self.features.get("ConsentFeature") if hasattr(self, 'features') else None
-        if consent:
+        if consent and all(
+            policy.allows_cloud_llm() and policy.storage == "full"
+            for policy in (previous_config, config)
+        ):
             try:
                 await consent.request_consent(
                     "privacy_mode_change",
-                    {"from": self._privacy_mode.value, "to": mode.value},
+                    {"from": previous_mode.value, "to": mode.value},
                 )
             except Exception as e:
                 logging.debug(f"Consent request failed (non-blocking): {e}")
@@ -5708,16 +5715,11 @@ class KestrelAgent(
                         "failed). Staying in EPHEMERAL; resolve the storage "
                         "error and retry."
                     ),
-                    allows_cloud_llm=privacy_mode_to_config(
-                        self._privacy_mode
-                    ).allows_cloud_llm(),
+                    allows_cloud_llm=previous_config.allows_cloud_llm(),
                     applied=False,
                     purge_failed=True,
                 )
 
-        previous_mode = self._privacy_mode
-        previous_config = privacy_mode_to_config(previous_mode)
-        config = privacy_mode_to_config(mode)
         # One mandate change, from planning through persistence to install: a
         # model selection waits for it, and it waits for one in progress, so
         # neither lands between the other's writes.
@@ -5998,7 +6000,7 @@ class KestrelAgent(
         llm = getattr(self, "llm_service", None)
         if not llm:
             return contextlib.nullcontext()
-        return llm.mandate_change()
+        return llm.mandate_change(settle_on_exit=True)
 
     def _privacy_record_db(self):
         """The database the privacy record lives in; None in a harness without one."""
