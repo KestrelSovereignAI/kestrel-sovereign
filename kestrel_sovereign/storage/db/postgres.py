@@ -2740,11 +2740,12 @@ class PostgresBackend(DatabaseBackend):
             raise ExecutionAuthorityError('Original acquisition result profile required')
         return await self._write_original_result(journal)
 
-    async def purge_retired_ephemeral_session(self, wrapper, *, reason: str):
-        """Run only the original standalone runtime's mandatory privacy purge.
+    async def purge_retired_ephemeral_session(self, wrapper, *, reason: str, retirement=None):
+        """Run only the original retired runtime's mandatory privacy purge.
 
         The fixed operation cannot supply SQL, replace authority, initialize
-        storage, return an executor, or clean a borrowed tenant generation.
+        storage or return an executor. A borrowed tenant requires an explicit
+        shutdown handoff and its original generation lock through commit.
         Reuse one checkout from the original pool and the existing scoped
         purge algorithms, including lexical/graph/projection safety.
         """
@@ -2752,16 +2753,23 @@ class PostgresBackend(DatabaseBackend):
         from kestrel_sovereign.storage.async_storage import AsyncStorage
         from kestrel_sovereign.storage.privacy_wrapper import PrivacyEnforcingStorage
 
-        from .ephemeral_cleanup import _purge_original_ephemeral_session
+        from .ephemeral_cleanup import _HostedEphemeralRetirement, _purge_original_ephemeral_session
 
         scope = getattr(self, "_execution_custody", None)
-        if not isinstance(scope, ExecutionCustody) or not isinstance(scope.fence, ProcessRuntimeExecutionFence) or not scope.fence._retired:
+        if retirement is not None:
+            if type(retirement) is not _HostedEphemeralRetirement or retirement.scope is not scope:
+                raise ExecutionAuthorityError("privacy cleanup requires the original tenant retirement")
+            retirement.claim(self, wrapper)
+            owner = retirement.did
+        elif isinstance(scope, ExecutionCustody) and isinstance(scope.fence, ProcessRuntimeExecutionFence) and scope.fence._retired:
+            owner = scope.fence.agent_id
+        else:
             raise ExecutionAuthorityError("privacy cleanup requires the original retired process runtime")
         if type(wrapper) is not PrivacyEnforcingStorage or type(wrapper._storage) is not AsyncStorage:
             raise ValueError("privacy cleanup requires canonical initialized storage")
         storage = wrapper._storage
         agent_id, since = wrapper.agent_id, wrapper._entered_ephemeral_at
-        if storage._backend is not self or not storage._initialized or agent_id != scope.fence.agent_id:
+        if storage._backend is not self or not storage._initialized or agent_id != owner:
             raise ValueError("privacy cleanup does not match original backend and agent")
         if type(reason) is not str or not reason.strip():
             raise ValueError("privacy cleanup requires its audit reason")
@@ -2771,10 +2779,18 @@ class PostgresBackend(DatabaseBackend):
         async with asyncio.timeout(5):
             async with self._tracked_pool_checkout(pool, admit_work=False) as (connection, state):
                 async with self._tracked_native_transaction(connection, state.scopes, state):
+                    if retirement is not None:
+                        await scope.fence.lock_and_validate(connection)
+                        retirement.validate()
                     report, watermark = await _purge_original_ephemeral_session(
                         self, connection, wrapper, reason=reason, agent_id=agent_id, since=since,
+                        hosted=retirement is not None,
                     )
+                    if retirement is not None:
+                        retirement.validate()
         # Publish only after native COMMIT and pool release/reset acknowledge.
+        if retirement is not None:
+            retirement.validate()
         if not report.required_sweep_failed:
             wrapper._entered_ephemeral_at = watermark
             wrapper._session_conversations = []
