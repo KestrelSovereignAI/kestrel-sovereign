@@ -258,19 +258,26 @@ summary row of another session that a session's own recall shows is therefore
   it, so in a long session it can cost up to 10% of the payload budget in
   history. The latest exchange (the user's newest stored message and all that
   follows it) and the live message never pay for it. If they would have to, the
-  turn goes without the summary and is planned as if there were none. When the
-  exchange cannot be sent whole even then, dropping the summary would protect
-  nothing, so it stays if it fits. The plan and the prompt fitted for the serving
-  model both decide this with `prune_around_pinned_summary`, which compares what
-  is sent with the summary and without it.
+  turn goes without the summary and is planned as if there were none. When
+  the whole exchange cannot fit, `prune_around_pinned_summary` first tries to
+  keep the summary and the complete reply. The summary gives way if that lets
+  the turn retain a complete reply it would otherwise lose.
+- For the latest ordinary question and reply, `fit_latest_reply` can replace
+  the question with its marked beginning and end, down to the mark alone.
+  It cuts before escaping and measures the rendered candidate. The full
+  question remains available for recall. The history diagnostics identify
+  the original as `clipped_question_row_id`. A clip never counts as a whole
+  row sent. Durable salvage leaves the question and reply together until the
+  exchange leaves the budget. With intervening tool calls, pair fitting
+  declines and records a diagnostic. A completed tool exchange must fit whole.
 - One reply whose question was cut may follow the summary, if both fit: the last
   one before the next message from the user, with the results of the tools it
   called. It can be of an older exchange. The model then sees a reply without its
   question. The summary is a user message, so the request does not open on the
   reply. When a later call of the turn drops the summary, the reply goes with it.
   Its row stays stored, and the next plan loads it again.
-- The plan does not count the live message, so the serving prompt can fail to
-  send an exchange that the plan gave the summary for. It then takes the summary
+- The planner measures the current question when fitting a marked pair.
+  The serving prompt can still have a different budget. It takes the summary
   back, if that fits, by the same rule. It does not when the memories block
   already shows the summary's row, or when the summary is over the 10% of the
   serving model's own budget. The summary is not cut again for that model, so one

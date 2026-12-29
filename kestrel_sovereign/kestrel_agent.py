@@ -9222,7 +9222,9 @@ Expected Duration: {expected_duration}
         effective_model = model_override or await self.check_solvency()
         force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
         prepare_attempts = TurnPrompt.supports_dispatchers(getattr(self.llm_service, "generate_with_messages", None))
+        extension_prefix = TurnPrompt.snapshot_prefix(self.extension)
         context_result = await self.context_manager.build_context(
+            extension_prefix=extension_prefix,
             query=user_input,
             constitution=constitution,
             include_briefing=not self._session_briefed,
@@ -9355,19 +9357,6 @@ Expected Duration: {expected_duration}
             logging.warning("DecryptionError storing user input - continuing in degraded mode")
 
         force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
-        extension_prefix = ""
-        if self.extension:
-            try:
-                prefix = self.extension.get_system_prompt_prefix()
-                if prefix:
-                    extension_prefix = f"{prefix}\n"
-            except (AttributeError, TypeError, ValueError) as e:
-                logging.warning(f"Failed to get extension system prompt prefix: {e}")
-            except Exception as e:
-                if is_execution_control_error(e):
-                    raise
-                logging.warning(f"Failed to get extension system prompt prefix: {e}", exc_info=True)
-
         attempt_prompt = TurnPrompt.for_context(self, context_result, extension_prefix, session_id)
         system_prompt = extension_prefix + (
             context_result.system_prompt if attempt_prompt else self._assemble_post_build_system_prompt(

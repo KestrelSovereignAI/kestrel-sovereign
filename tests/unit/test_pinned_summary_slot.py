@@ -52,6 +52,7 @@ from kestrel_sovereign.llm.codex_app_server import CodexAppServerRuntimeChanged
 from kestrel_sovereign.llm.gemini_contents import to_gemini_contents
 from kestrel_sovereign.llm.output_ceiling import attach_stop_reason
 from kestrel_sovereign.llm.streaming import PromptAttempt, StreamingMixin as LLMStreamingMixin
+from kestrel_sovereign.prompt_templates import user_prompt_template
 from kestrel_sovereign.security.input_guardrails import append_security_addendum, wrap_user_input
 from kestrel_sovereign.storage.db import QueryError
 from kestrel_sovereign.storage.session_grouping import shared_session_id
@@ -911,6 +912,21 @@ SENT_OF_THEM = {
 OVER_THE_PLANS_SLICE = {(0.3, (0.02, 0.6)), (0.3, (0.6, 0.02))}
 
 
+def live_message(query: str, context: str = "") -> dict:
+    """Use the same wrapper and template as streaming and non-streaming turns."""
+    return {"role": "user", "content": user_prompt_template().format(
+        context=context, query=wrap_user_input(query))}
+
+
+def fill_live_tokens(counter, tokens: int) -> str:
+    """Measure the complete rendered turn, including both boundary tags."""
+    unit = " word"
+    framing = counter.count(live_message(unit)["content"]) - 1
+    query = unit * (tokens - framing)
+    assert counter.count(live_message(query)["content"]) == tokens
+    return query
+
+
 def stored_history(chat, monkeypatch) -> list:
     """The list that this session's stored messages are now read from."""
     rows = []
@@ -933,7 +949,7 @@ def named(messages) -> str:
         else "a" if m["content"].endswith("newest reply") else "?" for m in messages)
 
 
-async def served(monkeypatch, planned, live, *, history=None, after=()):
+async def served(monkeypatch, planned, live, *, history=None, after=(), security=False):
     """The prompt sent of a plan, or of ``history`` in its place, and what the reply records.
 
     ``after`` follows the live message: the calls and results of this turn's tools.
@@ -947,7 +963,10 @@ async def served(monkeypatch, planned, live, *, history=None, after=()):
         context, budget_model=attempt.budget_model,
         messages=context.messages if history is None else history,
         prompt_preamble=PromptPreamble.from_sections(text, [("constitution", text)]))
-    prompt = TurnPrompt.for_context(serving_agent(), context, "", "synthetic")
+    agent = serving_agent()
+    if security:
+        agent._assemble_post_build_system_prompt = lambda base, *a, **kw: append_security_addendum(base)
+    prompt = TurnPrompt.for_context(agent, context, "", "synthetic")
     prepared = await prompt.prepare(
         attempt, {"name": attempt.route, "adapter": object()},
         [{"role": "system", "content": text}, *context.messages, live, *after], None)
@@ -1997,26 +2016,51 @@ async def test_a_reply_that_goes_with_the_slot_stays_stored_and_is_planned_again
     chat, monkeypatch,
 ):
     """Its row is not salvaged, so nothing else would bring it back."""
-    monkeypatch.setattr(serving_module, "is_durable_salvage_enabled", lambda: True)
+    monkeypatch.setenv("KESTREL_CONTEXT_C_DURABLE_SALVAGE", "true")
     await add_summary(chat, FACT + long_summary() * 5)
     await chat.turn(asks_for("amber"))
-    chat.constitution = words(chat, 0.6)
-    for row in large_exchange(chat, 0.4, 0.02):
+    # The 30% system allocation includes the mandatory addendum.
+    security = chat.manager.counter.count(append_security_addendum(""))
+    total = create_budget(chat.manager.model, elastic=True).total_budget
+    chat.constitution = words(chat, 0.3 - security / total)
+    for row in large_exchange(chat, 0.02, 0.6):
         await chat.privacy_agent.add_conversation(
             row["role"], row["content"], session_id=chat.session_id)
-    stored, first = await chat.stored_rows(), await chat.plan(FOLLOW_UP)
+    # Leave room for the whole reply behind the slot, but not even a cut
+    # question's mark. One more token then costs the slot and its reply.
+    stored, trial = await chat.stored_rows(), await chat.plan(FOLLOW_UP)
+    count = chat.manager.counter.count_messages
+    fixed = count([{"role": "system", "content": append_security_addendum(trial.system_prompt)},
+                   trial.pinned_summary, trial.messages[-1], {"role": "user", "content": ""}])
+    query = fill_live_tokens(chat.manager.counter, chat.built.total_budget - fixed)
+    first = await chat.plan(query)
     assert named(first.messages) == "Sa"
     slot, reply = first.messages
-    count = chat.manager.counter.count_messages
-    live = {"role": "user", "content": FOLLOW_UP + " word" * (
-        chat.built.total_budget - count([slot, reply]) - count(
-            [{"role": "system", "content": first.system_prompt}]) + 50)}
+    live = live_message(query + " word")
 
-    prepared, recorded = await served(monkeypatch, chat.built, live)
+    prepared, recorded = await served(monkeypatch, chat.built, live, security=True)
 
     assert prepared.messages[1:-1] == [] and recorded is False
     assert await chat.stored_rows() == stored
-    assert (await chat.plan(FOLLOW_UP)).messages == [slot, reply]
+    assert (await chat.plan(query)).messages == [slot, reply]
+
+    # Commit the original plan. Only the displaced older exchange can be
+    # retired. Otherwise the next load would start on this reply alone.
+
+    async def reload_session():
+        return await chat.privacy_agent.get_conversation_history(
+            limit=CONTEXT_HISTORY_LIMIT, session_id=chat.session_id)
+
+    committed = await chat.manager.build_context(
+        query=query, constitution=chat.constitution, include_rag=False,
+        conversation_history=await reload_session(), session_id=chat.session_id)
+    assert committed.messages == [slot, reply]
+    after = await chat.stored_rows()
+    assert len(after) == len(stored) + 1
+    marker = json.loads(after[-1][3])
+    assert marker["original_message_ids"] == [row[0] for row in stored[-4:-2]]
+    assert after[-3:-1] == stored[-2:]
+    assert [r["id"] for r in (await reload_session())[:2]] == [r[0] for r in stored[-2:]]
 
 
 # --- A history with no message from the user ----------------------------------
