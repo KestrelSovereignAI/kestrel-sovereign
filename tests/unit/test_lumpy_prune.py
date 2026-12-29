@@ -155,6 +155,20 @@ class TestLumpyPruneSafetyNet:
         target = int(budget.total_budget * cm.PRUNE_TARGET_FRAC)
         assert budget.allocations["history"].used <= target
 
+    def test_what_is_left_opens_on_a_user_message(self):
+        """A reply whose question was dropped goes with it, and is counted as dropped."""
+        cm = _make_manager()
+        for over in range(0, 200, 7):  # Some of these cut after a question, some after a reply.
+            budget = TokenBudget("gpt-4")
+            history = _seed_history(50, 80)
+            before = cm.counter.count_messages(history)
+            budget.use("history", budget.total_budget + 1 + over, items=len(history))
+
+            dropped = cm._lumpy_prune_history(history, budget)
+            assert history[0]["role"] == "user" and history[-1]["role"] == "assistant"
+            assert dropped == before - cm.counter.count_messages(history)
+            assert budget.allocations["history"].used == before - dropped
+
     def test_can_drain_completely_if_budget_demands(self):
         """Unlike the previous implementation, the safety net is not
         artificially floored at one message. The current user turn is

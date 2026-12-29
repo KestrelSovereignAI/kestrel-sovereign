@@ -257,18 +257,15 @@ summary row of another session that a session's own recall shows is therefore
   it, so in a long session it can cost up to 10% of the payload budget in
   history. The latest exchange (the user's newest stored message and all that
   follows it) and the live message never pay for it. If they would have to, the
-  turn goes without the summary and is planned as if there were none. That also
-  holds when only the exchange's reply can be saved: a reply is sent without its
-  question rather than the summary. When the exchange fares no better without
-  the summary, dropping it would protect nothing, so it stays if it fits. The
-  plan and the prompt fitted for the serving model both decide this with
-  `prune_around_pinned_summary`, which compares what is sent with the summary
-  and without it.
-- The two stages treat a cut question differently. The plan may keep the reply,
-  and a serving prompt that has room sends that plan as it is. A serving prompt
-  that has to cut the question itself removes the reply too, so that what is
-  left opens on a user message. There the reply is lost either way, and the
-  summary stays.
+  turn goes without the summary and is planned as if there were none. When the
+  exchange cannot be sent whole even then, dropping the summary would protect
+  nothing, so it stays if it fits. The plan and the prompt fitted for the serving
+  model both decide this with `prune_around_pinned_summary`, which compares what
+  is sent with the summary and without it.
+- A reply whose question was cut may follow the summary, if both fit. The model
+  then sees a reply without its question. The summary is a user message, so the
+  request does not open on the reply. When a later call of the turn drops the
+  summary, the reply goes with it.
 - The plan does not count the live message, so the serving prompt can fail to
   send an exchange that the plan gave the summary for. It then takes the summary
   back, if that fits, by the same rule. It does not when the memories block
@@ -332,6 +329,15 @@ There are two additional guards:
 - history is pre-trimmed for message-wrapper overhead; and
 - a safety-net lumpy prune runs if final assembly still exceeds the total
   elastic budget.
+
+After any of these cuts, and after a cut the serving prompt makes,
+`settle_opening` decides what the history may open on: a message from the user,
+or a reply that directly follows the pinned summary. Any other reply whose
+question was cut goes too, since no adapter repairs a request that opens on an
+assistant message. A tool result whose call was cut always goes. A history that
+was not cut for space opens as it was loaded: on the session's own summary, on a
+message the agent sent first, or on a reply when the 50-entry preload ends
+between a question and its answer.
 
 A single oversized message is emitted as an in-memory head/tail excerpt with a
 pointer to the stored row. The canonical database row is not overwritten.

@@ -696,7 +696,8 @@ def _drop_one(history, max_tokens):
 
 @pytest.mark.asyncio
 async def test_salvage_success_records_warning_not_degraded():
-    history = [{"id": i, "content": "x" * 20, "metadata": {"session_id": "s1"}} for i in range(3)]
+    history = [{"id": i, "role": "user", "content": "x" * 20, "metadata": {"session_id": "s1"}}
+               for i in range(3)]
     cm = _make_cm(history=history, format_side_effect=_drop_one)
     salvage_result = SimpleNamespace(salvage_id=42, pointer_only_terminal=False)
     with patch(
@@ -1329,7 +1330,7 @@ async def test_live_dry_plan_equivalence_under_lumpy_microcompact_pressure():
             "created_at": "2026-01-01T00:00:00Z",
             "metadata": {"session_id": "s1"},
         }
-        for index in range(8)
+        for index in range(11)
     ]
     original = [dict(message) for message in history]
     cm = _make_cm(
@@ -1443,10 +1444,34 @@ async def test_dry_plan_models_salvage_without_writing_success_or_failure():
 
 
 @pytest.mark.asyncio
+async def test_a_reply_that_goes_with_its_question_is_salvaged_with_it():
+    history = [
+        {"id": index, "role": role, "content": "x" * 20, "metadata": {"session_id": "s1"}}
+        for index, role in enumerate(("user", "assistant") * 2)
+    ]
+    cm = _make_cm(history=history, format_side_effect=_drop_one)
+    with patch(
+        "kestrel_sovereign.agent.context_manager.is_durable_salvage_enabled",
+        return_value=True,
+    ), patch(
+        "kestrel_sovereign.agent.context_manager.get_pending_count",
+        new=AsyncMock(return_value=0),
+    ):
+        plan = await cm.build_context_plan(
+            query="explain the migration",
+            constitution="C",
+            mode=ContextBuildMode.DRY_RUN,
+        )
+    assert [message["id"] for message in plan.assembly.formatted_history] == [2, 3]
+    assert plan.salvage_requirement.dropped_ids == [0, 1]
+    assert plan.salvage_requirement.total_dropped_count == 2
+
+
+@pytest.mark.asyncio
 async def test_dry_plan_reports_idless_salvage_gap_without_writing():
     history = [
-        {"role": "user", "content": "idless"},
-        {"role": "assistant", "content": "kept"},
+        {"role": "assistant", "content": "idless"},
+        {"role": "user", "content": "kept"},
     ]
     cm = _make_cm(history=history, format_side_effect=_drop_one)
     with patch(

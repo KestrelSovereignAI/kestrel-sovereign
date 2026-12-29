@@ -49,6 +49,7 @@ from .context_stages import (
     microcompact_tool_results,
     opens_exchange,
     prune_around_pinned_summary,
+    settle_opening,
 )
 from .token_counter import _MODEL_FOR_BUDGET, TokenCounter, get_token_counter
 from .token_budget import TokenBudget, create_budget, DegradedModeError
@@ -2264,6 +2265,9 @@ class ContextManager:
             history=anchored_history,
             max_tokens=history_max_tokens,
         )
+        after_slot = assembly.pinned_summary is not None
+        settle_opening(
+            formatted_history, cut=len(formatted_history) < len(history), after_slot=after_slot)
         history_tokens = self.counter.count_messages(formatted_history)
         if not budget.use("history", history_tokens, items=len(formatted_history)):
             # ``format_conversation_history`` overshot ``max_tokens`` because
@@ -2271,13 +2275,10 @@ class ContextManager:
             # and ``ElasticTokenBudget.use`` returns False WITHOUT recording,
             # so the legacy post-budget prune never sees the rejected bytes.
             # Trim oldest until the byte cost fits, then re-record.
-            target = history_max_tokens
-            while formatted_history and history_tokens > target:
-                dropped = formatted_history.pop(0)
-                dropped_tokens = (
-                    self.counter.count(dropped.get("content", "") or "") + 4
-                )
-                history_tokens -= dropped_tokens
+            history_tokens -= self._drop_oldest(
+                formatted_history,
+                lambda dropped: history_tokens - dropped <= history_max_tokens,
+                after_slot=after_slot)
             assembly.warnings.append(
                 f"history wrap-overhead overshot ceiling — pre-trimmed to "
                 f"{len(formatted_history)} messages ({history_tokens} tokens)"
@@ -2299,7 +2300,8 @@ class ContextManager:
         # history down to ``PRUNE_TARGET_FRAC`` of the budget rather than
         # just-enough-to-fit. See ``_lumpy_prune_history``.
         if budget.total_used > budget.total_budget and len(formatted_history) > 1:
-            pruned_tokens = self._lumpy_prune_history(formatted_history, budget)
+            pruned_tokens = self._lumpy_prune_history(
+                formatted_history, budget, after_slot=after_slot)
             if pruned_tokens > 0:
                 assembly.warnings.append(
                     f"Auto-pruned {pruned_tokens} tokens from history to fit budget"
@@ -2423,14 +2425,11 @@ class ContextManager:
             return before
 
         target = int(budget.total_budget * self.PRUNE_TARGET_FRAC)
-        dropped_tokens = 0
-        dropped_messages = 0
-        while assembly.formatted_history and rendered_tokens() > target:
-            dropped = assembly.formatted_history.pop(0)
-            dropped_tokens += (
-                self.counter.count(dropped.get("content", "") or "") + 4
-            )
-            dropped_messages += 1
+        dropped_messages = len(assembly.formatted_history)
+        dropped_tokens = self._drop_oldest(
+            assembly.formatted_history, lambda _: rendered_tokens() <= target,
+            after_slot=assembly.pinned_summary is not None)
+        dropped_messages -= len(assembly.formatted_history)
 
         allocation = budget.allocations["history"]
         allocation.used = self.counter.count_messages(assembly.formatted_history)
@@ -2985,10 +2984,28 @@ class ContextManager:
             ),
         )
 
+    def _drop_oldest(
+        self, history: List[Dict[str, Any]], enough: Callable[[int], bool], *, after_slot: bool,
+    ) -> int:
+        """Drop the oldest messages until ``enough`` tokens went, and return how many went.
+
+        :func:`settle_opening` then decides what the rest may open on.
+        """
+        def tokens(message: Dict[str, Any]) -> int:
+            return self.counter.count(message.get("content", "") or "") + 4
+
+        dropped = 0
+        while history and not enough(dropped):
+            dropped += tokens(history.pop(0))
+        opening = settle_opening(history, cut=dropped > 0, after_slot=after_slot)
+        return dropped + sum(map(tokens, opening))
+
     def _lumpy_prune_history(
         self,
         formatted_history: List[Dict[str, Any]],
         budget: TokenBudget,
+        *,
+        after_slot: bool = False,
     ) -> int:
         """Drop oldest history down to ``PRUNE_TARGET_FRAC`` of the budget.
 
@@ -3015,11 +3032,8 @@ class ContextManager:
             self.PRUNE_TARGET_FRAC * 100,
             target_drop,
         )
-        pruned_tokens = 0
-        while formatted_history and pruned_tokens < target_drop:
-            dropped = formatted_history.pop(0)
-            dropped_tokens = self.counter.count(dropped.get("content", "") or "") + 4
-            pruned_tokens += dropped_tokens
+        pruned_tokens = self._drop_oldest(
+            formatted_history, lambda dropped: dropped >= target_drop, after_slot=after_slot)
         new_history_tokens = self.counter.count_messages(formatted_history)
         alloc = budget.allocations["history"]
         alloc.used = new_history_tokens

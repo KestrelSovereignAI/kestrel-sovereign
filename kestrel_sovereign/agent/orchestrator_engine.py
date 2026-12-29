@@ -61,7 +61,7 @@ from kestrel_sovereign.a2a.stores.unified.observability_store import (
     tool_result_size_bytes,
 )
 from kestrel_sovereign.agent.context_stages import (
-    PinnedSummary, latest_exchange, prune_around_pinned_summary,
+    PinnedSummary, latest_exchange, prune_around_pinned_summary, settle_opening,
 )
 from kestrel_sovereign.agent.direct_tool_arguments import (
     ToolArgumentRewriteError,
@@ -4887,16 +4887,9 @@ class OrchestratorEngineMixin:
                 history = list(replayed)
                 while history and not fits(history):
                     history.pop(0)
-                # A shed cuts mid-exchange: dropping a user row while keeping
-                # its assistant reply leaves the replayed span opening on a
-                # detached answer with no question. Anthropic's conversion path
-                # does not repair that, and providers reject a leading
-                # assistant turn outright. Advance to the next user boundary
-                # (codex review, #2841). A history that lost nothing opens as
-                # it was planned, for example on the session's own summary.
-                if len(history) < len(replayed):
-                    while history and history[0].get("role") != "user":
-                        history.pop(0)
+                # A shed cuts mid-exchange (codex review, #2841).
+                settle_opening(
+                    history, cut=len(history) < len(replayed), after_slot=pinned is not None)
                 return history, fits(history)
 
             exchange = latest_exchange(replayed, lambda message: getattr(

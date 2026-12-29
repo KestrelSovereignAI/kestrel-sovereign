@@ -28,6 +28,7 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from kestrel_sovereign.conversation_speakers import project_conversation_message
+from kestrel_sovereign.llm.adapter import LLMAdapter
 
 from .system_prompt_assembler import PromptPreamble
 
@@ -118,11 +119,14 @@ class ReplayedMessage(dict):
     ``row_id`` is set only when the message carries the whole row. A row that
     was cut to fit, or a tool result that was cleared, is not held by the
     history, so recall may still show it. ``opens_exchange`` marks a message
-    from the user. It is a plain dict to every consumer and serializes like one.
+    from the user, and ``question_cut`` a reply that only the pinned summary in
+    front of it lets in (:func:`settle_opening`). It is a plain dict to every
+    consumer and serializes like one.
     """
 
     row_id: Optional[int] = None
     opens_exchange: bool = False
+    question_cut: bool = False
 
 
 class PinnedSummary(ReplayedMessage):
@@ -157,6 +161,37 @@ def latest_exchange(
     return messages[-1:]
 
 
+def settle_opening(
+    history: List[Dict[str, Any]], *, cut: bool, after_slot: bool,
+) -> List[Dict[str, Any]]:
+    """Drop what may not open ``history`` once its older messages are gone, and return it.
+
+    Every stage that cuts a history calls this, with whether it did (``cut``)
+    and whether the pinned summary goes right before it (``after_slot``). The
+    history then opens on a message from the user. Behind the summary, which is
+    a user message, it may open on a reply whose question was cut. Such a reply
+    goes as soon as the summary does: no adapter repairs a request that opens on
+    an assistant message, and providers may refuse it. A tool result opens
+    nothing, because the call it answers is gone.
+
+    A history that lost nothing opens as it was loaded, for example on the
+    session's own summary.
+    """
+    if not cut and not (history and getattr(history[0], "question_cut", False)):
+        return []
+
+    def opens(message: Dict[str, Any]) -> bool:
+        if message.get("role") == "user":
+            return not LLMAdapter._is_tool_result_turn(message)
+        return after_slot and message.get("role") == "assistant"
+
+    start = next((n for n, message in enumerate(history) if opens(message)), len(history))
+    dropped, history[:start] = history[:start], []
+    if history and history[0].get("role") == "assistant":
+        history[0].question_cut = True
+    return dropped
+
+
 def prune_around_pinned_summary(
     slot: Optional[PinnedSummary],
     exchange: List[Dict[str, Any]],
@@ -165,37 +200,27 @@ def prune_around_pinned_summary(
     """The one rule on who pays for the pinned summary, for every stage that prunes.
 
     Older history pays first, then the summary, and never the latest
-    ``exchange``. So the summary is dropped when the exchange fares better
-    without it: it is sent whole, or its reply is sent where neither would be.
-    A reply is worth sending without its question. A question without its reply
-    counts as lost. When the exchange fares no better, dropping the summary
-    would protect nothing, and it stays if it fits.
+    ``exchange``. So the summary is dropped when that lets the whole exchange
+    be sent. When the exchange is not sent whole either way, dropping it would
+    protect nothing, and it stays if it fits. A reply that lost its question may
+    then follow it (:func:`settle_opening`).
 
     ``prune`` is the stage's own. It returns the history it sends beside the
     summary, or without one, and whether that payload fits. The rule compares
-    the two results, so it holds whatever the stage does to the history: one
-    that removes a reply whose question it cut has lost that reply. Every call
-    must start from the whole history of the turn: one that starts from what an
-    earlier call kept cannot give the older messages back.
+    the two results, so it holds whatever the stage does to the history. Every
+    call must start from the whole history of the turn: one that starts from
+    what an earlier call kept cannot give the older messages back.
     """
-    reply = latest_exchange(exchange, _is_reply)
-    parts = [reply, exchange] if any(map(_is_reply, exchange)) else [exchange]
-
-    def fares(history: List[Dict[str, Any]]) -> int:
-        """How many of ``parts`` the history ends with: the reply, and the whole exchange."""
-        return sum(history[len(history) - len(part):] == part for part in parts)
+    def whole(history: List[Dict[str, Any]]) -> bool:
+        return history[len(history) - len(exchange):] == exchange
 
     history, fits = prune(slot)
-    if slot is None or (fits and fares(history) == len(parts)):
+    if slot is None or (fits and whole(history)):
         return slot, history
     without, _ = prune(None)
-    if fits and fares(without) <= fares(history):
+    if fits and not whole(without):
         return slot, history
     return None, without
-
-
-def _is_reply(message: Dict[str, Any]) -> bool:
-    return message.get("role") == "assistant"
 
 
 def is_cleared_tool_result(content: Any) -> bool:

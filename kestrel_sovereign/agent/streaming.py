@@ -52,7 +52,7 @@ from kestrel_sovereign.agent.token_counter import get_token_counter
 from kestrel_sovereign.llm.error_handling import LLMError
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.llm.streaming import PromptAttempt
-from kestrel_sovereign.agent.context_stages import PinnedSummary
+from kestrel_sovereign.agent.context_stages import PinnedSummary, settle_opening
 from kestrel_sovereign.agent.pinned_summary import (
     holds_pinned_summary,
     pinned_summary_metadata,
@@ -275,8 +275,16 @@ class TurnPrompt:
             tokens = measure(rendered)
             if known_window is not None and tokens > limit and durable_replay:
                 # History that must be salvaged is not cut here. The pinned
-                # summary is no part of it, and the turn can go without it.
+                # summary is no part of it, and the turn can go without it. A
+                # reply that only the summary let in goes too. Its row was not
+                # salvaged, so the next plan loads it again.
                 rendered[:] = [m for m in rendered if not isinstance(m, PinnedSummary)]
+                _, history_len = OrchestratorEngineMixin._prefix_bounds(
+                    rendered, self.history_ids, True,
+                )
+                history = rendered[1:1 + history_len]
+                settle_opening(history, cut=False, after_slot=False)
+                rendered[1:1 + history_len] = history
                 tokens = measure(rendered)
             if known_window is not None and tokens > limit and not durable_replay:
                 prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
