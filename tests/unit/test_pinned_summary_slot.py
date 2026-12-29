@@ -1950,6 +1950,7 @@ async def test_a_slot_the_plan_gave_up_is_taken_back_only_when_it_fits(monkeypat
 async def test_a_prompt_that_holds_the_slot_is_not_offered_it_again(monkeypatch):
     """Dropping the second copy would count as a cut, and cost the reply the load opens on."""
     slot, history = slot_and_history(4_000)
+    slot["content"] = "S" * 400  # Within 10% of the window, so its size does not rule it out.
     loaded = [replayed_message("assistant", "Synthetic reply."), *history[:2]]
     attempt = PromptAttempt("synthetic:api", "synthetic", "scripted")
     _, prompt, messages = serving_turn(
