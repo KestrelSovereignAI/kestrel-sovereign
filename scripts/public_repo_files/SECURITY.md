@@ -17,6 +17,16 @@ When reporting, please include:
 3. Potential impact
 4. Suggested fix (if any)
 
+## Payment
+
+We don't currently offer payment for security reports, and no one can promise
+payment on our behalf. Any thank-you we choose to send is at our discretion. If
+we start a program, its terms will be published in this file.
+
+Only the copy of this file on the `main` branch states our terms. Copies in
+older releases, other branches, forks or other websites are out of date and
+are not offers.
+
 ## Response Timeline
 
 * **Acknowledgment**: Within 48 hours

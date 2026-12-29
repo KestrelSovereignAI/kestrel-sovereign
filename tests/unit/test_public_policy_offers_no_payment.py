@@ -43,3 +43,32 @@ def test_no_public_policy_file_offers_payment(path):
 @pytest.mark.parametrize("name", VERBATIM_MIRRORS)
 def test_the_public_mirror_matches_its_root_copy(name):
     assert (MIRROR / name).read_bytes() == (ROOT / name).read_bytes()
+
+
+def test_the_security_policy_says_no_payment_and_disowns_old_copies():
+    """Old copies still carry the withdrawn bounty, so the live policy must say so.
+
+    Hundreds of public branches and release tags predate the withdrawal and
+    still show the bounty. Saying nothing about payment leaves those copies
+    as the only statement a researcher finds; the policy has to say that no
+    payment is offered and that only the copy on ``main`` states our terms.
+    """
+    policy = " ".join((ROOT / "SECURITY.md").read_text().split())
+    assert "We don't currently offer payment for security reports" in policy
+    assert "Only the copy of this file on the `main` branch states our terms." in policy
+    assert "are not offers" in policy
+
+
+def test_the_security_policy_names_no_amount_of_money():
+    """The policy now says "payment" on purpose, so the word list can't catch an offer.
+
+    A sentence such as "we pay $500 for critical issues" would pass the
+    PAYMENT_OFFER pattern; no amount of money belongs in this file while no
+    program exists.
+    """
+    hits = [
+        f"SECURITY.md:{number}: {line.strip()}"
+        for number, line in enumerate((ROOT / "SECURITY.md").read_text().splitlines(), start=1)
+        if re.search(r"[$€£]\s?\d|\b\d+\s?(?:USD|USDC|dollars?)\b", line, re.IGNORECASE)
+    ]
+    assert hits == []
