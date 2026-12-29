@@ -518,6 +518,21 @@ async def test_a_store_error_counts_as_always_ask(store, monkeypatch):
     assert policy.asked == []
 
 
+@GLOBAL_MODES
+async def test_a_deny_on_the_inner_key_denies_even_when_the_declaration_cannot_be_read(world, monkeypatch, global_auto):
+    """The inner key's own DENY is decided as on main, before anything about the declaration is read."""
+    world.store.set_global_auto_mode(global_auto)
+    await world.grant()
+    await world.store.set_permission(*INNER, PermissionLevel.DENY)
+
+    async def unreadable(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(world.store, "permission_settings", unreadable)
+    assert await world.inner_gate() == (False, "denied")
+    assert [row["decision"] for row in await world.rows()] == ["auto_denied"]
+
+
 @BOTH_KEYS
 async def test_an_unrecognised_stored_level_on_either_key_counts_as_always_ask(world, key):
     await world.grant()

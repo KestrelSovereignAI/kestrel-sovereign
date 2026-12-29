@@ -572,9 +572,12 @@ class ApprovalQueue:
                     feature_name,
                     tool_name,
                 )
+                # The inner key's own DENY decides as on main: nothing about
+                # the declaration is read, so a failed read cannot turn it
+                # into a request.
                 declared = (
                     await self._read_declared_gate(feature_name, tool_name, on_behalf_of)
-                    if on_behalf_of is not None
+                    if on_behalf_of is not None and level != PermissionLevel.DENY
                     else None
                 )
                 always_ask = level == PermissionLevel.ALWAYS_ASK or (
