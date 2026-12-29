@@ -1040,7 +1040,6 @@ class ApprovalQueue:
     ) -> _DeclaredGate:
         """Read both keys of a declared inner gate (#4737, rv-4737-2 objections 1 to 3)."""
         from .permissions import (
-            STORED_ROW,
             PermissionLevel,
             PermissionOrigin,
             ToolGrant,
@@ -1059,8 +1058,9 @@ class ApprovalQueue:
         granting = sorted(
             (
                 setting for setting in tool_settings
-                if setting.source == STORED_ROW
-                and setting.origin is PermissionOrigin.OPERATOR_EDIT
+                # Only a stored row carries an origin (PermissionSetting holds
+                # a session override to None), so no session override grants.
+                if setting.origin is PermissionOrigin.OPERATOR_EDIT
                 and setting.level in (PermissionLevel.AUTO, PermissionLevel.ALLOW)
             ),
             key=lambda setting: setting.feature_name != tool_key[0],

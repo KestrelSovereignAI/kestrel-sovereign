@@ -581,14 +581,26 @@ class PermissionSetting:
     """One place a level is set for a key: a session override or a stored row, spelled as it is there.
 
     ``level`` is None for a stored value no current level names. ``origin`` is
-    always None for a session override, and None for a row whose writer was not
-    recorded (written before the column existed, or by a write with no origin).
+    None for a row whose writer was not recorded (written before the column
+    existed, or by a write with no origin), and always None for a session
+    override: only a stored row records who wrote it, so a session override is
+    never an ``operator_edit`` grant (#4737, rv-4737-2 objection 2).
     """
     feature_name: str
     tool_name: str
     level: Optional[PermissionLevel]
     source: str
     origin: Optional[PermissionOrigin]
+
+    def __post_init__(self) -> None:
+        if self.source not in (SESSION_OVERRIDE, STORED_ROW):
+            raise ValueError(
+                f"A permission setting is a session override or a stored row, not {self.source!r}"
+            )
+        if self.source == SESSION_OVERRIDE and self.origin is not None:
+            raise ValueError(
+                f"A session override records no origin; {self.key} was given {self.origin.value!r}"
+            )
 
     @property
     def key(self) -> str:

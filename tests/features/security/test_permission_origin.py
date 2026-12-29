@@ -15,7 +15,10 @@ import pytest
 
 from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
 from kestrel_sovereign.features.security.permissions import (
+    SESSION_OVERRIDE,
     PermissionLevel,
+    PermissionOrigin,
+    PermissionSetting,
     PermissionStore,
 )
 
@@ -121,3 +124,23 @@ async def test_a_write_cannot_claim_two_origins(store):
     with pytest.raises(ValueError, match="origin"):
         await store.set_permission(FEATURE, TOOL, PermissionLevel.AUTO, operator_edit=True, approval_prompt=True)
     assert await _origins(store) == {}
+
+
+@pytest.mark.parametrize("origin", list(PermissionOrigin), ids=lambda origin: origin.value)
+def test_a_session_override_records_no_origin_so_it_can_never_be_an_operator_grant(origin):
+    """Only a stored row records who wrote it; the declared gate grants on the origin alone."""
+    with pytest.raises(ValueError, match="session override records no origin"):
+        PermissionSetting(FEATURE, TOOL, PermissionLevel.AUTO, SESSION_OVERRIDE, origin)
+
+
+def test_a_setting_is_a_session_override_or_a_stored_row():
+    with pytest.raises(ValueError, match="session override or a stored row"):
+        PermissionSetting(FEATURE, TOOL, PermissionLevel.AUTO, "code_default", None)
+
+
+async def test_a_session_override_is_read_back_with_no_origin(store):
+    await store.set_permission(FEATURE, TOOL, PermissionLevel.AUTO, operator_edit=True)
+    await store.set_permission(FEATURE, TOOL, PermissionLevel.ALLOW, scope="session")
+    assert [
+        (setting.source, setting.origin) for setting in await store.permission_settings(FEATURE, TOOL)
+    ] == [(SESSION_OVERRIDE, None), ("stored_row", PermissionOrigin.OPERATOR_EDIT)]

@@ -211,6 +211,23 @@ async def test_the_grant_writes_one_audit_row_under_the_inner_key_naming_the_row
     assert evidence.row_id == row["id"]
 
 
+async def test_when_both_spellings_of_the_tool_key_grant_the_audit_names_the_owners_features_key(world):
+    """The alias spelling sorts after the features key in storage, so the alias is granted first here."""
+    alias = _alias(world.store, OWNER_KEY)
+    await world.grant(feature_name=alias)
+    await world.grant()
+    granting = [
+        setting.feature_name for setting in await world.store.permission_settings(OWNER_KEY, TOOL)
+        if setting.origin is not None
+    ]
+    assert sorted(granting) == sorted([OWNER_KEY, alias])
+
+    assert await world.inner_gate() == (True, "tool_grant")
+
+    [row] = await world.rows()
+    assert row["grant_key"] == f"{OWNER_KEY}.{TOOL}"
+
+
 async def test_a_failed_audit_write_does_not_allow_the_call(world, monkeypatch):
     """rv-4737-1 c7: the row is committed before the gate returns, or the call is not allowed."""
     await world.grant()
