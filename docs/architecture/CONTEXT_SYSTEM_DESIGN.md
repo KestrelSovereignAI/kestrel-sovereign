@@ -141,18 +141,18 @@ loaded-feature prompt is handled later by its own total-token gate.
 
 ### 3. Read canonical, session-scoped history
 
-Outside `EPHEMERAL` privacy mode, each production turn loads a window of the
-latest **50** entries from the active session. Persistent history removes
-rows marked `excluded_from_context` after taking the window. The native
+Outside `EPHEMERAL` privacy mode, each production turn preloads at most the
+latest **50** eligible entries from the active session. For persistent
+history, eligibility here means membership in the live session. The reader
+removes rows marked `excluded_from_context` after taking the window. The native
 reader uses metadata to check for earlier eligible rows without decrypting
 their contents. When the window cuts off the start of the conversation,
 the planner drops any opening reply and tool results before the first user
 turn. Those rows remain eligible for recall and salvage. A full window alone
 does not establish a cut. An original agent greeting or summary can stay.
 
-`ISOLATED` history comes from the session's bounded in-memory store and has
-no persistent row ids. In
-`EPHEMERAL` mode Kestrel intentionally supplies the system/constitution plus an
+`ISOLATED` history uses a bounded session buffer and has no persistent row ids.
+In `EPHEMERAL` mode Kestrel intentionally supplies the system/constitution plus an
 ephemeral notice, without persisted history, memory, or RAG.
 
 Conversation rows have two different content contracts:
@@ -469,8 +469,8 @@ and the routing contract in
 
 - Without an active session, it returns an idle status and does not query
   storage.
-- For an active session, diagnostics use the same **50**-entry window and
-  opening rule as the production turn.
+- For an active session, diagnostics load the same latest **50** eligible rows
+  as the production turn and apply the same opening rule.
 - Diagnostics read the same anchored governing constitution as a live turn.
   That read is explicitly non-mutating: a status request never creates or
   anchors a missing constitution, and the measurement fails instead of
