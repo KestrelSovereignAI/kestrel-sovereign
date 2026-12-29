@@ -186,6 +186,7 @@
         "kestrel_sovereign/agent/context_builder.py",
         "kestrel_sovereign/agent/context_manager.py",
         "kestrel_sovereign/agent/context_stages.py",
+        "kestrel_sovereign/agent/pinned_summary.py",
         "kestrel_sovereign/agent/salvage.py",
         "kestrel_sovereign/agent/streaming.py",
         "kestrel_sovereign/agent/token_budget.py",

@@ -17,12 +17,14 @@ Refactored to serve as an orchestration layer that delegates to specialized mana
 import inspect
 import logging
 import os
-from copy import deepcopy
+from copy import copy, deepcopy
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING
+from functools import partial
+from typing import Awaitable, Callable, Collection, List, Dict, Any, Optional, Tuple, TYPE_CHECKING
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.storage.db.interface import DatabaseError
 
 from .context_builder import ContextBuilder, _count_tool_schema_tokens
 from .context_stages import (
@@ -30,6 +32,8 @@ from .context_stages import (
     ContextBuildMode,
     ContextBuildPlan,
     ContextSectionPlan,
+    EPHEMERAL_NOTICE,
+    PinnedSummary,
     SectionDestination,
     SectionResult,
     SectionStatus,
@@ -41,8 +45,13 @@ from .context_stages import (
     compute_pruned_span,
     emit_content_for_msg,
     finalize_section,
+    latest_exchange,
+    loaded_without_user,
     microcompact_tool_results,
-    EPHEMERAL_NOTICE,
+    opens_exchange,
+    prune_around_pinned_summary,
+    settle_opening,
+    warn_history_without_user_dropped,
 )
 from .token_counter import _MODEL_FOR_BUDGET, TokenCounter, get_token_counter
 from .token_budget import TokenBudget, create_budget, DegradedModeError
@@ -58,7 +67,12 @@ from .salvage import (
     is_durable_salvage_enabled,
     salvage_messages,
 )
-from .memory_manager import MemoryManager
+from .memory_manager import MemoryManager, _is_summary_row
+from .pinned_summary import (
+    PINNED_SUMMARY_KEY,
+    PINNED_SUMMARY_SHARE,
+    render_pinned_summary,
+)
 from .tool_context_manager import ToolContextManager
 
 if TYPE_CHECKING:
@@ -223,6 +237,20 @@ class ContextResult:
     # persistence uses it to make later fact erasure retract only artifacts
     # that actually depended on the assertion.
     semantic_recall_dependencies: Tuple[Tuple[str, str], ...] = ()
+    # Summary row pinned for the session. The turn's stored user message
+    # records it (``pinned_summary.pinned_summary_metadata``).
+    pinned_summary_id: Optional[int] = None
+    # The route of each model call the turn made, and whether the model had the
+    # summary on it (``pinned_summary.record_model_call``).
+    pinned_summary_calls: List[Tuple[Optional[str], bool]] = field(default_factory=list)
+    # The summary's message, when the plan gave it up for the latest exchange. A
+    # serving prompt that cannot send that exchange either takes it back.
+    spare_pinned_summary: Optional[PinnedSummary] = None
+    # How many messages were loaded, if none was from the user, and whether a
+    # stage then dropped any. The rows the turn stores record the loss
+    # (``context_stages.dropped_history_metadata``).
+    loaded_without_user: int = 0
+    lost_history_without_user: bool = False
     budget_model: Optional[str] = None
     budgeted_plan_model: Optional[str] = None
     prompt_preamble: Optional[PromptPreamble] = None
@@ -247,6 +275,11 @@ class ContextManager:
             constitution=constitution_text
         )
     """
+
+    # Room kept for the ``<retrieved_context>`` and ``<memories>`` envelopes
+    # when recall runs again after the payload was measured.
+    RECALL_WRAPPER_TOKENS = 40
+    PINNED_SUMMARY_LEFT_OUT = "The pinned summary did not fit the context budget"
 
     # Threshold for using episodes vs raw history
     EPISODE_THRESHOLD_MESSAGES = 20
@@ -521,6 +554,9 @@ class ContextManager:
             result = await self._commit_and_render_plan(plan)
         finally:
             _MODEL_FOR_BUDGET.reset(token)
+        if result.lost_history_without_user:
+            warn_history_without_user_dropped(
+                session_id, result.loaded_without_user, "The context plan")
         result.budget_model = budget_model
         result.budgeted_plan_model = budgeted_plan_model
         return result
@@ -915,109 +951,47 @@ class ContextManager:
                 "skipping memory + RAG retrieval (#1404)"
             )
 
+        # The summary pinned for this session, on every turn that has one. It
+        # is paid from slack that earlier sections released, then from the
+        # history slice, so recall has the same slice as without it.
+        recall_slice = budget.memories
+        pin_session, recorded_pin = await self._recorded_pin(
+            session_id, assembly, include_memories=include_memories)
+        pinned_id = await self._load_pinned_summary(
+            recorded_pin, assembly, budget, history, sections)
+
         # 3. Emotionally-weighted memories (into dynamic user context, not
         # system, so the system prefix stays cacheable). Access rehearsal is
         # recorded only after the block is actually inserted.
+        # Rows this turn's history sends whole are not recalled a second time.
+        # History is fitted after recall, so the window is estimated here and
+        # checked once it is final. While the serving model's window is
+        # unknown, so is what will be sent, and nothing is excluded.
+        durable_salvage_enabled = is_durable_salvage_enabled()
+        defer_history_budget = window_is_estimated and not durable_salvage_enabled
+        recall = partial(
+            self._produce_memories, budget, query, emotional_context, retrieval_cfg,
+            include_memories=include_memories, trivial_turn=trivial_turn,
+            session_id=session_id,
+        )
         memory_result: Optional[SectionResult] = None
+        estimated_rows = assembly.sent_row_ids  # Only the pinned one so far.
         if measure_expensive_sections:
-            memory_result = await self._produce_memories(
-                budget,
-                query,
-                emotional_context,
-                retrieval_cfg,
-                include_memories=include_memories,
-                trivial_turn=trivial_turn,
-                session_id=session_id,
-            )
+            if include_memories and self.memory_retriever and not (
+                trivial_turn or defer_history_budget
+            ):
+                estimated_rows = self._estimate_sent_rows(
+                    assembly, budget, history,
+                    reserved_tokens=tools_tokens + recall_slice + budget.rag)
+            memory_result = await recall(
+                max_tokens=recall_slice, **self._left_out_of_recall(assembly, estimated_rows))
         self._commit_dynamic_section(assembly, budget, memory_result)
-        memory_access_ids: Tuple[int, ...] = ()
-        if memory_result is not None and memory_result.committed:
-            if memory_result.is_memory_block:
-                memory_access_ids = memory_result.message_ids
-            sections["memories"] = ContextSectionPlan(
-                name="memories",
-                destination=SectionDestination.DYNAMIC,
-                status=SectionStatus.INCLUDED,
-                tokens=self.counter.count(memory_result.dynamic_block or ""),
-                budget=budget.memories,
-                items=memory_result.items,
-                provenance=(
-                    "memory_retriever",
-                    "query_relevance_gate",
-                    "elastic_budget_gate",
-                ),
-                raw_tokens=memory_result.tokens,
-                details={"wired": self.memory_retriever is not None},
-            )
-        elif not include_memories or trivial_turn:
-            sections["memories"] = ContextSectionPlan(
-                name="memories",
-                destination=SectionDestination.DYNAMIC,
-                status=SectionStatus.SKIPPED,
-                tokens=None,
-                budget=budget.memories,
-                items=None,
-                provenance=("query_relevance_gate",),
-                reason=(
-                    "excluded by turn relevance gate"
-                    if trivial_turn
-                    else "memory inclusion disabled"
-                ),
-                details={"wired": self.memory_retriever is not None},
-            )
-        elif not measure_expensive_sections:
-            sections["memories"] = ContextSectionPlan(
-                name="memories",
-                destination=SectionDestination.DYNAMIC,
-                status=SectionStatus.UNKNOWN,
-                tokens=None,
-                budget=budget.memories,
-                items=None,
-                provenance=("measurement_policy",),
-                reason="not acquired on the cheap status path",
-                details={"wired": self.memory_retriever is not None},
-            )
-        elif memory_result is not None and not memory_result.warning:
-            sections["memories"] = ContextSectionPlan(
-                name="memories",
-                destination=SectionDestination.DYNAMIC,
-                status=SectionStatus.EXCLUDED,
-                tokens=0,
-                budget=budget.memories,
-                items=0,
-                provenance=("memory_retriever", "elastic_budget_gate"),
-                reason="memory block did not fit the elastic budget",
-                raw_tokens=memory_result.tokens,
-                details={"wired": self.memory_retriever is not None},
-            )
-        elif memory_result is not None and memory_result.warning:
-            sections["memories"] = ContextSectionPlan(
-                name="memories",
-                destination=SectionDestination.DYNAMIC,
-                status=SectionStatus.ERROR,
-                tokens=None,
-                budget=budget.memories,
-                items=None,
-                provenance=("memory_retriever",),
-                reason=memory_result.warning,
-                details={"wired": self.memory_retriever is not None},
-            )
-        else:
-            sections["memories"] = ContextSectionPlan(
-                name="memories",
-                destination=SectionDestination.DYNAMIC,
-                status=SectionStatus.EMPTY,
-                tokens=0,
-                budget=budget.memories,
-                items=0,
-                provenance=("memory_retriever", "query_relevance_gate"),
-                reason=(
-                    "no memory retriever configured"
-                    if self.memory_retriever is None
-                    else "no relevant memories"
-                ),
-                details={"wired": self.memory_retriever is not None},
-            )
+        memory_section = partial(
+            self._memory_section, budget, include_memories=include_memories,
+            trivial_turn=trivial_turn,
+            measure_expensive_sections=measure_expensive_sections,
+        )
+        sections["memories"] = memory_section(memory_result)
         if (
             measure_expensive_sections
             or not include_memories
@@ -1128,13 +1102,17 @@ class ContextManager:
 
         # 5. Format conversation history with the remaining (elastic) budget,
         # lumpy-anchored for a cache-stable prefix, then reconciled to fit.
-        durable_salvage_enabled = is_durable_salvage_enabled()
-        defer_history_budget = window_is_estimated and not durable_salvage_enabled
+        if not defer_history_budget:
+            self._drop_slot_that_costs_the_latest_exchange(
+                assembly, budget, history, extra_tokens=tools_tokens)
         self._apply_history(assembly, budget, history, defer_budget=defer_history_budget)
         rendered_payload_tokens = (
             self._final_prune_to_payload_budget(assembly, budget, extra_tokens=tools_tokens)
             if not defer_history_budget else 0
         )
+        assembly.loaded_without_user = loaded_without_user(history)
+        assembly.lost_history_without_user = (
+            len(assembly.formatted_history) < assembly.loaded_without_user)
         if rendered_payload_tokens > budget.total_budget and not window_is_estimated:
             reason = (
                 "rendered non-history context does not fit the model payload "
@@ -1146,6 +1124,7 @@ class ContextManager:
             )
             assembly.system_prompt = ""
             assembly.dynamic_blocks.clear()
+            assembly.pinned_summary = None
             assembly.formatted_history.clear()
             return self._degraded_plan(
                 assembly,
@@ -1154,6 +1133,31 @@ class ContextManager:
                 state_of_mind=state_of_mind,
                 mode=mode,
             )
+
+        if measure_expensive_sections and (memory_result is not None or estimated_rows):
+            sent_rows = estimated_rows if defer_history_budget else assembly.sent_row_ids
+            shown = memory_result.message_ids if (
+                memory_result is not None and memory_result.committed) else ()
+            slot = assembly.pinned_summary
+            # Beside its own message, the pinned row is recalled only as a clip.
+            twice = sent_rows.intersection(shown) - {slot.row_id if slot else None}
+            if twice or not estimated_rows <= sent_rows:
+                memory_result = await self._recall_again(
+                    recall, assembly, budget, memory_result, sent_rows,
+                    slice_tokens=recall_slice,
+                    spare_tokens=budget.total_budget - rendered_payload_tokens,
+                )
+                sections["memories"] = memory_section(memory_result)
+        memory_access_ids = (
+            memory_result.message_ids
+            if memory_result is not None and memory_result.committed else ()
+        )
+        spare = assembly.spare_pinned_summary
+        if spare is not None and spare.row_id in memory_access_ids:
+            assembly.spare_pinned_summary = None  # The memories block shows it.
+        if pinned_id is None:
+            pinned_id = self._pin_recalled_summary(
+                memory_result, pin_session, replaces=recorded_pin)
 
         raw_history_tokens = sum(
             self.counter.count(m.get("content", "") or "") for m in history
@@ -1261,8 +1265,15 @@ class ContextManager:
             subsection_rows[-1]["tokens"] += (
                 sections["system"].tokens - attributed
             )
+        slot_tokens = (
+            self.counter.count_messages(assembly.messages) - history_tokens
+            if assembly.pinned_summary is not None else 0
+        )
+        if "pinned_summary" in sections:
+            sections["pinned_summary"] = self._pinned_summary_section(assembly, slot_tokens)
         total_tokens = (
             self.counter.count(assembly.system_prompt)
+            + slot_tokens
             + history_tokens
             + dynamic_tokens
             + tools_tokens
@@ -1287,6 +1298,7 @@ class ContextManager:
             mandatory_system_tokens=mandatory_system_tokens,
             state_of_mind=state_of_mind,
             memory_access_ids=memory_access_ids,
+            pinned_summary_id=pinned_id,
             salvage_requirement=salvage_requirement,
             pruned_span=pruned_span,
             durable_salvage_enabled=durable_salvage_enabled,
@@ -1405,7 +1417,11 @@ class ContextManager:
         assembly = plan.assembly
         return ContextResult(
             system_prompt=assembly.system_prompt,
-            messages=assembly.formatted_history,
+            messages=assembly.messages,
+            pinned_summary_id=plan.pinned_summary_id,
+            spare_pinned_summary=assembly.spare_pinned_summary,
+            loaded_without_user=assembly.loaded_without_user,
+            lost_history_without_user=assembly.lost_history_without_user,
             total_tokens=plan.total_tokens,
             budget_summary=plan.budget_summary,
             episode_count=assembly.episode_count,
@@ -1819,6 +1835,258 @@ class ContextManager:
                 result.tokens,
             )
 
+    async def _recorded_pin(
+        self, session_id: Optional[str], assembly: ContextAssembly, *, include_memories: bool,
+    ) -> Tuple[Optional[str], Optional[int]]:
+        """The session this turn may pin a summary for, and the pin it has, if any.
+
+        The session is the one its rows are filed under, which an older client
+        can name by a row id. The pin is what its newest recording user turn
+        names, read from the stored rows and not from the turn's history: a
+        compaction can take every turn that recorded it out of context.
+
+        When the pin cannot be read, the turn has no session to pin for. A new
+        choice would replace a pin the session may already have.
+        """
+        from kestrel_sovereign.storage.memory_retriever import MemoryRetriever
+
+        retriever = self.memory_retriever
+        if not (session_id and include_memories and isinstance(retriever, MemoryRetriever)):
+            return None, None
+        try:
+            session_id = await retriever.conversations.resolve_session_id(session_id)
+            stored = await retriever.conversations.newest_user_metadata_value(
+                session_id, PINNED_SUMMARY_KEY)
+        except DatabaseError as e:
+            if is_execution_control_error(e):
+                raise
+            logger.warning("The pinned summary of session %s could not be read: %s", session_id, e)
+            assembly.warnings.append(f"Pinned summary unavailable: {e}")
+            return None, None
+        return session_id, stored if type(stored) is int else None
+
+    async def _load_pinned_summary(
+        self,
+        recorded: Optional[int],
+        assembly: ContextAssembly,
+        budget: TokenBudget,
+        history: List[Dict],
+        sections: Dict[str, ContextSectionPlan],
+    ) -> Optional[int]:
+        """Fill the slot from the pin the session ``recorded``.
+
+        Returns the row that stays pinned, which can be one this turn does not
+        show, or None when the session has no pin or its row is gone.
+        """
+        if recorded is None:
+            return None
+        held = {row.get("id") for row in history}
+        if recorded in held:
+            return recorded
+        try:
+            row = await self.memory_retriever.load_recallable(recorded)
+        except Exception as e:
+            if is_execution_control_error(e):
+                raise
+            logger.warning("Pinned summary %s could not be read: %s", recorded, e)
+            assembly.warnings.append(f"Pinned summary unavailable: {e}")
+            return recorded
+        if row is None or not _is_summary_row(row["role"], row.get("metadata") or {}):
+            logger.info("Pinned summary %s can no longer be recalled; the slot is open", recorded)
+            return None
+        if row["id"] != recorded:
+            logger.info(
+                "Pinned summary %s was folded into %s, which replaces it", recorded, row["id"])
+            if row["id"] in held:
+                return row["id"]
+        # A limit that followed what is left of the budget would move the cut.
+        pinned = render_pinned_summary(
+            row, count_tokens=self.counter.count,
+            max_tokens=int(budget.total_budget * PINNED_SUMMARY_SHARE),
+        )
+        tokens = self.counter.count(pinned["content"]) if pinned is not None else 0
+        from_history = (
+            budget.fund("memories", tokens, source="history") if pinned is not None else None)
+        if from_history is not None:
+            budget.use("memories", tokens)
+            pinned.tokens, pinned.from_history = tokens, from_history
+            assembly.pinned_summary = pinned
+        else:
+            assembly.warnings.append(self.PINNED_SUMMARY_LEFT_OUT)
+        sections["pinned_summary"] = self._pinned_summary_section(assembly, 0)
+        return row["id"]
+
+    def _drop_slot_that_costs_the_latest_exchange(
+        self,
+        assembly: ContextAssembly,
+        budget: TokenBudget,
+        history: List[Dict],
+        *,
+        extra_tokens: int,
+    ) -> None:
+        """Older history pays for the pinned summary. The latest exchange never does.
+
+        Fits the history on copies, with the slot and without it, and applies
+        :func:`prune_around_pinned_summary`. A slot that goes returns its
+        budget, so the turn is planned as without one.
+        """
+        slot = assembly.pinned_summary
+        if slot is None:
+            return
+
+        def prune(candidate: Optional[PinnedSummary]) -> Tuple[List[Dict[str, Any]], bool]:
+            trial, trial_budget = copy(assembly), deepcopy(budget)
+            if candidate is None:
+                self._release_slot(trial, trial_budget)
+            sent, tokens = self._try_history(
+                trial, trial_budget, history, extra_tokens=extra_tokens)
+            return sent.formatted_history, tokens <= budget.total_budget
+
+        exchange = self.context_builder.format_conversation_history(
+            history=latest_exchange(history, opens_exchange))
+        kept, _ = prune_around_pinned_summary(slot, exchange, prune)
+        if kept is None:
+            self._release_slot(assembly, budget)
+            assembly.spare_pinned_summary = slot
+            assembly.warnings.append(self.PINNED_SUMMARY_LEFT_OUT)
+
+    @staticmethod
+    def _release_slot(assembly: ContextAssembly, budget: TokenBudget) -> None:
+        """Take the pinned summary out of the plan and return what it was charged."""
+        slot, assembly.pinned_summary = assembly.pinned_summary, None
+        allocation = budget.allocations["memories"]
+        allocation.used -= slot.tokens
+        allocation.items -= 1
+        budget.refund(
+            "memories", slot.tokens, source="history", from_source=slot.from_history)
+
+    @staticmethod
+    def _pinned_summary_section(assembly: ContextAssembly, tokens: int) -> ContextSectionPlan:
+        shown = assembly.pinned_summary is not None
+        return ContextSectionPlan(
+            name="pinned_summary",
+            destination=SectionDestination.HISTORY,
+            status=SectionStatus.INCLUDED if shown else SectionStatus.EXCLUDED,
+            tokens=tokens,
+            items=int(shown),
+            provenance=("pinned_summary_row",),
+            reason=None if shown else "pinned summary did not fit the budget",
+        )
+
+    @staticmethod
+    def _pin_recalled_summary(
+        result: Optional[SectionResult],
+        session_id: Optional[str],
+        *,
+        replaces: Optional[int],
+    ) -> Optional[int]:
+        """Choose the first other-session summary this turn's recall showed, if any."""
+        if result is None or not result.committed or not session_id:
+            return None
+        for row_id, origin in result.summary_rows:
+            if origin != session_id:
+                logger.info(
+                    "Pinned summary %s for session %s%s", row_id, session_id,
+                    f", replacing {replaces}" if replaces is not None else "",
+                )
+                return row_id
+        return None
+
+    def _memory_section(
+        self,
+        budget: TokenBudget,
+        result: Optional[SectionResult],
+        *,
+        include_memories: bool,
+        trivial_turn: bool,
+        measure_expensive_sections: bool,
+    ) -> ContextSectionPlan:
+        """The plan's record of what became of the memories block."""
+        if result is not None and result.committed:
+            return ContextSectionPlan(
+                name="memories",
+                destination=SectionDestination.DYNAMIC,
+                status=SectionStatus.INCLUDED,
+                tokens=self.counter.count(result.dynamic_block or ""),
+                budget=budget.memories,
+                items=result.items,
+                provenance=(
+                    "memory_retriever",
+                    "query_relevance_gate",
+                    "elastic_budget_gate",
+                ),
+                raw_tokens=result.tokens,
+                details={"wired": self.memory_retriever is not None},
+            )
+        if not include_memories or trivial_turn:
+            return ContextSectionPlan(
+                name="memories",
+                destination=SectionDestination.DYNAMIC,
+                status=SectionStatus.SKIPPED,
+                tokens=None,
+                budget=budget.memories,
+                items=None,
+                provenance=("query_relevance_gate",),
+                reason=(
+                    "excluded by turn relevance gate"
+                    if trivial_turn
+                    else "memory inclusion disabled"
+                ),
+                details={"wired": self.memory_retriever is not None},
+            )
+        if not measure_expensive_sections:
+            return ContextSectionPlan(
+                name="memories",
+                destination=SectionDestination.DYNAMIC,
+                status=SectionStatus.UNKNOWN,
+                tokens=None,
+                budget=budget.memories,
+                items=None,
+                provenance=("measurement_policy",),
+                reason="not acquired on the cheap status path",
+                details={"wired": self.memory_retriever is not None},
+            )
+        if result is not None and not result.warning:
+            return ContextSectionPlan(
+                name="memories",
+                destination=SectionDestination.DYNAMIC,
+                status=SectionStatus.EXCLUDED,
+                tokens=0,
+                budget=budget.memories,
+                items=0,
+                provenance=("memory_retriever", "elastic_budget_gate"),
+                reason="memory block did not fit the elastic budget",
+                raw_tokens=result.tokens,
+                details={"wired": self.memory_retriever is not None},
+            )
+        if result is not None and result.warning:
+            return ContextSectionPlan(
+                name="memories",
+                destination=SectionDestination.DYNAMIC,
+                status=SectionStatus.ERROR,
+                tokens=None,
+                budget=budget.memories,
+                items=None,
+                provenance=("memory_retriever",),
+                reason=result.warning,
+                details={"wired": self.memory_retriever is not None},
+            )
+        return ContextSectionPlan(
+            name="memories",
+            destination=SectionDestination.DYNAMIC,
+            status=SectionStatus.EMPTY,
+            tokens=0,
+            budget=budget.memories,
+            items=0,
+            provenance=("memory_retriever", "query_relevance_gate"),
+            reason=(
+                "no memory retriever configured"
+                if self.memory_retriever is None
+                else "no relevant memories"
+            ),
+            details={"wired": self.memory_retriever is not None},
+        )
+
     async def _produce_memories(
         self,
         budget: TokenBudget,
@@ -1828,15 +2096,26 @@ class ContextManager:
         *,
         include_memories: bool,
         trivial_turn: bool,
+        max_tokens: int,
         session_id: Optional[str] = None,
+        exclude_ids: Collection[int] = (),
+        pinned_row_id: Optional[int] = None,
     ) -> Optional[SectionResult]:
-        """Retrieve emotionally-weighted memories for dynamic user context."""
+        """Retrieve emotionally-weighted memories for dynamic user context.
+
+        ``exclude_ids`` are the rows this turn already shows elsewhere, and
+        ``pinned_row_id`` the one of them that may still show as a clip. Both
+        are forwarded only when there are any, like ``min_score``.
+        """
         if not (include_memories and self.memory_retriever and not trivial_turn):
             return None
+        exclusion: Dict[str, Any] = {"exclude_ids": exclude_ids} if exclude_ids else {}
+        if pinned_row_id is not None:
+            exclusion["pinned_row_id"] = pinned_row_id
         try:
             memories = await self.memory_manager.retrieve_memories(
                 query=query,
-                max_tokens=budget.memories,
+                max_tokens=max_tokens,
                 counter=self.counter,
                 emotional_context=emotional_context,
                 min_score=retrieval_cfg["memory_min_score"],
@@ -1844,6 +2123,7 @@ class ContextManager:
                 read_only=True,
                 return_details=True,
                 session_id=session_id,
+                **exclusion,
             )
         except Exception as e:
             if is_execution_control_error(e):
@@ -1865,6 +2145,7 @@ class ContextManager:
             memory_text,
             self.counter.count,
             message_ids=tuple(memories.message_ids) if is_block else (),
+            summary_rows=memories.summary_rows if is_block else (),
             is_memory_block=is_block,
         )
 
@@ -1960,10 +2241,16 @@ class ContextManager:
 
         Sizes against the elastic *effective* ceiling (own remaining + pool)
         so released slack from finalized sections grows the slice (codex
-        round 1 #2). The lumpy anchor (#1430) uses the STATIC ``budget.history``
-        ceiling so per-turn RAG/memory/episode slack variance doesn't disturb
-        the anchor position (codex round 2 P2), keeping the ``messages[-2]`` /
-        ``messages[-4]`` cache markers byte-stable. Then it pre-trims
+        round 1 #2). The lumpy anchor (#1430) uses the ``budget.history``
+        ceiling, which no slack is added to, so per-turn RAG/memory slack
+        variance doesn't disturb the anchor position (codex round 2 P2),
+        keeping the ``messages[-2]`` / ``messages[-4]`` cache markers
+        byte-stable. What a pinned summary took from that slice is already
+        gone from it. That part depends on the tool schemas, the system prompt
+        and its episodes, all sent ahead of the history, so when it changes
+        the cached prefix has already ended. A ceiling that ignored it would
+        promise history more than is left, and the cut would then follow what
+        recall leaves unused. Then it pre-trims
         wrap-overhead overshoot (codex round 2 P1) and applies the lumpy prune
         safety net.
         """
@@ -1993,6 +2280,9 @@ class ContextManager:
             history=anchored_history,
             max_tokens=history_max_tokens,
         )
+        after_slot = assembly.pinned_summary is not None
+        settle_opening(
+            formatted_history, cut=len(formatted_history) < len(history), after_slot=after_slot)
         history_tokens = self.counter.count_messages(formatted_history)
         if not budget.use("history", history_tokens, items=len(formatted_history)):
             # ``format_conversation_history`` overshot ``max_tokens`` because
@@ -2000,13 +2290,10 @@ class ContextManager:
             # and ``ElasticTokenBudget.use`` returns False WITHOUT recording,
             # so the legacy post-budget prune never sees the rejected bytes.
             # Trim oldest until the byte cost fits, then re-record.
-            target = history_max_tokens
-            while formatted_history and history_tokens > target:
-                dropped = formatted_history.pop(0)
-                dropped_tokens = (
-                    self.counter.count(dropped.get("content", "") or "") + 4
-                )
-                history_tokens -= dropped_tokens
+            history_tokens -= self._drop_oldest(
+                formatted_history,
+                lambda dropped: history_tokens - dropped <= history_max_tokens,
+                after_slot=after_slot)
             assembly.warnings.append(
                 f"history wrap-overhead overshot ceiling — pre-trimmed to "
                 f"{len(formatted_history)} messages ({history_tokens} tokens)"
@@ -2028,12 +2315,101 @@ class ContextManager:
         # history down to ``PRUNE_TARGET_FRAC`` of the budget rather than
         # just-enough-to-fit. See ``_lumpy_prune_history``.
         if budget.total_used > budget.total_budget and len(formatted_history) > 1:
-            pruned_tokens = self._lumpy_prune_history(formatted_history, budget)
+            pruned_tokens = self._lumpy_prune_history(
+                formatted_history, budget, after_slot=after_slot)
             if pruned_tokens > 0:
                 assembly.warnings.append(
                     f"Auto-pruned {pruned_tokens} tokens from history to fit budget"
                 )
         assembly.formatted_history = formatted_history
+
+    @staticmethod
+    def _left_out_of_recall(
+        assembly: ContextAssembly, rows: Collection[int],
+    ) -> Dict[str, Any]:
+        """What recall is told about ``rows``, which this turn shows elsewhere.
+
+        The summary's own message does not reach the model on every route, so
+        a question that matches its row still gets a clip of it.
+        """
+        slot = assembly.pinned_summary
+        return {"exclude_ids": rows} if slot is None else {
+            "exclude_ids": rows, "pinned_row_id": slot.row_id}
+
+    def _estimate_sent_rows(
+        self,
+        assembly: ContextAssembly,
+        budget: TokenBudget,
+        history: List[Dict],
+        *,
+        reserved_tokens: int,
+    ) -> frozenset[int]:
+        """The rows history would send whole if recall and RAG filled their slices.
+
+        Assuming full slices makes it err toward too few rows, which costs a
+        second recall only when a row really was shown twice.
+        """
+        trial, _ = self._try_history(assembly, budget, history, extra_tokens=reserved_tokens)
+        return trial.sent_row_ids
+
+    def _try_history(
+        self,
+        assembly: ContextAssembly,
+        budget: TokenBudget,
+        history: List[Dict],
+        *,
+        extra_tokens: int,
+    ) -> Tuple[ContextAssembly, int]:
+        """The real history stage on copies: what it would send, and the payload's tokens."""
+        trial = ContextAssembly(
+            system_prompt=assembly.system_prompt, pinned_summary=assembly.pinned_summary,
+            dynamic_blocks=list(assembly.dynamic_blocks))
+        trial_budget = deepcopy(budget)
+        self._apply_history(trial, trial_budget, history)
+        return trial, self._final_prune_to_payload_budget(
+            trial, trial_budget, extra_tokens=extra_tokens)
+
+    async def _recall_again(
+        self,
+        recall: Callable[..., Awaitable[Optional[SectionResult]]],
+        assembly: ContextAssembly,
+        budget: TokenBudget,
+        first: Optional[SectionResult],
+        sent_rows: frozenset[int],
+        *,
+        slice_tokens: int,
+        spare_tokens: int,
+    ) -> Optional[SectionResult]:
+        """Replace the memories block with one that excludes ``sent_rows``.
+
+        The estimate excluded a row the final window does not hold, or missed
+        one it does. The new block may use only what the first one used plus
+        what the payload has spare, so the window it was matched to stays.
+        """
+        replaces = first is not None and first.committed
+        used = first.tokens if replaces else 0
+        room = used + max(0, spare_tokens - self.RECALL_WRAPPER_TOKENS)
+        again = await recall(
+            max_tokens=min(slice_tokens, room), **self._left_out_of_recall(assembly, sent_rows))
+        if again is not None and again.warning is not None:
+            assembly.warnings.append(again.warning)
+            if replaces:
+                return first  # A row shown twice is better than one lost.
+            return again
+        allocation = budget.allocations["memories"]
+        if replaces:
+            assembly.dynamic_blocks.remove(first.dynamic_block)
+            assembly.memory_count = 0
+            allocation.used -= first.tokens
+            allocation.items -= 1
+        if again is not None:
+            # Memories precede RAG in the block.
+            assembly.dynamic_blocks.insert(0, again.dynamic_block)
+            assembly.memory_count = again.items
+            allocation.used += again.tokens
+            allocation.items += 1
+            again.committed = True
+        return again
 
     def _final_prune_to_payload_budget(
         self,
@@ -2055,7 +2431,7 @@ class ContextManager:
             return (
                 self.counter.count(assembly.system_prompt)
                 + self.counter.count(assembly.dynamic_user_context)
-                + self.counter.count_messages(assembly.formatted_history)
+                + self.counter.count_messages(assembly.messages)
                 + extra_tokens
             )
 
@@ -2064,14 +2440,11 @@ class ContextManager:
             return before
 
         target = int(budget.total_budget * self.PRUNE_TARGET_FRAC)
-        dropped_tokens = 0
-        dropped_messages = 0
-        while assembly.formatted_history and rendered_tokens() > target:
-            dropped = assembly.formatted_history.pop(0)
-            dropped_tokens += (
-                self.counter.count(dropped.get("content", "") or "") + 4
-            )
-            dropped_messages += 1
+        dropped_messages = len(assembly.formatted_history)
+        dropped_tokens = self._drop_oldest(
+            assembly.formatted_history, lambda _: rendered_tokens() <= target,
+            after_slot=assembly.pinned_summary is not None)
+        dropped_messages -= len(assembly.formatted_history)
 
         allocation = budget.allocations["history"]
         allocation.used = self.counter.count_messages(assembly.formatted_history)
@@ -2612,8 +2985,8 @@ class ContextManager:
         history window (see :func:`context_stages.compute_lumpy_anchor`).
 
         Counts use ``_emit_content_for_msg`` to match the bytes
-        ``format_conversation_history`` will emit (including sent-form
-        rendered content and ``wrap_user_input`` expansion) so the
+        ``format_conversation_history`` will emit (past user turns without
+        their retrieved context, ``wrap_user_input`` expansion) so the
         formatter's just-enough skip path can't run inside the anchored
         slice and undo the hysteresis.
         """
@@ -2626,10 +2999,28 @@ class ContextManager:
             ),
         )
 
+    def _drop_oldest(
+        self, history: List[Dict[str, Any]], enough: Callable[[int], bool], *, after_slot: bool,
+    ) -> int:
+        """Drop the oldest messages until ``enough`` tokens went, and return how many went.
+
+        :func:`settle_opening` then decides what the rest may open on.
+        """
+        def tokens(message: Dict[str, Any]) -> int:
+            return self.counter.count(message.get("content", "") or "") + 4
+
+        dropped = 0
+        while history and not enough(dropped):
+            dropped += tokens(history.pop(0))
+        opening = settle_opening(history, cut=dropped > 0, after_slot=after_slot)
+        return dropped + sum(map(tokens, opening))
+
     def _lumpy_prune_history(
         self,
         formatted_history: List[Dict[str, Any]],
         budget: TokenBudget,
+        *,
+        after_slot: bool = False,
     ) -> int:
         """Drop oldest history down to ``PRUNE_TARGET_FRAC`` of the budget.
 
@@ -2656,11 +3047,8 @@ class ContextManager:
             self.PRUNE_TARGET_FRAC * 100,
             target_drop,
         )
-        pruned_tokens = 0
-        while formatted_history and pruned_tokens < target_drop:
-            dropped = formatted_history.pop(0)
-            dropped_tokens = self.counter.count(dropped.get("content", "") or "") + 4
-            pruned_tokens += dropped_tokens
+        pruned_tokens = self._drop_oldest(
+            formatted_history, lambda dropped: dropped >= target_drop, after_slot=after_slot)
         new_history_tokens = self.counter.count_messages(formatted_history)
         alloc = budget.allocations["history"]
         alloc.used = new_history_tokens

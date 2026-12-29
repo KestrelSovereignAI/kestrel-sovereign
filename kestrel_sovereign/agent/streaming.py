@@ -38,6 +38,7 @@ from kestrel_sovereign.agent.invocation import (
     current_invocation_effect_checkpoint,
     current_invocation_id,
     mark_current_invocation_effect_checkpointed,
+    set_current_invocation_context,
 )
 from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT, ContextResult
 from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
@@ -52,6 +53,18 @@ from kestrel_sovereign.agent.token_counter import get_token_counter
 from kestrel_sovereign.llm.error_handling import LLMError
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.llm.streaming import PromptAttempt
+from kestrel_sovereign.agent.context_stages import (
+    PinnedSummary, dropped_history_metadata, settle_opening,
+    warn_history_without_user_dropped,
+)
+from kestrel_sovereign.agent.pinned_summary import (
+    PINNED_SUMMARY_SHARE,
+    holds_pinned_summary,
+    pinned_summary_metadata,
+    record_model_call,
+    served_pinned_summary_metadata,
+    unprepared_call_recorder,
+)
 from kestrel_sovereign.agent.semantic_recall import persistence_dependency_metadata
 from kestrel_sovereign.llm.adapter import LLMResponse, OperatorInstruction, ThinkingDelta, ToolInputSuspensionResponse
 from kestrel_sovereign.llm.generation_gate import judge_generation
@@ -92,6 +105,9 @@ class PreparedTurnAttempt:
     eager_image_message_end: int
     injected_clauses: list[str]
     dropped_clauses: list[str]
+    context: ContextResult
+    route: str
+    sends_pinned_summary: bool
     accepted: bool = False
 
     @property
@@ -102,6 +118,15 @@ class PreparedTurnAttempt:
         if self.accepted:
             return
         self.accepted = True
+        record_model_call(
+            self.context, self.messages, route=self.route, sent=self.sends_pinned_summary)
+        if self.context.loaded_without_user and not self.context.lost_history_without_user:
+            sent = set(map(id, self.messages))
+            if any(id(message) not in sent for message in self.context.messages
+                   if not isinstance(message, PinnedSummary)):
+                self.context.lost_history_without_user = True
+                warn_history_without_user_dropped(
+                    self.session_id, self.context.loaded_without_user, "The serving prompt")
         from kestrel_sovereign.agent.context_manager import record_serving_prompt_clauses
 
         record_serving_prompt_clauses(self.injected_clauses, self.dropped_clauses)
@@ -154,7 +179,8 @@ class TurnPrompt:
             return None
         return cls(
             agent, context, context.prompt_preamble, extension_prefix, session_id,
-            frozenset(id(message) for message in context.messages),
+            frozenset(id(message) for message in (
+                *context.messages, context.spare_pinned_summary) if message is not None),
         )
 
     async def prepare(
@@ -202,15 +228,25 @@ class TurnPrompt:
             if not project_images_only:
                 rendered[human_end - 1] = image_message
 
-        def measure(payload):
-            if project_images_only:
-                payload = [image_message if message is human else message for message in payload]
+        def project(payload):
             if callable(project_prompt):
-                payload = project_prompt(
+                return project_prompt(
                     attempt.model, payload, keep_trailing_system=keep_trailing_system, tools=tools,
                     **projection_options,
                 )
-            return counter.count_rendered_messages(payload) + tools_tokens
+            return payload
+
+        def measure(payload):
+            if project_images_only:
+                payload = [image_message if message is human else message for message in payload]
+            return counter.count_rendered_messages(project(payload)) + tools_tokens
+
+        def sends_pinned_summary(payload):
+            """Whether the slot is in what the adapter sends, not only in the prompt."""
+            if not holds_pinned_summary(payload):
+                return False
+            without = [message for message in payload if not isinstance(message, PinnedSummary)]
+            return project(payload) != project(without)
 
         rendered[0] = {"role": "system", "content": self.extension_prefix + base}
         snapshot = replace(
@@ -249,14 +285,36 @@ class TurnPrompt:
             )
             rendered[0] = {"role": "system", "content": system_prompt}
             tokens = measure(rendered)
+            if known_window is not None and tokens > limit and durable_replay:
+                # History that must be salvaged is not cut here. The pinned
+                # summary is no part of it, and the turn can go without it. A
+                # reply that only the summary let in goes too. Its row was not
+                # salvaged, so the next plan loads it again.
+                rendered[:] = [m for m in rendered if not isinstance(m, PinnedSummary)]
+                _, history_len = OrchestratorEngineMixin._prefix_bounds(
+                    rendered, self.history_ids, True,
+                )
+                history = rendered[1:1 + history_len]
+                settle_opening(history, cut=False, after_slot=False)
+                rendered[1:1 + history_len] = history
+                tokens = measure(rendered)
             if known_window is not None and tokens > limit and not durable_replay:
                 prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
                     rendered, self.history_ids, True,
                 )
                 if history_len:
+                    # The plan may have given the pinned summary for an exchange
+                    # that this prompt cannot send either. The prune decides again.
+                    # It was cut for the plan's window, which can be the larger one.
+                    spare = self.context.spare_pinned_summary
+                    offered = [] if (
+                        spare is None or holds_pinned_summary(rendered)
+                        or counter.count(spare["content"]) > int(limit * PINNED_SUMMARY_SHARE)
+                    ) else [spare]
                     rendered[:] = OrchestratorEngineMixin._prune_orchestrator_messages(
-                        self.agent, rendered, tools,
-                        protected_prefix=prefix, history_len=history_len,
+                        self.agent, [rendered[0], *offered, *rendered[1:]], tools,
+                        protected_prefix=prefix + len(offered),
+                        history_len=history_len + len(offered),
                         measure_messages=measure, message_budget=limit,
                         prune_tool_results=False,
                     )
@@ -320,6 +378,8 @@ class TurnPrompt:
         return PreparedTurnAttempt(
             rendered, system_prompt, notice, self.agent, self.session_id, human_end,
             injected, dropped + assembly.dropped_clauses,
+            context=self.context, route=attempt.route,
+            sends_pinned_summary=sends_pinned_summary(rendered),
         )
 
 
@@ -403,6 +463,18 @@ def _with_semantic_recall_metadata(
     if not semantic_recall_metadata:
         return metadata
     return {**(metadata or {}), **semantic_recall_metadata}
+
+
+def with_turn_record(metadata: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """``metadata`` of an assistant row, plus what the running turn's model calls were sent.
+
+    Both writers of assistant rows call this, so it is on an answer, and also on
+    the empty row or the fixed text of a turn that was stopped or failed.
+    """
+    state = current_invocation_effect_checkpoint()
+    context = None if state is None else state.context
+    record = {**served_pinned_summary_metadata(context), **dropped_history_metadata(context)}
+    return {**(metadata or {}), **record} if record else metadata
 
 
 def _looks_like_image(data: bytes) -> bool:
@@ -1787,6 +1859,7 @@ class StreamingMixin:
         semantic_recall_metadata = persistence_dependency_metadata(
             getattr(context_result, "semantic_recall_dependencies", ())
         )
+        set_current_invocation_context(context_result)
 
         # B / #1309 + C / #1311 degraded-mode fail-closed (streaming
         # path). When ``build_context`` returns ``degraded_mode=True``
@@ -1826,10 +1899,11 @@ class StreamingMixin:
 
         # Canonical/transport split (#1402): persist raw wrapped user turn
         # as ``content`` and the rendered prompt (memories + RAG baked in)
-        # as ``rendered_content``. History-load replays ``rendered_content``
-        # verbatim so Anthropic's cache_control marker at messages[-2]
-        # still compounds across turns, while every other consumer
-        # (search, audit, UI, memory ingestion) sees clean user speech.
+        # as ``rendered_content``, the record of what was sent. History
+        # rebuilds a past turn from ``content`` with an empty context
+        # (``project_conversation_message``), so recalled text is not sent
+        # again on every later turn. Search, audit, UI and memory ingestion
+        # read clean user speech from ``content`` too.
         # #1662: persist attachment refs on the user turn so the composer's
         # images/docs survive reload (and a later turn can resolve them). The
         # bytes live in the encrypted file store; only the refs ride here.
@@ -1838,6 +1912,8 @@ class StreamingMixin:
         _user_meta = {
             "sent_form": True,
             **semantic_recall_metadata,
+            **pinned_summary_metadata(context_result),
+            **dropped_history_metadata(context_result),
             **turn_opener_metadata(None, sender=current_turn_sender()),
         }
         if attachments:
@@ -2327,7 +2403,7 @@ class StreamingMixin:
                     # speech for dispatched subagents.
                     continuation_user_content=prompt + lazy_hint,
                     **({"prepare_attempt": partial(attempt_prompt.prepare, governance_only=True)}
-                       if attempt_prompt else {}),
+                       if attempt_prompt else unprepared_call_recorder(context_result)),
                 )) as _owned_forwarder_1870:
                     async for chunk in _owned_forwarder_1870:
                         if isinstance(chunk, ToolInputSuspensionResponse):
@@ -3051,6 +3127,7 @@ class StreamingMixin:
         runs here rather than in the caller so the marker lands even on
         the disconnect-before-persist path that the shield protects.
         """
+        metadata = with_turn_record(metadata)
         if request_id and self.is_request_cancelled(request_id):
             metadata = {**(metadata or {}), "cancelled": True}
         identity = {}

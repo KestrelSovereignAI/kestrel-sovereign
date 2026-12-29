@@ -24,6 +24,7 @@ from kestrel_sovereign.kestrel_agent import (
     _load_prompt_file,
     await_agent_shutdown_completion,
 )
+from kestrel_sovereign.prompt_templates import user_prompt_template
 from kestrel_sovereign.storage import AsyncStorage, PrivacyEnforcingStorage
 from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
 from kestrel_sovereign.agent.streaming import (
@@ -3847,6 +3848,8 @@ class TestInitialize:
                         assert agent._raw_storage is not None
                         assert agent.storage is not None
                         mock_storage_instance.initialize.assert_called_once()
+                        # Live turns and history replay must fill one template.
+                        assert agent.user_prompt_template == user_prompt_template()
                         await _shutdown_feature_init_test_agent(agent)
 
     @pytest.mark.asyncio

@@ -22,6 +22,7 @@ from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.logging_config import content_log_summary
 from kestrel_sovereign.security.input_guardrails import wrap_user_input
 
+from .context_stages import ReplayedMessage, is_cleared_tool_result, opens_exchange
 from .system_prompt_assembler import (
     LEGACY_MANDATORY_SYSTEM_SUBSECTIONS,
     LEGACY_PROMPT_ADAPTATION,
@@ -738,6 +739,7 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
         for msg in reversed(recent):
             msg_id = msg.get('id')
             role, content = project_conversation_message(msg, wrap_user_input)
+            whole_content = content
 
             # Per-message hard cap (against the emit bytes — what actually
             # goes to the LLM) before budget accounting.
@@ -756,10 +758,15 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
                     # Skip older messages to preserve newer ones
                     continue
 
-            formatted.append({
-                'role': role,
-                'content': content
-            })
+            replayed = ReplayedMessage(role=role, content=content)
+            if (
+                content == whole_content
+                and isinstance(msg_id, int)
+                and not is_cleared_tool_result(msg.get('content'))
+            ):
+                replayed.row_id = msg_id
+            replayed.opens_exchange = opens_exchange(msg)
+            formatted.append(replayed)
             total_tokens += msg_tokens
 
         # Reverse to restore chronological order
@@ -1567,7 +1574,7 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
             )
         breakdown["_artifacts"] = {
             "system_prompt": plan.assembly.system_prompt,
-            "formatted_history": plan.assembly.formatted_history,
+            "formatted_history": plan.assembly.messages,
             "dynamic_user_context": plan.assembly.dynamic_user_context,
         }
         return breakdown

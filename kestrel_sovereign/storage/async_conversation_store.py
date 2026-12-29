@@ -5836,6 +5836,27 @@ class AsyncConversationStore:
             history.append(entry)
         return history
 
+    async def newest_user_metadata_value(self, session_id: Optional[str], key: str) -> Any:
+        """The value of ``key`` on the session's newest live user row that has it.
+
+        Rows a compaction took out of context count: they are still what the
+        session stored. Deleted and archived rows do not. Without a session
+        there is no value, since no row's ``session_id`` equals NULL.
+        """
+        row = await self.db.fetchone(
+            "SELECT id, metadata FROM conversation_history "
+            "WHERE agent_id = ? AND session_id = ? AND role = 'user' "
+            "AND deleted_at IS NULL AND archived_at IS NULL "
+            "AND metadata LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT 1",
+            (self.agent_id, session_id, f'%"{_escape_like_session_value(key)}":%'),
+        )
+        if row is None:
+            return None
+        metadata = parse_message_metadata(row[1])
+        if key not in metadata:
+            logger.warning("Message %s has %r in metadata that cannot be read", row[0], key)
+        return metadata.get(key)
+
     #: How many of the newest rows stamped with a wake's id are read back.
     #: One wake's turn writes one reply; a redelivered wake writes another
     #: under the same id, newer than the first.

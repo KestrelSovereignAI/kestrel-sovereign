@@ -606,10 +606,10 @@ def _messages_with_penultimate_cache_marker(
     on the stable turn before both.
 
     Compound caching only works when the bytes at ``messages[-4]`` of
-    turn N+1 are byte-identical to ``messages[-2]`` of turn N. That is
-    the atomic-storage contract in ``agent/context_builder.py`` —
-    user/system-turn sent-form is persisted verbatim with
-    ``metadata.sent_form=True`` and replayed byte-exactly on load.
+    turn N+1 are byte-identical to ``messages[-2]`` of turn N. Both are
+    history rows, and ``conversation_speakers.project_conversation_message``
+    gives a row the same bytes on every turn that replays it. A user turn's
+    live bytes differ from its replay when it carried retrieved context.
     """
     if volatile_tail_size < 1:
         volatile_tail_size = 1
@@ -1307,10 +1307,10 @@ class AnthropicAdapter(LLMAdapter):
         compound-caching test for the empirical check.
 
         Compound caching additionally requires ``messages[-4]`` of turn
-        N+1 to be byte-identical to ``messages[-2]`` of turn N. The
-        atomic-storage contract (``metadata.sent_form=True`` on user
-        rows, honored by ``context_builder.format_conversation_history``)
-        is what keeps the bytes stable so the marker actually hits.
+        N+1 to be byte-identical to ``messages[-2]`` of turn N. History
+        rows replay with the same bytes on every turn
+        (``conversation_speakers.project_conversation_message``), which
+        is what lets the marker actually hit.
 
         Anthropic silently no-ops markers whose prefix is below the
         per-model minimum (1024 tokens for Opus/Sonnet, 2048 for Haiku),

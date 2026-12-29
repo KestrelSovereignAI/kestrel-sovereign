@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, List, Optional
 
 from kestrel_sovereign.conversation_speakers import (
     EXTERNAL_ASSISTANT_ROLE,
@@ -23,6 +23,8 @@ from kestrel_sovereign.features.storage_access import (
     resolve_feature_database,
 )
 from kestrel_sovereign.security.input_guardrails import extract_raw_user_content
+from kestrel_sovereign.storage.memory_retriever import EXTRA_PLACE
+from kestrel_sovereign.storage.session_grouping import shared_session_id
 
 if TYPE_CHECKING:
     from kestrel_sovereign.storage import AsyncStorage
@@ -36,6 +38,86 @@ logger = logging.getLogger(__name__)
 # bounding a pathological read.
 _COMPACT_HISTORY_LIMIT = 1_000_000
 
+# Characters of an ordinary row that ``_render_recalled_row`` shows, and the
+# fewest it shows of a summary row it has to cut: see ``_SUMMARY_ROW_TYPES``.
+_RECALLED_ROW_CHARS = 200
+
+# ``metadata.type`` of the system rows that carry a summary in place of the
+# rows it excludes from context: ``ConversationManager.compact_session``
+# ("compaction"), ``MemoryManager.hierarchical_compact``
+# ("hierarchical_compaction"), the conversation summary
+# ("context_summary") and a folded durable salvage ("salvage"). Once the
+# originals are excluded, a session that did not see them gets them back
+# passively only through this row. So as the pinned summary it is shown whole
+# when it fits its budget, and a cut is always marked. The memories block does
+# neither: it cuts any row at 200 characters and ends it with "...".
+_SUMMARY_ROW_TYPES = frozenset(
+    {"compaction", "hierarchical_compaction", "context_summary", "salvage"}
+)
+
+
+def _is_summary_row(role: str, metadata: Dict[str, Any]) -> bool:
+    """A summary row the agent wrote itself (see ``_SUMMARY_ROW_TYPES``)."""
+    return role == "system" and metadata.get("type") in _SUMMARY_ROW_TYPES
+
+
+def _recalled_body(text: str, shown: int, *, escape: bool) -> str:
+    """The first ``shown`` characters of a stored row, ready to be shown.
+
+    The cut is made on the stored text and escaping follows, so a cut never
+    splits an entity such as ``&amp;``. A cut is always marked, with how much
+    of the row is shown.
+    """
+    body = text[:shown]
+    if escape:
+        body = html.escape(body, quote=False)
+    if shown < len(text):
+        body += f"... [cut: {shown:,} of {len(text):,} characters shown]"
+    return body
+
+
+def _render_recalled_row(
+    text: str,
+    *,
+    prefix: str,
+    suffix: str,
+    escape: bool,
+    summary: bool,
+    fits: Callable[[str], bool],
+) -> Optional[str]:
+    """As much of one stored row as fits, or None.
+
+    The pinned summary is rendered here. The memories block is not: it has a
+    cut of its own, in ``retrieve_memories``.
+
+    The row is ``prefix``, then the shown part of the stored ``text`` (see
+    ``_recalled_body``), then ``suffix``; ``fits`` says whether a rendered row
+    fits what is left of the budget. An ordinary row shows at most
+    ``_RECALLED_ROW_CHARS``. A summary row shows whole when it fits; otherwise
+    the longest prefix that fits, marked as cut, but never less than an
+    ordinary row may show: a shorter sliver says almost nothing. A row that
+    does not fit at that length is left out.
+    """
+    def render(shown: int) -> str:
+        return f"{prefix}{_recalled_body(text, shown, escape=escape)}{suffix}"
+
+    if not summary:
+        rendered = render(min(len(text), _RECALLED_ROW_CHARS))
+        return rendered if fits(rendered) else None
+    whole = render(len(text))
+    if fits(whole):
+        return whole
+    best: Optional[str] = None
+    low, high = _RECALLED_ROW_CHARS, len(text) - 1
+    while low <= high:
+        shown = (low + high) // 2
+        candidate = render(shown)
+        if fits(candidate):
+            best, low = candidate, shown + 1
+        else:
+            high = shown - 1
+    return best
+
 
 @dataclass(frozen=True)
 class RetrievedMemoryBlock:
@@ -43,6 +125,8 @@ class RetrievedMemoryBlock:
 
     text: str
     message_ids: tuple[int, ...]
+    #: ``(row id, session id)`` of each rendered row that is a summary.
+    summary_rows: tuple[tuple[int, Optional[str]], ...] = ()
 
 
 class MemoryManager:
@@ -140,6 +224,8 @@ class MemoryManager:
         read_only: bool = False,
         return_details: bool = False,
         session_id: Optional[str] = None,
+        exclude_ids: Collection[int] = (),
+        pinned_row_id: Optional[int] = None,
     ) -> Optional[str | RetrievedMemoryBlock]:
         """
         Retrieve emotionally-weighted memories.
@@ -169,6 +255,12 @@ class MemoryManager:
                 exported a root span of its own beside every turn. Forwarded
                 only when set, matching ``min_score``, so a retriever double
                 without the parameter is unaffected on the sessionless path.
+            exclude_ids: Rows the turn already shows elsewhere, left out of
+                the retrieval. Forwarded only when there are any.
+            pinned_row_id: The summary the turn carries as a message of its
+                own. When the retrieval would return its row, the block ends
+                with a marked clip of it, on top of the usual memories and
+                within ``max_tokens``.
         """
         if not self.memory_retriever:
             return None
@@ -200,6 +292,10 @@ class MemoryManager:
                 retrieve_kwargs["min_relevance"] = min_relevance
             if session_id:
                 retrieve_kwargs["session_id"] = session_id
+            if exclude_ids:
+                retrieve_kwargs["exclude_ids"] = exclude_ids
+            if pinned_row_id is not None:
+                retrieve_kwargs["extra_id"] = pinned_row_id
             # Selection happens below, after formatting and token accounting.
             # Suppress the retriever's eager rehearsal writes so over-budget
             # rows do not gain strength merely for being candidates.
@@ -224,6 +320,7 @@ class MemoryManager:
             footer = "--- END MEMORIES ---"
             parts = list(header)
             rendered_ids: list[int] = []
+            summary_rows: list[tuple[int, Optional[str]]] = []
             for mem in memories:
                 content = mem.get("content", "")
                 meta = mem.get("metadata", {})
@@ -286,6 +383,10 @@ class MemoryManager:
                 # has had a NOT NULL role since the initial schema).
                 role_prefix = ("External assistant: " if role == EXTERNAL_ASSISTANT_ROLE
                     else f"{role.capitalize()}: " if role else "")
+                # The retriever returns this row last, so a full block leaves
+                # out the clip, and the other rows are as they are without it.
+                if mem.get(EXTRA_PLACE):
+                    role_prefix = f"[clip of pinned summary {mem['id']}] {role_prefix}"
 
                 display_index = len(parts) - len(header) + 1
                 rendered = (
@@ -303,6 +404,8 @@ class MemoryManager:
                 message_id = mem.get("id")
                 if isinstance(message_id, int):
                     rendered_ids.append(message_id)
+                    if _is_summary_row(role, meta):
+                        summary_rows.append((message_id, meta.get("session_id")))
 
             if len(parts) == len(header):
                 return None
@@ -316,7 +419,10 @@ class MemoryManager:
                 )
 
             if return_details:
-                return RetrievedMemoryBlock(text=text, message_ids=tuple(rendered_ids))
+                return RetrievedMemoryBlock(
+                    text=text, message_ids=tuple(rendered_ids),
+                    summary_rows=tuple(summary_rows),
+                )
             return text
 
         except (ConnectionError, TimeoutError) as e:
@@ -910,7 +1016,8 @@ class MemoryManager:
             session_id: Span attribution only (#2940) — the turn this
                 compaction was requested from, so every recursion level's
                 ``llm.generate`` span lands in that turn's Timeline band. It
-                does not scope which messages are compacted.
+                does not scope which messages are compacted, or say where the
+                marker is filed: that is the session its messages share.
 
         Returns:
             Result dict with compaction stats
@@ -1042,6 +1149,7 @@ class MemoryManager:
                     role="system",
                     content=compaction_marker["content"],
                     metadata=compaction_marker["metadata"],
+                    session_id=shared_session_id(to_compact),
                 )
 
                 # Resolve the marker's id by its unique token (metadata is stored

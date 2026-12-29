@@ -27,7 +27,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from kestrel_sovereign.conversation_speakers import project_conversation_message
+from kestrel_sovereign.conversation_speakers import (
+    project_conversation_message, project_conversation_role,
+)
+from kestrel_sovereign.llm.adapter import LLMAdapter
 
 from .system_prompt_assembler import PromptPreamble
 
@@ -112,6 +115,176 @@ EPHEMERAL_NOTICE = (
 )
 
 
+class ReplayedMessage(dict):
+    """A history message as sent, which also knows the stored row it replays.
+
+    ``row_id`` is set only when the message carries the whole row. A row that
+    was cut to fit, or a tool result that was cleared, is not held by the
+    history, so recall may still show it. ``opens_exchange`` marks a message
+    from the user, and ``question_cut`` a reply that only the pinned summary in
+    front of it lets in (:func:`settle_opening`). It is a plain dict to every
+    consumer and serializes like one.
+    """
+
+    row_id: Optional[int] = None
+    opens_exchange: bool = False
+    question_cut: bool = False
+
+
+class PinnedSummary(ReplayedMessage):
+    """The pinned summary's message, which leads the history of every turn.
+
+    ``row_id`` is always set: the summary is shown here and nowhere else.
+    :func:`prune_around_pinned_summary` says when pruning drops it. ``tokens``
+    is what it was charged in the plan's budget, and ``from_history`` the part
+    of that the history slice paid.
+    """
+
+    tokens: int = 0
+    from_history: int = 0
+
+
+def opens_exchange(row: Dict[str, Any]) -> bool:
+    """Whether a stored row is the user's own, not a notice stored in that role."""
+    return row.get("role") in ("user", "human") and not (
+        row.get("metadata") or {}).get("operator_signal")
+
+
+def latest_exchange(
+    messages: List[Dict[str, Any]], opens: Callable[[Dict[str, Any]], bool],
+) -> List[Dict[str, Any]]:
+    """The newest message ``opens`` accepts and all that follow it.
+
+    Only the newest message when it accepts none.
+    """
+    for index in range(len(messages) - 1, -1, -1):
+        if opens(messages[index]):
+            return messages[index:]
+    return messages[-1:]
+
+
+def _is_from_user(message: Dict[str, Any]) -> bool:
+    """Whether a request may open on it. Tool results come in the user's role, and may not."""
+    return project_conversation_role(message) == "user" and (
+        not LLMAdapter._is_tool_result_turn(message))
+
+
+def _answers_every_tool_call(messages: List[Dict[str, Any]]) -> bool:
+    """Whether each tool call in ``messages`` has its result there, in either wire form."""
+    called, answered = set(), set()
+    for message in messages:
+        called.update(call.get("id") for call in message.get("tool_calls") or ())
+        answered.add(message.get("tool_call_id"))
+        content = message.get("content")
+        for block in content if isinstance(content, list) else ():
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                called.add(block.get("id"))
+            answered.add(block.get("tool_use_id"))
+    return called <= answered
+
+
+def settle_opening(
+    history: List[Dict[str, Any]], *, cut: bool, after_slot: bool,
+) -> List[Dict[str, Any]]:
+    """Drop what may not open ``history`` once its older messages are gone, and return it.
+
+    Every stage that cuts a history calls this, with whether it did (``cut``)
+    and whether the pinned summary goes right before it (``after_slot``). The
+    history then opens on a message from the user. Behind the summary, which is
+    a user message, it may open on one reply whose question was cut: the last
+    before the next message from the user, with the results of the tools it
+    called, if none is missing. Such a reply goes as soon as the summary does:
+    no adapter repairs a request that opens on an assistant message, and
+    providers may refuse it. A tool result opens nothing, because the call it
+    answers is gone.
+
+    A history that lost nothing opens as it was loaded, for example on the
+    session's own summary.
+    """
+    if not cut and not (history and getattr(history[0], "question_cut", False)):
+        return []
+
+    start = next((n for n, message in enumerate(history) if _is_from_user(message)), len(history))
+    if after_slot:
+        reply = max((n for n in range(start) if history[n].get("role") == "assistant"),
+                    default=start)
+        if _answers_every_tool_call(history[reply:start]):
+            start = reply
+    dropped, history[:start] = history[:start], []
+    if history and history[0].get("role") == "assistant":
+        history[0].question_cut = True
+    return dropped
+
+
+#: Metadata key of the rows a turn stores after it lost messages of a history that
+#: was loaded without any from the user.
+HISTORY_WITHOUT_USER_DROPPED_KEY = "history_without_user_dropped"
+
+
+def loaded_without_user(history: List[Dict[str, Any]]) -> int:
+    """How many messages a ``history`` was loaded with, if none is from the user, else 0.
+
+    It has no message to open on, so a cut takes all of it, or all but the reply
+    behind the pinned summary. A turn stores the user's message before its reply,
+    so either that write failed or the load limit left the message out. It is
+    told from the history as loaded: a reply whose question a stage cut is an
+    ordinary one.
+    """
+    return 0 if any(map(_is_from_user, history)) else len(history)
+
+
+def warn_history_without_user_dropped(
+    session_id: Optional[str], loaded: int, stage: str,
+) -> None:
+    logger.warning(
+        "%s dropped history of session %s: %d messages were loaded, none of them from the user",
+        stage, session_id, loaded)
+
+
+def dropped_history_metadata(context: Any) -> Dict[str, bool]:
+    """What a stored user or assistant row records about such a loss."""
+    lost = getattr(context, "lost_history_without_user", False) is True
+    return {HISTORY_WITHOUT_USER_DROPPED_KEY: True} if lost else {}
+
+
+def prune_around_pinned_summary(
+    slot: Optional[PinnedSummary],
+    exchange: List[Dict[str, Any]],
+    prune: Callable[[Optional[PinnedSummary]], Tuple[List[Dict[str, Any]], bool]],
+) -> Tuple[Optional[PinnedSummary], List[Dict[str, Any]]]:
+    """The one rule on who pays for the pinned summary, for every stage that prunes.
+
+    Older history pays first, then the summary, and never the latest
+    ``exchange``. So the summary is dropped when that lets the whole exchange
+    be sent. When the exchange is not sent whole either way, dropping it would
+    protect nothing, and it stays if it fits. A reply that lost its question may
+    then follow it (:func:`settle_opening`).
+
+    ``prune`` is the stage's own. It returns the history it sends beside the
+    summary, or without one, and whether that payload fits. The rule compares
+    the two results, so it holds whatever the stage does to the history. Every
+    call must start from the whole history of the turn: one that starts from
+    what an earlier call kept cannot give the older messages back.
+    """
+    def whole(history: List[Dict[str, Any]]) -> bool:
+        return history[len(history) - len(exchange):] == exchange
+
+    history, fits = prune(slot)
+    if slot is None or (fits and whole(history)):
+        return slot, history
+    without, _ = prune(None)
+    if fits and not whole(without):
+        return slot, history
+    return None, without
+
+
+def is_cleared_tool_result(content: Any) -> bool:
+    """Whether ``microcompact_tool_results`` replaced this content by its marker."""
+    return isinstance(content, str) and content.startswith('{"cleared":')
+
+
 # ---------------------------------------------------------------------------
 # Typed per-build plan
 # ---------------------------------------------------------------------------
@@ -174,6 +347,8 @@ class SectionResult:
     dynamic_block: Optional[str] = None
     #: Memory rehearsal-effect targets, recorded only after insertion.
     message_ids: Tuple[int, ...] = ()
+    #: ``(row id, session id)`` of the recalled rows that are summaries.
+    summary_rows: Tuple[Tuple[int, Optional[str]], ...] = ()
     #: True when the retrieved memories came back as a structured block.
     is_memory_block: bool = False
     #: Populated when retrieval raised; surfaced as a build warning.
@@ -203,7 +378,14 @@ class ContextAssembly:
     system_prompt: str = ""
     prompt_preamble: Optional[PromptPreamble] = None
     dynamic_blocks: List[str] = field(default_factory=list)
+    #: A prior session's summary, carried through this whole session.
+    pinned_summary: Optional[PinnedSummary] = None
+    #: The same message, when the plan gave it up for the latest exchange.
+    spare_pinned_summary: Optional[PinnedSummary] = None
     formatted_history: List[Dict[str, str]] = field(default_factory=list)
+    #: :func:`loaded_without_user`, and whether the plan then cut that history.
+    loaded_without_user: int = 0
+    lost_history_without_user: bool = False
     warnings: List[str] = field(default_factory=list)
     episode_count: int = 0
     memory_count: int = 0
@@ -215,6 +397,20 @@ class ContextAssembly:
     def dynamic_user_context(self) -> str:
         """Assemble the per-turn ``<retrieved_context>`` block (or ``""``)."""
         return assemble_dynamic_user_context(self.dynamic_blocks)
+
+    @property
+    def messages(self) -> List[Dict[str, str]]:
+        """What is sent between the system prompt and the live user message."""
+        slot = [] if self.pinned_summary is None else [self.pinned_summary]
+        return [*slot, *self.formatted_history]
+
+    @property
+    def sent_row_ids(self) -> frozenset[int]:
+        """The rows shown outside recall: the pinned one, and history's whole ones."""
+        return frozenset(
+            message.row_id for message in self.messages
+            if isinstance(message, ReplayedMessage) and message.row_id is not None
+        )
 
 
 @dataclass
@@ -268,6 +464,8 @@ class ContextBuildPlan:
     degraded_reason: Optional[str] = None
     retryable_route_budget: bool = False
     memory_access_ids: Tuple[int, ...] = ()
+    #: The summary row this turn's stored user message records as pinned.
+    pinned_summary_id: Optional[int] = None
     salvage_requirement: Optional["PrunedSpan"] = None
     pruned_span: Optional["PrunedSpan"] = None
     durable_salvage_enabled: bool = False
@@ -384,6 +582,7 @@ def build_memory_section(
     count_tokens: Callable[[str], int],
     *,
     message_ids: Tuple[int, ...] = (),
+    summary_rows: Tuple[Tuple[int, Optional[str]], ...] = (),
     is_memory_block: bool = False,
 ) -> SectionResult:
     """Normalize a retrieved memory block into the shared DYNAMIC section.
@@ -399,6 +598,7 @@ def build_memory_section(
         items=count_memory_blocks(memory_text),
         dynamic_block=wrap_memories(memory_text),
         message_ids=message_ids,
+        summary_rows=summary_rows,
         is_memory_block=is_memory_block,
     )
 
@@ -634,7 +834,7 @@ def microcompact_tool_results(history: List[Dict], keep_recent: int) -> int:
         content = msg.get("content", "")
 
         # Already cleared?
-        if isinstance(content, str) and content.startswith('{"cleared":'):
+        if is_cleared_tool_result(content):
             continue
 
         # Build informative marker

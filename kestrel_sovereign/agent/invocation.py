@@ -62,6 +62,9 @@ class InvocationEffectCheckpoint:
     completed: bool = False
     checkpointed: bool = False
     session_id: str | None = None
+    #: The turn's ``ContextResult``, once it is planned. Each row the turn then
+    #: stores for the assistant says what the calls made from it were sent.
+    context: Any = None
 
 
 _current_effect_checkpoint: ContextVar[InvocationEffectCheckpoint | None] = (
@@ -444,6 +447,14 @@ def mark_current_invocation_effect_completed(
         state.checkpointed = False
         if state.session_id is None:
             state.session_id = session_id
+
+
+def set_current_invocation_context(context: Any) -> None:
+    """Name the planned context that the turn's assistant rows report on."""
+
+    state = _current_effect_checkpoint.get()
+    if state is not None:
+        state.context = context
 
 
 def mark_current_invocation_effect_checkpointed() -> None:
