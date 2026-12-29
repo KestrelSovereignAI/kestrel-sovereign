@@ -116,6 +116,7 @@ class SecurityFeature:
 def _agent(store):
     agent = MagicMock()
     agent.did = "did:test:anchor-agent"
+    agent.storage_path = store.db_path
     storage = MagicMock()
     storage.store_file = AsyncMock(return_value="ref")
     storage.add_node = AsyncMock()
@@ -138,7 +139,7 @@ async def _created_at_bounds(db_path):
 
 async def _anchor_hash(db_path):
     """The hash an anchor made now stores: the anchor's own read of the rows."""
-    feature = AuditAnchorFeature(_agent(SimpleNamespace(db_path=db_path)))
+    feature = AuditAnchorFeature(_agent(PermissionStore(db_path)))
     first, last, _count = await _created_at_bounds(db_path)
     return AuditHasher.hash_entries(await feature._get_audit_entries_range(first, last))
 

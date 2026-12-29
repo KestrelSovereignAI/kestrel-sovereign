@@ -5,14 +5,15 @@ Tests the AuditHasher for deterministic hashing and the AuditAnchorFeature
 for anchoring, verifying, and reporting on audit trail integrity.
 """
 
-import pytest
-import pytest_asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-from kestrel_sdk.tools.result import ToolResultStatus
-from kestrel_sovereign.features.audit_anchor.hasher import AuditHasher
+import pytest
+import pytest_asyncio
 
+from kestrel_sovereign.features.audit_anchor.hasher import AuditHasher
+from kestrel_sovereign.features.security.permissions import PermissionStore
 
 # =========================================================================
 # AuditHasher Tests
@@ -103,8 +104,6 @@ async def _setup_audit_db(db_path: str, audit_entries: list):
     """Create a real SQLite DB with security_audit_log entries, in the schema the PermissionStore creates."""
     import aiosqlite
 
-    from kestrel_sovereign.features.security.permissions import PermissionStore
-
     await PermissionStore(db_path).initialize()
     async with aiosqlite.connect(db_path) as conn:
         for entry in audit_entries:
@@ -119,7 +118,7 @@ async def _setup_audit_db(db_path: str, audit_entries: list):
                     entry.get("decision", "allowed"),
                     entry.get("user_choice"),
                     entry.get("args_summary"),
-                    entry.get("created_at", datetime.now(timezone.utc).isoformat()),
+                    entry.get("created_at", datetime.now(UTC).isoformat()),
                 ),
             )
         await conn.commit()
@@ -149,19 +148,15 @@ async def _make_mock_agent(tmp_path, audit_entries=None):
 
     agent.storage = storage
 
-    # Mock SecurityFeature with PermissionStore
+    # Read through the real per-agent permission store.
     if audit_entries is not None:
         db_path = str(tmp_path / "test_permissions.db")
         await _setup_audit_db(db_path, audit_entries)
 
-        permission_store = MagicMock()
-        permission_store.db_path = db_path
-
-        security_feature = MagicMock()
-        security_feature.permission_store = permission_store
-        type(security_feature).__name__ = "SecurityFeature"
-
-        agent.features = {"SecurityFeature": security_feature}
+        agent.storage_path = db_path
+        agent.features = {
+            "SecurityFeature": SimpleNamespace(permission_store=PermissionStore(db_path))
+        }
     else:
         agent.features = {}
 
@@ -384,8 +379,8 @@ class TestAuditAnchorFeature:
         by verify's range filter (which drops empty-ts rows when the anchor has
         boundaries) — a hash mismatch → false integrity failure. It must be
         excluded from BOTH sides."""
-        from kestrel_sovereign.features.audit_anchor.feature import AuditAnchorFeature
         from kestrel_sovereign.audit_time import normalize_audit_timestamp
+        from kestrel_sovereign.features.audit_anchor.feature import AuditAnchorFeature
 
         entries = [
             {"feature_name": "F1", "tool_name": "t1", "action": "exec",

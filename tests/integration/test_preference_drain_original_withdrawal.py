@@ -38,6 +38,8 @@ from tests.integration.test_execution_authority_postgres import native_pg as nat
         "route-http",
         "model-http",
         "mandate",
+        "mandate-exit",
+        "mandate-body",
         "close-completion",
         "bounded-close",
     ],
@@ -172,6 +174,8 @@ async def test_actual_preference_drain_keeps_withdrawal_without_polluting_latch(
 
     request = Request({"type": "http", "method": "POST", "path": "/component"}, receive)
 
+    body_error = RuntimeError("mandate installation interrupted")
+
     async def operation():
         nonlocal observer
         observer = asyncio.current_task()
@@ -179,6 +183,12 @@ async def test_actual_preference_drain_keeps_withdrawal_without_polluting_latch(
             return await models.set_embedding_settings(request)
         if door == "model-http":
             return await models.set_route_embedding_model(request)
+        if door in {"mandate-exit", "mandate-body"}:
+            async with service.mandate_change(settle_on_exit=True):
+                service.set_embedding_route(None)
+                if door == "mandate-body":
+                    raise body_error
+            return
         service.set_embedding_route(None)
         if door == "close-completion":
             await service.wait_for_close_completion()
@@ -208,6 +218,8 @@ async def test_actual_preference_drain_keeps_withdrawal_without_polluting_latch(
         ), (
             f"preference drain discarded its original caller withdrawal: {door} {kind} {outcome.error!r}"
         )
+        if door == "mandate-body":
+            assert body_error in tuple(_explicit_control_chain(outcome.error))
         assert not entered, "cancelled mandate observer entered a fresh change"
         assert (
             await n.observer.fetchval(

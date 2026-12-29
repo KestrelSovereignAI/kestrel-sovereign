@@ -6,9 +6,9 @@ import pytest
 
 from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.agent.constitution import ConstitutionMixin
+from kestrel_sovereign.features.consent import ConsentFeature
 from kestrel_sovereign.features.model.feature import ModelAgent
-from kestrel_sovereign.privacy import PrivacyMode
-from kestrel_sovereign.features.privacy.feature import PrivacyTransitionDecision
+from kestrel_sovereign.privacy import PRIVACY_PRESETS, PrivacyConfig, PrivacyMode
 
 
 def _make_consent():
@@ -17,34 +17,89 @@ def _make_consent():
     return consent
 
 
-def _no_confirm_evaluate():
-    # Mock evaluate_transition for non-destructive transitions (never
-    # PUBLIC→EPHEMERAL), so the agent applies rather than staging pending.
-    return MagicMock(side_effect=lambda m: PrivacyTransitionDecision(target=m, requires_confirmation=False))
+@pytest.fixture
+async def privacy_reflection(native_tool_effect_agent, monkeypatch):
+    """Real transitions, consent protocol and SQLite. Deny generation before any provider."""
+    agent = await native_tool_effect_agent(did="did:test:privacy-reflection")
+    consent = ConsentFeature(agent)
+    await consent.initialize()
+    agent.features = {"ConsentFeature": consent}
+    requests, generation = [], []
+    request = consent.request_consent
+
+    async def observe(action_type, details):
+        requests.append((action_type, details))
+        return await request(action_type, details)
+
+    async def deny_generation(**_kwargs):
+        generation.append(
+            (agent.privacy_mode, agent.storage.privacy_mode, agent.privacy_agent.privacy_mode)
+        )
+        raise ConnectionRefusedError("offline test")
+
+    monkeypatch.setattr(consent, "request_consent", observe)
+    monkeypatch.setattr(agent.llm_service, "generate", deny_generation)
+    yield agent, requests, generation
+    assert (await consent.consent_stats()).data["total"] == 0
 
 
 class TestPrivacyConsentCaller:
-    @pytest.mark.asyncio
-    async def test_set_privacy_mode_requests_consent_before_transition(self, native_tool_effect_agent, monkeypatch):
-        agent = await native_tool_effect_agent(did="did:test:123")
-        monkeypatch.setattr(agent.storage, "set_privacy_mode",
-            MagicMock(wraps=agent.storage.set_privacy_mode))
-        monkeypatch.setattr(agent.privacy_agent, "set_mode",
-            MagicMock(wraps=agent.privacy_agent.set_mode))
-        consent = _make_consent()
-        agent.features = {"ConsentFeature": consent}
+    async def test_eligible_reflection_precedes_transition_and_never_vetoes(self, privacy_reflection):
+        agent, requests, generation = privacy_reflection
+        for target in (PrivacyMode.PUBLIC, PrivacyMode.NORMAL):
+            origin = agent.privacy_mode
+            assert (await agent.set_privacy_mode_with_effects(target)).applied
+            assert requests.pop() == ("privacy_mode_change", {"from": origin.value, "to": target.value})
+            assert generation.pop() == (origin, origin, origin)
+            assert agent.privacy_mode is agent.storage.privacy_mode is target
+            assert agent.privacy_agent.privacy_mode is target
+        assert requests == generation == []
 
-        await agent.set_privacy_mode(PrivacyMode.EPHEMERAL)
+    @pytest.mark.parametrize("mode", [
+        PrivacyMode.ISOLATED, PrivacyMode.EPHEMERAL, PrivacyMode.ANONYMOUS, PrivacyMode.DEIDENTIFIED,
+    ])
+    async def test_restricted_entry_and_exit_do_not_reflect(self, privacy_reflection, mode):
+        agent, requests, generation = privacy_reflection
+        for target in (mode, PrivacyMode.NORMAL):
+            assert (await agent.set_privacy_mode_with_effects(target)).applied
+            assert agent.privacy_mode is agent.storage.privacy_mode is target
+            assert agent.privacy_agent.privacy_mode is target
+            assert requests == generation == []
 
-        consent.request_consent.assert_awaited_once_with(
-            "privacy_mode_change",
-            {"from": "normal", "to": "ephemeral"},
-        )
-        agent.storage.set_privacy_mode.assert_called_once_with(PrivacyMode.EPHEMERAL)
-        agent.privacy_agent.set_mode.assert_called_once_with(PrivacyMode.EPHEMERAL)
-        assert agent.privacy_mode is PrivacyMode.EPHEMERAL
-        assert agent.storage.privacy_mode is PrivacyMode.EPHEMERAL
-        assert agent.privacy_agent.privacy_mode is PrivacyMode.EPHEMERAL
+    async def test_restricted_to_restricted_and_retry_remain_silent(self, privacy_reflection):
+        agent, requests, generation = privacy_reflection
+        for target in (PrivacyMode.ISOLATED, PrivacyMode.ISOLATED, PrivacyMode.ANONYMOUS, PrivacyMode.NORMAL):
+            assert (await agent.set_privacy_mode_with_effects(target)).applied
+        assert requests == generation == []
+
+    @pytest.mark.parametrize("restriction", [{"processing": "local"}, {"storage": "pii_redacted"}])
+    async def test_processing_and_storage_must_each_allow_reflection(
+        self, privacy_reflection, monkeypatch, restriction
+    ):
+        agent, requests, generation = privacy_reflection
+        # Tighten one dimension at a time so neither guard can mask the other.
+        monkeypatch.setitem(PRIVACY_PRESETS, "public", PrivacyConfig(sharing="public", **restriction))
+        for target in (PrivacyMode.PUBLIC, PrivacyMode.NORMAL):
+            assert (await agent.set_privacy_mode_with_effects(target)).applied
+            assert requests == generation == []
+
+    async def test_destructive_confirmation_and_cancel_preserve_privacy(self, privacy_reflection):
+        agent, requests, generation = privacy_reflection
+        assert (await agent.set_privacy_mode_with_effects(PrivacyMode.PUBLIC)).applied
+        requests.clear()
+        generation.clear()
+        for confirm in (False, True):
+            staged = await agent.set_privacy_mode_with_effects(PrivacyMode.EPHEMERAL)
+            assert staged.requires_confirmation and agent.privacy_mode is PrivacyMode.PUBLIC
+            if confirm:
+                assert (await agent.confirm_privacy_transition()).applied
+                assert agent.privacy_mode is PrivacyMode.EPHEMERAL
+            else:
+                await agent.cancel_privacy_transition()
+                assert agent.privacy_mode is PrivacyMode.PUBLIC
+            assert requests == generation == []
+        assert (await agent.set_privacy_mode_with_effects(PrivacyMode.NORMAL)).applied
+        assert requests == generation == []
 
 
 def _make_ctx_builder_stub():

@@ -379,11 +379,17 @@ class SecurityFeature(Feature):
 
     async def initialize(self):
         """Initialize the security feature."""
-        # Get database path from agent
-        db_path = getattr(self.agent, "storage_path", "kestrel_prime.db")
+        if self._init_lock is None:
+            self._init_lock = asyncio.Lock()
+        async with self._init_lock:
+            if self.permission_store is not None:
+                self.permission_store.require_owner(self.agent)
+            if self._initialized:
+                return
+            await self._initialize_security()
 
-        # Initialize permission store
-        self.permission_store = PermissionStore(db_path)
+    async def _initialize_security(self):
+        self.permission_store = PermissionStore.for_agent(self.agent)
 
         # Build the scoped auto-approve policy from kestrel.toml's
         # [security] section + the Sovereign-curated DB allowlist. This is
@@ -428,16 +434,10 @@ class SecurityFeature(Feature):
             self.permission_store, self.approval_queue, agent=self.agent,
         )
 
-        # Initialize lock for async init
-        self._init_lock = asyncio.Lock()
-
-        # Complete async initialization directly (no longer need to schedule as task)
-        await self._async_init()
-
-        # #1936 — enable non-interactive approval for tagged test instances.
+        await self.permission_store.initialize()
         await self._maybe_enable_test_instance_auto_approve()
-
-        logger.info("SecurityFeature initialized (async setup pending)")
+        self._initialized = True
+        logger.info("SecurityFeature initialized")
 
     async def _maybe_enable_test_instance_auto_approve(self) -> bool:
         """Enable non-interactive approval for a tagged test instance (#1936).
@@ -483,7 +483,9 @@ class SecurityFeature(Feature):
                 decision="auto_mode_allowed",
                 user_choice="is_test_instance_opt_in",
             )
-        except Exception:  # noqa: BLE001 - auditing is best-effort, never fatal
+        except Exception as exc:  # noqa: BLE001 - best effort for ordinary audit errors
+            if is_execution_control_error(exc):
+                raise
             logger.debug("Failed to audit test-instance auto-approve", exc_info=True)
         logger.warning(
             "SecurityFeature: NON-INTERACTIVE approval ENABLED for test "
@@ -497,7 +499,7 @@ class SecurityFeature(Feature):
     async def _ensure_initialized(self):
         """Ensure async initialization is complete before operations."""
         if not self._initialized:
-            await self._async_init()
+            await self.initialize()
 
     def get_hooks(self) -> List[Hook]:
         """Return the security hook for auto-registration."""
@@ -524,31 +526,13 @@ class SecurityFeature(Feature):
         try:
             await self.permission_store.migrate_legacy_feature_aliases(aliases)
         except Exception as exc:  # never fail startup on migration
+            if is_execution_control_error(exc) or self.permission_store.owner_scope is not None:
+                raise
             logger.warning(
                 "Legacy permission alias migration skipped: %s", exc,
             )
         await self._register_all_tools()
         logger.info("Security permissions registered for all features")
-
-    async def _async_init(self):
-        """Async initialization (database setup)."""
-        async with self._init_lock:
-            if self._initialized:
-                return
-
-            # Initialize database tables
-            await self.permission_store.initialize()
-
-        # NOTE: Hook registration is now handled automatically by the
-        # Feature lifecycle via get_hooks(). No manual registration needed.
-
-        # NOTE: _register_all_tools() is called by the agent AFTER all
-        # features are registered, not here. If called here, features
-        # registered after SecurityFeature (alphabetically later) would
-        # be missing from the permission tree.
-
-        self._initialized = True
-        logger.info("SecurityFeature async initialization complete")
 
     async def _register_all_tools(self):
         """Register all agent tools with sensible per-feature default permissions.
@@ -1090,6 +1074,8 @@ class SecurityFeature(Feature):
                 },
             )
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"set_permission failed: {e}", exc_info=True)
             return ToolResult.failed(str(e))
 
@@ -1336,6 +1322,8 @@ class SecurityFeature(Feature):
         try:
             logs = await self.permission_store.get_audit_log(limit_val)
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"security_audit failed: {e}", exc_info=True)
             return ToolResult.failed(str(e))
 
@@ -1544,6 +1532,8 @@ class SecurityFeature(Feature):
                 limit=MAX_DISCLOSING_MATCHES,
             )
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"security_audit_search failed: {e}", exc_info=True)
             return ToolResult.failed(str(e))
 
@@ -1727,6 +1717,8 @@ class SecurityFeature(Feature):
         try:
             tree = await self.permission_store.get_permission_tree()
         except Exception as exc:  # pragma: no cover - defensive
+            if is_execution_control_error(exc) or self.permission_store.owner_scope is not None:
+                raise
             logger.warning(
                 "set_permission could not validate target against permission "
                 "tree (%s); proceeding without name validation",

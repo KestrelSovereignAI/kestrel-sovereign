@@ -543,6 +543,8 @@ ROUTED_MODULES = {
     "features/audit_anchor/feature.py",
     "features/consent/feature.py",
     "features/spawn/feature.py",  # the descendant-Hold holder's identity (#3168)
+    "features/security/permission_storage.py",
+    "features/wellness/feature.py",
     "features/storage_access.py",  # the definition itself
     "hold/enforcement.py",  # the turn-start Hold latch's own scope
     "features/tasks/feature.py",

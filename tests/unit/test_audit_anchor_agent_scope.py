@@ -23,18 +23,13 @@ from uuid import uuid4
 
 import aiosqlite
 import pytest
-
 from kestrel_sdk.tools.result import ToolResultStatus
-from kestrel_sovereign.storage.async_database import AsyncDatabase
+
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.features.audit_anchor.feature import AuditAnchorFeature
 from kestrel_sovereign.features.security.permissions import PermissionStore
-
-
-class SecurityFeature:
-    """Named so `_get_permission_store` finds it: it matches on the type name."""
-
-    def __init__(self, db_path):
-        self.permission_store = SimpleNamespace(db_path=db_path)
+from kestrel_sovereign.features.wellness.feature import WellnessFeature
+from kestrel_sovereign.storage.async_database import AsyncDatabase
 
 
 class _Storage:
@@ -61,7 +56,10 @@ class _Agent:
         self.did = did
         self.agent_name = f"display-name-for-{(did or 'nobody')[-8:]}"
         self.storage = _Storage(db)
-        self.features = {"SecurityFeature": SecurityFeature(audit_db_path)}
+        self.storage_path = audit_db_path
+        self.features = {
+            "SecurityFeature": SimpleNamespace(permission_store=PermissionStore(audit_db_path))
+        }
 
 
 async def _add_audit_entries(db_path, created_ats):
@@ -117,7 +115,7 @@ async def features(db, identities, tmp_path):
 async def test_a_foreign_newer_anchor_does_not_suppress_local_anchoring(
     db, features, identities
 ):
-    mine, theirs = identities
+    mine, _ = identities
     mine_feature, theirs_feature, mine_audit, theirs_audit = features
 
     await _add_audit_entries(mine_audit, ["2026-01-15T10:00:00", "2026-01-15T10:01:00"])
@@ -212,6 +210,41 @@ async def test_verify_checks_only_the_calling_agents_anchors(features):
 
 
 @pytest.mark.asyncio
+async def test_anchor_inputs_omit_only_completely_absent_grants(sqlite_backend, tmp_path):
+    """Both anchor reads retain partial grants, including their explicit NULLs."""
+    path = str(tmp_path / "permissions.db")
+    grants = (
+        (None, None, None),
+        ("WalletAgent.get_balance", None, None),
+        (None, "allow", None),
+        (None, None, "operator_edit"),
+        ("WalletAgent.get_balance", "auto", "approval_prompt"),
+    )
+    stamps = [f"2026-01-15T10:00:0{i}" for i in range(len(grants))]
+    await _add_audit_entries(path, stamps)
+    async with aiosqlite.connect(path) as conn:
+        await conn.executemany(
+            """UPDATE security_audit_log SET grant_key=?, grant_level=?, grant_source=?
+               WHERE created_at=?""",
+            [(*grant, stamp) for grant, stamp in zip(grants, stamps, strict=True)],
+        )
+        await conn.commit()
+
+    agent = _Agent("did:test:grant-owner", AsyncDatabase(sqlite_backend), path)
+    feature = AuditAnchorFeature(agent)
+    await feature.initialize()
+    rows = await agent.features["SecurityFeature"].permission_store.audit_rows_for_anchor()
+    assert rows == await feature._get_audit_entries_since(None)
+    assert rows == await feature._get_audit_entries_range(stamps[0], stamps[-1])
+    assert set(rows[0]) == {
+        "id", "feature_name", "tool_name", "action", "decision", "user_choice",
+        "args_summary", "created_at",
+    }
+    for row, grant in zip(rows[1:], grants[1:], strict=True):
+        assert (row["grant_key"], row["grant_level"], row["grant_source"]) == grant
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("did", [None, ""])
 async def test_missing_identity_refuses_rather_than_reads_unscoped(
     sqlite_backend, tmp_path, did
@@ -243,3 +276,81 @@ async def test_missing_identity_refuses_rather_than_reads_unscoped(
         await feature.verify_audit()
     assert await db.fetchval("SELECT COUNT(*) FROM audit_anchors") == 0
     assert feature.agent.storage.stored == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attached", ["missing", "legacy", "standalone"])
+async def test_hosted_consumers_refuse_missing_or_standalone_store(
+    sqlite_backend, tmp_path, attached
+):
+    """An explicitly hosted runtime never reads a local log or global table."""
+    audit = tmp_path / "must-not-be-created.db"
+    db = AsyncDatabase(sqlite_backend)
+    agent = _Agent("did:test:hosted", db, str(audit))
+    agent.isolated_runtime_hosted = True
+    if attached == "missing":
+        agent.features.clear()
+    elif attached == "legacy":
+        agent.features["SecurityFeature"].permission_store = SimpleNamespace(db_path=audit)
+    anchor = AuditAnchorFeature(agent)
+    wellness = WellnessFeature(agent)
+    await anchor.initialize()
+    await wellness.initialize()
+
+    for operation in (
+        anchor.anchor_audit,
+        anchor.anchor_status,
+        anchor.verify_audit,
+        wellness.wellness_check,
+        wellness.wellness_history,
+        wellness.wellness_export,
+    ):
+        with pytest.raises(ExecutionAuthorityError):
+            await operation()
+    assert await db.fetchval("SELECT COUNT(*) FROM audit_anchors") == 0
+    assert await db.fetchval("SELECT COUNT(*) FROM wellness_checkpoints") == 0
+    assert not audit.exists()
+    assert not agent.storage.stored
+
+
+@pytest.mark.asyncio
+async def test_missing_hosted_store_is_control_during_auto_anchor(sqlite_backend, tmp_path):
+    db = AsyncDatabase(sqlite_backend)
+    agent = _Agent("did:test:hosted", db, str(tmp_path / "missing.db"))
+    agent.isolated_runtime_hosted = True
+    agent.features.clear()
+    feature = AuditAnchorFeature(agent)
+    await feature.initialize()
+    with pytest.raises(ExecutionAuthorityError, match="hosted audit store"):
+        await feature.on_audit_complete({})
+
+
+@pytest.mark.asyncio
+async def test_archive_reads_do_not_create_sqlite_logs(sqlite_backend, tmp_path):
+    missing = tmp_path / "missing db?#.sqlite"
+    db = AsyncDatabase(sqlite_backend)
+    agent = _Agent("did:test:owner", db, str(missing))
+    feature = AuditAnchorFeature(agent)
+    await feature.initialize()
+    with pytest.raises(aiosqlite.OperationalError):
+        await feature.anchor_status()
+    assert not missing.exists()
+    agent.features.clear()
+    agent.storage.destructive_audit = SimpleNamespace(db_path=missing)
+    assert (await feature.anchor_status()).data["entries_since_last"] == 0
+    assert not missing.exists()
+    agent.isolated_runtime_hosted = True
+    assert feature._destructive_audit_uri() is None
+
+
+@pytest.mark.asyncio
+async def test_retained_wellness_does_not_read_a_reassigned_owner(sqlite_backend, tmp_path):
+    db = AsyncDatabase(sqlite_backend)
+    agent = _Agent("did:test:original", db, str(tmp_path / "security.db"))
+    feature = WellnessFeature(agent)
+    await feature.initialize()
+    agent.did = "did:test:different"
+    for operation in (feature.wellness_check, feature.wellness_history, feature.wellness_export):
+        with pytest.raises(ExecutionAuthorityError, match="owner changed"):
+            await operation()
+    assert await db.fetchval("SELECT COUNT(*) FROM wellness_checkpoints") == 0

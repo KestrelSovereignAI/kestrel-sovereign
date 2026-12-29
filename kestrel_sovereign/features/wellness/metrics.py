@@ -14,10 +14,12 @@ All calculators handle missing tables/data gracefully.
 """
 
 import logging
-from datetime import datetime, timedelta, timezone
+import sqlite3
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Dict
 
 from kestrel_sovereign.agent.context_builder import extract_raw_user_content
+from kestrel_sovereign.execution_custody import is_execution_control_error
 
 logger = logging.getLogger(__name__)
 
@@ -34,17 +36,8 @@ class FrictionCalculator:
     # Decisions considered "friction" (denied, timed out, etc.)
     FRICTION_DECISIONS = {"auto_denied", "user_denied", "timeout", "denied", "blocked"}
 
-    async def measure(self, db, agent_id: str, lookback_hours: int = 24) -> Dict[str, Any]:
-        """Measure constitutional friction from audit log.
-
-        Args:
-            db: AsyncDatabase instance
-            agent_id: Agent identifier (unused for audit log which is global)
-            lookback_hours: Hours to look back in the audit log
-
-        Returns:
-            Dict with total_events, friction_events, friction_rate (0.0-1.0)
-        """
+    async def measure(self, permission_store, lookback_hours: int = 24) -> dict[str, Any]:
+        """Measure friction in this owner's audit log over the UTC lookback."""
         defaults = {
             "total_events": 0,
             "friction_events": 0,
@@ -52,45 +45,26 @@ class FrictionCalculator:
             "available": False,
         }
 
-        if not db:
+        if permission_store is None:
             return defaults
 
+        cutoff = datetime.now(UTC) - timedelta(hours=lookback_hours)
         try:
-            # Check if the security_audit_log table exists
-            exists = await db.table_exists("security_audit_log")
-            if not exists:
-                return defaults
-
-            cutoff = (datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).isoformat()
-
-            rows = await db.fetchall(
-                "SELECT decision FROM security_audit_log WHERE created_at >= ?",
-                (cutoff,),
-            )
-
-            total = len(rows)
-            if total == 0:
-                return {
-                    "total_events": 0,
-                    "friction_events": 0,
-                    "friction_rate": 0.0,
-                    "available": True,
-                }
-
-            friction_count = sum(
-                1 for row in rows if row[0] in self.FRICTION_DECISIONS
-            )
-
-            return {
-                "total_events": total,
-                "friction_events": friction_count,
-                "friction_rate": round(friction_count / total, 4),
-                "available": True,
-            }
-
-        except Exception as e:
-            logger.warning(f"FrictionCalculator failed: {e}")
+            decisions = await permission_store.audit_decisions_since(cutoff.isoformat())
+        except (sqlite3.Error, OSError) as error:
+            if is_execution_control_error(error):
+                raise
+            logger.warning("Could not read the security audit log: %s", error)
             return defaults
+
+        total = len(decisions)
+        friction_count = sum(decision in self.FRICTION_DECISIONS for decision in decisions)
+        return {
+            "total_events": total,
+            "friction_events": friction_count,
+            "friction_rate": round(friction_count / total, 4) if total else 0.0,
+            "available": True,
+        }
 
 
 class ContextPressureCalculator:
@@ -151,6 +125,8 @@ class ContextPressureCalculator:
             return defaults
 
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.warning(f"ContextPressureCalculator failed: {e}")
             return defaults
 
@@ -262,6 +238,8 @@ class InteractionDepthCalculator:
             }
 
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.warning(f"InteractionDepthCalculator failed: {e}")
             return defaults
 
@@ -382,6 +360,8 @@ class SessionContinuityCalculator:
             }
 
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.warning(f"SessionContinuityCalculator failed: {e}")
             return defaults
 
@@ -468,5 +448,7 @@ class MemoryHealthCalculator:
             }
 
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.warning(f"MemoryHealthCalculator failed: {e}")
             return defaults

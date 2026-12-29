@@ -1,35 +1,43 @@
 """
 Kestrel Security - Hierarchical Permission Storage.
 
-This module provides SQLite-backed storage for tool permissions with:
+This module provides Owner-bound storage for tool permissions with:
 - Feature → Tool hierarchy
 - Session-scoped overrides
 - Rollup state calculation for UI
 - Audit logging
 """
 
-import aiosqlite
 import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from itertools import count
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from kestrel_sovereign.audit_time import utc_now_iso
-from kestrel_sovereign.security.access_log import private_capability_tool_name
+from kestrel_sovereign.audit_time import normalize_audit_timestamp, utc_now_iso
 from kestrel_sovereign.features.security.args_summary import (
+    _MAX_REPAIR_TRIM,
     APPROVAL_PREVIEW_LIMIT,
     PEER_PERMISSION_ACTION,
-    _MAX_REPAIR_TRIM,
-    summarize_args,
     mask_sensitive,
     remask_summary,
     repair_unparseable_summary,
+    summarize_args,
 )
+from kestrel_sovereign.features.security.permission_storage import (
+    PermissionChangeRefused,
+    PermissionDatabase,
+    PermissionTransaction,
+    requires_host_scope,
+)
+from kestrel_sovereign.security.access_log import private_capability_tool_name
 
 #: The audit-search tool's own name. Its rows are excluded from every search
 #: (see ``_match_predicate``) because the security hook records the call, query
@@ -513,10 +521,6 @@ def _resolve_levels(levels: List["PermissionLevel"]) -> "PermissionLevel":
 _most_permissive = _resolve_levels
 
 
-class PermissionChangeRefused(ValueError):
-    """A named permission edit cannot be reviewed or no longer matches."""
-
-
 @dataclass(frozen=True)
 class PermissionEdit:
     tool: str
@@ -525,6 +529,9 @@ class PermissionEdit:
     enforced_default: PermissionLevel | None
     effective: PermissionLevel
     effective_after: PermissionLevel
+    # A same-level operator edit changes the authority of a stored row.
+    # Compare the exact origins in the same alias order as rows.
+    origins: tuple[str | None, ...]
 
 
 @dataclass(frozen=True)
@@ -533,6 +540,7 @@ class PermissionPlan:
     aliases: tuple[str, ...]
     global_auto: str
     edits: tuple[PermissionEdit, ...]
+    owner_scope: str | None
 
     def preview(self) -> list[dict[str, str]]:
         return [
@@ -564,17 +572,6 @@ class PermissionOrigin(Enum):
 #: ``PermissionSetting.source`` values.
 SESSION_OVERRIDE = "session_override"
 STORED_ROW = "stored_row"
-
-#: Columns added to tables a database may have been created without. Applied
-#: on every ``initialize``, guarded by what each table actually has, so a new
-#: database and a migrated one end with the same schema.
-_ADDITIVE_COLUMNS = (
-    ("security_permissions", "origin", "TEXT"),
-    ("security_audit_log", "grant_key", "TEXT"),
-    ("security_audit_log", "grant_level", "TEXT"),
-    ("security_audit_log", "grant_source", "TEXT"),
-)
-
 
 @dataclass(frozen=True)
 class PermissionSetting:
@@ -652,7 +649,7 @@ def _stored_origin(raw: Any) -> Optional[PermissionOrigin]:
 
 class PermissionStore:
     """
-    SQLite-backed hierarchical permission storage.
+    Owner-bound hierarchical permission storage.
 
     Features:
     - Persistent storage of permission settings
@@ -675,14 +672,25 @@ class PermissionStore:
         tree = await store.get_permission_tree()
     """
 
-    def __init__(self, db_path: str):
-        """
-        Initialize the permission store.
+    requires_host_scope = staticmethod(requires_host_scope)
 
-        Args:
-            db_path: Path to the SQLite database file
-        """
-        self.db_path = db_path
+    @classmethod
+    def for_agent(cls, agent: Any) -> "PermissionStore":
+        return cls(PermissionDatabase.for_agent(agent))
+
+    def require_owner(self, agent: Any) -> None:
+        self._database.require_owner(agent)
+
+    @property
+    def owner_scope(self) -> str | None:
+        return self._database.scope
+
+    @property
+    def db_path(self) -> str | None:
+        return self._database.path
+
+    def __init__(self, db_path: str | Path | PermissionDatabase):
+        self._database = db_path if isinstance(db_path, PermissionDatabase) else PermissionDatabase(db_path)
         self._session_overrides: Dict[str, PermissionLevel] = {}
         # Registration already composes static and SDK defaults. Keep the
         # result for this activation, including None for insert-only tools.
@@ -714,6 +722,11 @@ class PermissionStore:
         # two, so all existing read sites keep working unchanged.
         self._global_auto_session = False
         self._global_auto_always = False
+        # A native read can return after a newer policy refresh or commit.
+        # Sequence observations locally without taking a mutex around DB I/O.
+        self._auto_sequence = count(1)
+        self._auto_published = 0
+        self._auto_committed = 0
         self._initialized = False
         # Bidirectional alias map populated by ``migrate_legacy_feature_aliases``.
         # Used by ``_lookup_rows`` to translate between the snake-case alias an
@@ -734,135 +747,8 @@ class PermissionStore:
         if self._initialized:
             return
 
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS security_permissions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    feature_name TEXT NOT NULL,
-                    tool_name TEXT NOT NULL,
-                    level TEXT NOT NULL DEFAULT 'ask',
-                    reason TEXT,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE(feature_name, tool_name)
-                )
-            """)
-
-            # Names that have ever denoted a feature-as-subagent DISPATCH
-            # entry (#3107). Durable and append-only on purpose: the in-memory
-            # set is rebuilt from CURRENTLY LOADED features, so a feature that
-            # is removed or renamed takes its name out of the exclusion while
-            # its historical envelope rows stay in the table — and text from an
-            # old subagent REQUEST then reads as a prior attempt. The audit log
-            # outlives the feature list, so the filter has to as well.
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS security_dispatch_entries (
-                    tool_name TEXT PRIMARY KEY,
-                    first_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS security_global_settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS security_proxy_permission_reconciliations (
-                    feature_name TEXT NOT NULL,
-                    tool_name TEXT NOT NULL,
-                    legacy_feature_name TEXT NOT NULL,
-                    legacy_level TEXT NOT NULL,
-                    legacy_updated_at TEXT,
-                    PRIMARY KEY (feature_name, tool_name, legacy_feature_name)
-                )
-            """)
-
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS security_audit_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    feature_name TEXT,
-                    tool_name TEXT,
-                    action TEXT,
-                    decision TEXT,
-                    user_choice TEXT,
-                    args_summary TEXT,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-
-            for table, column, declaration in _ADDITIVE_COLUMNS:
-                cursor = await db.execute(f"PRAGMA table_info({table})")
-                if column not in {row[1] for row in await cursor.fetchall()}:
-                    await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
-
-            # Index for faster permission lookups
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_security_permissions_lookup
-                ON security_permissions(feature_name, tool_name)
-            """)
-
-            # Index for audit log queries
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_security_audit_created
-                ON security_audit_log(created_at DESC)
-            """)
-            # NOTE (F092): legacy rows written by the old CURRENT_TIMESTAMP
-            # default are deliberately NOT rewritten. AuditHasher hashes each
-            # row's RAW created_at, so mutating those bytes would make every
-            # pre-existing cryptographic anchor covering them fail verification.
-            # Correctness is instead achieved without mutation: new rows are
-            # written canonical (log_decision), and the audit_anchor reader
-            # normalizes timestamps for comparison while preserving raw bytes.
-
-            # Sovereign-curated auto-approve allowlist (the "Approve-and-
-            # remember" store). Operator-seeded rules live in kestrel.toml;
-            # these are the rows the Sovereign added via the Mews approval
-            # panel and can revoke by deleting the row. See
-            # kestrel_sovereign/security/auto_approve.py.
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS auto_approve_rules (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    agent TEXT,
-                    pattern TEXT NOT NULL,
-                    repo_scope TEXT NOT NULL DEFAULT '',
-                    added_by TEXT,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE(agent, pattern, repo_scope)
-                )
-            """)
-
-            # Full, immutable audit row for every auto-approved invocation.
-            # security_audit_log lacks agent_did/command/exit_code columns;
-            # this is the "no silent runs" record the constitution requires.
-            # Two-phase: a row is inserted at approve-time (exit_code NULL)
-            # and finalized with the real exit code once the tool returns.
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS auto_approve_audit (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    agent_did TEXT,
-                    agent_name TEXT,
-                    feature_name TEXT,
-                    tool_name TEXT,
-                    command TEXT,
-                    pattern TEXT,
-                    repo_scope TEXT,
-                    rule_source TEXT,
-                    decision TEXT NOT NULL DEFAULT 'auto_approved',
-                    exit_code INTEGER,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    completed_at TIMESTAMP
-                )
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_auto_approve_audit_created
-                ON auto_approve_audit(created_at DESC)
-            """)
-
-            await db.commit()
+        async with self._database.transaction(write=True, schema=True) as db:
+            await db.create_schema()
 
         await self._load_global_auto_always()
 
@@ -911,16 +797,13 @@ class PermissionStore:
                 self._feature_alias_to_class[alias] = canonical
                 self._feature_class_to_alias[canonical] = alias
         upserts = 0
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._database.transaction(write=True) as db:
             for alias, canonical in aliases.items():
                 if alias == canonical:
                     continue
-                cursor = await db.execute(
-                    "SELECT tool_name, level FROM security_permissions "
-                    "WHERE feature_name = ?",
-                    (alias,),
+                alias_rows = await db.select(
+                    "security_permissions", "tool_name, level", "feature_name = ?", (alias,),
                 )
-                alias_rows = await cursor.fetchall()
                 if not alias_rows:
                     continue
                 for tool_name, raw_level in alias_rows:
@@ -928,13 +811,12 @@ class PermissionStore:
                         alias_level = PermissionLevel(raw_level)
                     except ValueError:
                         continue
-                    cursor = await db.execute(
-                        "SELECT level FROM security_permissions "
-                        "WHERE feature_name = ? AND tool_name = ?",
+                    existing_rows = await db.select(
+                        "security_permissions", "level", "feature_name = ? AND tool_name = ?",
                         (canonical, tool_name),
                     )
-                    row = await cursor.fetchone()
-                    if row:
+                    if existing_rows:
+                        row = existing_rows[0]
                         try:
                             existing = PermissionLevel(row[0])
                         except ValueError:
@@ -942,26 +824,23 @@ class PermissionStore:
                         winner = _most_permissive([existing, alias_level])
                         if winner == existing:
                             continue
-                        await db.execute(
-                            "UPDATE security_permissions SET level = ?, origin = NULL, "
-                            "updated_at = CURRENT_TIMESTAMP "
-                            "WHERE feature_name = ? AND tool_name = ?",
-                            (winner.value, canonical, tool_name),
+                        await db.update(
+                            "security_permissions", "level = ?, origin = NULL, updated_at = CURRENT_TIMESTAMP",
+                            (winner.value,), "feature_name = ? AND tool_name = ?", (canonical, tool_name),
                         )
                     else:
-                        await db.execute(
-                            "INSERT INTO security_permissions "
-                            "(feature_name, tool_name, level, reason, origin) "
-                            "VALUES (?, ?, ?, ?, NULL)",
+                        await db.insert(
+                            "security_permissions", "feature_name, tool_name, level, reason, origin",
                             (
                                 canonical,
                                 tool_name,
                                 alias_level.value,
                                 f"Migrated from legacy alias '{alias}' (#1427)",
+                                None,
                             ),
                         )
                     upserts += 1
-            await db.commit()
+
         if upserts:
             logger.info(
                 "Permission alias migration: %d row(s) consolidated into "
@@ -982,61 +861,54 @@ class PermissionStore:
         """
         variants = sorted(self.feature_name_variants(feature_name))
         placeholders = ",".join("?" for _ in variants)
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
-            cursor = await db.execute(
-                "SELECT legacy.tool_name, legacy.level "
-                "FROM security_permissions AS legacy "
-                "LEFT JOIN security_proxy_permission_reconciliations AS applied "
-                "ON applied.feature_name = ? AND applied.tool_name = legacy.tool_name "
-                "AND applied.legacy_feature_name = legacy.feature_name "
-                "AND applied.legacy_level = legacy.level "
-                "AND applied.legacy_updated_at IS legacy.updated_at "
-                "WHERE applied.feature_name IS NULL "
-                "AND legacy.feature_name IN (?, ?) AND legacy.level IN (?, ?)",
-                (feature_name, *_LEGACY_PROXY_PERMISSION_GROUPS,
-                 PermissionLevel.DENY.value, PermissionLevel.ALWAYS_ASK.value),
-            )
+        async with self._database.transaction(write=True) as db:
+            applied = set(await db.select(
+                "security_proxy_permission_reconciliations",
+                "tool_name, legacy_feature_name, legacy_level, legacy_updated_at",
+                "feature_name = ?", (feature_name,),
+            ))
             restrictions: Dict[str, List[PermissionLevel]] = {}
-            for tool, level in await cursor.fetchall():
-                if tool in tool_names:
+            for tool, legacy, level, revision in await self._legacy_restrictions(db):
+                if tool in tool_names and (tool, legacy, level, revision) not in applied:
                     restrictions.setdefault(tool, []).append(PermissionLevel(level))
 
             for tool, levels in restrictions.items():
                 legacy_level = _resolve_levels(levels)
-                cursor = await db.execute(
-                    f"SELECT 1 FROM security_permissions WHERE feature_name IN ({placeholders}) "
-                    "AND tool_name = ? AND level = ?",
-                    (*variants, tool, PermissionLevel.DENY.value),
+                stored = await db.select(
+                    "security_permissions", "feature_name, level",
+                    f"feature_name IN ({placeholders}) AND tool_name = ?", (*variants, tool),
                 )
-                if await cursor.fetchone() is None:
-                    await db.execute(
-                        "INSERT INTO security_permissions "
-                        "(feature_name, tool_name, level, reason, origin) VALUES (?, ?, ?, ?, NULL) "
-                        "ON CONFLICT(feature_name, tool_name) DO UPDATE SET "
-                        "level = excluded.level, reason = excluded.reason, origin = NULL, "
-                        "updated_at = CURRENT_TIMESTAMP "
-                        "WHERE security_permissions.level != excluded.level",
-                        (feature_name, tool, legacy_level.value, "Migrated isolated tool permission"),
+                if (not any(value == PermissionLevel.DENY.value for _, value in stored)
+                        and dict(stored).get(feature_name) != legacy_level.value):
+                    await self._write_permission(
+                        db, feature_name, tool, legacy_level, "Migrated isolated tool permission", [], None,
                     )
                 await self._record_legacy_proxy_revisions(db, [feature_name], tool)
-            await db.commit()
+
+    @staticmethod
+    async def _legacy_restrictions(db: PermissionTransaction) -> list[tuple]:
+        return await db.select(
+            "security_permissions", "tool_name, feature_name, level, updated_at",
+            "feature_name IN (?, ?) AND level IN (?, ?)",
+            (*_LEGACY_PROXY_PERMISSION_GROUPS, PermissionLevel.DENY.value,
+             PermissionLevel.ALWAYS_ASK.value),
+        )
 
     async def _record_legacy_proxy_revisions(
-        self, db: aiosqlite.Connection, feature_names: list[str], tool_name: str,
+        self, db: PermissionTransaction, feature_names: list[str], tool_name: str,
     ) -> None:
         """Record the old decisions applied or superseded in this transaction."""
-        await db.executemany(
-            "INSERT INTO security_proxy_permission_reconciliations "
-            "(feature_name, tool_name, legacy_feature_name, legacy_level, legacy_updated_at) "
-            "SELECT ?, tool_name, feature_name, level, updated_at FROM security_permissions "
-            "WHERE tool_name = ? AND feature_name IN (?, ?) AND level IN (?, ?) "
-            "ON CONFLICT(feature_name, tool_name, legacy_feature_name) DO UPDATE SET "
-            "legacy_level = excluded.legacy_level, legacy_updated_at = excluded.legacy_updated_at",
-            [(name, tool_name, *_LEGACY_PROXY_PERMISSION_GROUPS,
-              PermissionLevel.DENY.value, PermissionLevel.ALWAYS_ASK.value)
-             for name in feature_names],
-        )
+        for tool, legacy, level, revision in await self._legacy_restrictions(db):
+            if tool == tool_name:
+                for name in feature_names:
+                    await db.insert(
+                        "security_proxy_permission_reconciliations",
+                        "feature_name, tool_name, legacy_feature_name, legacy_level, legacy_updated_at",
+                        (name, tool, legacy, level, revision),
+                        conflict="feature_name, tool_name, legacy_feature_name",
+                        assignments="legacy_level = excluded.legacy_level, "
+                                    "legacy_updated_at = excluded.legacy_updated_at",
+                    )
 
     async def get_permission(
         self,
@@ -1060,6 +932,10 @@ class PermissionStore:
         """
         key = f"{feature_name}.{tool_name}"
 
+        self._database.validate()
+        # Validate current native authority even before using in-memory grants.
+        if self.owner_scope is not None:
+            await self._load_global_auto_always()
         # Session override takes priority.
         if key in self._session_overrides:
             return self._apply_global_auto_mode(self._session_overrides[key])
@@ -1131,13 +1007,11 @@ class PermissionStore:
         # ``computer_use`` ↔ ``ComputerUseFeature``).
         names = self.feature_name_variants(feature_name)
         placeholders = ",".join(["?"] * len(names))
-        query = (
-            f"SELECT level FROM security_permissions "
-            f"WHERE feature_name IN ({placeholders}) AND tool_name = ?"
-        )
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute(query, (*names, tool_name))
-            rows = await cursor.fetchall()
+        async with self._database.transaction() as db:
+            rows = await db.select(
+                "security_permissions", "level",
+                f"feature_name IN ({placeholders}) AND tool_name = ?", (*names, tool_name),
+            )
         levels: List[PermissionLevel] = []
         for row in rows:
             try:
@@ -1168,13 +1042,12 @@ class PermissionStore:
             if f"{name}.{tool_name}" in self._session_overrides
         ]
         placeholders = ",".join("?" for _ in names)
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute(
-                f"SELECT feature_name, level, origin FROM security_permissions "
-                f"WHERE feature_name IN ({placeholders}) AND tool_name = ? ORDER BY feature_name",
-                (*names, tool_name),
+        async with self._database.transaction(readonly=True) as db:
+            rows = await db.select(
+                "security_permissions", "feature_name, level, origin",
+                f"feature_name IN ({placeholders}) AND tool_name = ?",
+                (*names, tool_name), tail="ORDER BY feature_name",
             )
-            rows = await cursor.fetchall()
         settings.extend(
             PermissionSetting(name, tool_name, _stored_level(level), STORED_ROW, _stored_origin(origin))
             for name, level, origin in rows
@@ -1270,14 +1143,16 @@ class PermissionStore:
         key = f"{feature_name}.{tool_name}"
 
         if scope == "session":
+            if self.owner_scope is not None:
+                await self._load_global_auto_always()
             self._session_overrides[key] = level
             logger.info(f"Set session permission: {key} = {level.value}")
 
         elif scope == "always":
             aliases = sorted(variants) if operator_edit else []
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._database.transaction(write=True) as db:
                 await self._write_permission(db, feature_name, tool_name, level, reason, aliases, origin)
-                await db.commit()
+
 
             for name in aliases:
                 self._session_overrides.pop(f"{name}.{tool_name}", None)
@@ -1286,32 +1161,26 @@ class PermissionStore:
         # scope == "once" - no storage, just allow this execution
 
     async def _write_permission(
-        self, db: aiosqlite.Connection, feature_name: str, tool_name: str,
+        self, db: PermissionTransaction, feature_name: str, tool_name: str,
         level: PermissionLevel, reason: str | None, aliases: list[str],
         origin: Optional[PermissionOrigin],
     ) -> None:
-        """Write one decision on the caller's transaction, including operator aliases.
-
-        Every row written takes ``origin``; none keeps the origin it had.
-        """
+        """Replace both decision and origin on the caller's scoped transaction."""
         origin_value = origin.value if origin is not None else None
-        await db.execute("""
-            INSERT INTO security_permissions
-            (feature_name, tool_name, level, reason, origin, updated_at)
-            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(feature_name, tool_name)
-            DO UPDATE SET level = excluded.level,
-                          reason = excluded.reason,
-                          origin = excluded.origin,
-                          updated_at = CURRENT_TIMESTAMP
-        """, (feature_name, tool_name, level.value, reason, origin_value))
+        await db.insert(
+            "security_permissions", "feature_name, tool_name, level, reason, origin",
+            (feature_name, tool_name, level.value, reason, origin_value), conflict="feature_name, tool_name",
+            assignments=(
+                "level = excluded.level, reason = excluded.reason, origin = excluded.origin, "
+                "updated_at = CURRENT_TIMESTAMP"
+            ),
+        )
         if aliases:
             placeholders = ",".join("?" for _ in aliases)
-            await db.execute(
-                f"UPDATE security_permissions SET level = ?, reason = ?, origin = ?, "
-                f"updated_at = CURRENT_TIMESTAMP WHERE feature_name IN ({placeholders}) "
-                "AND tool_name = ?",
-                (level.value, reason, origin_value, *aliases, tool_name),
+            await db.update(
+                "security_permissions", "level = ?, reason = ?, origin = ?, updated_at = CURRENT_TIMESTAMP",
+                (level.value, reason, origin_value), f"feature_name IN ({placeholders}) AND tool_name = ?",
+                (*aliases, tool_name),
             )
             await self._record_legacy_proxy_revisions(db, aliases, tool_name)
 
@@ -1331,12 +1200,15 @@ class PermissionStore:
                 raise PermissionChangeRefused("Unknown permission level.") from None
             if proposed[name] is PermissionLevel.SESSION:
                 raise PermissionChangeRefused("Choose a persistent permission level.")
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._database.transaction() as db:
             return await self._permission_plan(db, feature, proposed)
 
     async def _permission_plan(
-        self, db: aiosqlite.Connection, feature: str, proposed: dict[str, PermissionLevel],
+        self, db: PermissionTransaction, feature: str, proposed: dict[str, PermissionLevel],
     ) -> PermissionPlan:
+        if db.hosted:
+            revision = next(self._auto_sequence)
+            self._publish_global_auto_always(revision, await self._read_global_auto_always(db))
         variants = self.feature_name_variants(feature)
         try:
             _require_editable_permission_group(variants)
@@ -1345,13 +1217,15 @@ class PermissionStore:
         aliases = tuple(sorted(variants))
         groups = ",".join("?" for _ in aliases)
         tools = ",".join("?" for _ in proposed)
-        cursor = await db.execute(
-            f"SELECT feature_name, tool_name, level FROM security_permissions "
-            f"WHERE feature_name IN ({groups}) AND tool_name IN ({tools}) ORDER BY feature_name",
-            (*aliases, *proposed),
+        stored = await db.select(
+            "security_permissions", "feature_name, tool_name, level, origin",
+            f"feature_name IN ({groups}) AND tool_name IN ({tools})",
+            (*aliases, *proposed), tail="ORDER BY feature_name",
         )
         rows = {name: {} for name in proposed}
-        for owner, name, level in await cursor.fetchall():
+        origins = {name: [] for name in proposed}
+        for owner, name, level, origin in stored:
+            origins[name].append(origin)
             try:
                 rows[name][owner] = PermissionLevel(level)
             except ValueError:
@@ -1370,8 +1244,9 @@ class PermissionStore:
                 name, tuple(levels.items()), level, enforced,
                 self._apply_global_auto_mode(_resolve_levels(list(levels.values()))),
                 self._apply_global_auto_mode(level),
+                tuple(origins[name]),
             ))
-        plan = PermissionPlan(feature, aliases, self.get_global_auto_mode_scope(), tuple(edits))
+        plan = PermissionPlan(feature, aliases, self.get_global_auto_mode_scope(), tuple(edits), self.owner_scope)
         self._check_permission_context(plan)
         return plan
 
@@ -1394,8 +1269,7 @@ class PermissionStore:
     ) -> None:
         """Compare and commit a reviewed batch with its target audit in one transaction."""
         proposed = {edit.tool: edit.proposed for edit in plan.edits}
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+        async with self._audit_writer() as db:
             observed = await self._permission_plan(db, plan.feature, proposed)
             if observed != plan:
                 raise PermissionChangeRefused("Permissions changed during review. Ask again.")
@@ -1410,6 +1284,7 @@ class PermissionStore:
                 if (
                     tuple(owner for owner, _ in original.rows) != tuple(owner for owner, _ in edit.rows)
                     or any(level != edit.proposed for _, level in edit.rows)
+                    or any(origin is not None for origin in edit.origins)
                     or edit.effective != original.effective_after
                 ):
                     raise PermissionChangeRefused("The permission change could not be verified.")
@@ -1418,10 +1293,10 @@ class PermissionStore:
                 "applied", "once",
                 summarize_args({**context, "changes": plan.preview()}, max_length=APPROVAL_PREVIEW_LIMIT),
             )
-            # The host may replace a peer or change in-memory policy during SQLite I/O.
+            # The host may replace a peer or change in-memory policy during database I/O.
             self._check_permission_context(plan)
             validate()
-            await db.commit()
+
 
     async def set_feature_permission(
         self,
@@ -1486,14 +1361,11 @@ class PermissionStore:
         Returns:
             List of FeaturePermissions with tools and rollup states
         """
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute("""
-                SELECT feature_name, tool_name, level, reason, created_at, updated_at
-                FROM security_permissions
-                ORDER BY feature_name, tool_name
-            """)
-            rows = await cursor.fetchall()
+        async with self._database.transaction() as db:
+            rows = await db.records(
+                "security_permissions", "feature_name, tool_name, level, reason, created_at, updated_at",
+                tail="ORDER BY feature_name, tool_name",
+            )
 
         # Group by feature
         features_dict: Dict[str, List[ToolPermission]] = {}
@@ -1580,25 +1452,12 @@ class PermissionStore:
         envelope rows are still in the audit log, and an exclusion built only
         from what is loaded now would stop covering them.
         """
-        async with aiosqlite.connect(self.db_path) as db:
-            # Snapshot, then discard only what was written: a name marked
-            # while the executemany/commit awaits were in flight is still
-            # dirty and goes out with the next flush. Clearing the whole set
-            # dropped it, and a feature removed before the next boot would then
-            # have its envelope rows read as prior actions.
-            pending = sorted(self._dispatch_entries_dirty)
-            if pending:
-                await db.executemany(
-                    "INSERT OR IGNORE INTO security_dispatch_entries "
-                    "(tool_name) VALUES (?)",
-                    [(name,) for name in pending],
-                )
-                await db.commit()
-                self._dispatch_entries_dirty.difference_update(pending)
-            cursor = await db.execute(
-                "SELECT tool_name FROM security_dispatch_entries"
-            )
-            rows = await cursor.fetchall()
+        # Only retire names from this snapshot after a successful commit.
+        pending = sorted(self._dispatch_entries_dirty)
+        async with self._database.transaction(write=bool(pending)) as db:
+            await db.register_dispatch_entries(pending)
+            rows = await db.select("security_dispatch_entries", "tool_name")
+        self._dispatch_entries_dirty.difference_update(pending)
         self._dispatch_entries.update(r[0] for r in rows)
         return frozenset(self._dispatch_entries)
 
@@ -1632,7 +1491,7 @@ class PermissionStore:
                 approval forever, because plain registration is INSERT-OR-IGNORE
                 and ``get_permission`` returns persisted rows before defaults.
         """
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._database.transaction(write=True) as db:
             if hardened:
                 # Force-upgrade incompatible pre-existing rows (any casing /
                 # alias variant) while preserving the reviewed harder choices
@@ -1651,24 +1510,18 @@ class PermissionStore:
                 names = sorted(self.feature_name_variants(feature_name))
                 name_placeholders = ",".join(["?"] * len(names))
                 preserved_placeholders = ",".join(["?"] * len(preserved))
-                await db.execute(
-                    f"""
-                    UPDATE security_permissions
-                    SET level = ?, origin = ?, updated_at = CURRENT_TIMESTAMP
-                    WHERE feature_name IN ({name_placeholders})
-                      AND tool_name = ?
-                      AND level NOT IN ({preserved_placeholders})
-                    """,
-                    (default_level.value, PermissionOrigin.REGISTERED_DEFAULT.value,
-                     *names, tool_name, *preserved),
+                await db.update(
+                    "security_permissions", "level = ?, origin = ?, updated_at = CURRENT_TIMESTAMP",
+                    (default_level.value, PermissionOrigin.REGISTERED_DEFAULT.value),
+                    f"feature_name IN ({name_placeholders}) AND tool_name = ? "
+                    f"AND level NOT IN ({preserved_placeholders})", (*names, tool_name, *preserved),
                 )
-            await db.execute("""
-                INSERT OR IGNORE INTO security_permissions
-                (feature_name, tool_name, level, origin)
-                VALUES (?, ?, ?, ?)
-            """, (feature_name, tool_name, default_level.value, PermissionOrigin.REGISTERED_DEFAULT.value))
-            await db.commit()
-            self._registered_defaults[feature_name, tool_name] = default_level if hardened else None
+            await db.insert(
+                "security_permissions", "feature_name, tool_name, level, origin",
+                (feature_name, tool_name, default_level.value, PermissionOrigin.REGISTERED_DEFAULT.value),
+                ignore=True,
+            )
+        self._registered_defaults[feature_name, tool_name] = default_level if hardened else None
 
     async def log_decision(
         self,
@@ -1695,34 +1548,94 @@ class PermissionStore:
                 written to the row's ``grant_key``, ``grant_level`` and
                 ``grant_source``. None leaves all three NULL.
         """
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._audit_writer() as db:
             row_id = await self._insert_decision(
                 db, feature_name, tool_name, action, decision, user_choice, args_summary, grant,
             )
-            await db.commit()
+
             return row_id
 
-    @staticmethod
+    def allows_raw_audit(self) -> bool:
+        """Resolve the active policy on every use, including after a mode change."""
+        return self._database.allows_raw_audit()
+
+    @asynccontextmanager
+    async def _audit_writer(self) -> AsyncIterator[PermissionTransaction]:
+        # Acquire the shared gate before opening the storage transaction.
+        async with self._database.audit_gate(), self._database.transaction(write=True) as db:
+            yield db
+
+    @asynccontextmanager
+    async def _audit_reader(self) -> AsyncIterator[PermissionTransaction]:
+        self._database.require_raw_audit()
+        async with self._database.audit_gate(), self._database.transaction(readonly=True) as db:
+            self._database.require_raw_audit()
+            yield db
+        self._database.require_raw_audit()
+
     async def _insert_decision(
-        db: aiosqlite.Connection, feature_name: str, tool_name: str, action: str,
+        self, db: PermissionTransaction, feature_name: str, tool_name: str, action: str,
         decision: str, user_choice: str | None, args_summary: str | None,
         grant: Optional[ToolGrant] = None,
     ) -> int:
-        if private_capability_tool_name(tool_name):
+        db.raw_audit = self.allows_raw_audit()
+        if not db.raw_audit:
+            args_summary = user_choice = None
+        elif private_capability_tool_name(tool_name):
             args_summary = '{"_private_capability": true}'
         # Write an explicit canonical UTC ISO-8601 stamp rather than relying
         # on the column's CURRENT_TIMESTAMP default (which is space-separated,
         # offset-less, and sorts incorrectly against the ISO timestamps other
         # audit sources emit — F092).
-        cursor = await db.execute("""
-            INSERT INTO security_audit_log
-            (feature_name, tool_name, action, decision, user_choice, args_summary, created_at,
-             grant_key, grant_level, grant_source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (feature_name, tool_name, action, decision, user_choice,
-              args_summary, utc_now_iso(),
-              *((grant.key, grant.level, grant.source) if grant is not None else (None, None, None))))
-        return cursor.lastrowid
+        fields = self._DECISION_FIELDS
+        values = (feature_name, tool_name, action, decision, user_choice, args_summary, utc_now_iso())
+        values += (grant.key, grant.level, grant.source) if grant is not None else (None, None, None)
+        if db.hosted:
+            # Same masked projection as the SQLite scalar. Never fold unredacted input.
+            fields += ", folded_args, folded_tool"
+            values += (fold_stored_summary(args_summary), fold_stored_summary(tool_name))
+        return await db.insert("security_audit_log", fields, values, returning=True)
+
+    _DECISION_FIELDS = (
+        "feature_name, tool_name, action, decision, user_choice, args_summary, created_at, "
+        "grant_key, grant_level, grant_source"
+    )
+    _AUDIT_FIELDS = "id, " + _DECISION_FIELDS
+
+    async def audit_row_count(self, since: str | None = None) -> int:
+        """Count entries after the cursor without fetching any user content."""
+        async with self._database.transaction(readonly=True) as db:
+            if not since:
+                return (await db.select("security_audit_log", "COUNT(*)"))[0][0]
+            boundary = normalize_audit_timestamp(since)
+            if not db.hosted:
+                stamps = await db.select("security_audit_log", "created_at")
+                return sum(normalize_audit_timestamp(stamp) > boundary for (stamp,) in stamps)
+            rows = await db.select("security_audit_log", "COUNT(*)", "created_at > ?", (boundary,))
+            return rows[0][0]
+
+    async def audit_rows_for_anchor(self) -> list[dict]:
+        """Raw, ordered input for the internal anchor. Preserve existing timestamp bytes."""
+        async with self._audit_reader() as db:
+            rows = await db.records("security_audit_log", self._AUDIT_FIELDS, tail="ORDER BY id")
+        # Pre-grant anchors covered the original field set. Include all three
+        # fields if any is populated so partial evidence cannot disappear.
+        for row in rows:
+            grant = _grant_fields(row)
+            if all(value is None for value in grant.values()):
+                for key in grant:
+                    del row[key]
+        return rows
+
+    async def audit_decisions_since(self, cutoff: str) -> list[str]:
+        """Expose decisions alone to the wellness checkpoint."""
+        async with self._database.transaction(readonly=True) as db:
+            boundary = normalize_audit_timestamp(cutoff)
+            if not db.hosted:
+                rows = await db.select("security_audit_log", "decision, created_at")
+                return [decision for decision, stamp in rows if normalize_audit_timestamp(stamp) >= boundary]
+            rows = await db.select("security_audit_log", "decision", "created_at >= ?", (boundary,))
+        return [row[0] for row in rows]
 
     async def get_audit_log(self, limit: int = 50) -> List[Dict]:
         """
@@ -1734,21 +1647,11 @@ class PermissionStore:
         Returns:
             List of audit log entries (most recent first)
         """
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            # Order by the autoincrement id (insertion order ≈ chronological)
-            # rather than created_at: legacy rows may carry a space-separated
-            # timestamp that sorts incorrectly against ISO rows (F092), and id
-            # ordering is format-agnostic and stable.
-            cursor = await db.execute("""
-                SELECT id, feature_name, tool_name, action, decision,
-                       user_choice, args_summary, created_at,
-                       grant_key, grant_level, grant_source
-                FROM security_audit_log
-                ORDER BY id DESC
-                LIMIT ?
-            """, (limit,))
-            rows = await cursor.fetchall()
+        async with self._audit_reader() as db:
+            # Stable for legacy rows with mixed timestamp formats (F092).
+            rows = await db.records(
+                "security_audit_log", self._AUDIT_FIELDS, params=(limit,), tail="ORDER BY id DESC LIMIT ?",
+            )
 
         return [
             {
@@ -1816,11 +1719,12 @@ class PermissionStore:
         # 0.7 s for a full scan of 86,000 rows with an eighth of them
         # truncated (repair costs more than a parse), and under 2 s if every
         # row is — this table has no index for LIKE anyway.
+        args, tool = (
+            ("folded_args", "folded_tool") if self.owner_scope is not None
+            else ("py_fold(args_summary)", "py_fold(tool_name)")
+        )
         clauses = [
-            (
-                "(py_fold(args_summary) LIKE ? ESCAPE '\\' "
-                "OR py_fold(tool_name) LIKE ? ESCAPE '\\')"
-            ),
+            f"({args} LIKE ? ESCAPE '\\' OR {tool} LIKE ? ESCAPE '\\')",
             # A dispatch is a REQUEST, not an action. ``SecurityHook`` also
             # runs on PRE_SUBAGENT_CALL, so a feature-as-subagent dispatch
             # writes a row carrying the whole task text — including, when the
@@ -1934,6 +1838,7 @@ class PermissionStore:
             days: Only rows from the last N days.
             limit: Maximum rows returned, newest first.
         """
+        self._database.require_raw_audit()
         needle = (query or "").strip()
         if not needle:
             return [], False
@@ -1949,30 +1854,13 @@ class PermissionStore:
         # signal, read from the same statement rather than a racing COUNT.
         params.append(int(limit) + 1)
 
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            # The fold has to happen inside the query: SQLite cannot express
-            # it, so Python is registered as a scalar function on this
-            # connection. Deterministic, so SQLite may cache per-value.
-            await db.create_function(
-                "py_fold", 1, fold_stored_summary, deterministic=True
+        async with self._audit_reader() as db:
+            await db.enable_search(fold_stored_summary)
+            rows = await db.records(
+                "security_audit_log",
+                self._DECISION_FIELDS,
+                where, tuple(params), tail="ORDER BY id DESC LIMIT ?",
             )
-            # id DESC for the same reason get_audit_log uses it: legacy rows
-            # carry a space-separated timestamp that sorts incorrectly against
-            # the ISO ones (F092), and id ordering is format-agnostic.
-            cursor = await db.execute(
-                f"""
-                SELECT feature_name, tool_name, action, decision,
-                       user_choice, args_summary, created_at,
-                       grant_key, grant_level, grant_source
-                FROM security_audit_log
-                WHERE {where}
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                tuple(params),
-            )
-            rows = await cursor.fetchall()
 
         has_more = len(rows) > int(limit)
         rows = rows[: int(limit)]
@@ -2005,24 +1893,11 @@ class PermissionStore:
 
     async def list_auto_approve_rules(self) -> List[Dict]:
         """Return the dynamic (DB-backed) auto-approve rules."""
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute("""
-                SELECT id, agent, pattern, repo_scope, added_by, created_at
-                FROM auto_approve_rules ORDER BY created_at DESC
-            """)
-            rows = await cursor.fetchall()
-        return [
-            {
-                "id": r["id"],
-                "agent": r["agent"],
-                "pattern": r["pattern"],
-                "repo_scope": r["repo_scope"],
-                "added_by": r["added_by"],
-                "created_at": r["created_at"],
-            }
-            for r in rows
-        ]
+        async with self._database.transaction() as db:
+            return await db.records(
+                "auto_approve_rules", "id, agent, pattern, repo_scope, added_by, created_at",
+                tail="ORDER BY created_at DESC, id DESC",
+            )
 
     async def add_auto_approve_rule(
         self,
@@ -2037,13 +1912,11 @@ class PermissionStore:
         This is what the Mews "Approve-and-remember" button calls. Revoke
         by deleting the row (:meth:`remove_auto_approve_rule`).
         """
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("""
-                INSERT OR IGNORE INTO auto_approve_rules
-                (agent, pattern, repo_scope, added_by)
-                VALUES (?, ?, ?, ?)
-            """, (agent, pattern, repo_scope, added_by))
-            await db.commit()
+        async with self._database.transaction(write=True) as db:
+            await db.insert(
+                "auto_approve_rules", "agent, pattern, repo_scope, added_by",
+                (agent, pattern, repo_scope, added_by), ignore=True,
+            )
         logger.info(
             "auto_approve: remembered rule (agent=%s, repo=%s) added_by=%s",
             agent or "*", repo_scope or "*", added_by or "?",
@@ -2051,12 +1924,8 @@ class PermissionStore:
 
     async def remove_auto_approve_rule(self, rule_id: int) -> bool:
         """Revoke a dynamic rule. Returns True if a row was deleted."""
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute(
-                "DELETE FROM auto_approve_rules WHERE id = ?", (rule_id,)
-            )
-            await db.commit()
-            return cursor.rowcount > 0
+        async with self._database.transaction(write=True) as db:
+            return await db.delete("auto_approve_rules", "id = ?", (rule_id,)) > 0
 
     async def log_auto_approve(
         self,
@@ -2076,43 +1945,36 @@ class PermissionStore:
         invocation can never execute without an audit trail. ``exit_code``
         is filled in by :meth:`finalize_auto_approve` once the tool exits.
         """
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute("""
-                INSERT INTO auto_approve_audit
-                (agent_did, agent_name, feature_name, tool_name, command,
-                 pattern, repo_scope, rule_source, decision)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'auto_approved')
-            """, (
-                agent_did, agent_name, feature_name, tool_name, command,
-                pattern, repo_scope, rule_source,
-            ))
-            await db.commit()
-            return int(cursor.lastrowid)
+        async with self._audit_writer() as db:
+            db.raw_audit = self.allows_raw_audit()
+            details = (agent_did, agent_name, command, pattern, repo_scope, rule_source)
+            if not db.raw_audit:
+                details = (None,) * len(details)
+            return await db.insert(
+                "auto_approve_audit",
+                "feature_name, tool_name, agent_did, agent_name, command, pattern, repo_scope, rule_source",
+                (feature_name, tool_name, *details),
+                returning=True,
+            )
 
     async def finalize_auto_approve(
         self, audit_id: int, exit_code: int
     ) -> None:
         """Stamp the real exit code + completion time on a phase-1 row."""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("""
-                UPDATE auto_approve_audit
-                SET exit_code = ?, completed_at = CURRENT_TIMESTAMP
-                WHERE id = ? AND completed_at IS NULL
-            """, (exit_code, audit_id))
-            await db.commit()
+        async with self._database.transaction(write=True) as db:
+            await db.update(
+                "auto_approve_audit", "exit_code = ?, completed_at = CURRENT_TIMESTAMP", (exit_code,),
+                "id = ? AND completed_at IS NULL", (audit_id,),
+            )
 
     async def get_auto_approve_audit(self, limit: int = 50) -> List[Dict]:
         """Recent auto-approve audit rows (most recent first)."""
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute("""
-                SELECT id, agent_did, agent_name, feature_name, tool_name,
-                       command, pattern, repo_scope, rule_source, decision,
-                       exit_code, created_at, completed_at
-                FROM auto_approve_audit ORDER BY created_at DESC LIMIT ?
-            """, (limit,))
-            rows = await cursor.fetchall()
-        return [dict(r) for r in rows]
+        async with self._audit_reader() as db:
+            return await db.records(
+                "auto_approve_audit", "id, agent_did, agent_name, feature_name, tool_name, command, "
+                "pattern, repo_scope, rule_source, decision, exit_code, created_at, completed_at",
+                params=(limit,), tail="ORDER BY created_at DESC, id DESC LIMIT ?",
+            )
 
     def clear_session_overrides(self) -> None:
         """Clear session-scoped overrides and the session tier of global Auto.
@@ -2158,22 +2020,47 @@ class PermissionStore:
             )
 
         if scope == "off":
+            # Withdraw local authority before waiting for storage. Neither
+            # an older observation nor a late writer return may resurrect it.
+            # A failed delete still raises and needs a persistent retry.
             self._global_auto_session = False
-            self._global_auto_always = False
-            await self._delete_global_auto_always()
-        elif scope == "session":
-            self._global_auto_session = True
-            self._global_auto_always = False
-            await self._delete_global_auto_always()
-        else:  # always
-            self._global_auto_always = True
-            await self._persist_global_auto_always()
+            self._auto_committed = next(self._auto_sequence)
+            self._publish_global_auto_always(self._auto_committed, False)
+
+        async with self._database.transaction(write=True) as db:
+            if scope == "always":
+                await db.insert(
+                    "security_global_settings", "key, value", ("global_auto_always", "1"),
+                    conflict="key", assignments="value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+                )
+            else:
+                await db.delete("security_global_settings", "key = ?", ("global_auto_always",))
+            # Capture writer order while the DB still holds the owner lock.
+            # Pool release can return in a different order than commit.
+            revision = next(self._auto_sequence)
+        if revision < self._auto_committed:
+            return
+        self._auto_committed = revision
+        self._global_auto_session = scope == "session"
+        enabled = scope == "always"
+        # An intervening refresh may have seen the pre-commit value or a
+        # newer write from another runtime. Resolve disagreement from storage
+        # after releasing the writer lock. Never grant Auto while uncertain.
+        conflict = self._auto_published > revision and self._global_auto_always != enabled
+        self._publish_global_auto_always(next(self._auto_sequence), enabled and not conflict)
+        if conflict:
+            await self._load_global_auto_always()
 
         logger.warning("Global security Auto mode set to scope=%s", scope)
 
     def get_global_auto_mode(self) -> bool:
         """Return whether global Auto mode is effectively enabled (either tier)."""
         return self._global_auto_mode
+
+    async def read_global_auto_mode_scope(self) -> str:
+        """Read current persisted policy before presenting an effective tier."""
+        await self._load_global_auto_always()
+        return self.get_global_auto_mode_scope()
 
     def get_global_auto_mode_scope(self) -> str:
         """Return the effective global Auto tier: 'always', 'session', or 'off'."""
@@ -2183,38 +2070,25 @@ class PermissionStore:
             return "session"
         return "off"
 
+    @staticmethod
+    async def _read_global_auto_always(db: PermissionTransaction) -> bool:
+        rows = await db.select("security_global_settings", "value", "key = ?", ("global_auto_always",))
+        return bool(rows) and rows[0][0] == "1"
+
     async def _load_global_auto_always(self) -> None:
         """Rehydrate the persistent global Auto tier from storage."""
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute(
-                "SELECT value FROM security_global_settings WHERE key = ?",
-                ("global_auto_always",),
-            )
-            row = await cursor.fetchone()
-        self._global_auto_always = bool(row) and row[0] == "1"
-        if self._global_auto_always:
+        async with self._database.transaction() as db:
+            revision = next(self._auto_sequence)
+            enabled = await self._read_global_auto_always(db)
+        self._publish_global_auto_always(revision, enabled)
+
+    def _publish_global_auto_always(self, revision: int, enabled: bool) -> None:
+        if revision <= self._auto_published:
+            return
+        self._auto_published = revision
+        self._global_auto_always = enabled
+        if self._global_auto_always and not self._initialized:
             logger.warning("Persistent global security Auto mode rehydrated (always)")
-
-    async def _persist_global_auto_always(self) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                """
-                INSERT INTO security_global_settings (key, value, updated_at)
-                VALUES (?, '1', CURRENT_TIMESTAMP)
-                ON CONFLICT(key) DO UPDATE SET value = '1',
-                                               updated_at = CURRENT_TIMESTAMP
-                """,
-                ("global_auto_always",),
-            )
-            await db.commit()
-
-    async def _delete_global_auto_always(self) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "DELETE FROM security_global_settings WHERE key = ?",
-                ("global_auto_always",),
-            )
-            await db.commit()
 
     def __repr__(self) -> str:
         return (
