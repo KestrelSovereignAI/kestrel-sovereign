@@ -18,6 +18,7 @@ from kestrel_sovereign.endpoints.agent_helpers import (
     require_security_operator,
     require_security_policy_authority,
 )
+from kestrel_sovereign.features.security.permission_storage import AuditPrivacyError
 from kestrel_sovereign.features.security.permissions import RetiredPermissionGroupError, UnknownFeatureError
 from kestrel_sovereign.features.security.policy_authority import (
     DECIDER_REFUSAL_CODES,
@@ -398,9 +399,9 @@ async def get_auto_mode(request: Request):
     earlier constitutional, honesty, and security hooks do not flag.
     """
     security = get_security_feature(request)
-    scope = security.permission_store.get_global_auto_mode_scope()
+    scope = await security.permission_store.read_global_auto_mode_scope()
     return AutoModeResponse(
-        enabled=security.permission_store.get_global_auto_mode(),
+        enabled=scope != "off",
         scope=scope,
         warning=_auto_mode_warning(scope),
     )
@@ -446,7 +447,7 @@ async def set_auto_mode(request: Request, data: AutoModeRequest):
     if producer is not None and hasattr(producer, "enqueue_auto_mode"):
         producer.enqueue_auto_mode(scope)
     return AutoModeResponse(
-        enabled=security.permission_store.get_global_auto_mode(),
+        enabled=scope != "off",
         scope=scope,
         warning=_auto_mode_warning(scope),
     )
@@ -592,7 +593,10 @@ async def get_audit_log(request: Request, limit: int = Query(50, ge=1, le=500)):
     """
     security = get_security_feature(request)
 
-    logs = await security.permission_store.get_audit_log(limit)
+    try:
+        logs = await security.permission_store.get_audit_log(limit)
+    except AuditPrivacyError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
 
     return AuditLogResponse(
         logs=[
@@ -697,5 +701,8 @@ async def get_auto_approve_audit(
     """Recent auto-approved invocations — the 'no silent runs' record
     (command, agent DID, timestamp, exit code)."""
     security = get_security_feature(request)
-    rows = await security.permission_store.get_auto_approve_audit(limit)
+    try:
+        rows = await security.permission_store.get_auto_approve_audit(limit)
+    except AuditPrivacyError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     return {"audit": rows, "count": len(rows)}

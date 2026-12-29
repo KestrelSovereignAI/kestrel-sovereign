@@ -304,15 +304,11 @@ def test_security_approve_serializes_awaiter_gone_flag():
         _restore_app(app, original)
 
 
-def test_security_global_auto_mode_endpoints_support_scopes():
+def test_security_global_auto_mode_endpoints_support_scopes(tmp_path):
     security_feature = _make_security_feature()
-    # GET reflects current scope (off); POST(always) flips effective state on.
-    security_feature.permission_store.get_global_auto_mode.side_effect = [False, True]
-    security_feature.permission_store.get_global_auto_mode_scope.side_effect = [
-        "off",       # GET
-        "always",    # POST: log_decision read
-        "always",    # POST: response read
-    ]
+    store = PermissionStore(str(tmp_path / "permissions.db"))
+    asyncio.run(store.initialize())
+    security_feature.permission_store = store
     agent = MagicMock(features={"SecurityFeature": security_feature})
 
     app, original = _prepare_app(agent)
@@ -335,8 +331,9 @@ def test_security_global_auto_mode_endpoints_support_scopes():
         assert enable_response.json()["enabled"] is True
         assert enable_response.json()["scope"] == "always"
         assert "survives page refresh and server restart" in enable_response.json()["warning"]
-        security_feature.permission_store.set_global_auto_mode_scope.assert_awaited_once_with("always")
-        security_feature.permission_store.log_decision.assert_awaited_once()
+        assert asyncio.run(store.read_global_auto_mode_scope()) == "always"
+        (entry,) = asyncio.run(store.get_audit_log())
+        assert entry["decision"] == "global_auto_always"
     finally:
         _restore_app(app, original)
 

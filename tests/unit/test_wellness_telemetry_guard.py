@@ -49,6 +49,7 @@ def _make_db(table_exists_map=None, fetchall_data=None, fetchone_data=None):
 def _make_agent(db=None, agent_id="test-agent"):
     """Create a mock KestrelAgent."""
     agent = MagicMock()
+    agent.did = agent_id
     agent.agent_id = agent_id
 
     storage = MagicMock()
@@ -287,7 +288,6 @@ class TestWellnessToolsAreReadOnly:
         db = _make_db(
             table_exists_map={
                 "wellness_checkpoints": True,
-                "security_audit_log": True,
                 "conversation_history": True,
                 "memory_episodes": True,
             },
@@ -395,7 +395,6 @@ class TestWellnessExportDoesNotInject:
         db = _make_db(
             table_exists_map={
                 "wellness_checkpoints": True,
-                "security_audit_log": True,
                 "conversation_history": True,
                 "memory_episodes": True,
             },

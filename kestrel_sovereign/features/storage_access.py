@@ -9,7 +9,10 @@ properties, which emit warnings and bypass the privacy API by accident.
 from __future__ import annotations
 
 import inspect
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from kestrel_sovereign.features.security.permissions import PermissionStore
 
 _MISSING = object()
 
@@ -79,6 +82,7 @@ def resolve_scoped_agent_did(agent: Any) -> str:
 
     The guard for the sites that scope a shared table to the calling agent
     and route through it: the consent log and audit anchors (#3229/#3230),
+    the hosted permission store and wellness checkpoints,
     observability (#3215), the ``!tasks`` command, and since #3246 the
     native operator task inbox's recipient (``endpoints/task_inbox``),
     the native outbound sender (``features/peers``),
@@ -135,6 +139,32 @@ def resolve_scoped_agent_did(agent: Any) -> str:
     if not isinstance(did, str) or not did:
         raise AgentIdentityUnavailable("agent identity unavailable")
     return did
+
+
+def resolve_audit_binding(agent: Any, did: str) -> tuple[PermissionStore | None, str]:
+    """Bind both the input log and its derived records to the same owner.
+
+    Standalone anchors and checkpoints keep their existing DID key. Hosted
+    records use the store's durable owner scope, so a later user of the same
+    DID cannot read an earlier owner's records. Never open a replacement
+    database to serve a read when the security feature is absent.
+    """
+    from kestrel_sovereign.execution_custody import ExecutionAuthorityError
+    from kestrel_sovereign.features.security.permissions import PermissionStore
+
+    if did != resolve_scoped_agent_did(agent):
+        raise ExecutionAuthorityError("audit owner changed")
+    features = _safe_attr(agent, "features") or {}
+    security = features.get("SecurityFeature") or features.get("Security")
+    store = _safe_attr(security, "permission_store")
+    if store is None:
+        if PermissionStore.requires_host_scope(agent):
+            raise ExecutionAuthorityError("hosted audit store unavailable")
+        return None, did
+    if not isinstance(store, PermissionStore):
+        raise ExecutionAuthorityError("invalid audit store")
+    store.require_owner(agent)
+    return store, store.owner_scope if store.owner_scope is not None else did
 
 
 def resolve_workflow_owner_did(identity: Any) -> Optional[str]:
