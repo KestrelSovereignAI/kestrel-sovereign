@@ -155,7 +155,8 @@ async def generate_private_reply(
     """Use an untrusted channel source and the native agent's journal and process_input."""
     event = work.turn.event
     if (
-        not isinstance(event, IncomingText)
+        not work.turn.requires_model
+        or not isinstance(event, IncomingText)
         or work.state != "queued"
         or agent.did != work.turn.route.did
         or not event.text.strip()
