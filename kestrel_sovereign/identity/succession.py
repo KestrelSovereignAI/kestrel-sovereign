@@ -77,6 +77,7 @@ from kestrel_sovereign.security.crypto_suite import (
 from kestrel_sovereign.security.signature_verification import (
     decode_verification_method_key,
     index_verification_methods,
+    policy_for_trusted_methods,
     verify_signature_entries,
 )
 from kestrel_sovereign.security.verify_policy import (
@@ -696,8 +697,9 @@ def _adaptive_predecessor_policy(
     DID document (the source of truth) instead of the embedded subset.
 
     Rule applied to whichever VM set is authoritative:
-    - any PQ-classified suite present → ``HYBRID_REQUIRED``
-    - otherwise → ``LEGACY_ALLOWED``
+    :func:`security.signature_verification.policy_for_trusted_methods`.
+    A post-quantum key or an unreadable set means ``HYBRID_REQUIRED``;
+    otherwise ``LEGACY_ALLOWED``.
     """
     # For did:web predecessors with a resolver, use the resolved doc's
     # VMs as the source of truth rather than the embedded subset.
@@ -716,17 +718,9 @@ def _adaptive_predecessor_policy(
             if isinstance(published, list):
                 authoritative_vms = published
 
-    # DID binding and signature verification both fail closed on a
-    # malformed VM list; the policy reported alongside is the stricter one.
-    if not isinstance(authoritative_vms, (list, tuple)):
-        return VerifyPolicy.HYBRID_REQUIRED
-    for vm in authoritative_vms:
-        if not isinstance(vm, Mapping):
-            continue
-        key, _decode_error = decode_verification_method_key(vm)
-        if key is not None and getattr(key[0], "is_post_quantum", False):
-            return VerifyPolicy.HYBRID_REQUIRED
-    return VerifyPolicy.LEGACY_ALLOWED
+    # The one trusted-keys rule, shared with every other verifier. It fails
+    # closed to the stricter policy on a VM set it cannot read.
+    return policy_for_trusted_methods(authoritative_vms)
 
 
 def _unevaluated_result(reason: str) -> SuccessionVerifyResult:
@@ -770,9 +764,12 @@ def verify_succession(
        VMs and have it verify trivially.
     2. **Predecessor signatures**: crypto-verify against the embedded
        ``predecessor_verification_methods``, surviving set satisfies
-       ``predecessor_policy``. Default ``LEGACY_ALLOWED`` because the
-       most common Wave 3 case is a legacy ECDSA-only agent rotating
-       to hybrid — they cannot produce a hybrid signature.
+       ``predecessor_policy``. When that is ``None`` (the default), the
+       policy comes from the predecessor's trusted keys
+       (:func:`_adaptive_predecessor_policy`): ``LEGACY_ALLOWED`` for a
+       legacy ECDSA-only agent rotating to hybrid, which cannot produce a
+       hybrid signature, and ``HYBRID_REQUIRED`` once the predecessor
+       holds a post-quantum key.
     3. **Successor signatures**: same crypto check against successor
        methods, policy ``HYBRID_REQUIRED`` (the new identity IS hybrid
        by construction). Successor binding is implicit: the predecessor
@@ -789,7 +786,7 @@ def verify_succession(
     Args:
         statement: the succession statement to verify.
         predecessor_policy: policy for the predecessor signature side.
-            Default ``LEGACY_ALLOWED``.
+            Default ``None``: derive it from the predecessor's trusted keys.
         successor_policy: policy for the successor signature side.
             Default ``HYBRID_REQUIRED``.
         require_archival: if True, demand an archival countersignature.

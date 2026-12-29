@@ -18,8 +18,13 @@ import logging
 from pathlib import Path
 from typing import Optional, Tuple
 
+from kestrel_sovereign.security.signature_verification import (
+    policy_for_trusted_methods,
+)
+from kestrel_sovereign.security.verify_policy import VerifyPolicy
 
 from .identity_package import AgentIdentityPackage
+from .portable_trust import legacy_package_refusal
 from .protected_export import (
     configured_identity_export_roots,
     write_protected_identity_export,
@@ -94,6 +99,59 @@ def _load_local_identity_for_did(did: str, storage_dir):
             )
         return identity
     return load_agent_identity(get_key_id(did), storage_dir=storage_dir)
+
+
+def _load_stored_did_document(did: str, storage_dir) -> Optional[dict]:
+    """The receiver's stored DID document for ``did``, or ``None`` if absent.
+
+    Stored documents are keyed by a ``did:pkh`` address (``{key_id}.json``);
+    a ``did:web`` identity keeps its keys in its local identity instead, so
+    it has none here. A document that exists but cannot be read raises
+    ``OSError`` or ``ValueError``: unreadable trusted evidence is not the
+    same as none.
+    """
+    import json
+
+    if did.startswith("did:web:"):
+        return None
+    base = Path(storage_dir) if storage_dir is not None else None
+    if base is None:
+        from kestrel_sovereign.storage import get_default_agent_data_dir
+        base = Path(get_default_agent_data_dir())
+    did_path = base / f"{get_key_id(did)}.json"
+    if not did_path.exists():
+        return None
+    with open(did_path, "r", encoding="utf-8") as f:
+        document = json.load(f)
+    if not isinstance(document, dict):
+        raise ValueError(f"stored DID document at {did_path} is not an object")
+    return document
+
+
+def _receiver_policy(did: str, storage_dir) -> Tuple[VerifyPolicy, str]:
+    """The signature policy the receiver's own evidence for ``did`` requires.
+
+    Returns the policy and the name of the evidence that set it. That
+    evidence is the receiver's local identity (a rotated or born-hybrid
+    identity holds a post-quantum key) or its stored DID document. A package
+    cannot lower this policy: every path that accepts a package, the
+    portable one included, applies it. No local evidence at all leaves
+    ``LEGACY_ALLOWED``. Failures other than a missing identity propagate.
+    """
+    try:
+        anchor = _load_local_identity_for_did(did, storage_dir)
+    except FileNotFoundError:
+        anchor = None
+    if anchor is not None and anchor.is_hybrid:
+        return VerifyPolicy.HYBRID_REQUIRED, "The receiver's local identity"
+    document = _load_stored_did_document(did, storage_dir)
+    if document is not None:
+        policy = policy_for_trusted_methods(
+            document.get("verificationMethod") or []
+        )
+        if policy is not VerifyPolicy.LEGACY_ALLOWED:
+            return policy, "The receiver's stored DID document"
+    return VerifyPolicy.LEGACY_ALLOWED, ""
 
 
 def sign_package(
@@ -300,10 +358,15 @@ def verify_package_signature(
     if has_hybrid_sig:
         return _verify_v2_signatures(package, storage_dir, trust_policy)
 
-    # Step 3: legacy v1 fallback
+    # Step 3: legacy v1 fallback, open only when the receiver's own
+    # evidence for this DID allows it. That refusal is final: the package's
+    # own shape, its portable bundle included, never picks the policy.
     if not package.signature:
         return False, "Package is not signed"
     try:
+        receiver_policy, evidence = _receiver_policy(package.did, storage_dir)
+        if receiver_policy is not VerifyPolicy.LEGACY_ALLOWED:
+            return False, legacy_package_refusal(package.did, evidence)
         from kestrel_sovereign.inception_service import load_kestrel_identity
         key_id = get_key_id(package.did)
         private_key, _ = load_kestrel_identity(key_id, storage_dir)
@@ -378,7 +441,16 @@ def _verify_v2_signatures(
             from kestrel_sovereign.identity.portable_trust import (
                 verify_portable_package,
             )
-            return verify_portable_package(package, trust_policy)
+            # A stored DID document is the receiver's own evidence; the
+            # package's chain cannot lower the policy it sets.
+            try:
+                floor, evidence = _receiver_policy(package.did, storage_dir)
+            except (OSError, ValueError) as e:
+                return False, f"Cannot read the receiver's stored DID document: {e}"
+            return verify_portable_package(
+                package, trust_policy,
+                minimum_policy=floor, minimum_policy_source=evidence,
+            )
         return False, (
             f"Cannot verify v2 hybrid package: no local identity "
             f"for {package.did!r} and the package has no chain-bound "
@@ -488,24 +560,15 @@ def _verify_with_did_document(
     1. Local DID document file ({key_id}.json) if previously imported
     2. Could be extended for DID resolution in the future
     """
-    import json
-
     try:
-        key_id = get_key_id(package.did)
-
-        # Try loading the DID document from local storage
-        if storage_dir is None:
-            from kestrel_sovereign.storage import get_default_agent_data_dir
-            storage_dir = Path(get_default_agent_data_dir())
-        else:
-            storage_dir = Path(storage_dir)
-
-        did_path = storage_dir / f"{key_id}.json"
-        if not did_path.exists():
-            return False, f"DID document not found at {did_path} - cannot verify without public key"
-
-        with open(did_path, 'r', encoding='utf-8') as f:
-            did_document = json.load(f)
+        # The caller has already applied this document's policy
+        # (``_receiver_policy``), so only its legacy key is read here.
+        did_document = _load_stored_did_document(package.did, storage_dir)
+        if did_document is None:
+            return False, (
+                f"Stored DID document not found for {package.did!r} - "
+                f"cannot verify without public key"
+            )
 
         # Extract publicKeyHex from the DID document
         public_keys = did_document.get("publicKey", [])

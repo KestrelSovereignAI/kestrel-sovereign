@@ -794,7 +794,15 @@ async def _read_signed_baseline(
                 expected_constitution_sha256=constitution_hash,
             )
     if not verification.ok:
-        raise AmendmentArtifactError(f"Host grant baseline failed signature verification: {verification.reason}")
+        # An artifact the active credential cannot verify may predate it.
+        # Only an operator-pinned exact hash admits it then, never its date.
+        archive_hint = "" if credential is not trusted_did_document else (
+            "; an artifact signed under an earlier Sovereign credential verifies "
+            f"only through its exact hash in the history pin {HISTORY_PIN_ENV}"
+        )
+        raise AmendmentArtifactError(
+            f"Host grant baseline failed signature verification: {verification.reason}{archive_hint}"
+        )
     if allow_legacy and BASELINE_FIELD not in artifact:
         return None
     source_hash = receipt.get("source_content_sha256")
