@@ -24,6 +24,7 @@ import pytest
 
 from kestrel_sovereign.agent.context_manager import ContextManager
 from kestrel_sovereign.agent.token_budget import TokenBudget
+from kestrel_sovereign.agent.token_counter import _discovered_context_limits
 
 
 def _msg(content: str, role: str = "user") -> dict:
@@ -155,8 +156,9 @@ class TestLumpyPruneSafetyNet:
         target = int(budget.total_budget * cm.PRUNE_TARGET_FRAC)
         assert budget.allocations["history"].used <= target
 
-    def test_what_is_left_opens_on_a_user_message(self):
+    def test_what_is_left_opens_on_a_user_message(self, monkeypatch):
         """A reply whose question was dropped goes with it, and is counted as dropped."""
+        monkeypatch.setitem(_discovered_context_limits, "gpt-4", 8_192)
         cm = _make_manager()
         for over in range(0, 200, 7):  # Some of these cut after a question, some after a reply.
             budget = TokenBudget("gpt-4")

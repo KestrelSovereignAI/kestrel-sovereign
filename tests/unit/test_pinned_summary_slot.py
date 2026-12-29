@@ -561,8 +561,9 @@ async def test_a_superseded_pin_is_labelled_on_the_next_turn(chat):
 
 
 @pytest.mark.parametrize("model, whole", [("auto", True), ("gpt-4", False)])
-async def test_the_slot_is_byte_identical_on_every_turn(chat, model, whole):
+async def test_the_slot_is_byte_identical_on_every_turn(chat, monkeypatch, model, whole):
     """Also when it is cut, and also when the history grows past a budget tier."""
+    monkeypatch.setitem(_discovered_context_limits, "gpt-4", 8_192)
     chat.manager = ContextManager(
         storage=chat.manager.storage, model=model, agent_id=chat.manager.agent_id,
         consolidator=chat.manager.consolidator, memory_retriever=chat.manager.memory_retriever)
@@ -2264,9 +2265,13 @@ class RestartingCodex(_FakeAppServer):
 async def test_a_turn_that_codex_restarts_under_records_what_the_second_try_sent(
     tmp_path, monkeypatch, streaming, restarted,
 ):
-    """It was rendered for a thread that holds the summary, and is sent to a new one."""
+    """It was rendered for a thread that holds the summary, and is sent to a new one.
+
+    The first turn after a boot carries the session briefing, which later turns
+    do not. That can start a new thread too, so the summary is recalled after it.
+    """
     adapter = CodexAdapter()
-    codex = adapter._client = RestartingCodex(3 if restarted else None)
+    codex = adapter._client = RestartingCodex(4 if restarted else None)
     monkeypatch.setattr(adapter, "_app_server_runtime", lambda app: f"process-{app.process}")
     monkeypatch.setitem(_discovered_context_limits, "openai:plan/gpt-5.5", 200_000)
     route = {
@@ -2289,7 +2294,8 @@ async def test_a_turn_that_codex_restarts_under_records_what_the_second_try_sent
         session_id = str(uuid.uuid4())
         await agent.privacy_agent.add_conversation(
             "system", FACT, metadata={"type": "compaction"}, session_id=str(uuid.uuid4()))
-        for text in (asks_for("amber"), FOLLOW_UP, FOLLOW_UP):
+        for text in (FOLLOW_UP, asks_for("amber"), FOLLOW_UP, FOLLOW_UP):
+            threads = codex.threads
             if streaming:
                 async for _ in agent.process_input_streaming(text, session_id=session_id):
                     pass
@@ -2298,10 +2304,10 @@ async def test_a_turn_that_codex_restarts_under_records_what_the_second_try_sent
         rows = await agent._raw_storage.db.fetchall(
             "SELECT metadata FROM conversation_history WHERE session_id = ? "
             "AND role = 'assistant' ORDER BY id", (session_id,))
-    assert codex.restart_at is None and codex.threads == 1 + restarted
+    assert codex.restart_at is None and codex.threads == threads + restarted
     assert (HEAD in codex.turns()[-1]) is restarted, "what the last request held"
-    assert [json.loads(row[0]).get(PINNED_SUMMARY_SENT_KEY) for row in rows] == [
-        False, False, restarted]
+    assert [json.loads(row[0] or "{}").get(PINNED_SUMMARY_SENT_KEY) for row in rows] == [
+        None, False, False, restarted]
 
 
 @pytest.mark.parametrize("room, room_after", [(1_500, 50_000), (50_000, 1_500)])
@@ -2311,7 +2317,7 @@ async def test_a_prompt_rendered_again_after_a_restart_is_the_one_recorded(
     """The new process can serve another model, whose window holds more or less."""
     slot, history = slot_and_history(2_000)
     adapter = _adapter_with(_TEXT_TURN)
-    # The catalog caps openai:plan, whatever window is discovered.
+    # A model catalog may cap openai:plan, whatever window is discovered.
     attempt = PromptAttempt(
         "synthetic:codex", "synthetic", "gpt-5.5", await adapter.prepare_prompt_turn("gpt-5.5"))
     context, prompt, messages = serving_turn(

@@ -20,6 +20,7 @@ from kestrel_sovereign.agent.context_stages import (
     build_memory_section,
 )
 from kestrel_sovereign.agent.token_budget import create_budget
+from kestrel_sovereign.agent.token_counter import _discovered_context_limits
 from tests.unit.test_continuity_sent_form_follow_ups import asks_for, booted
 
 FACT = "Synthetic vault amber uses code AMB-4417."
@@ -64,8 +65,9 @@ def spy(chat, monkeypatch) -> list[set[int]]:
     return calls
 
 
-def small_window(chat) -> None:
+def small_window(chat, monkeypatch) -> None:
     """A model whose history slice a few long rows overflow."""
+    monkeypatch.setitem(_discovered_context_limits, "gpt-4", 8_192)
     chat.manager = ContextManager(
         storage=chat.manager.storage, model="gpt-4", agent_id=chat.manager.agent_id,
         consolidator=chat.manager.consolidator, memory_retriever=chat.manager.memory_retriever)
@@ -84,7 +86,7 @@ async def test_a_row_in_the_sent_window_appears_once(chat):
 
 
 async def test_a_row_pruned_from_the_window_is_still_recalled(chat, monkeypatch):
-    small_window(chat)
+    small_window(chat, monkeypatch)
     fact = await say(chat, FACT)
     for n in range(8):
         await say(chat, f"Filler {n}: " + "routine logistics talk about nothing. " * 120,
@@ -119,7 +121,7 @@ async def test_an_unknown_window_excludes_nothing(chat, monkeypatch):
 
 
 async def test_the_planner_passes_exactly_the_ids_of_the_window_it_sends(chat, monkeypatch):
-    small_window(chat)
+    small_window(chat, monkeypatch)
     ids = [await say(chat, f"Row {n}: " + "routine logistics talk about nothing. " * 60,
                      role=("user", "assistant")[n % 2]) for n in range(12)]
     excluded = spy(chat, monkeypatch)
