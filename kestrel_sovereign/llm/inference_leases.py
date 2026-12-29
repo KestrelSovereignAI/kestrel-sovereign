@@ -218,8 +218,6 @@ def _persisted_model_statement(
     try:
         if not isinstance(raw, Mapping) or set(raw) != _PERSISTED_STATEMENT_KEYS:
             raise ValueError("persisted model statement has unexpected fields")
-        if not isinstance(raw["input_modalities"], list):
-            raise TypeError("persisted input_modalities must be a list")
         statement = InferenceModelStatement(
             lease_id=raw["lease_id"],
             model=raw["model"],
