@@ -167,9 +167,14 @@ class ClippedQuestion(ReplayedMessage):
     opens_exchange = True
 
 
-def _tool_step(message: Dict[str, Any]) -> bool:
-    return bool(message.get("tool_calls") or message.get("role") == "tool"
+def _linked_tool_step(message: Dict[str, Any]) -> bool:
+    """A call, an addressed result, or a structured tool block on the wire."""
+    return bool(message.get("tool_calls") or message.get("tool_call_id")
                 or LLMAdapter._is_tool_result_turn(message))
+
+
+def _tool_step(message: Dict[str, Any]) -> bool:
+    return message.get("role") == "tool" or _linked_tool_step(message)
 
 
 def partial_tool_exchange(
@@ -179,10 +184,12 @@ def partial_tool_exchange(
 
     While tools are still running, the ordinary call/result pairing rule
     applies. Never turn a completed chain into a question and answer pair.
+    A historical tool note with no call or result identifier is ordinary
+    history. Cutting it does not orphan a call or invalidate a pinned reply.
     """
     if (len(kept) >= len(exchange) or not exchange
             or exchange[-1].get("role") != "assistant" or _tool_step(exchange[-1])
-            or not any(map(_tool_step, exchange[:-1]))):
+            or not any(map(_linked_tool_step, exchange[:-1]))):
         return False
     logger.info("Latest reply pair fitting declined for tool exchange")
     return True

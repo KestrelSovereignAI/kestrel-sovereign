@@ -1121,9 +1121,9 @@ class ContextManager:
         else:
             self._drop_slot_that_costs_the_latest_exchange(
                 assembly, budget, history, query=query, extra_tokens=tools_tokens)
-        rendered_payload_tokens = (
+        rendered_payload_tokens, fitted_latest_exchange = (
             self._fit_history(assembly, budget, history, query=query, extra_tokens=tools_tokens)
-            if not defer_history_budget else 0
+            if not defer_history_budget else (0, False)
         )
         assembly.loaded_without_user = loaded_without_user(history)
         assembly.lost_history_without_user = (
@@ -1161,14 +1161,14 @@ class ContextManager:
                     measure = self._pair_measurement(trial, query, tools_tokens)
                     return measure(trial.messages)
 
-                fitted = any(isinstance(row, ClippedQuestion) or getattr(row, "question_cut", False)
-                             for row in assembly.formatted_history)
-                reserved = measured_total(assembly) if fitted else rendered_payload_tokens
+                # An older reply can depend on the pin without this plan
+                # having fitted the latest exchange against the live turn.
+                reserved = measured_total(assembly) if fitted_latest_exchange else rendered_payload_tokens
                 memory_result = await self._recall_again(
                     recall, assembly, budget, memory_result, sent_rows,
                     slice_tokens=recall_slice,
                     spare_tokens=budget.total_budget - reserved,
-                    measure=measured_total if fitted else None,
+                    measure=measured_total if fitted_latest_exchange else None,
                 )
                 sections["memories"] = memory_section(memory_result)
         memory_access_ids = (
@@ -2389,8 +2389,9 @@ class ContextManager:
             dynamic_blocks=list(assembly.dynamic_blocks),
             extension_prefix=assembly.extension_prefix, live_suffix=assembly.live_suffix)
         trial_budget = deepcopy(budget)
-        return trial, self._fit_history(
+        tokens, _ = self._fit_history(
             trial, trial_budget, history, query=query, extra_tokens=extra_tokens)
+        return trial, tokens
 
     def _pair_measurement(
         self, assembly: ContextAssembly, query: str, extra_tokens: int,
@@ -2414,8 +2415,8 @@ class ContextManager:
     def _fit_history(
         self, assembly: ContextAssembly, budget: TokenBudget, history: List[Dict], *,
         extra_tokens: int, query: str,
-    ) -> int:
-        """Fit the history once, including a last exchange split by any of the cuts."""
+    ) -> Tuple[int, bool]:
+        """Return the payload cost and whether a measured latest exchange was kept."""
         ceiling = (budget.effective_budget("history") if hasattr(budget, "effective_budget")
                    else budget.history)
         self._apply_history(assembly, budget, history)
@@ -2427,7 +2428,7 @@ class ContextManager:
             len(latest) != 2 or latest[0].get("id") is None or latest[1].get("role") != "assistant"
             or len(sent) >= 2 and getattr(sent[-2], "row_id", None) == latest[0]["id"]
         ):
-            return tokens
+            return tokens, False
 
         # Give a cut question no more than this history could spend. In
         # particular do not move its cache anchor or refill the whole exchange.
@@ -2443,13 +2444,13 @@ class ContextManager:
 
         kept = [] if drop_chain else fit_latest_reply(sent, exchange, after_slot=bool(slot), fits=fits)
         if kept is sent:
-            return tokens
+            return tokens, False
         assembly.formatted_history = kept
         allocation = budget.allocations["history"]
         allocation.used = allocation.items = 0
         if not budget.use("history", count(kept), items=len(kept)):
             raise RuntimeError("A measured exchange exceeded its history budget")
-        return fixed + count(assembly.messages)
+        return fixed + count(assembly.messages), bool(kept)
 
     async def _recall_again(
         self,
