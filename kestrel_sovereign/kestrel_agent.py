@@ -263,7 +263,7 @@ from kestrel_sovereign.agent.constitution import (
     SafeModeCause,
     safe_mode_cognition_block,
 )
-from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT
+from kestrel_sovereign.agent.context_manager import load_context_history
 from kestrel_sovereign.agent.token_counter import get_token_counter
 from kestrel_sovereign.agent.custody import (
     FEATURE_OWNER,
@@ -9174,8 +9174,8 @@ Expected Duration: {expected_duration}
         await show_record_change_on_turn(self, session_id=session_id)
 
         try:
-            history = await self.privacy_agent.get_conversation_history(
-                limit=CONTEXT_HISTORY_LIMIT,
+            history = await load_context_history(
+                self.privacy_agent.get_conversation_history,
                 session_id=session_id,
             )
             logging.debug(

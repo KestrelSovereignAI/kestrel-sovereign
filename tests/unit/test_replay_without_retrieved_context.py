@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT, ContextManager
+from kestrel_sovereign.agent.context_manager import ContextManager, load_context_history
 from kestrel_sovereign.agent.context_stages import ContextBuildMode, assemble_dynamic_user_context
 from kestrel_sovereign.agent.pinned_summary import pinned_summary_metadata
 from kestrel_sovereign.features.privacy.feature import PrivacyAgent
@@ -64,8 +64,8 @@ class Chat:
         self.constitution = "Synthetic constitution."
 
     async def plan(self, query: str, **options):
-        history = await self.privacy_agent.get_conversation_history(
-            limit=CONTEXT_HISTORY_LIMIT, session_id=self.session_id,
+        history = await load_context_history(
+            self.privacy_agent.get_conversation_history, session_id=self.session_id,
         )
         plan = await self.manager.build_context_plan(
             query=query, constitution=self.constitution, include_briefing=True,

@@ -335,12 +335,19 @@ There are two additional guards:
 - a safety-net lumpy prune runs if final assembly still exceeds the total
   elastic budget.
 
-After any of these cuts, and after a cut the serving prompt makes,
-`settle_opening` decides what the history may open on: a message from the user,
-or one reply that directly follows the pinned summary. Any other reply whose
-question was cut goes too, since no adapter repairs a request that opens on an
-assistant message. A tool result whose call was cut always goes, and so does a
-reply that lacks the result of a tool it called.
+A full 50-entry window alone cannot tell us whether the reader left out a
+question. When the reader finds an older eligible row in the same scope,
+`settle_opening` drops the detached prefix before planning recall or choosing
+a pin. The user may still recall those rows. The history section counts them
+in `messages_total` and `messages_omitted_at_load`. Only a later budget cut
+can request durable salvage. Otherwise the marker that salvage writes could
+move the window again and cause another unnecessary write.
+
+After a budget or serving cut, `settle_opening` requires a user message first
+or one reply directly behind the pinned summary. A tool result goes with its
+call, and a reply that lacks a required tool result goes too. This rule also
+applies to adapters that accept other openings. The Claude CLI, for example,
+packs history into a single user message.
 
 So a history that was loaded without any message from the user is lost whole
 once it is cut, or down to its last reply behind the pinned summary. A turn
