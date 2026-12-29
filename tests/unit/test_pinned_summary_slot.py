@@ -1094,19 +1094,19 @@ async def test_a_reply_that_called_tools_keeps_its_results_or_goes_with_them(
     assert ("Sa?" in sent_as) is pinned
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the 50-message load limit can fall between a question and its reply, and the load "
-    "does not say that it cut anything"))
 async def test_a_session_over_the_load_limit_does_not_open_on_a_reply(chat, monkeypatch):
     """One stray message shifts every later turn. Nothing here is cut for tokens."""
     await add_messages(chat, [f"message {n}" for n in range(64)])
     await chat.privacy_agent.add_conversation(
         "user", "Synthetic notice.", session_id=chat.session_id, metadata={"operator_signal": True})
     await add_messages(chat, ["question", "reply"])
-    assert len(await chat.stored_rows()) == 67
+    stored = await chat.stored_rows()
+    assert len(stored) == 67
     assembly = await chat.plan(FOLLOW_UP)
-    if assembly.pinned_summary is not None or len(assembly.formatted_history) != CONTEXT_HISTORY_LIMIT:
-        pytest.fail("the case must have no pin and a full load", pytrace=False)
+    assert assembly.pinned_summary is None
+    assert chat.built.sections["history"].details["messages_total"] == CONTEXT_HISTORY_LIMIT
+    assert len(assembly.formatted_history) == CONTEXT_HISTORY_LIMIT - 1
+    assert chat.built.pruned_span.dropped_ids == [stored[-CONTEXT_HISTORY_LIMIT][0]]
     prepared, _ = await served(monkeypatch, chat.built, {"role": "user", "content": FOLLOW_UP})
     assert_sendable(prepared.messages)
 
@@ -1501,7 +1501,7 @@ def test_a_reply_kept_behind_the_slot_goes_when_a_later_pass_drops_the_slot():
 
 
 def test_a_load_that_opens_on_a_reply_keeps_it_when_only_the_slot_goes():
-    """The load limit cut its question, and not a prune. This is what is sent without a pin."""
+    """A genuine session opener needs no pin in front of it."""
     slot, history = slot_and_history()
     slot["content"] = "S" * 300
     loaded = history[1:]
@@ -1800,9 +1800,6 @@ async def test_codex_gets_the_slot_on_a_fresh_thread_and_not_on_a_reused_one(cha
 VAULT_CODES = [f"SYN-{vault}{vault}{vault}{vault}" for vault in range(1, 10)]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the turn that surfaces the summary shows a 200-character clip of it, and a reused "
-    "thread is sent no slot, so the thread never holds the whole summary"))
 async def test_a_reused_codex_thread_holds_every_summary_fact_after_the_first_turn(chat):
     """What the adapter put on one thread over two turns, without a reset."""
     facts = "; ".join(f"synthetic vault {n} uses code {code}"
@@ -1998,23 +1995,27 @@ async def test_a_reply_that_goes_with_the_slot_stays_stored_and_is_planned_again
     monkeypatch.setattr(serving_module, "is_durable_salvage_enabled", lambda: True)
     await add_summary(chat, FACT + long_summary() * 5)
     await chat.turn(asks_for("amber"))
-    chat.constitution = words(chat, 0.6)
-    for row in large_exchange(chat, 0.4, 0.02):
+    chat.constitution = words(chat, 0.3)
+    for row in large_exchange(chat, 0.02, 0.6):
         await chat.privacy_agent.add_conversation(
             row["role"], row["content"], session_id=chat.session_id)
-    stored, first = await chat.stored_rows(), await chat.plan(FOLLOW_UP)
+    # Leave room for the whole reply behind the slot, but not even a cut
+    # question's mark. One more token then costs the slot and its reply.
+    stored, trial = await chat.stored_rows(), await chat.plan(FOLLOW_UP)
+    count = chat.manager.counter.count_messages
+    fixed = count([{"role": "system", "content": trial.system_prompt},
+                   trial.pinned_summary, trial.messages[-1], {"role": "user", "content": ""}])
+    query = " word" * (chat.built.total_budget - fixed)
+    first = await chat.plan(query)
     assert named(first.messages) == "Sa"
     slot, reply = first.messages
-    count = chat.manager.counter.count_messages
-    live = {"role": "user", "content": FOLLOW_UP + " word" * (
-        chat.built.total_budget - count([slot, reply]) - count(
-            [{"role": "system", "content": first.system_prompt}]) + 50)}
+    live = {"role": "user", "content": query + " word"}
 
     prepared, recorded = await served(monkeypatch, chat.built, live)
 
     assert prepared.messages[1:-1] == [] and recorded is False
     assert await chat.stored_rows() == stored
-    assert (await chat.plan(FOLLOW_UP)).messages == [slot, reply]
+    assert (await chat.plan(query)).messages == [slot, reply]
 
 
 # --- A history with no message from the user ----------------------------------
@@ -2165,7 +2166,7 @@ async def test_a_turn_whose_history_must_be_salvaged_goes_without_the_slot(monke
         assert [m["content"] for m in prepared.messages[1:]] == [m["content"] for m in sent[1:]]
 
     # A reply that only the slot let in goes with it. Its row stays in the session's history.
-    # One that the load limit left in front was not cut here, and stays.
+    # A genuine first reply in an uncut session stays.
     detached, loaded = slot_and_history(2_000)[1][1:2], slot_and_history(2_000)[1][1:2]
     settle_opening(detached, cut=True, after_slot=True)
     for replayed, kept in ((detached, []), (loaded, loaded)):

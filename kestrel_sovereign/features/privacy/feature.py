@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import List, Dict, Optional, Union
 from datetime import datetime, timezone
 
+from kestrel_sovereign.conversation_speakers import ContextHistory
 from kestrel_sovereign.privacy import (
     PrivacyMode,
     PrivacyConfig,
@@ -376,7 +377,7 @@ class PrivacyAgent:
             return []
 
         if config.uses_temp_storage() or config.requires_deidentification():
-            return self.isolated_session[-limit:] if len(self.isolated_session) > limit else self.isolated_session.copy()
+            return ContextHistory.window(self.isolated_session, limit)
 
         # For persistent modes - get from storage
         return await self.storage.get_conversation_history(limit, session_id=session_id)
