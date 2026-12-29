@@ -257,7 +257,6 @@ if audit_balance < minimum_threshold:
 
 ### **Community Governance**
 - **Open-Source Auditing:** Community verification of audit models
-- **Bug Bounties:** Rewards for finding corruption vulnerabilities
 - **Democratic Oversight:** User voting on anti-corruption measures
 
 ---
