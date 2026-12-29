@@ -133,7 +133,9 @@ _JSDELIVR_NPM_SCRIPT = re.compile(
 # frame exceeds 64 KiB, up to 1 MiB (SDK #155).
 # Version 0.62.0 adds ChannelMessage's typed VerifiedSender, stripped by
 # from_dict unless the caller names the scheme it accepts (SDK #168, #4586).
-SDK_RELEASE_CASCADE_SPECIFIERS = frozenset({(">=", "0.62.0"), ("<", "1")})
+# Version 0.63.0 adds InferenceModelStatement, a provider's statement of what
+# a lease's served model accepts (SDK #172, #4698).
+SDK_RELEASE_CASCADE_SPECIFIERS = frozenset({(">=", "0.63.0"), ("<", "1")})
 SDK_RELEASE_CASCADE_CONTRACTS = {
     "base": frozenset({"a2a", "httpx", "tracing"}),
     "observability": frozenset({"metrics"}),
@@ -528,7 +530,8 @@ def test_sdk_native_release_cascade_contract_is_declared():
         assert Version("0.59.0") not in specifier
         assert Version("0.60.0") not in specifier
         assert Version("0.61.0") not in specifier
-        assert Version("0.62.0") in specifier
+        assert Version("0.62.0") not in specifier
+        assert Version("0.63.0") in specifier
         assert Version("1.0.0") not in specifier
 
 
