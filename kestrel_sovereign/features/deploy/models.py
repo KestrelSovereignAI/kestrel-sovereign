@@ -142,6 +142,9 @@ class DeploymentProfile:
     #: Azure only: resource id of the user-assigned managed identity the app
     #: runs as. It reads the Key Vault references and pulls from the registry.
     managed_identity: Optional[str] = None
+    #: Azure only: the migration job's sole UAMI. Without this explicit
+    #: binding the existing shared app/job identity contract applies.
+    job_managed_identity: str | None = field(default=None, kw_only=True)
     #: Azure only: resource id of the provisioned Container Apps environment
     #: the app and its jobs run in (#4412 L3, au-4412-1 C2). Never created.
     managed_environment: Optional[str] = None

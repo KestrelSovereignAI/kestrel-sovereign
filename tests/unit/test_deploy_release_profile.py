@@ -125,7 +125,27 @@ async def test_a_release_resolves_exact_identities_then_runs_under_the_lock(monk
     assert (await s.lock()).state is LockState.RELEASED
     last, entry = await ReleaseLedger(s.target, timing=TIMING).latest()
     assert last.release_id == result.release_id and entry.record.outcome is ReleaseOutcome.SUCCEEDED
+    assert entry.record.notes == ()
     assert result.release_id.startswith("rel-")
+
+
+@pytest.mark.parametrize("job", [JOB, "sample-catalog-migrate"])
+async def test_profile_keeps_the_app_identity_and_records_the_dedicated_job(monkeypatch, job):
+    prefix = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/"
+    app_identity, job_identity = prefix + SERVICE, prefix + job
+    s = Setup(monkeypatch, _config(
+        managed_identity=app_identity,
+        job_managed_identity=job_identity,
+        release={**RELEASE_TABLE, "migrate_job": job},
+    ))
+    s.backend.add_job(job, timedelta(milliseconds=400))
+    result = await s.release()
+    assert result.succeeded, result.to_dict()
+    assert s.manager.get_profile("prod").managed_identity == app_identity
+    assert result.notes == [f"job_managed_identity={job_identity}"]
+    _, entry = await ReleaseLedger(s.target, timing=TIMING).latest()
+    assert entry.record.migrate_job == job
+    assert entry.record.notes == tuple(result.notes)
 
 
 @pytest.mark.parametrize("mode, image", [("agent", "frinz"), ("multi_agent", "frinz-multi_agent")])

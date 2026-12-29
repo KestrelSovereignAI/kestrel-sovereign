@@ -305,7 +305,25 @@ def require_maintenance_image(profile: DeploymentProfile) -> ImageDigestRef:
 
 def _same_resource(left: Optional[str], right: str) -> bool:
     """Whether two ARM resource ids name the same resource (ids ignore case)."""
-    return left is not None and left.rstrip("/").casefold() == right.rstrip("/").casefold()
+    return isinstance(left, str) and left.rstrip("/").casefold() == right.rstrip("/").casefold()
+
+
+def _job_identity(profile: DeploymentProfile, app_identity: str) -> str:
+    """An omitted binding shares the app identity. A supplied one must be distinct."""
+    identity = profile.job_managed_identity
+    if identity is None:
+        return app_identity
+    if (
+        not isinstance(identity, str)
+        or not _MANAGED_IDENTITY_ID.fullmatch(identity)
+        or not re.fullmatch(r"[\w.()/-]+", identity, re.ASCII)
+        or _same_resource(identity, app_identity)
+    ):
+        raise DeployManagerError(
+            "job_managed_identity must name a user-assigned identity by resource id "
+            "distinct from managed_identity"
+        )
+    return identity
 
 
 def _holding_suffix(image: ImageDigestRef) -> str:
@@ -827,8 +845,8 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
     # Preflight: what must already exist (X5: never provisioned here)
     # ------------------------------------------------------------------
 
-    def _require_identity_exists(self, identity: str) -> None:
-        """Refuse by name unless the user-assigned identity exists."""
+    def _require_identity_exists(self, identity: str) -> Any:
+        """Read the user-assigned identity, refusing by name if it does not exist."""
         parts = _MANAGED_IDENTITY_ID.fullmatch(identity)
         # The client first: it refuses by name when the SDK is missing, and
         # azure-core (the exceptions below) ships with it.
@@ -836,7 +854,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         from azure.core.exceptions import AzureError, ResourceNotFoundError
 
         try:
-            identities.get(resource_group_name=parts["group"], resource_name=parts["name"])
+            return identities.get(resource_group_name=parts["group"], resource_name=parts["name"])
         except ResourceNotFoundError as e:
             raise DeployManagerError(
                 f"managed identity {identity} does not exist; provision it before "
@@ -2097,7 +2115,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         Before anything is sent, the job is read and checked: it exists in
         the profile's environment, is manually triggered with one task
         (parallelism 1, completion count 1) and 0 retries, runs as the
-        profile's identity pulling from the image's registry, has one
+        profile's job identity pulling from the image's registry, has one
         container and no init container, stops a replica at a
         ``replicaTimeout`` no longer than ``timeout`` (the server-side
         bound; the caller's wait is the other), and references every pinned
@@ -2194,7 +2212,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
                 f"{', '.join(clash)} is set both as a value and as a secret; set it once"
             )
 
-        identity = self.preflight(profile, image, refs)
+        identity = _job_identity(profile, self.preflight(profile, image, refs))
         environment = require_managed_environment(profile)
         azure_error, not_found = self._azure_errors()
         try:
@@ -2243,8 +2261,12 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
                 f"no longer than the release's timeout of {int(timeout.total_seconds())}s"
             )
         identities = getattr(found.identity, "user_assigned_identities", None) or {}
-        if not any(_same_resource(key, identity) for key in identities):
+        if not isinstance(identities, Mapping) or not any(
+            _same_resource(key, identity) for key in identities
+        ):
             raise DeployManagerError(f"{where} is not assigned managed identity {identity}")
+        if profile.job_managed_identity is not None:
+            self._require_dedicated_job(job, found, identity)
         if not any(
             (entry.server or "").casefold() == image.registry.casefold()
             and _same_resource(entry.identity, identity)
@@ -2262,23 +2284,24 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             )
 
         secret_env = []
-        if refs:
-            vault_url = require_key_vault_url(profile)
-            job_secrets = list(configuration.secrets or [])
-            for key, ref in refs.items():
-                url = _key_vault_secret_url(vault_url, ref)
-                names = [
-                    secret.name
-                    for secret in job_secrets
-                    if secret.key_vault_url == url and _same_resource(secret.identity, identity)
-                ]
-                if not names:
-                    raise DeployManagerError(
-                        f"{where} has no secret referencing {url} as {identity}, which the "
-                        f"release pins for {key}; reference that version on the job (its "
-                        "secrets are never changed here)"
-                    )
-                secret_env.append(EnvironmentVar(name=key, secret_ref=names[0]))
+        vault_url = require_key_vault_url(profile) if refs else ""
+        pinned = {key: _key_vault_secret_url(vault_url, ref) for key, ref in refs.items()}
+        job_secrets = list(configuration.secrets or [])
+        if profile.job_managed_identity is not None:
+            self._require_job_pins(where, profile, refs, job_secrets, set(pinned.values()))
+        for key, url in pinned.items():
+            names = [
+                secret.name
+                for secret in job_secrets
+                if secret.key_vault_url == url and _same_resource(secret.identity, identity)
+            ]
+            if not names:
+                raise DeployManagerError(
+                    f"{where} has no secret referencing {url} as {identity}, which the "
+                    f"release pins for {key}; reference that version on the job (its "
+                    "secrets are never changed here)"
+                )
+            secret_env.append(EnvironmentVar(name=key, secret_ref=names[0]))
 
         container = containers[0]
         return JobExecutionTemplate(
@@ -2296,6 +2319,59 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             ],
             init_containers=[],
         )
+
+    def _require_dedicated_job(self, job: str, found: Any, identity: str) -> None:
+        """Check the job's sole principal against its current ARM identity on both reads."""
+        where = f"Container Apps job {job}"
+        assigned = found.identity
+        bindings = assigned.user_assigned_identities
+        if (
+            found.name != job
+            or assigned.type != "UserAssigned"
+            or assigned.principal_id is not None
+            or len(bindings) != 1
+        ):
+            raise DeployManagerError(f"{where} must use only job_managed_identity")
+        authority = self._require_identity_exists(identity)
+        binding = next(iter(bindings.values()))
+        principal = getattr(authority, "principal_id", None)
+        registered = getattr(binding, "principal_id", None)
+        if (
+            not _same_resource(getattr(authority, "id", None), identity)
+            or not isinstance(principal, str)
+            or principal == "00000000-0000-0000-0000-000000000000"
+            or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", principal, re.IGNORECASE)
+            or not isinstance(registered, str)
+            or registered.casefold() != principal.casefold()
+        ):
+            raise DeployManagerError(f"{where} does not match the current job_managed_identity principal")
+        registries = found.configuration.registries or []
+        if len(registries) != 1 or registries[0].username or registries[0].password_secret_ref:
+            raise DeployManagerError(f"{where} must pull only with job_managed_identity")
+
+    @staticmethod
+    def _require_job_pins(
+        where: str,
+        profile: DeploymentProfile,
+        refs: Mapping[str, VersionedSecretRef],
+        secrets: list[Any],
+        urls: set[str],
+    ) -> None:
+        """A dedicated job exposes only the release's pinned environment secrets."""
+        if set(refs) != set(profile.secrets):
+            raise DeployManagerError(f"{where} pins must cover exactly the [secrets] entries")
+        for key, ref in refs.items():
+            name, version = parse_secret_reference(profile.secrets[key])
+            if name != ref.name or (version is not None and version != ref.version):
+                raise DeployManagerError(f"{where} has a pin inconsistent with [secrets].{key}")
+        # Multiple environment names can reference the same Key Vault version.
+        # The common lookup below checks every URL and identity.
+        if (
+            len(secrets) != len(urls)
+            or len({item.name for item in secrets}) != len(secrets)
+            or any(not item.name or item.value is not None for item in secrets)
+        ):
+            raise DeployManagerError(f"{where} must have exactly its pinned Key Vault secrets")
 
     def _submit_job_execution(self, intent: SubmitIntent, template: Any) -> JobExecutionId:
         """Start the job once; never again, whatever the outcome (X3, C4)."""
