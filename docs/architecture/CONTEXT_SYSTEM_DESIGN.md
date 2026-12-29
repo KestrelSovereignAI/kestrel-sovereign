@@ -232,6 +232,11 @@ summary row of another session that a session's own recall shows is therefore
 **pinned** for the rest of the session
 ([`pinned_summary.py`](../../kestrel_sovereign/agent/pinned_summary.py)):
 
+- In a regular recall place, a summary is shown whole when it fits the
+  memories budget. When it does not fit, recall marks the cut and shows at
+  least 200 characters or leaves the row out. Recall escapes the summary
+  after cutting because it may quote user input. Other rows keep their
+  200-character limit.
 - The turn that recalled it, and every turn after it, stores the row id as
   `pinned_summary_id` in its user row's metadata, never the text. The pin is
   stored data, and it is read from the session's stored rows rather than its
@@ -308,7 +313,7 @@ summary row of another session that a session's own recall shows is therefore
 A resumed Codex thread is sent only the live message, so it does not get this
 message, and `pinned_summary_sent` is false, unless an earlier call of the same
 turn sent the summary to that thread. It holds only what the recalling
-turn showed, a 200-character excerpt of the summary. A fresh thread is reseeded
+turn showed, which can include the whole summary. A fresh thread is reseeded
 with the pinned summary and the history.
 
 ### 6. Select cache-stable history with lumpy pruning

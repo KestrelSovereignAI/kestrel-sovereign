@@ -45,6 +45,7 @@ from .context_stages import (
     compute_pruned_span,
     emit_content_for_msg,
     finalize_section,
+    fit_latest_reply,
     latest_exchange,
     loaded_without_user,
     microcompact_tool_results,
@@ -981,7 +982,7 @@ class ContextManager:
                 trivial_turn or defer_history_budget
             ):
                 estimated_rows = self._estimate_sent_rows(
-                    assembly, budget, history,
+                    assembly, budget, history, query=query,
                     reserved_tokens=tools_tokens + recall_slice + budget.rag)
             memory_result = await recall(
                 max_tokens=recall_slice, **self._left_out_of_recall(assembly, estimated_rows))
@@ -1104,12 +1105,12 @@ class ContextManager:
         # lumpy-anchored for a cache-stable prefix, then reconciled to fit.
         if not defer_history_budget:
             self._drop_slot_that_costs_the_latest_exchange(
-                assembly, budget, history, extra_tokens=tools_tokens)
-        self._apply_history(assembly, budget, history, defer_budget=defer_history_budget)
-        rendered_payload_tokens = (
-            self._final_prune_to_payload_budget(assembly, budget, extra_tokens=tools_tokens)
-            if not defer_history_budget else 0
-        )
+                assembly, budget, history, query=query, extra_tokens=tools_tokens)
+            rendered_payload_tokens = self._fit_history(
+                assembly, budget, history, query=query, extra_tokens=tools_tokens)
+        else:
+            self._apply_history(assembly, budget, history, defer_budget=True)
+            rendered_payload_tokens = 0
         assembly.loaded_without_user = loaded_without_user(history)
         assembly.lost_history_without_user = (
             len(assembly.formatted_history) < assembly.loaded_without_user)
@@ -1184,28 +1185,18 @@ class ContextManager:
             },
         )
 
-        pruned_span = None
+        pruned_span = compute_pruned_span(
+            history, assembly.formatted_history, self.counter.count)
         salvage_requirement = None
-        if len(assembly.formatted_history) < len(history):
-            pruned_span = compute_pruned_span(
-                history, assembly.formatted_history, self.counter.count
-            )
-            if (
-                durable_salvage_enabled
-                and pruned_span is not None
-                and pruned_span.dropped_ids
-            ):
+        if durable_salvage_enabled and pruned_span is not None:
+            if pruned_span.dropped_ids:
                 salvage_requirement = pruned_span
                 assembly.warnings.append(
                     "context-salvage commit required before the LLM call: "
                     f"{len(salvage_requirement.dropped_ids)} messages "
                     "must be synchronously recorded"
                 )
-            if (
-                durable_salvage_enabled
-                and pruned_span is not None
-                and pruned_span.unmappable_count
-            ):
+            if pruned_span.unmappable_count:
                 assembly.warnings.append(
                     "context-salvage cannot durably link "
                     f"{pruned_span.unmappable_count} pruned in-memory/id-less "
@@ -1923,6 +1914,7 @@ class ContextManager:
         history: List[Dict],
         *,
         extra_tokens: int,
+        query: str = "",
     ) -> None:
         """Older history pays for the pinned summary. The latest exchange never does.
 
@@ -1939,7 +1931,7 @@ class ContextManager:
             if candidate is None:
                 self._release_slot(trial, trial_budget)
             sent, tokens = self._try_history(
-                trial, trial_budget, history, extra_tokens=extra_tokens)
+                trial, trial_budget, history, query=query, extra_tokens=extra_tokens)
             return sent.formatted_history, tokens <= budget.total_budget
 
         exchange = self.context_builder.format_conversation_history(
@@ -2343,13 +2335,15 @@ class ContextManager:
         history: List[Dict],
         *,
         reserved_tokens: int,
+        query: str,
     ) -> frozenset[int]:
         """The rows history would send whole if recall and RAG filled their slices.
 
         Assuming full slices makes it err toward too few rows, which costs a
         second recall only when a row really was shown twice.
         """
-        trial, _ = self._try_history(assembly, budget, history, extra_tokens=reserved_tokens)
+        trial, _ = self._try_history(
+            assembly, budget, history, query=query, extra_tokens=reserved_tokens)
         return trial.sent_row_ids
 
     def _try_history(
@@ -2359,15 +2353,54 @@ class ContextManager:
         history: List[Dict],
         *,
         extra_tokens: int,
+        query: str,
     ) -> Tuple[ContextAssembly, int]:
         """The real history stage on copies: what it would send, and the payload's tokens."""
         trial = ContextAssembly(
             system_prompt=assembly.system_prompt, pinned_summary=assembly.pinned_summary,
             dynamic_blocks=list(assembly.dynamic_blocks))
         trial_budget = deepcopy(budget)
-        self._apply_history(trial, trial_budget, history)
-        return trial, self._final_prune_to_payload_budget(
-            trial, trial_budget, extra_tokens=extra_tokens)
+        return trial, self._fit_history(
+            trial, trial_budget, history, query=query, extra_tokens=extra_tokens)
+
+    def _fit_history(
+        self, assembly: ContextAssembly, budget: TokenBudget, history: List[Dict], *,
+        extra_tokens: int, query: str,
+    ) -> int:
+        """Fit the history once, including a last exchange split by any of the cuts."""
+        ceiling = (budget.effective_budget("history") if hasattr(budget, "effective_budget")
+                   else budget.history)
+        self._apply_history(assembly, budget, history)
+        tokens = self._final_prune_to_payload_budget(assembly, budget, extra_tokens=extra_tokens)
+        sent = assembly.formatted_history
+        if (len(history) < 2 or not opens_exchange(history[-2])
+                or history[-2].get("id") is None or history[-1].get("role") != "assistant"
+                or len(sent) >= 2 and getattr(sent[-2], "row_id", None) == history[-2]["id"]):
+            return tokens
+
+        # Give a cut question no more than this history could spend. In
+        # particular do not move its cache anchor or refill the whole exchange.
+        exchange = self.context_builder.format_conversation_history(
+            history=history[-2:], max_tokens=None)
+        slot = [] if assembly.pinned_summary is None else [assembly.pinned_summary]
+        count = self.counter.count_messages
+        fixed = tokens - count(assembly.messages)
+        system = {"role": "system", "content": assembly.system_prompt}
+        live = {"role": "user", "content": assembly.dynamic_user_context + query}
+
+        def fits(candidate: List[Dict]) -> bool:
+            return (count(candidate) <= ceiling
+                    and extra_tokens + count([system, *slot, *candidate, live]) <= budget.total_budget)
+
+        kept = fit_latest_reply(sent, exchange, after_slot=bool(slot), fits=fits)
+        if kept is sent:
+            return tokens
+        assembly.formatted_history = kept
+        allocation = budget.allocations["history"]
+        allocation.used = allocation.items = 0
+        if not budget.use("history", count(kept), items=len(kept)):
+            raise RuntimeError("A measured exchange exceeded its history budget")
+        return fixed + count(assembly.messages)
 
     async def _recall_again(
         self,
