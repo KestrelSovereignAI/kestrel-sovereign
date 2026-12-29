@@ -890,6 +890,19 @@ Runtime security policy can still deny a discovered tool at call time; static ge
   - `POST /api/conversations/{session_id}/unarchive`
   - `GET /api/sessions`
   - `GET /api/trash`
+- [`kestrel_sovereign/endpoints/core_mobile.py`](kestrel_sovereign/endpoints/core_mobile.py)
+  - `GET /api/mobile/agents/{agent_id}/conversations/{session_id}`
+  - `POST /api/mobile/agents/{agent_id}/conversations/{session_id}/turn`
+  - `GET /api/mobile/web/agents/{agent_id}/conversations/{session_id}`
+  - `GET /api/mobile/web/conversations`
+  - `GET /mobile/oauth/authorize`
+  - `GET /mobile/oauth/consent`
+  - `POST /mobile/oauth/consent`
+  - `GET /mobile/oauth/metadata`
+  - `GET /mobile/oauth/provider`
+  - `POST /mobile/oauth/revoke`
+  - `POST /mobile/oauth/token`
+  - `GET /mobile/oauth/web`
 - [`kestrel_sovereign/endpoints/database.py`](kestrel_sovereign/endpoints/database.py)
   - `GET /api/db/tables`
   - `GET /api/db/tables/{table_name}`

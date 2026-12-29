@@ -40,7 +40,7 @@ _LEGACY_WORKFLOW_ARTIFACT_TARGET = (
 _PRIVATE_LEGACY_WORKFLOW_TARGET = re.compile(_LEGACY_WORKFLOW_ARTIFACT_TARGET)
 _NATIVE_MCP_PRIVATE_TARGETS = tuple(
     (marker, "(?i:" + _url_path_literal(marker) + r"(?:/|%(?:2f|3f|23)|[?#]|$))")
-    for marker in ("/api/mcp/server/consent", "/mcp/oauth", "/mcp/consent")
+    for marker in ("/api/mcp/server/consent", "/mcp/oauth", "/mcp/consent", "/mobile/oauth", "/api/mobile")
 )
 _NATIVE_MCP_PRIVATE_MATCHERS = tuple(
     (marker, re.compile(pattern)) for marker, pattern in _NATIVE_MCP_PRIVATE_TARGETS

@@ -1,15 +1,17 @@
 """One SDK cipher and record-domain policy for durable MCP authorization data."""
 
-import hashlib
 import json
 import re
-import secrets
 from dataclasses import dataclass
 from enum import StrEnum
 
 from kestrel_sdk.security.aead import AEADCipher
 from kestrel_sdk.security.encryption import get_agent_key
 
+from kestrel_sovereign.security.opaque_credentials import (
+    new_opaque_credential as new_mcp_secret,
+    opaque_credential_digest as hash_mcp_secret,
+)
 
 class MCPRecordBudgetExceeded(ValueError):
     """A new authorization record exceeds its explicit encoding budget."""
@@ -21,17 +23,6 @@ class MCPRecordKind(StrEnum):
     CODE = "code"
     ACCESS = "access"
     REFRESH = "refresh"
-
-
-def new_mcp_secret() -> str:
-    """Return an opaque 256-bit handle; persist only its hash."""
-    return secrets.token_urlsafe(32)
-
-
-def hash_mcp_secret(secret: str) -> str:
-    if not isinstance(secret, str) or re.fullmatch(r"[A-Za-z0-9_-]{43}", secret) is None:
-        raise ValueError("Invalid MCP authorization secret")
-    return hashlib.sha256(secret.encode("ascii")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
