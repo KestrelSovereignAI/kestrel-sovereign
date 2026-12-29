@@ -62,9 +62,10 @@ def test_the_security_policy_says_no_payment_and_disowns_old_copies():
 def test_the_security_policy_names_no_amount_of_money():
     """The policy now says "payment" on purpose, so the word list can't catch an offer.
 
-    A sentence such as "we pay $500 for critical issues" would pass the
+    A sentence that names a sum of money for a finding would pass the
     PAYMENT_OFFER pattern; no amount of money belongs in this file while no
-    program exists.
+    program exists. (No example sum is written here: tools that read the
+    repository could take one for an offer.)
     """
     hits = [
         f"SECURITY.md:{number}: {line.strip()}"
