@@ -1,7 +1,8 @@
 """A visual plan on a managed inference lease is refused, by name (#3712).
 
-Rulings rv-3712-3 and rv-3712-3a: a lease has no model-level vision evidence
-yet (#4698), so the strict gate refuses it before anything is sent. The caller
+Rulings rv-3712-3 and rv-3712-3a: a lease whose provider stated nothing about
+the served model (#4698) is refused by the strict gate before anything is
+sent. The caller
 of ``plan`` gets an enumerated reason, the HTTP surface a 422, the lease is
 never called, no other route is tried, and the lease keeps serving text.
 

@@ -28,6 +28,7 @@ from typing import Any
 
 from kestrel_sdk.llm import (
     INFERENCE_LEASE_PROVIDER_ENTRY_POINT_GROUP,
+    InferenceInputModality,
     InferenceLease,
     InferenceLeaseConstraintError,
     InferenceLeaseNotFoundError,
@@ -37,6 +38,8 @@ from kestrel_sdk.llm import (
     InferenceLeaseQuote,
     InferenceLeaseRequest,
     InferenceLeaseState,
+    InferenceModelStatement,
+    InferenceModelStatementBasis,
     InferencePrivacy,
 )
 
@@ -80,14 +83,31 @@ class PreparedInferenceLeaseOffer:
 
 
 @dataclass(frozen=True)
+class PersistedModelStatement:
+    """What a restored READY lease's provider had stated, kept for comparison.
+
+    ``statement`` is ``None`` when the provider had stated nothing, or when the
+    stored statement could not be rebuilt. It never admits anything: only the
+    re-fetched READY lease's own statement does (rv-4698-1 item 6).
+    """
+
+    statement: InferenceModelStatement | None
+
+
+@dataclass(frozen=True)
 class InferenceLeaseRecord:
-    """The non-secret state needed to resume one provider operation."""
+    """The non-secret state needed to resume one provider operation.
+
+    ``restored_statement`` is set only on a record rebuilt from a persisted
+    READY lease, until the provider's re-fetched lease is applied.
+    """
 
     provider_name: str
     request: InferenceLeaseRequest
     quote: InferenceLeaseQuote
     lease: InferenceLease | None = None
     prepared_offer_digest: str | None = None
+    restored_statement: PersistedModelStatement | None = None
 
     def to_persisted_dict(self) -> dict[str, Any]:
         """Return a credential-free record safe for agent metadata storage."""
@@ -141,6 +161,11 @@ class InferenceLeaseRecord:
             raise InferenceLeaseProvisioningError(
                 "persisted inference lease state is malformed"
             ) from exc
+        restored_statement = (
+            _persisted_model_statement(lease_payload, lease)
+            if lease is not None
+            else None
+        )
 
         if quote.provider_name != provider_name:
             raise InferenceLeaseProvisioningError(
@@ -160,7 +185,70 @@ class InferenceLeaseRecord:
             quote=quote,
             lease=lease,
             prepared_offer_digest=prepared_offer_digest,
+            restored_statement=restored_statement,
         )
+
+
+_PERSISTED_STATEMENT_KEYS = frozenset({"lease_id", "model", "input_modalities", "basis"})
+
+
+def _persisted_model_statement(
+    payload: Mapping[str, Any],
+    reference: InferenceLease,
+) -> PersistedModelStatement | None:
+    """Rebuild what a persisted READY lease's provider had stated (#4698).
+
+    ``None`` for a lease persisted in any other state: only a READY lease
+    carries a statement. A statement is rebuilt only through the SDK's
+    :class:`InferenceModelStatement` constructor and only when it is bound to
+    the persisted lease's own ``lease_id`` and ``model``. One that cannot be
+    rebuilt counts as absent and does not fail the restore (rv-4698-2 item 2);
+    the log names the lease and never a stored value.
+    """
+    raw = payload.get("model_statement")
+    if payload.get("state") != InferenceLeaseState.READY.value:
+        if raw is not None:
+            logger.warning(
+                "Persisted model statement for inference lease %s is on a lease that "
+                "was not ready; ignored", reference.lease_id,
+            )
+        return None
+    if raw is None:
+        return PersistedModelStatement(None)
+    try:
+        if not isinstance(raw, Mapping) or set(raw) != _PERSISTED_STATEMENT_KEYS:
+            raise ValueError("persisted model statement has unexpected fields")
+        if not isinstance(raw["input_modalities"], list):
+            raise TypeError("persisted input_modalities must be a list")
+        statement = InferenceModelStatement(
+            lease_id=raw["lease_id"],
+            model=raw["model"],
+            input_modalities=tuple(InferenceInputModality(value) for value in raw["input_modalities"]),
+            basis=InferenceModelStatementBasis(raw["basis"]),
+        )
+        if statement.lease_id != reference.lease_id or statement.model != reference.model:
+            raise ValueError("persisted model statement is bound to another lease")
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "Persisted model statement for inference lease %s could not be rebuilt "
+            "(%s); counted as absent", reference.lease_id, type(exc).__name__,
+        )
+        return PersistedModelStatement(None)
+    return PersistedModelStatement(statement)
+
+
+def _statement_difference(
+    persisted: InferenceModelStatement | None,
+    current: InferenceModelStatement | None,
+) -> str | None:
+    """How a re-fetched READY lease's statement differs from the persisted one."""
+    if persisted == current:
+        return None
+    if persisted is None:
+        return "added"
+    if current is None:
+        return "withdrawn"
+    return "changed"
 
 
 def _parse_timestamp(value: Any) -> datetime:
@@ -461,7 +549,19 @@ class InferenceLeaseCoordinator:
         lease.assert_owner(self._owner_id)
         lease.validate_for(record.request, record.quote)
         self._validate_transition(record.lease, lease)
-        self._record = replace(record, lease=lease)
+        restored = record.restored_statement
+        if restored is not None and lease.state is InferenceLeaseState.READY:
+            # rv-4698-1 item 6, compared before the persisted record is
+            # overwritten: the re-fetched lease's statement governs, and a
+            # difference is recorded by kind only (rv-4698-2 item 2).
+            current = lease.model_statement if type(lease) is InferenceLease else None
+            kind = _statement_difference(restored.statement, current)
+            if kind is not None:
+                logger.warning(
+                    "Inference lease %s model statement differs from the persisted one "
+                    "(%s); the provider's current statement governs", lease.lease_id, kind,
+                )
+        self._record = replace(record, lease=lease, restored_statement=None)
         await self._persist()
 
         if lease.state is InferenceLeaseState.READY:

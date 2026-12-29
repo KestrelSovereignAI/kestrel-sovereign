@@ -390,10 +390,12 @@ def is_provider_bad_request(error: BaseException) -> bool:
 def mark_request_rejected(error: BaseException) -> BaseException:
     """Mark ``error`` as a provider's rejection of the request itself (#4714).
 
-    Called at the two non-streaming raises that report a provider's 400 at
-    once, without trying another route: in ``generate_with_messages`` and in
+    Called at the non-streaming raises that report a provider's 400 at once,
+    without trying another route: in ``generate_with_messages``' provider
+    walk, at its managed lease attempt (#4698, through
+    ``RemoteBackendMixin._raise_managed_remote_failure``), and in
     ``get_response``'s walk (#4726), each for an error
-    :func:`is_provider_bad_request` recognises (#4722). At both, the mark
+    :func:`is_provider_bad_request` recognises (#4722). At each, the mark
     means the same thing: the request was sent and the provider answered it,
     so the caller observed its own end. Returns ``error``.
     """

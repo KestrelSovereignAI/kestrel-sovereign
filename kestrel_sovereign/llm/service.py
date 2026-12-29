@@ -87,7 +87,7 @@ from .invocation_context import (
     resolve_invocation_context,
 )
 from .constitutional_awareness import ConstitutionalAwarenessMixin
-from .remote_backend import REMOTE_ROUTE_NAME, BackendType, RemoteBackendMixin
+from .remote_backend import LEASE_IMAGE_STATEMENT, REMOTE_ROUTE_NAME, BackendType, RemoteBackendMixin
 from .image_transport import (
     ADAPTER_ATTACH,
     ATTRIBUTION_FIRST_CALL,
@@ -101,6 +101,7 @@ from .image_transport import (
     IMAGE_SENT_SOME,
     IMAGE_SENT_UNKNOWN,
     LEASE_MODEL_EVIDENCE,
+    LEASE_MODEL_STATEMENT,
     MODEL_DISCOVERED,
     NOT_SENT,
     PAYLOAD_CARRIES_IMAGE,
@@ -7507,10 +7508,14 @@ No other text or formatting.
         The checks run in a fixed order and each is recorded on ``admission``
         as it passes. The first that fails raises :class:`VisionAdmissionRefused`
         naming it (#3712, rv-3712-2 and rv-3712-3a). The route check runs only
-        when the route declared capabilities. A managed lease has no
-        model-level vision evidence yet (#4698), so it is refused without
-        consulting the shared model cache (rv-3712-3). The caller confirms the
-        image is in the request it sends (:meth:`_admit_sent_images`).
+        when the route declared capabilities. A managed lease's model evidence
+        is its provider's statement on the READY lease the call pinned
+        (#4698, rv-4698-1), carried in ``capabilities`` under
+        :data:`~kestrel_sovereign.llm.remote_backend.LEASE_IMAGE_STATEMENT`:
+        no statement is refused as ``lease_model_evidence``, one that leaves
+        images out as ``lease_model_statement``. The shared model cache is
+        never consulted for a lease (rv-3712-3). The caller confirms the image
+        is in the request it sends (:meth:`_admit_sent_images`).
         """
         if not images:
             return messages
@@ -7540,7 +7545,11 @@ No other text or formatting.
             # the image itself, recording both on ``admission``.
             return messages
         if provider_name == REMOTE_ROUTE_NAME:
-            refuse(LEASE_MODEL_EVIDENCE)
+            stated = (capabilities or {}).get(LEASE_IMAGE_STATEMENT)
+            if stated is not True:
+                refuse(LEASE_MODEL_STATEMENT if stated is False else LEASE_MODEL_EVIDENCE)
+            admission.passed(LEASE_MODEL_STATEMENT)
+            return self._fold_images(adapter, messages, images, message_end=message_end)
         if self._discovered_model_supports_vision(provider_name, model) is not True:
             refuse(MODEL_DISCOVERED)
         admission.passed(MODEL_DISCOVERED)
@@ -7803,7 +7812,8 @@ No other text or formatting.
                 try:
                     model = self._scrub_auto(model_override) or remote_route.model
                     attempt = PromptAttempt(REMOTE_ROUTE_NAME, REMOTE_ROUTE_NAME, model)
-                    capabilities = {"supports_vision": "vision" in remote_route.capabilities}
+                    capabilities = {"supports_vision": "vision" in remote_route.capabilities,
+                                    LEASE_IMAGE_STATEMENT: remote_route.accepts_image}
                     provider = {"name": REMOTE_ROUTE_NAME, "adapter": remote_route.adapter,
                                 "capabilities": capabilities}
                     admission = VisionAdmission() if images and require_images else None
@@ -7820,10 +7830,10 @@ No other text or formatting.
                             **({"capabilities": capabilities, "admission": admission} if require_images else {}),
                             message_end=image_end,
                         )
-                        # The gate refuses every visual call here until a
-                        # lease carries model-level vision evidence (#4698).
-                        # Admitting one must hold the attempt to its payload
-                        # and record it, as the provider walk below does.
+                        # An admitted lease attempt is held to its payload and
+                        # recorded, as the provider walk below is (#4698).
+                        if admission is not None:
+                            self._admit_sent_images(admission, attempt_messages)
                         dispatched = True
                         remote_response = await self._run_provider_attempt(
                             remote_route.adapter.get_response(
@@ -7847,6 +7857,7 @@ No other text or formatting.
                                 self._managed_remote_failure_message
                             ),
                             require_completion=True,
+                            image_admission=admission,
                         )
                         if prepared:
                             await prepared.accept()
@@ -7865,7 +7876,9 @@ No other text or formatting.
                 except Exception as exc:
                     if is_execution_control_error(exc):
                         raise
-                    self._raise_managed_remote_failure(exc)
+                    # A provider's 400 is its answer to the request: marked,
+                    # as the provider walk marks it (rv-4714-1, #4698).
+                    self._raise_managed_remote_failure(exc, report_rejection=True)
 
         if remote_route is not None:
             if tools is not None or response_format is not None:

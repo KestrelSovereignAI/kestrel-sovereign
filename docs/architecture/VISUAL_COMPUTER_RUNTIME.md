@@ -282,10 +282,11 @@ is one of six values:
   - A 400 from a library the predicate does not name: google-genai,
     Ollama's client, the Codex app-server and Claude Code.
 
-  The managed lease route's 400 is not recognised either. That route turns
-  every failure into one unmarked error raised at once, so its 400 would
-  leave the step planning. Visual calls cannot reach that route until #4698,
-  and the change that admits them must decide whether its 400 is marked.
+  The managed lease route's 400 is marked too, at `generate_with_messages`'
+  lease attempt (#4698), through the same predicate: the lease route raises
+  it at once as `private inference route rejected the request; no cloud
+  fallback was attempted`. Every other lease failure stays the route's one
+  unmarked error. The streaming lease paths and `generate` stay unmarked.
 - `proposal_rejected`: a model answered, but its output was not a valid
   proposal (over 64 KiB, or not the required JSON object), it proposed an
   action the session does not offer or a click outside the screen, or the
@@ -538,14 +539,33 @@ mode so it can tell; caller metadata cannot supply it. A refusal inside a Codex
 attempt is recorded by that attempt, with its `attempt_id`. A refused route
 falls through to the next route as any failed route does.
 
-A managed inference lease has no model-level vision evidence yet: its `vision`
-capability is the lease request's own word, so the gate refuses every visual
-plan on a lease with `lease_model_evidence`, without consulting the shared
-model cache. Nothing is sent and no other route is tried. `plan` raises
-`ResourceUnsupported` with a fixed message saying so, and the HTTP surface
-returns 422 `visual_unsupported`. The lease records
+A managed inference lease's `vision` capability is the lease request's own
+word, not evidence about the model it serves. The gate admits a visual plan on
+a lease only on its provider's statement on the READY lease the call pinned
+(`InferenceLease.model_statement`, #4698), never on the shared model cache:
+
+- the lease is exactly the SDK's `InferenceLease` and its statement says the
+  served model takes images: the check `lease_model_statement` passes, and the
+  attempt is then held to its payload (`payload_carries_image`) and recorded
+  like any admitted attempt;
+- the provider stated nothing, or the lease is any other type:
+  `lease_model_evidence`;
+- the statement leaves images out: `lease_model_statement`.
+
+The statement's basis is recorded with the lease and not weighed. Each renewal
+replaces the lease the route holds, so a READY lease that no longer states
+images admits none. A statement persisted with the lease never admits: on
+restore, the provider's re-fetched READY lease governs, and a difference from
+the persisted one is logged by kind (`added`, `withdrawn`, `changed`). A stored
+statement that cannot be rebuilt counts as absent.
+
+On a refusal nothing is sent and no other route is tried. `plan` raises
+`ResourceUnsupported` with a fixed message naming the reason, and the HTTP
+surface returns 422 `visual_unsupported`. The lease records
 `last_remote_error: vision_admission_refused` and keeps serving text calls.
-Issue #4698 tracks the provider statement that would admit a lease, which
+`get_backend_status()["lease_vision_statement"]` reports whether the active
+lease's statement admits the vision it was requested with: `no_lease`,
+`not_requested`, `admits`, `unstated` or `contradicts_request`. A statement
 admits but does not prove: proof needs a live run whose answer depends on the
 image.
 Private artifact/computer HTTP URLs are excluded before optional OTel span

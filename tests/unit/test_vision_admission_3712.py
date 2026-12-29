@@ -3,8 +3,9 @@
 Rulings rv-3712-2, rv-3712-3 and rv-3712-3a on #3712: every attempt that
 carries a visual observation records the checks that admitted it and the image
 format its request actually carried; a route the gate refuses before sending
-leaves one failed row naming the failed check; a managed inference lease is
-refused, visibly, until model-level vision evidence exists (#4698).
+leaves one failed row naming the failed check; a managed inference lease
+without its provider's statement about the served model is refused, visibly
+(#4698; the admitting statement is tested in test_lease_vision_statement_4698).
 
 These drive the real ``LLMService``, the real lease route, the real adapters'
 image formatting and the real Codex adapter against its scripted app-server.

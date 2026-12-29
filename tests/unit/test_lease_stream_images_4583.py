@@ -165,13 +165,13 @@ async def lease_service(monkeypatch):
     )
     touched: list[str] = []
 
-    async def activate(capabilities):
+    async def activate(capabilities, lease=None):
         async def touch(lease_id):
             touched.append(lease_id)
             return service._remote_lease
 
         await service.activate_inference_lease(
-            _lease(), capabilities=capabilities, touch_lease=touch,
+            lease or _lease(), capabilities=capabilities, touch_lease=touch,
         )
         adapter = _RecordingLeaseAdapter()
         service._remote_adapter = adapter

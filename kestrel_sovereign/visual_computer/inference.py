@@ -23,7 +23,7 @@ from kestrel_sovereign.llm.image_transport import (
     ADAPTER_ATTACH, ATTRIBUTION_FIRST_CALL, ATTRIBUTION_METADATA_WITHHELD, ATTRIBUTION_NOT_RECORDED,
     ATTRIBUTION_STORE_FAILING, ATTRIBUTION_STORE_UNAVAILABLE, CODEX_CATALOG, IMAGE_SENT_NONE, IMAGE_SENT_SOME,
     IMAGE_SENT_UNKNOWN,
-    IMAGE_TRANSPORTS, LEASE_MODEL_EVIDENCE, MODEL_DISCOVERED,
+    IMAGE_TRANSPORTS, LEASE_MODEL_EVIDENCE, LEASE_MODEL_STATEMENT, MODEL_DISCOVERED,
     PAYLOAD_CARRIES_IMAGE, ROUTE_DECLARED, TRANSPORT_FORMAT, UNKNOWN, VISION_CHECKS,
 )
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
@@ -170,8 +170,12 @@ _VISION_REFUSALS = {
     ADAPTER_ATTACH: "visual inference refused: the selected route's adapter cannot attach images; nothing was sent",
     MODEL_DISCOVERED: "visual inference refused: model discovery does not show the selected model accepts images; nothing was sent",
     LEASE_MODEL_EVIDENCE: (
-        "visual inference refused: the private inference lease has no model-level vision evidence; "
-        "nothing was sent and no cloud fallback was attempted"
+        "visual inference refused: the private inference lease's provider stated nothing about the served "
+        "model's inputs; nothing was sent and no cloud fallback was attempted"
+    ),
+    LEASE_MODEL_STATEMENT: (
+        "visual inference refused: the private inference lease's provider states the served model does not "
+        "accept images; nothing was sent and no cloud fallback was attempted"
     ),
     CODEX_CATALOG: "visual inference refused: the Codex catalog does not list the selected model as taking images; nothing was sent",
     PAYLOAD_CARRIES_IMAGE: "visual inference refused: the request to the selected route would not carry the image; nothing was sent",
