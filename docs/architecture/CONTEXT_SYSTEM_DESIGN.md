@@ -141,10 +141,17 @@ loaded-feature prompt is handled later by its own total-token gate.
 
 ### 3. Read canonical, session-scoped history
 
-Outside `EPHEMERAL` privacy mode, each production turn preloads at most the
-latest **50** eligible entries from the active session. Persistent history
-excludes rows marked `excluded_from_context`; `ISOLATED` history instead comes
-from the session's bounded in-memory store and has no persistent row ids. In
+Outside `EPHEMERAL` privacy mode, each production turn loads a window of the
+latest **50** entries from the active session. Persistent history removes
+rows marked `excluded_from_context` after taking the window. The native
+reader uses metadata to check for earlier eligible rows without decrypting
+their contents. When the window cuts off the start of the conversation,
+the planner drops any opening reply and tool results before the first user
+turn. Those rows remain eligible for recall and salvage. A full window alone
+does not establish a cut. An original agent greeting or summary can stay.
+
+`ISOLATED` history comes from the session's bounded in-memory store and has
+no persistent row ids. In
 `EPHEMERAL` mode Kestrel intentionally supplies the system/constitution plus an
 ephemeral notice, without persisted history, memory, or RAG.
 
@@ -261,21 +268,29 @@ summary row of another session that a session's own recall shows is therefore
 - It is paid from slack that earlier sections released, then from the history
   slice, so live recall keeps its own slice. Older messages are pruned before
   it, so in a long session it can cost up to 10% of the payload budget in
-  history. The latest exchange (the user's newest stored message and all that
-  follows it) and the live message never pay for it. If they would have to, the
-  turn goes without the summary and is planned as if there were none. When the
-  exchange cannot be sent whole even then, dropping the summary would protect
-  nothing, so it stays if it fits. The plan and the prompt fitted for the serving
-  model both decide this with `prune_around_pinned_summary`, which compares what
-  is sent with the summary and without it.
+  history. The planner and the serving model's prompt builder both call
+  `prune_around_pinned_summary`. Each drops the summary if the payload would
+  exceed its budget, or if dropping it recovers the whole latest exchange
+  (the user's newest stored message and all that follows it). When neither
+  version fits the whole exchange, dropping the summary can still save an
+  answer with a shortened question. If both versions keep that same answer,
+  the summary stays.
+- For a stored question and answer that no longer fit together, both stages
+  try to keep the whole answer. They start with the first and last quarters
+  of the question around a cut mark carrying the original row ID. They
+  measure the formatted messages and halve each end until they fit or only
+  the mark remains. The plan counts the current query and dynamic user
+  context for this comparison. The shortened question leaves its stored
+  row eligible for recall and salvage. The live question is never shortened
+  by this rule.
 - One reply whose question was cut may follow the summary, if both fit: the last
   one before the next message from the user, with the results of the tools it
   called. It can be of an older exchange. The model then sees a reply without its
   question. The summary is a user message, so the request does not open on the
   reply. When a later call of the turn drops the summary, the reply goes with it.
   Its row stays stored, and the next plan loads it again.
-- The plan does not count the live message, so the serving prompt can fail to
-  send an exchange that the plan gave the summary for. It then takes the summary
+- The serving prompt can have a smaller window or more live content and fail
+  to send an exchange that the plan gave up the summary for. It then takes the summary
   back, if that fits, by the same rule. It does not when the memories block
   already shows the summary's row, or when the summary is over the 10% of the
   serving model's own budget. The summary is not cut again for that model, so one
@@ -454,8 +469,8 @@ and the routing contract in
 
 - Without an active session, it returns an idle status and does not query
   storage.
-- For an active session, diagnostics load the same latest **50** eligible rows
-  as the production turn.
+- For an active session, diagnostics use the same **50**-entry window and
+  opening rule as the production turn.
 - Diagnostics read the same anchored governing constitution as a live turn.
   That read is explicitly non-mutating: a status request never creates or
   anchors a missing constitution, and the measurement fails instead of
