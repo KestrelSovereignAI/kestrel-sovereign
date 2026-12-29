@@ -633,7 +633,7 @@ class ScriptedDaemon:
         if tuple(arguments) == VERSION_ARGS:
             return cli(self.version)
         if tuple(arguments) == CLOCK_ARGS:
-            return b"2026-12-28T00:00:00.000000000Z\n"
+            return b"2026-12-28T00:00:00Z\n"  # As Docker prints a whole second: no fraction (#4777).
         if arguments[0] == "build":
             self.identity = arguments[arguments.index("--label") + 1].partition("=")[2]
             self.tag = arguments[arguments.index("--tag") + 1]

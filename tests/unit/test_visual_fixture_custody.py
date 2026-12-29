@@ -5,6 +5,7 @@ behind (see ``scripts/visual_build_custody.py``).
 """
 
 import copy
+from datetime import UTC, timedelta, timezone
 
 import pytest
 from kestrel_sdk.resources import ResourceOutcomeUnknown
@@ -1097,6 +1098,57 @@ async def test_a_moved_tag_is_reported_alone_and_the_image_s_other_references_ar
         await _retire(daemon, custody, window)
     assert custody["cleanup_refusals"][-1] == _moved(final, other)
     assert custody["image_removal"]["kept"]["references"] == ["extra:keep"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tick_ns", "zone"), [
+    # One nanosecond to a second a tick: the start, ticks 14 in, prints 9 fraction digits down to none.
+    *((10**exponent, UTC) for exponent in range(10)),
+    (10**7, timezone(timedelta(hours=-7))),
+    (10**7, timezone(timedelta(hours=5, minutes=30))),
+], ids=[*(f"{9 - exponent}-digit-fraction" for exponent in range(10)), "offset-west", "offset-east-half-hour"])
+async def test_the_window_starts_where_the_daemon_s_clock_says_in_every_shape_it_prints(tick_ns, zone):
+    """#4777: Docker prints ``SystemTime`` as Go does, dropping a fraction's trailing zeros (``.07``), the
+    point with them when none is left, and printing the daemon's zone. Another client's untag from just
+    before the window must stay out of it: inside, on the classic store, it would leave the run's untag not
+    the only one, and the move unsettled."""
+    daemon, window, _step, final = _built()
+    _on(daemon, "classic")
+    daemon.tick_ns, daemon.zone = tick_ns, zone
+    other = daemon.image("other", tags=["other:keep"])
+    theirs = daemon.image("theirs", tags=["theirs:a", "theirs:b"])
+    daemon.images[theirs]["tags"].remove("theirs:b")
+    daemon.clock += 10  # The daemon has run a while, so a start misread as earlier would reach back past this:
+    daemon.emit("untag", theirs, theirs)  # a few ticks before the run reads the window's start.
+    daemon.before_removal = lambda: _move_tag(daemon, final, other)
+    custody = _custody()
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        await _retire(daemon, custody, window)
+    assert custody["cleanup_refusals"][-1] == _moved(final, other)
+    assert custody["image_removal"]["kept"]["events"]["untag"] == [{"id": other, "name": other}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("printed", [
+    b"2026-12-28T00:00:00Z and more\n",
+    b"2026-12-28T00:00:00.1234567890Z\n",
+    b"2026-12-28T00:00:00.Z\n",
+    b"2026-12-28T00:00:00.5\n",
+    b"2026-12-28T00:00:00+0700\n",
+    b"2026-12-28T00:00Z\n",
+    b"2026-13-28T00:00:00Z\n",
+], ids=["trailing-text", "ten-digit-fraction", "empty-fraction", "no-zone", "offset-without-colon", "no-seconds",
+        "no-such-month"])
+async def test_a_clock_that_prints_a_malformed_time_is_unread_and_changes_nothing(printed):
+    """#4777: each part of the time is checked; one the daemon could not have printed bounds no window."""
+    daemon, window, step, final = _built()
+    daemon.clock_output = printed
+    custody = _custody()
+
+    assert await _retire(daemon, custody, window) is True
+    assert custody["cleanup_refusals"] == [] and custody["image_removal"]["removed"] == sorted([final, step])
+    assert custody["image_removal"]["events_since"]["unread"].startswith("the daemon's clock could not be read (ValueError(")
 
 
 @pytest.mark.asyncio
