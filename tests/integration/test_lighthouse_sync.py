@@ -6,6 +6,9 @@ Tests restore_snapshot, CID tracking, manifest upload/download, and cold-start f
 
 import json
 import re
+import sqlite3
+from contextlib import closing
+
 import pytest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -98,6 +101,16 @@ class TestLocalManifest:
         assert target._load_local_manifest() is None
 
 
+def _sqlite_db(path: Path) -> Path:
+    """A real SQLite database: a snapshot is taken only through SQLite's
+    backup API, so a file of arbitrary bytes is refused, not copied (#4634)."""
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE t (x TEXT)")
+        conn.execute("INSERT INTO t VALUES ('SQLite database content')")
+        conn.commit()
+    return path
+
+
 def _mock_rest_client(upload_responses=None, download_content=None, uploads_list=None,
                        balance_data=None, upload_error=None):
     """Create a mock LighthouseRestClient for testing."""
@@ -140,8 +153,7 @@ class TestSyncSnapshot:
     @pytest.mark.asyncio
     async def test_sync_snapshot_success(self, target, tmp_path):
         """Snapshot upload should return CID and save manifest."""
-        db_path = tmp_path / "test.db"
-        db_path.write_bytes(b"SQLite database content")
+        db_path = _sqlite_db(tmp_path / "test.db")
 
         mock_client = _mock_rest_client(upload_responses=[
             {"Hash": "QmSnapshot123", "Size": "23"},
@@ -171,7 +183,7 @@ class TestSyncSnapshot:
         assert manifest is not None
         assert manifest["snapshot_cid"] == "QmSnapshot123"
         assert manifest["snapshot_format"] == "car-v1/kestrel-snapshot-v1"
-        assert manifest["raw_snapshot_size"] == len(b"SQLite database content")
+        assert manifest["raw_snapshot_size"] == db_path.stat().st_size
         assert manifest["snapshot_payload_cid"].startswith("b")
         assert re.fullmatch(
             r"kestrel_manifest__agent-1__\d{8}_\d{6}\.json",
@@ -181,8 +193,7 @@ class TestSyncSnapshot:
     @pytest.mark.asyncio
     async def test_sync_snapshot_upload_failure(self, target, tmp_path):
         """Upload failure should return unsuccessful SyncResult."""
-        db_path = tmp_path / "test.db"
-        db_path.write_bytes(b"data")
+        db_path = _sqlite_db(tmp_path / "test.db")
 
         mock_client = _mock_rest_client(upload_error=ConnectionError("network down"))
 
@@ -198,8 +209,7 @@ class TestSyncSnapshot:
     @pytest.mark.asyncio
     async def test_sync_snapshot_no_cid_in_response(self, target, tmp_path):
         """Should fail cleanly if upload returns no CID."""
-        db_path = tmp_path / "test.db"
-        db_path.write_bytes(b"data")
+        db_path = _sqlite_db(tmp_path / "test.db")
 
         mock_client = _mock_rest_client(upload_responses=[{}])
 
@@ -215,8 +225,7 @@ class TestSyncSnapshot:
     @pytest.mark.asyncio
     async def test_sync_snapshot_manifest_failure_nonfatal(self, target, tmp_path):
         """Manifest upload failure should not fail the snapshot."""
-        db_path = tmp_path / "test.db"
-        db_path.write_bytes(b"data")
+        db_path = _sqlite_db(tmp_path / "test.db")
 
         mock_client = _mock_rest_client()
         # Snapshot succeeds, manifest upload fails
