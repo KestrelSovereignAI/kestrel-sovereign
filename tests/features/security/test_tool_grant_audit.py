@@ -193,6 +193,15 @@ async def test_an_anchor_over_a_grant_row_verifies(store):
     assert await _verify(store, await _anchor_hash(store.db_path)) == "verified"
 
 
+async def test_anchoring_and_verifying_hash_the_same_grant_fields(store):
+    """New anchors read rows since the last anchor; verification reads a range. Both see the grant."""
+    await _grant_and_ordinary_rows(store)
+    feature = AuditAnchorFeature(_agent(store))
+    anchored = await feature._get_audit_entries_since(None)
+    assert [entry.get("grant_source") for entry in anchored] == [None, "operator_edit"]
+    assert AuditHasher.hash_entries(anchored) == await _anchor_hash(store.db_path)
+
+
 @pytest.mark.parametrize(("column", "value"), [
     ("grant_key", "TalonCoordinatorFeature.talon_verify"),
     ("grant_key", None),

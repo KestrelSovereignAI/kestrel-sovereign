@@ -95,6 +95,13 @@ class OtherFeature(Feature):
         raise AssertionError("the gate under test never runs the tool")
 
 
+def _unrelated_class_named_like_the_owner():
+    """A class from another module that shares the owner's bare name."""
+    unrelated = type(OWNER_KEY, (OtherFeature,), {})
+    unrelated.__module__ = "some_other_package.feature"
+    return unrelated
+
+
 class RecordingAutoApprovePolicy:
     """A scoped allowlist that records each time it is consulted."""
 
@@ -311,6 +318,12 @@ async def test_a_grant_stored_before_writers_were_recorded_does_not_grant(tmp_pa
     assert await world.inner_gate() == (True, "tool_grant")
 
 
+@pytest.mark.parametrize("level", [PermissionLevel.ASK, PermissionLevel.SESSION], ids=lambda level: level.value)
+async def test_an_operator_edit_to_a_level_that_is_not_auto_or_allow_does_not_grant(world, level):
+    await world.grant(level)
+    assert await world.inner_gate() == (False, "no_approver")
+
+
 async def test_a_session_allow_on_the_tool_is_not_a_grant(world):
     """rv-4737-2 objection 2: a session override can narrow, never grant."""
     await world.store.set_permission(*TOOL_KEY, PermissionLevel.ALLOW, scope="session")
@@ -320,8 +333,12 @@ async def test_a_session_allow_on_the_tool_is_not_a_grant(world):
 # --- The declaration is bound to the live owner (rv-4737-2 objection 1, c6, c13, c14) -------------------
 
 
-async def test_a_declaration_whose_owner_is_not_the_live_feature_grants_nothing(world):
+@GLOBAL_MODES
+async def test_a_declaration_whose_owner_is_not_the_live_feature_grants_nothing(world, global_auto):
+    """With global auto on too: a declaration that does not bind asks, where an undeclared gate would not."""
     await world.grant()
+    await world.grant(PermissionLevel.AUTO, *INNER)
+    world.store.set_global_auto_mode(global_auto)
     stranger = TalonCoordinatorFeature(world.agent)
     assert await world.inner_gate(owner=stranger) == (False, "no_approver")
 
@@ -356,6 +373,14 @@ async def test_a_subclass_of_the_owner_is_not_resolved_by_any_grant(world, key):
     subclass = world.register(TalonCoordinatorSubclass, key=key)
     await world.grant(feature_name=key)
     assert await world.inner_gate(owner=subclass) == (False, "no_approver")
+
+
+async def test_an_unrelated_class_sharing_the_owner_name_is_not_resolved_by_its_grant(world):
+    """The closed set names the owner's class by module and qualified name, not by bare name."""
+    await world.grant()
+    impostor = world.register(_unrelated_class_named_like_the_owner(), key=OWNER_KEY)
+    assert impostor.name == OWNER_KEY
+    assert await world.inner_gate(owner=impostor) == (False, "no_approver")
 
 
 async def test_a_gate_in_another_feature_naming_the_tool_is_not_resolved_by_its_grant(world):
