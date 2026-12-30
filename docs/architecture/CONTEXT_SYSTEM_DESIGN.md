@@ -142,10 +142,19 @@ loaded-feature prompt is handled later by its own total-token gate.
 ### 3. Read canonical, session-scoped history
 
 Outside `EPHEMERAL` privacy mode, each production turn preloads at most the
-latest **50** eligible entries from the active session. Persistent history
-excludes rows marked `excluded_from_context`; `ISOLATED` history instead comes
-from the session's bounded in-memory store and has no persistent row ids. In
-`EPHEMERAL` mode Kestrel intentionally supplies the system/constitution plus an
+latest **50** eligible entries from the active session. For persistent
+history, session membership determines eligibility for the preload. The
+reader then removes rows marked `excluded_from_context`. To detect a cut,
+the native reader checks metadata for earlier rows in that session that
+are **not** marked `excluded_from_context`. It need not decrypt them.
+When the window cuts off the start of the conversation, the planner drops
+the rows before the first user turn. The load cut alone
+never retires or summarizes those rows. A full window alone does not
+establish a cut. An original agent greeting or summary can stay.
+
+`ISOLATED` history uses a session buffer and has no persistent row ids.
+The same 50-entry limit applies to the read.
+In `EPHEMERAL` mode Kestrel intentionally supplies the system/constitution plus an
 ephemeral notice, without persisted history, memory, or RAG.
 
 Conversation rows have two different content contracts:
@@ -305,7 +314,8 @@ summary row of another session that a session's own recall shows is therefore
   question. The summary is a user message, so the request does not open on the
   reply. When a later call of the turn drops the summary, the reply goes with it.
   Its row stays stored, and the next plan loads it again.
-- The planner measures the current question when fitting a marked pair.
+- The planner includes the wrapped question and dynamic user context
+  when fitting a marked pair.
   The serving prompt can still have a different budget. It takes the summary
   back, if that fits, by the same rule. It does not when the memories block
   already shows the summary's row, or when the summary is over the 10% of the
@@ -374,7 +384,8 @@ There are two additional guards:
   elastic budget.
 
 A full 50-entry window alone cannot tell us whether the reader left out a
-question. When the reader finds an older eligible row in the same scope,
+question. When the reader finds an older row in the same scope that
+was not excluded by compaction,
 `settle_opening` drops the detached prefix before planning recall or choosing
 a pin. The user may still recall those rows. The history section counts them
 in `messages_total` and `messages_omitted_at_load`. Only a later budget cut
@@ -396,9 +407,10 @@ records `history_without_user_dropped` on the assistant row it stores, and on
 its user row too when the plan was the stage that lost it. No earlier row is
 changed.
 
-A history that was not cut for space opens as it was loaded: on the session's
-own summary, on a message the agent sent first, or on a reply when the 50-entry
-preload ends between a question and its answer.
+When neither the preload nor the budget cuts the history, its first row
+can be the session's own summary or a message the agent sent first.
+When the preload starts between a question and its answer, the planner
+drops the detached answer before fitting the remaining history.
 
 A single oversized message is emitted as an in-memory head/tail excerpt with a
 pointer to the stored row. The canonical database row is not overwritten.
@@ -495,7 +507,7 @@ and the routing contract in
 - Without an active session, it returns an idle status and does not query
   storage.
 - For an active session, diagnostics load the same latest **50** eligible rows
-  as the production turn.
+  as the production turn and apply the same opening rule.
 - Diagnostics read the same anchored governing constitution as a live turn.
   That read is explicitly non-mutating: a status request never creates or
   anchors a missing constitution, and the measurement fails instead of
