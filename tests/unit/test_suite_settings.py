@@ -97,6 +97,19 @@ def test_the_named_file_replaces_the_checkouts_and_must_exist(tmp_path):
         suite_settings_file(tmp_path, {SETTINGS_FILE_ENV: str(tmp_path / "absent")})
 
 
+def test_a_relative_named_file_is_passed_on_as_an_absolute_path(tmp_path, monkeypatch):
+    unset_environment(monkeypatch, PROBE, SETTINGS_FILE_ENV)
+    (tmp_path / "caller").mkdir()
+    (tmp_path / "caller" / "settings.env").write_text(f"{PROBE}=named-relatively\n")
+    monkeypatch.chdir(tmp_path / "caller")
+    monkeypatch.setenv(SETTINGS_FILE_ENV, "settings.env")
+
+    load_suite_settings(tmp_path)
+
+    assert os.environ[SETTINGS_FILE_ENV] == str((tmp_path / "caller" / "settings.env").resolve())
+    assert os.environ.get(PROBE) == "named-relatively"
+
+
 def test_loading_turns_every_other_dotenv_load_off(tmp_path, monkeypatch):
     unset_environment(monkeypatch, PROBE, SETTINGS_FILE_ENV, DOTENV_DISABLED_ENV)
     (tmp_path / ".env").write_text(f"{PROBE}=dummy-from-dotenv\n")

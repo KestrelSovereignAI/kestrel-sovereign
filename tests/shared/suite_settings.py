@@ -12,8 +12,8 @@ or the file :data:`SETTINGS_FILE_ENV` names. A linked worktree reads its own
 ``.env.test``, never the main checkout's. Values already in the environment
 win, so a job can still set them directly.
 
-Loading it also turns every other ``.env`` load off for the run, as CI's test
-jobs already do: package code loads ``./.env`` as it is imported
+Loading it also turns every other ``.env`` load off for the run, as some CI
+jobs already do for themselves: package code loads ``./.env`` as it is imported
 (``kestrel_sovereign.server`` does), and so do some integration modules, which
 would put a checkout's ``.env`` back. The processes a test starts inherit the
 setting. A test that exercises a loader clears it with ``monkeypatch``.
@@ -60,6 +60,10 @@ def load_suite_settings(checkout: Path) -> Path | None:
     """
     path = suite_settings_file(checkout, os.environ)
     if path is not None:
+        if os.environ.get(SETTINGS_FILE_ENV):
+            # A relative name means this process's directory; the processes
+            # a run starts (run_tests.py's pytest) can start somewhere else.
+            os.environ[SETTINGS_FILE_ENV] = str(path.resolve())
         for name, value in dotenv_values(path).items():
             if value is not None:
                 os.environ.setdefault(name, value)

@@ -43,8 +43,8 @@ class TestOAuthRouteDoesNotLeakApiKey:
         (OAuth) route must still send ONLY ``Authorization: Bearer`` —
         never ``X-Api-Key``."""
         # Hermetic: pin BOTH credentials to fakes so the test never reads
-        # (or logs) the developer's real ~/.env tokens, which conftest
-        # loads into the process environment.
+        # (or logs) a real token from the job's or the developer's
+        # environment.
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-MUST-NOT-BE-USED")
         monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-ant-oat01-FAKE-OAUTH-TOKEN")
 

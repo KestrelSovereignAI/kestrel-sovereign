@@ -5,11 +5,7 @@ import shutil
 from httpx import AsyncClient, ASGITransport
 from asgi_lifespan import LifespanManager
 from pathlib import Path
-from dotenv import load_dotenv
 
-# Load .env from project root FIRST (before importing server)
-project_root = Path(__file__).parent.parent.parent
-load_dotenv(project_root / ".env")
 
 from server import app
 from kestrel_sovereign.inception_service import create_kestrel_identity_async

@@ -9,14 +9,9 @@ Run with: uv run pytest tests/integration/test_agent_chat_e2e.py -v
 
 import os
 import pytest
-from pathlib import Path
-from dotenv import load_dotenv
 from fastapi.testclient import TestClient
 from tests.shared.genesis_audit import deterministic_safe_genesis_auditor
 
-# Load .env from project root FIRST (before importing server)
-project_root = Path(__file__).parent.parent.parent
-load_dotenv(project_root / ".env")
 
 # Skip all tests if OpenAI key not available
 pytestmark = pytest.mark.skipif(

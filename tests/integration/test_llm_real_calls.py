@@ -9,11 +9,7 @@ Run with: uv run pytest tests/integration/test_llm_real_calls.py -v
 
 import os
 import pytest
-from pathlib import Path
-from dotenv import load_dotenv
 
-# Load .env from project root
-load_dotenv(Path(__file__).parent.parent.parent / ".env")
 
 # Skip all tests if OpenAI key not available
 pytestmark = pytest.mark.skipif(
