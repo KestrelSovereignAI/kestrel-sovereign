@@ -109,6 +109,10 @@ def environment_differences(
     credentials, and these lines go to the CI log. An assertion that compares two
     environments directly prints both whole when it fails, so compare them
     through this instead: ``assert environment_differences(now, before) == []``.
+
+    Keep the ``== []``: pytest then explains the list and nothing else. Written
+    as ``assert not environment_differences(now, before)``, a failure prints
+    the call's arguments, which are the environments themselves.
     """
     changes = []
     for name in sorted(current.keys() | expected.keys()):

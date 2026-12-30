@@ -5,9 +5,9 @@ test module's import, and the run (from the session's start until every
 fixture has been torn down).
 """
 
+import ast
 import os
 from pathlib import Path
-import re
 import subprocess
 import textwrap
 import xml.etree.ElementTree as ElementTree
@@ -794,17 +794,81 @@ def test_environment_differences_names_each_variable_and_no_value():
     assert environment_differences(before, dict(before)) == []
 
 
-def test_no_test_compares_whole_environments_directly():
+def _is_whole_environment(node: ast.AST) -> bool:
+    """Whether ``node`` evaluates to a whole environment: ``os.environ``,
+    ``dict(os.environ)``, ``os.environ.copy()``, ``{**os.environ}`` or
+    ``snapshot_environment()``."""
+    if isinstance(node, ast.Attribute):
+        return (
+            node.attr == "environ"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "os"
+        )
+    if isinstance(node, ast.Call):
+        function = node.func
+        if isinstance(function, ast.Name) and function.id == "snapshot_environment":
+            return True
+        if isinstance(function, ast.Name) and function.id == "dict":
+            return any(_is_whole_environment(argument) for argument in node.args)
+        if isinstance(function, ast.Attribute) and function.attr == "copy":
+            return _is_whole_environment(function.value)
+    if isinstance(node, ast.Dict):
+        return any(
+            key is None and _is_whole_environment(value)
+            for key, value in zip(node.keys, node.values)
+        )
+    return False
+
+
+def _is_differences_call(node: ast.AST) -> bool:
+    function = node.func if isinstance(node, ast.Call) else None
+    return isinstance(function, ast.Name) and function.id == "environment_differences"
+
+
+def _prints_an_environment(assertion: ast.Assert) -> bool:
+    """Whether a failure of ``assertion`` would print a whole environment."""
+    test = assertion.test
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        test = test.operand
+    if _is_differences_call(test):
+        return True
+    return any(
+        isinstance(node, ast.Compare)
+        and any(isinstance(op, (ast.Eq, ast.NotEq)) for op in node.ops)
+        and any(_is_whole_environment(side) for side in (node.left, *node.comparators))
+        for node in ast.walk(test)
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "prints"),
+    [
+        ("assert dict(os.environ) == before", True),
+        ("assert before == os.environ", True),
+        ("assert (\n    os.environ.copy()\n    != before\n)", True),
+        ("assert {**os.environ} == before", True),
+        ("assert snapshot_environment() == expected", True),
+        ("assert not environment_differences(now, before)", True),
+        ("assert environment_differences(now, before)", True),
+        ("assert environment_differences(now, before) == []", False),
+        ("assert os.environ.get('NAME') is None", False),
+        ("assert os.environ['NAME'] == 'value'", False),
+    ],
+)
+def test_prints_an_environment_recognises_each_form(source, prints):
+    (assertion,) = ast.parse(source).body
+    assert _prints_an_environment(assertion) is prints
+
+
+def test_no_test_asserts_on_whole_environments_directly():
     """Comparing two whole environments in an assertion prints both when it
     fails, values included; :func:`environment_differences` names variables only."""
     tests_root = Path(__file__).resolve().parents[1]
-    whole = r"(dict\(os\.environ\)|snapshot_environment\(\)|os\.environ\.copy\(\))"
-    direct = re.compile(rf"assert\s+({whole}\s*[!=]=|[^#\n]*[!=]=\s*{whole})")
     offenders = [
-        f"{path.relative_to(tests_root)}:{number}"
+        f"{path.relative_to(tests_root)}:{node.lineno}"
         for path in sorted(tests_root.rglob("*.py"))
-        for number, line in enumerate(path.read_text().splitlines(), start=1)
-        if direct.search(line)
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path)))
+        if isinstance(node, ast.Assert) and _prints_an_environment(node)
     ]
 
     assert offenders == []
