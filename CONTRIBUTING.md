@@ -2,14 +2,6 @@
 
 Thank you for your interest in contributing. Kestrel is sovereign AI infrastructure — contributions here affect how people own and control their AI agents. We take that responsibility seriously.
 
-<!-- canonical-contributing-notice:start -->
-> **Canonical contributor guide:** this root file is the source of truth. The
-> public-repository copy at `scripts/public_repo_files/CONTRIBUTING.md` is
-> synchronized from it. After editing this guide, run
-> `uv run python scripts/sync_public_repo_files.py --check` before opening a
-> pull request.
-<!-- canonical-contributing-notice:end -->
-
 ---
 
 ## Table of Contents
@@ -76,7 +68,6 @@ uv run pytest tests/unit/test_kestrel_agent.py -v
 # Check the repository's documentation invariants
 uv run python scripts/generate_feature_docs.py --check
 uv run python scripts/docs_verify.py audit --check
-uv run python scripts/sync_public_repo_files.py --check
 ```
 
 The test inventory changes frequently; use the commands above and the
