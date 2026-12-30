@@ -168,6 +168,19 @@ async def test_an_approved_tool_call_grants_nothing_to_its_repeat():
 
 
 @pytest.mark.asyncio
+async def test_the_approval_does_not_answer_another_dispatch_gate():
+    """Only the PRE_TOOL_USE pass takes the approval. Another dispatch-gate
+    ask in the same scope is a new question."""
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        again = await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, False)
+
+    assert not _allowed(again)
+    assert len(gate.asked) == 2
+
+
+@pytest.mark.asyncio
 async def test_a_task_that_outlives_its_dispatch_cannot_use_the_approval():
     """A grant left unused when the dispatch ended (another hook refused its
     second pass) is not available to a task the dispatch started."""

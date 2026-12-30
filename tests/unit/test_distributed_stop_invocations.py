@@ -2546,6 +2546,12 @@ async def test_a_relayed_stop_mark_cancels_its_request_once_not_every_renewal(tm
         agent.cancel_current_request.assert_called_once_with(
             request_id="long-turn", generation=1,
         )
+        assert registry._stop_delivered
+
+        # The record of delivery goes with its generation.
+        registry.complete_soon(agent, "long-turn", 1)
+        await _wait_for(lambda: not registry._active)
+        assert registry._stop_delivered == set()
     finally:
         await registry.close()
         await db.close()
@@ -2569,9 +2575,12 @@ async def test_a_relayed_stop_mark_that_found_no_live_request_is_delivered_again
         await _observe_renewals(registry, 10)
 
         assert agent.cancel_current_request.call_count == 3
+        assert registry._stop_delivered
     finally:
         await registry.close()
         await db.close()
+    # Close forgets the delivery records of generations it did not complete.
+    assert registry._stop_delivered == set()
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,7 @@ import asyncio
 
 import pytest
 
-from kestrel_sovereign.agent.invocation import invocation_scope
+from kestrel_sovereign.agent.invocation import current_unanswered_approval, invocation_scope
 from kestrel_sovereign.features.security.approval_queue import (
     ApprovalQueue,
     ApprovalStatus,
@@ -278,6 +278,28 @@ async def test_after_a_timeout_the_turn_raises_no_further_request():
     finally:
         fresh.cancel()
         await asyncio.gather(fresh, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_when_two_requests_time_out_together_the_first_is_remembered():
+    """Two of one turn's requests wait at once and both time out. Later
+    refusals name the first, which is where an operator should look."""
+    store, turns, added = _Store(), _Turns(), []
+    queue = _queue(store, turns, added=added)
+
+    def ask(path, timeout):
+        return asyncio.create_task(queue.request_approval(
+            feature_name="computer_use", tool_name="fs-list",
+            tool_args={"path": path}, timeout=timeout,
+        ))
+
+    with invocation_scope("turn-two-waits"):
+        first = ask("/srv/a", 0.1)
+        await _until(lambda: len(added) == 1)
+        second = ask("/srv/b", 0.2)
+        await _until(lambda: len(added) == 2)
+        assert await asyncio.gather(first, second) == [(False, "timeout")] * 2
+        assert current_unanswered_approval() == added[0]
 
 
 @pytest.mark.asyncio
