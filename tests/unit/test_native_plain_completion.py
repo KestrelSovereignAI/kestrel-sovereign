@@ -152,8 +152,10 @@ async def test_native_google_function_calls_are_preserved_or_refused(backend, pl
                     tools=[{"type": "function", "function": {"name": "write", "description": "Owned write",
                         "parameters": {"type": "object", "properties": {"value": {"type": "string"}}}}}]))
                 assert result.final_response.stop_reason == "STOP"
-                assert [marker.id for marker in result.tool_starts] == ["owned-call"]
-                assert [call.id for call in result.final_response.tool_calls] == ["owned-call"]
+                [call] = result.final_response.tool_calls
+                assert call.id and call.id != "owned-call"
+                assert [marker.id for marker in result.tool_starts] == [call.id]
+                assert call.extra_content == {"google": {"native_call_id": "owned-call"}}
             assert responses and all(response.is_closed for response in responses)
             assert sum(request.method == "POST" for request in requests) == 1
         finally:
