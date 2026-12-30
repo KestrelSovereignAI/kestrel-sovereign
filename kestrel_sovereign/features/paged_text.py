@@ -54,6 +54,7 @@ from kestrel_sovereign.features.base import (
     serialized_result_json,
     serialized_result_len,
 )
+from kestrel_sovereign.llm.provider_policy import is_command_authored
 
 _INTEGER_TEXT = re.compile(r"\s*[+-]?\d+\s*")
 
@@ -142,10 +143,15 @@ def page_read_result(
         page = page_request(offset)
     except PageRequestError as error:
         return ToolResult.failed(str(error))
-    if not isinstance(content_sha256, str):
-        return ToolResult.failed("content_sha256 must be a string.")
+    if not isinstance(content_sha256, str) or (
+        content_sha256 and not re.fullmatch(r"[0-9a-f]{64}", content_sha256)
+    ):
+        return ToolResult.failed("content_sha256 must be the lowercase hex digest from the first page.")
     if page.offset and not content_sha256:
         return ToolResult.failed("Continuation requires content_sha256 from the first page.")
+    # A typed !command renders the original result directly, outside the model cap.
+    if not content_sha256 and is_command_authored(tool_name):
+        return result
     text = serialized_result_json(result, tool_name=tool_name)
     if not content_sha256 and len(text) <= orchestrator_result_cap():
         return result

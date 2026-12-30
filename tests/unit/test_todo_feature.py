@@ -265,6 +265,15 @@ class TestTodoLinksOnARealGraph:
         agent.storage = PrivacyEnforcingStorage(raw, PrivacyMode.NORMAL)
         return await _make_feature(agent)
 
+    async def test_list_breaks_time_ties_by_id(self, raw):
+        feature = await self._feature(raw)
+        seed = await feature.todo_add(title="A tied todo", scope="global")
+        for suffix in ("z", "b", "a"):
+            await feature._persist({**seed.data["todo"], "id": f"todo:{suffix}"})
+        result = await feature.todo_list(scope="global", limit=2)
+        ids = [seed.data["todo"]["id"], "todo:z", "todo:b", "todo:a"]
+        assert [item["id"] for item in result.data["todos"]] == sorted(ids)[:2]
+
     async def _add_todo(self, feature, **kwargs):
         result = await feature.todo_add(title="Fix the host DB leak", **kwargs)
         assert result.status is ToolResultStatus.OK, result

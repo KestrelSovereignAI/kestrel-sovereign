@@ -29,7 +29,9 @@ async def test_todo_read_through(tmp_path, streaming, monkeypatch):
             t["function"] for t in agent._build_all_tools()
             if t["function"]["name"] == "todo_list"
         )
-        assert {"offset", "content_sha256"} <= schema["parameters"]["properties"].keys()
+        properties = schema["parameters"]["properties"]
+        assert "next_offset" in properties["offset"]["description"]
+        assert "first page" in properties["content_sha256"]["description"]
 
         async def exercise():
             async with agent._turn_lifecycle():
@@ -102,6 +104,9 @@ async def test_todo_read_through(tmp_path, streaming, monkeypatch):
                 await permissions.set_permission("TodoFeature", "todo_list", PermissionLevel.ALLOW)
                 missing = await read(offset=offset)
                 assert not missing["success"] and "content_sha256" in missing["error"]
+                malformed = await read(offset=offset, content_sha256="Z" * 64)
+                assert not malformed["success"] and "content_sha256" in malformed["error"]
+                assert "changed" not in malformed["error"]
                 for bad in (-1, total, total + 1):
                     invalid = await read(offset=bad, content_sha256=digest)
                     assert not invalid["success"] and "offset" in invalid["error"]

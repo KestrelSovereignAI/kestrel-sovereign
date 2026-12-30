@@ -763,6 +763,49 @@ class TestProjection:
 
 class TestQueryLayer:
     @pytest.mark.asyncio
+    async def test_empty_search_and_continuation_to_an_empty_ledger(self, tmp_path):
+        feature = await _feature(tmp_path, strategy={"version": 1, PATTERNS_KEY: []})
+        result = await feature.strategy_search("zebras")
+        assert result.status.value == "ok"
+        assert result.confirmation == "No ledger matches for 'zebras'."
+        assert result.data == {"query": "zebras", "kind": "all", "matches": [], "count": 0}
+        stale = await feature.strategy_search("zebras", offset=1, content_sha256="0" * 64)
+        assert stale.status.value == "error" and "changed" in stale.error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("size", [5, 9800])
+    async def test_search_uses_the_host_wire_format_for_yaml_dates(self, tmp_path, size):
+        import json
+        from datetime import date
+
+        from kestrel_sovereign.features.base import _serialize_tool_result
+
+        feature = await _feature(tmp_path, strategy={
+            "version": 1, PATTERNS_KEY: [{
+                "pattern": "axolotls", "implication": "x" * size,
+                "recorded_at": date(2026, 12, 30),
+            }],
+        })
+        result = await feature.strategy_search("axolotls")
+        assert result.status.value == "ok"
+        expected = "2026-12-30"
+        if size == 5:
+            wire = _serialize_tool_result(result.to_dict())
+            assert wire["data"]["matches"][0]["row"]["recorded_at"] == expected
+            return
+        first = result.data
+        assert first["next_offset"]
+        text = first["content"]
+        while len(text) < first["total_chars"]:
+            part = await feature.strategy_search(
+                "axolotls", offset=len(text), content_sha256=first["content_sha256"],
+            )
+            assert part.status.value == "ok" and part.data["content"]
+            text += part.data["content"]
+        row = json.loads(text)["data"]["matches"][0]["row"]
+        assert row["recorded_at"] == expected and row["implication"] == "x" * size
+
+    @pytest.mark.asyncio
     async def test_search_pages_the_matches_themselves(self, tmp_path):
         import json
 

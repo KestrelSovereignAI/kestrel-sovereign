@@ -15,6 +15,7 @@ from kestrel_sdk.native_a2a.helpers.proto_helpers import (
 from kestrel_sdk.native_a2a.types import Part, Role, SendMessageRequest, TaskState
 from kestrel_sdk.tools.result import ToolResultStatus
 
+from kestrel_sovereign.llm.provider_policy import command_authored_scope
 from tests.unit.test_a2a_native_consumers import inbox as inbox  # noqa: PLC0414
 
 
@@ -88,6 +89,21 @@ async def test_list_my_tasks_status_filter_queries_full_table_not_pending(inbox)
     assert result.status is ToolResultStatus.OK
     assert [row["task_id"] for row in result.data["tasks"]] == [completed.id]
     assert result.data["tasks"][0]["status"] == "completed"
+
+
+async def test_task_limit_breaks_time_ties_by_id(inbox):
+    manager, feature, _agent = inbox
+    store = manager.task_store
+    stamp = store.to_timestamp_param(datetime(2026, 10, 20, tzinfo=UTC))
+    ids = []
+    for index in range(8):
+        task = await admit(inbox, f"request {index}")
+        ids.append(task.id)
+        await store.backend.execute(
+            "UPDATE a2a_tasks SET created_at = ? WHERE id = ?", (stamp, task.id)
+        )
+    result = await feature.list_my_tasks(limit=4)
+    assert [row["task_id"] for row in result.data["tasks"]] == sorted(ids)[:4]
 
 
 async def test_list_my_tasks_invalid_status_rejected(inbox):
@@ -210,6 +226,11 @@ async def test_native_inbox_reads_to_the_end_of_a_large_artifact(inbox):
         task.id, new_text_artifact("decision", body), recipient_agent_id=agent.did,
     )
     await feature.respond_to_a2a_task(task.id, "done")
+    with command_authored_scope("get_task_result"):
+        typed = await feature.get_task_result(task.id)
+        assert typed.data["artifacts"][0]["parts"][0]["text"] == body
+        nested = await feature.check_task_status(task.id)
+        assert nested.data["next_offset"] > 0
     for tool in (feature.check_task_status, feature.get_task_result):
         data = await read(tool, task_id=task.id)
         assert data["artifacts"][0]["parts"][0]["text"] == body

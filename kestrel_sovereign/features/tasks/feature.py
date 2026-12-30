@@ -44,7 +44,6 @@ from kestrel_sovereign.a2a.projections import (
     task_presentation,
 )
 from kestrel_sovereign.execution_custody import is_execution_control_error
-from kestrel_sovereign.features.paged_text import page_read_result
 from kestrel_sovereign.features.base import (
     Feature,
     is_flat_toolresult_envelope,
@@ -52,6 +51,7 @@ from kestrel_sovereign.features.base import (
     report_flattened_outcome_unknown,
     tool,
 )
+from kestrel_sovereign.features.paged_text import page_read_result
 from kestrel_sovereign.features.tasks.wait_provider import TaskWaitable
 from kestrel_sovereign.storage.db.interface import DatabaseError
 
@@ -717,6 +717,8 @@ class TaskFeature(Feature):
 
         Args:
             task_id: The task ID to check
+            offset: Use next_offset from the previous page with the same query.
+            content_sha256: Copy content_sha256 from the first page to continue.
 
         Returns two distinct content fields in ``data``:
             request_content: What was ASKED — the inbound sender's original
@@ -766,7 +768,12 @@ class TaskFeature(Feature):
         offset: int = 0,
         content_sha256: str = "",
     ) -> ToolResult:
-        """List native inbox tasks using committed sender ownership."""
+        """List native inbox tasks using committed sender ownership.
+
+        Args:
+            offset: Use next_offset from the previous page with the same query.
+            content_sha256: Copy content_sha256 from the first page to continue.
+        """
         if not self.task_manager:
             return ToolResult.failed("Task manager not available")
         try:
@@ -823,6 +830,8 @@ class TaskFeature(Feature):
 
         Args:
             task_id: The task ID to get results from
+            offset: Use next_offset from the previous page with the same query.
+            content_sha256: Copy content_sha256 from the first page to continue.
 
         The returned ``message`` is the REPLY content written back to the
         task — distinct from ``request_content`` (what was originally ASKED),

@@ -15,8 +15,8 @@ from uuid import uuid4
 
 from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
-from kestrel_sovereign.features.paged_text import page_read_result
 from kestrel_sovereign.features.base import Feature, tool
+from kestrel_sovereign.features.paged_text import page_read_result
 from kestrel_sovereign.features.enum_coerce import normalize_choice as _normalize_choice
 from kestrel_sovereign.storage.async_graph_store import GraphNode
 
@@ -695,7 +695,12 @@ class TodoFeature(Feature):
         offset: int = 0,
         content_sha256: str = "",
     ) -> ToolResult:
-        """List todo items with optional filters."""
+        """List todo items with optional filters.
+
+        Args:
+            offset: Use next_offset from the previous page with the same query.
+            content_sha256: Copy content_sha256 from the first page to continue.
+        """
         graph = self._graph()
         if graph is None:
             return ToolResult.failed("Graph store not available")
@@ -722,6 +727,7 @@ class TodoFeature(Feature):
                 TODO_NODE_TYPE,
                 filters=filters,
                 order_by_created=True,
+                keyset=True,
                 limit=limit_val,
             )
         except Exception as e:
