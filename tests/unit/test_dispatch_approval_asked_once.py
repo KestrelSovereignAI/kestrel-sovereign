@@ -1,0 +1,254 @@
+"""A feature dispatch a person approved once is not asked about again (#4821).
+
+A feature-as-subagent dispatch runs the security hook twice with the same
+key and the same arguments: on PRE_SUBAGENT_CALL, then on PRE_TOOL_USE around
+``execute_as_subagent`` (PR #1385). With the dispatcher at ``ask`` that was
+two approval requests per call. On 2026-12-30 an operator approved Vigil's
+``restart_coordinator_feature`` dispatch once after 17.5 minutes, and an
+identical request was queued 22 ms later.
+
+The approval now answers both passes of that one dispatch, and nothing else:
+not a rewritten call, not a later call with the same key, not a call outside
+a dispatch, and not a call whose permission became DENY while the person
+decided.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+
+from kestrel_sdk.hooks.base import HookEvent, HookInput
+from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
+from kestrel_sovereign.features.security.hooks import SecurityHook
+from kestrel_sovereign.features.security.permissions import PermissionLevel
+from kestrel_sovereign.hooks.decision_gate import (
+    evaluate_blocking_decision,
+    feature_dispatch_scope,
+)
+from kestrel_sovereign.hooks.manager import HooksManager
+from kestrel_sovereign.testing.fixtures import native_tool_effect_agent as native_tool_effect_agent
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
+from tests.unit.test_execute_named_tool import _make_orchestrator, _SubagentFeature
+from tests.unit.test_orchestrator_hook_arg_rewrites import RewriteFeature
+from tests.utils.native_tool_effects import drive_native
+
+FEATURE = "RestartCoordinatorFeature"
+DISPATCHER = "restart_coordinator_feature"
+ARGS = {"task": "restart Vigil when idle", "context": "ops"}
+
+
+class _Store:
+    """Permission rows by key (ASK unless set), and the audit rows written."""
+
+    def __init__(self):
+        self.levels: dict[tuple[str, str], PermissionLevel] = {}
+        self.rows: list[dict] = []
+
+    async def get_permission(self, feature_name, tool_name):
+        return self.levels.get((feature_name, tool_name), PermissionLevel.ASK)
+
+    def get_global_auto_mode(self) -> bool:
+        return False
+
+    async def log_decision(self, **row):
+        self.rows.append(row)
+        return len(self.rows)
+
+
+class _Gate:
+    """The security hook in a real hooks manager, over a real approval queue."""
+
+    def __init__(self, agent=None):
+        self.store = _Store()
+        self.asked: list[str] = []
+
+        async def on_added(request):
+            self.asked.append(request.id)
+
+        self.queue = ApprovalQueue(
+            on_request_added=on_added, permission_store=self.store, agent=agent,
+        )
+        self.hooks = HooksManager()
+        self.hooks.register(SecurityHook(self.store, self.queue, agent=agent))
+
+    async def run(self, event, *, args=ARGS, tool=DISPATCHER):
+        return await self.hooks.execute_hooks(event, HookInput(
+            session_id="chat-1", hook_event_name=event.value,
+            tool_name=tool, tool_input=dict(args), feature_name=FEATURE,
+        ))
+
+    async def answer(self, approved: bool, *, count: int) -> None:
+        """Answer the ``count``-th request, once it is pending."""
+        async with asyncio.timeout(2.0):
+            while len(self.asked) < count or self.queue.pending_count == 0:
+                await asyncio.sleep(0.005)
+        await self.queue.submit_decision(
+            self.asked[count - 1], approved, "once", operator_caller=SOVEREIGN_DECIDER,
+        )
+
+    async def run_answered(self, event, approved: bool, **kwargs):
+        pass_ = asyncio.create_task(self.run(event, **kwargs))
+        await self.answer(approved, count=len(self.asked) + 1)
+        return await pass_
+
+
+def _allowed(output) -> bool:
+    return evaluate_blocking_decision(output) is None
+
+
+@pytest.mark.asyncio
+async def test_a_dispatch_approved_once_is_not_asked_about_again():
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        dispatch = await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        envelope = await gate.run(HookEvent.PRE_TOOL_USE)
+
+    assert _allowed(dispatch) and _allowed(envelope)
+    assert len(gate.asked) == 1
+    assert gate.queue.pending_count == 0
+    assert gate.store.rows[-1]["decision"] == "user_approved"
+    assert gate.store.rows[-1]["user_choice"] == "approved_at_dispatch"
+
+
+@pytest.mark.asyncio
+async def test_without_a_dispatch_scope_each_pass_asks():
+    """Control: the two passes are two questions when nothing binds them."""
+    gate = _Gate()
+    await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+    envelope = await gate.run_answered(HookEvent.PRE_TOOL_USE, True)
+
+    assert _allowed(envelope)
+    assert len(gate.asked) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_call_rewritten_between_the_passes_is_asked_about_again():
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        envelope = await gate.run_answered(
+            HookEvent.PRE_TOOL_USE, False, args={**ARGS, "task": "restart every agent"},
+        )
+
+    assert not _allowed(envelope)
+    assert len(gate.asked) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_approval_answers_one_pass_only():
+    """A later identical call inside the dispatch, such as one its subagent
+    makes, is asked about on its own."""
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        assert _allowed(await gate.run(HookEvent.PRE_TOOL_USE))
+        later = await gate.run_answered(HookEvent.PRE_TOOL_USE, False)
+
+    assert not _allowed(later)
+    assert len(gate.asked) == 2
+
+
+@pytest.mark.asyncio
+async def test_another_dispatch_with_the_same_call_is_asked_about():
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        assert _allowed(await gate.run(HookEvent.PRE_TOOL_USE))
+    async with feature_dispatch_scope():
+        second = await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, False)
+
+    assert not _allowed(second)
+    assert len(gate.asked) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_deny_set_while_the_person_decided_still_denies():
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        gate.store.levels[(FEATURE, DISPATCHER)] = PermissionLevel.DENY
+        envelope = await gate.run(HookEvent.PRE_TOOL_USE)
+
+    assert not _allowed(envelope)
+    assert gate.store.rows[-1]["decision"] == "auto_denied"
+    assert len(gate.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_dispatch_grants_nothing():
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        dispatch = await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, False)
+        envelope = await gate.run_answered(HookEvent.PRE_TOOL_USE, False)
+
+    assert not _allowed(dispatch) and not _allowed(envelope)
+    assert len(gate.asked) == 2
+
+
+# --- Wiring: both orchestrator dispatch sites bind their two passes ---------
+
+
+async def _approve_first_and_finish(gate: _Gate, dispatch) -> object:
+    task = asyncio.create_task(dispatch)
+    try:
+        await gate.answer(True, count=1)
+        async with asyncio.timeout(5.0):
+            while not task.done():
+                assert len(gate.asked) == 1, "the dispatch asked a second time"
+                await asyncio.sleep(0.01)
+        return await task
+    finally:
+        task.cancel()
+
+
+def _gate_for(agent) -> _Gate:
+    gate = _Gate(agent)
+    agent.hooks_manager = gate.hooks
+    return gate
+
+
+@pytest.mark.asyncio
+async def test_a_chat_dispatch_approved_once_runs_without_a_second_request(native_tool_effect_agent):
+    agent = await native_tool_effect_agent(did="did:test:dispatch-asked-once")
+    gate = _gate_for(agent)
+    agent._get_denied_tools = AsyncMock(return_value=set())
+    agent._register_explored_feature_tools = MagicMock()
+    feature = RewriteFeature(agent)
+    feature.name = FEATURE
+    feature.execute_as_subagent = AsyncMock(return_value={"success": True})
+    agent.features[feature.name] = feature
+    event = await agent.observability_store.log_tool_call(agent.did, feature.tool_name)
+
+    result = await _approve_first_and_finish(gate, drive_native(agent, lambda: agent._dispatch_feature_tool(
+        tool_call=SimpleNamespace(name=DISPATCHER), feature=feature, args=dict(ARGS),
+        dispatch_start=0.0, dispatch_event_id=event, user_message="restart",
+        session_id="chat-1",
+    )))
+
+    assert result == {"success": True}
+    feature.execute_as_subagent.assert_awaited_once()
+    assert len(gate.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_inline_dispatch_approved_once_runs_without_a_second_request(native_tool_effect_agent):
+    feature = _SubagentFeature(DISPATCHER, returns={"success": True})
+    agent = await _make_orchestrator(
+        features={"restart": feature}, hooks_manager=None,
+        native_tool_effect_agent=native_tool_effect_agent,
+    )
+    gate = _gate_for(agent)
+
+    result = await _approve_first_and_finish(gate, agent.execute_named_tool(
+        DISPATCHER, dict(ARGS), session_id="codex-inline-1",
+        source="codex_app_server", operation_id=uuid4().hex,
+    ))
+
+    assert result == {"success": True}
+    assert len(feature.subagent_calls) == 1
+    assert len(gate.asked) == 1

@@ -42,7 +42,7 @@ from kestrel_sdk.llm import ToolCallStarted
 from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown, ResourceUnsupported, observed_outcome_unknown
 from kestrel_sdk.tools import DeferredToolResult
 from kestrel_sdk.tools.base import ToolSchema
-from kestrel_sovereign.hooks.decision_gate import host_approval_scope
+from kestrel_sovereign.hooks.decision_gate import feature_dispatch_scope, host_approval_scope
 from kestrel_sovereign.tools.native_action import (
     NativeActionInvocation, action_audit, action_parameter_audit, snapshot_action_context,
 )
@@ -2561,6 +2561,7 @@ class OrchestratorEngineMixin:
         return visible.get(tool_name)
 
     @host_approval_scope()
+    @feature_dispatch_scope()
     async def _execute_named_subagent(
         self,
         feature: Any,
@@ -3510,6 +3511,9 @@ class OrchestratorEngineMixin:
 
         refused: Dict[str, Any] = {}
 
+        # One dispatch, one question: the PRE_TOOL_USE pass below does not
+        # ask again about a call a person approved at PRE_SUBAGENT_CALL.
+        @feature_dispatch_scope()
         async def operation():
             # --- PRE_SUBAGENT_CALL hooks ---
             subagent_hook_input = HookInput(

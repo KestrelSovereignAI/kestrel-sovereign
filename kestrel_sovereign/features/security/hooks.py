@@ -9,7 +9,11 @@ import logging
 from typing import Optional
 
 from kestrel_sdk.hooks.base import Hook, HookEvent, HookInput, HookOutput
-from kestrel_sovereign.hooks.decision_gate import begin_host_approval
+from kestrel_sovereign.hooks.decision_gate import (
+    begin_host_approval,
+    grant_dispatch_approval,
+    take_dispatch_approval,
+)
 from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
 from kestrel_sovereign.features.security.permissions import (
     SUBAGENT_DISPATCH_ACTION,
@@ -153,6 +157,14 @@ class SecurityHook(Hook):
             else "tool_execution"
         )
 
+        # A dispatch's PRE_TOOL_USE pass repeats the question its
+        # PRE_SUBAGENT_CALL pass asked. Taken here, before the level is read,
+        # so a grant never outlives the pass it was made for (#4821).
+        approved_at_dispatch = (
+            input.hook_event_name == HookEvent.PRE_TOOL_USE.value
+            and take_dispatch_approval(feature_name, tool_name, input.tool_input)
+        )
+
         audit_evidence = None
         if input.hook_event_name == HookEvent.PRE_TOOL_USE.value:
             from kestrel_sovereign.features.computer_use import ComputerUseFeature
@@ -220,6 +232,29 @@ class SecurityHook(Hook):
             # caller (code_edit, compute, keys, reflection.*) was missing
             # it, so the responsibility moved into the queue where every
             # caller benefits.
+            if approved_at_dispatch:
+                # The person approved this very call at the dispatch gate a
+                # moment ago (#4821); asking again put an identical second
+                # request in front of them. A DENY set while they decided
+                # still denies above: only an ask is answered here.
+                row_id = await self.permission_store.log_decision(
+                    feature_name=feature_name,
+                    tool_name=tool_name,
+                    action=audit_action,
+                    decision="user_approved",
+                    user_choice="approved_at_dispatch",
+                    args_summary=args_summary,
+                )
+                if audit_evidence is not None:
+                    audit_evidence.row_id = row_id
+                logger.info(
+                    "Approved at dispatch: %s.%s was approved at its "
+                    "PRE_SUBAGENT_CALL gate; not asking again",
+                    feature_name,
+                    tool_name,
+                )
+                return HookOutput.allow(f"User approved at dispatch: {feature_name}.{tool_name}")
+
             logger.info(f"Requesting approval: {feature_name}.{tool_name}")
 
             # A non-interactive caller (e.g. a scheduler tick) has no human to
@@ -305,12 +340,11 @@ class SecurityHook(Hook):
                     feature_name,
                     tool_name,
                 )
-                return HookOutput.deny(
-                    f"{feature_name}.{tool_name} not approved — "
-                    f"{denial.description}."
-                )
+                return HookOutput.deny(denial.refusal(f"{feature_name}.{tool_name}"))
 
             logger.info(f"User approved ({scope}): {feature_name}.{tool_name}")
+            if input.hook_event_name == HookEvent.PRE_SUBAGENT_CALL.value:
+                grant_dispatch_approval(feature_name, tool_name, input.tool_input)
             return HookOutput.allow(f"User approved: {scope}")
 
         # Fallback: allow

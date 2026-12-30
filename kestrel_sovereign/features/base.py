@@ -3140,6 +3140,19 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         # them, so policy held by omission alone) and left lent tools out.
         tools_by_name = {t.name: t for t in (runtime_tools or self.get_tools())}
 
+        # This whole loop is ONE call in the parent turn's tool batch, and
+        # Stop never cancels a batch: it joins it, then unwinds the turn
+        # (``_execute_tool_batch_at_stop_boundary``). The orchestrator's own
+        # loop checks for Stop between batches; this nested loop has to check
+        # between its own calls, or a Stop waits out every model round-trip
+        # and tool call it has left -- up to MAX_TOOL_ITERATIONS of them
+        # (#4821). Checked before each tool call and each provider send, the
+        # same points at which the orchestrator checks.
+        from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
+
+        stop_requested = current_turn_cancel_token(host)
+        completed_calls = 0
+
         for iteration in range(max_iterations):
             # Warn when approaching iteration limit
             if iteration >= max_iterations * 0.8:  # 80% threshold
@@ -3147,6 +3160,8 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             
             # Execute each tool call
             for tool_call in response.tool_calls:
+                if stop_requested is not None and stop_requested():
+                    return self._subagent_stopped_result(completed_calls)
                 tool_name = tool_call.name
 
                 # arguments is already a dict from our ToolCall dataclass
@@ -3186,6 +3201,8 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     tool_name, call_ms, content_log_summary(result_str),
                 )
 
+                completed_calls += 1
+
                 # Add tool result to messages
                 messages.append({
                     "role": "tool",
@@ -3209,6 +3226,8 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             # turns don't hit the same "requires a tool_executor"
             # provider error the initial subagent call avoided
             # (codex round 1 P2 on #1461 follow-up).
+            if stop_requested is not None and stop_requested():
+                return self._subagent_stopped_result(completed_calls)
             require_execution_work(host)
             response = await self._subagent_measured_send(
                 check,
@@ -3236,6 +3255,8 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                 return response
 
             if not hasattr(response, 'tool_calls') or not response.tool_calls:
+                if stop_requested is not None and stop_requested():
+                    return self._subagent_stopped_result(completed_calls)
                 # The repair gates its own request, narration and repair prompt
                 # included, right before it sends; a final answer that needs no
                 # repair sends nothing and is not refused.
@@ -3266,6 +3287,25 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             messages.append(self._build_subagent_assistant_tool_history_msg(response))
 
         return "Error: Maximum tool call iterations exceeded"
+
+    def _subagent_stopped_result(self, completed_calls: int) -> str:
+        """What a subagent loop returns when it observes its turn's Stop.
+
+        Every call it ran had completed and returned; none runs after this.
+        The text is the dispatch's tool result, which the turn persists
+        before Stop unwinds it, so it says how far the subagent got.
+        """
+        logger.info(
+            "[SUBAGENT %s] Stop requested for this turn; ending after %d "
+            "completed tool call(s)",
+            self.name,
+            completed_calls,
+        )
+        return (
+            f"Stopped: the turn was stopped before the {self.name} subagent "
+            f"finished. {completed_calls} of its tool call(s) had completed; "
+            "no further call or model request was made."
+        )
 
     # =========================================================================
     # Tool Discovery

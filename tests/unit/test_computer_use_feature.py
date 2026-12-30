@@ -1675,3 +1675,65 @@ async def test_a_dotdot_cwd_is_still_refused_by_path_safety(tmp_path: Path):
     assert row["allowed_by"][-1] == "denied:path_safety"
     assert row["args"]["raw_cwd"] == cwd
     assert "traversal" in row["error"]
+
+
+# ---------------------------------------------------------------------------
+# #4821: the inner gate names its rule, and an unanswered refusal is final
+# ---------------------------------------------------------------------------
+
+
+def _outside(workspace: Path) -> Path:
+    """A real directory the test config's allow-list does not cover."""
+    other = workspace.parent / f"{workspace.name}-outside"
+    other.mkdir(exist_ok=True)
+    return other
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_fs_list_approval_tells_the_model_not_to_ask_again(
+    workspace: Path, caplog
+):
+    """The #4821 call: ``fs_list`` outside the allow-list, approval timed out.
+
+    The tool's own permission had already been auto-approved by the security
+    hook, so the log must say which rule sent the call to the queue, and the
+    refusal must say the call did not run and is not to be asked for again.
+    """
+    queue = FakeApprovalQueue(decision=(False, "timeout"))
+    agent = FakeAgent(
+        privacy=PrivacyConfig(computer_access=True),
+        grants={"filesystem_read", "shell_execution_sandboxed", "shell_execution_host"},
+        queue=queue,
+    )
+    feature = await _make_feature(workspace, agent=agent)
+    await feature.initialize()
+
+    with caplog.at_level("INFO", logger="kestrel_sovereign.features.computer_use.feature"):
+        envelope = await feature.fs_list(path=str(_outside(workspace)))
+
+    assert envelope.status is not ToolResultStatus.OK
+    assert len(queue.calls) == 1
+    assert envelope.error.startswith("approval:timeout: fs-list not approved — ")
+    assert "It was not run. Do not request it again in this turn" in envelope.error
+    assert any(
+        "computer_use fs-list: policy rule no_match requires approval" in record.getMessage()
+        and "does not answer this gate" in record.getMessage()
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_fs_list_approval_keeps_its_terse_reason(workspace: Path):
+    """Control: only an unanswered approval gains the instruction."""
+    queue = FakeApprovalQueue(decision=(False, "denied"))
+    agent = FakeAgent(
+        privacy=PrivacyConfig(computer_access=True),
+        grants={"filesystem_read", "shell_execution_sandboxed", "shell_execution_host"},
+        queue=queue,
+    )
+    feature = await _make_feature(workspace, agent=agent)
+    await feature.initialize()
+
+    envelope = await feature.fs_list(path=str(_outside(workspace)))
+
+    assert envelope.error == "approval:denied"

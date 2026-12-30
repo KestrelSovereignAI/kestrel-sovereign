@@ -57,7 +57,7 @@ _current_invocation_id: ContextVar[str | None] = ContextVar(
 
 @dataclass(slots=True)
 class InvocationEffectCheckpoint:
-    """Mutable durability state shared by every task owned by one turn."""
+    """Mutable state shared by every task owned by one turn."""
 
     completed: bool = False
     checkpointed: bool = False
@@ -65,6 +65,10 @@ class InvocationEffectCheckpoint:
     #: The turn's ``ContextResult``, once it is planned. Each row the turn then
     #: stores for the assistant says what the calls made from it were sent.
     context: Any = None
+    #: The id of this turn's first approval request that timed out with no
+    #: answer. Once one has, nobody is answering this turn's approvals, and
+    #: the approval queue raises no further request in it (#4821).
+    unanswered_approval: str | None = None
 
 
 _current_effect_checkpoint: ContextVar[InvocationEffectCheckpoint | None] = (
@@ -455,6 +459,24 @@ def set_current_invocation_context(context: Any) -> None:
     state = _current_effect_checkpoint.get()
     if state is not None:
         state.context = context
+
+
+def record_unanswered_approval(request_id: str) -> None:
+    """Record that one of the current turn's approval requests went unanswered.
+
+    Only the first is kept: it is the one a later refusal names.
+    """
+
+    state = _current_effect_checkpoint.get()
+    if state is not None and state.unanswered_approval is None:
+        state.unanswered_approval = request_id
+
+
+def current_unanswered_approval() -> str | None:
+    """The current turn's first unanswered approval request, if it had one."""
+
+    state = _current_effect_checkpoint.get()
+    return None if state is None else state.unanswered_approval
 
 
 def mark_current_invocation_effect_checkpointed() -> None:

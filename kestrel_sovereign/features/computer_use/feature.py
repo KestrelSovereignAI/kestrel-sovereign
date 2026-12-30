@@ -43,6 +43,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from kestrel_sovereign._async_ownership import run_blocking_operation
 from kestrel_sovereign.constitution.grants import GrantResolution, host_grant_record_is_current, resolve_amendment_ix_grants
+from kestrel_sovereign.features.security.approval_queue import classify_denial
 from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence, take_host_approval
 from kestrel_sovereign.constitution.workspace_disposition import WorkspaceDisposition, WorkspacePathPolicy
 from kestrel_sovereign.paths import agent_workspace_path
@@ -1118,6 +1119,18 @@ class ComputerUseFeature(Feature):
 
         # 5. Approval
         if require_approval:
+            # The security hook may already have logged "Auto mode approved"
+            # for this tool: that answered the tool's permission. This gate
+            # asks about the path or command, which that permission does not
+            # cover (#4737 ruling: no computer_use gate takes a tool grant),
+            # so say which rule asks before the queue logs its request (#4821).
+            logger.info(
+                "computer_use %s: policy rule %s requires approval%s; the "
+                "tool's permission does not answer this gate",
+                tool_name,
+                payload.get("rule", "none"),
+                " (a write is always approved by a human)" if write else "",
+            )
             evidence = ApprovalAuditEvidence() if grant_record is not None else None
             approved, scope = await self._request_approval(tool_name, payload, evidence)
             if approved and evidence is not None:
@@ -1129,7 +1142,11 @@ class ComputerUseFeature(Feature):
                 await self._audit_denied(
                     tool_name, payload, allowed_by + [f"denied:approval:{scope}"]
                 )
-                return _GateOutcome(False, allowed_by, f"approval:{scope}")
+                reason = f"approval:{scope}"
+                denial = classify_denial(scope)
+                if denial.unanswered:
+                    reason = f"{reason}: {denial.refusal(tool_name)}"
+                return _GateOutcome(False, allowed_by, reason)
             allowed_by.append(f"approval:{scope}")
 
         if not await host_grant_record_is_current(self.agent, grant):

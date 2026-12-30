@@ -33,7 +33,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ApprovalAuditEvidence", "BlockedDecision", "begin_host_approval", "decided_tool_input",
-    "evaluate_blocking_decision", "host_approval_scope", "take_host_approval",
+    "evaluate_blocking_decision", "feature_dispatch_scope", "grant_dispatch_approval",
+    "host_approval_scope", "take_dispatch_approval", "take_host_approval",
 ]
 
 
@@ -83,6 +84,67 @@ def take_host_approval(queue, tool_name: str) -> ApprovalAuditEvidence | None:
         return None
     decision, trace.decision = trace.decision, None
     return decision
+
+
+@dataclass
+class _DispatchApproval:
+    active: bool = True
+    #: ``(feature, tool, arguments)`` a person approved at this dispatch's
+    #: PRE_SUBAGENT_CALL, until its PRE_TOOL_USE pass takes it.
+    granted: tuple[str, str, Any] | None = None
+
+
+_dispatch_approval: ContextVar[_DispatchApproval | None] = ContextVar(
+    "feature_dispatch_approval", default=None)
+
+
+@asynccontextmanager
+async def feature_dispatch_scope():
+    """Make one feature dispatch's two security passes one question (#4821).
+
+    A feature-as-subagent dispatch fires PRE_SUBAGENT_CALL and then, around
+    ``execute_as_subagent``, PRE_TOOL_USE with the same arguments, so that
+    PRE_TOOL_USE-only hooks see dispatches too (PR #1385). The security hook
+    is registered on both and reads the same permission key both times. For
+    ALLOW, AUTO and DENY the second read repeats the first; for an ASK it was
+    a second approval request, and a person who approved the dispatch once
+    was asked again about the identical call.
+
+    The scope carries a person's approval from the first pass to the second
+    pass of this dispatch only. Every other dispatch, and every call the
+    dispatched subagent makes, asks on its own.
+    """
+    trace = _DispatchApproval()
+    token = _dispatch_approval.set(trace)
+    try:
+        yield
+    finally:
+        trace.active = False
+        _dispatch_approval.reset(token)
+
+
+def grant_dispatch_approval(feature_name: str, tool_name: str, tool_input: Any) -> bool:
+    """Record a person's approval of this dispatch's PRE_SUBAGENT_CALL ask."""
+    trace = _dispatch_approval.get()
+    if trace is None or not trace.active:
+        return False
+    trace.granted = (feature_name, tool_name, deepcopy(tool_input))
+    return True
+
+
+def take_dispatch_approval(feature_name: str, tool_name: str, tool_input: Any) -> bool:
+    """Whether this PRE_TOOL_USE pass is the one a person already approved.
+
+    Single use, and taken by the first PRE_TOOL_USE pass after the grant,
+    match or not: the dispatch's own pass comes before its subagent runs,
+    so no later call can find the grant. Arguments rewritten between the two
+    passes do not match, and the call is asked about again.
+    """
+    trace = _dispatch_approval.get()
+    if trace is None or not trace.active or trace.granted is None:
+        return False
+    granted, trace.granted = trace.granted, None
+    return granted == (feature_name, tool_name, tool_input)
 
 
 @dataclass(frozen=True)
