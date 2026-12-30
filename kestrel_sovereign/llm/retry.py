@@ -390,10 +390,12 @@ def is_provider_bad_request(error: BaseException) -> bool:
 def mark_request_rejected(error: BaseException) -> BaseException:
     """Mark ``error`` as a provider's rejection of the request itself (#4714).
 
-    Called at the two non-streaming raises that report a provider's 400 at
-    once, without trying another route: in ``generate_with_messages`` and in
+    Called at the non-streaming raises that report a provider's 400 at once,
+    without trying another route: in ``generate_with_messages``' provider
+    walk, at its managed lease attempt (#4698, through
+    ``RemoteBackendMixin._raise_managed_remote_failure``), and in
     ``get_response``'s walk (#4726), each for an error
-    :func:`is_provider_bad_request` recognises (#4722). At both, the mark
+    :func:`is_provider_bad_request` recognises (#4722). At each, the mark
     means the same thing: the request was sent and the provider answered it,
     so the caller observed its own end. Returns ``error``.
     """
@@ -406,7 +408,7 @@ def request_rejected(error: BaseException) -> bool:
     the request (#4714, ruling rv-4714-1).
 
     True only for an exact ``LLMServiceError`` that
-    :func:`mark_request_rejected` marked, at either of its raises. The
+    :func:`mark_request_rejected` marked, at any of its raises. The
     marker's presence counts, not its value. A subclass, a wrapper of a
     marked error, and an error whose text merely names a rejection are not;
     nothing is read from the message or the cause.

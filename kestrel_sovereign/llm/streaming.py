@@ -2282,6 +2282,16 @@ class StreamingMixin:
                 provider_name, model, len(images),
             )
             return messages
+        return self._fold_images(adapter, messages, images, message_end=message_end)
+
+    @staticmethod
+    def _fold_images(adapter: Any, messages: List[Dict[str, Any]], images, *, message_end: Optional[int] = None):
+        """Attach ``images`` to the last user message before ``message_end``.
+
+        The fold alone, with no say over whether the model sees images: the
+        eager path above decides that from discovery, the strict gate from
+        its own checks.
+        """
         if message_end is None:
             return adapter.attach_images_to_last_user_message(messages, images)
         return (

@@ -36,7 +36,8 @@ CODEX_IMAGE_URL = "codex_image_url"
 #   route's adapter (``LLMService._admit_sent_images``, just before the adapter
 #   call). A failure inside the adapter or its library before the HTTP write
 #   still reads as sent: the row over-claims, the safe direction. The managed
-#   remote lease route never reaches this; the strict gate refuses it (#4698).
+#   remote lease route is held to the same check once its lease's statement
+#   admits the image (#4698).
 NOT_SENT = "not_sent"
 UNKNOWN = "unknown"
 
@@ -88,13 +89,14 @@ ROUTE_DECLARED = "route_declared"  # the route says it takes images (only when i
 TRANSPORT_FORMAT = "transport_format"  # the image format is one an adapter here builds
 ADAPTER_ATTACH = "adapter_attach"  # the adapter can fold images into its request
 MODEL_DISCOVERED = "model_discovered"  # discovery says the concrete model sees images
-LEASE_MODEL_EVIDENCE = "lease_model_evidence"  # a managed lease: no model-level evidence yet (#4698)
+LEASE_MODEL_EVIDENCE = "lease_model_evidence"  # a managed lease whose provider stated nothing about the served model
+LEASE_MODEL_STATEMENT = "lease_model_statement"  # the lease provider's statement says the served model takes images (#4698)
 CODEX_CATALOG = "codex_catalog"  # the Codex catalog entry of the model the turn selected
 PAYLOAD_CARRIES_IMAGE = "payload_carries_image"  # the outgoing request holds the image
 
 VISION_CHECKS = frozenset({
     ROUTE_DECLARED, TRANSPORT_FORMAT, ADAPTER_ATTACH, MODEL_DISCOVERED, LEASE_MODEL_EVIDENCE,
-    CODEX_CATALOG, PAYLOAD_CARRIES_IMAGE,
+    LEASE_MODEL_STATEMENT, CODEX_CATALOG, PAYLOAD_CARRIES_IMAGE,
 })
 
 

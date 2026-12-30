@@ -39,7 +39,7 @@ someone with providers.
 | A compatible local model drives remote compute | **Blocked**: no remote environment provider is registered (run 2 below). |
 | Local-only refuses remote inference, environment and materialization | Inference: checked inside run 1. Environment: a remote environment is refused unless the host lists `remote` in `permitted_locations` and the agent's processing is `cloud` (the feature's destination check), before any provider is asked or anything is written. Materialization: the runtime repeats both checks before every later use of a session, including the workspace transfer that materialization and saving use, so a remote session admitted under `cloud` is refused once processing leaves it. Both hold offline and need no live run; workspace transfer itself is #3711's. |
 | Report actual provider, model, capability and image transport | Recorded on every plan since #4700 and #4706; run 1 must cite it. |
-| Runpod vision proven, or explicitly refused with tracked implementation | Refused: the lease route has no model-level vision evidence (`refused_check: lease_model_evidence`). Tracked in #4698. No live run needed to close #3712. |
+| Runpod vision proven, or explicitly refused with tracked implementation | Refused: core admits a lease only on its provider's statement about the served model, and the Runpod provider states nothing yet, so a Runpod lease is refused with `refused_check: lease_model_evidence`. The provider half is tracked in #4698. No live run needed to close #3712. |
 
 Native vendor computer-use tools are not used: every route gets the same
 provider-neutral proposal prompt. The comment that closes #3712 must say so

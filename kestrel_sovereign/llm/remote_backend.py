@@ -17,6 +17,7 @@ from typing import Any
 
 import openai
 from kestrel_sdk.llm import (
+    InferenceInputModality,
     InferenceLease,
     InferenceLeaseState,
     InferencePrivacy,
@@ -25,6 +26,7 @@ from kestrel_sdk.llm.types import BackendType
 
 from kestrel_sovereign._async_ownership import await_owned_task
 from .lifecycle import harvest_llm_close_task, llm_close_observation_control, start_llm_close_task
+from .retry import is_provider_bad_request, mark_request_rejected
 from kestrel_sovereign.execution_custody import (
     await_execution_work, bind_execution_custody_snapshot,
     current_execution_custody, execution_terminal_error,
@@ -45,21 +47,56 @@ _OPENAI_UNAUTHENTICATED_SENTINEL = "kestrel-private-route"
 _MANAGED_REMOTE_FAILURE_MESSAGE = (
     "private inference route failed; no cloud fallback was attempted"
 )
+_MANAGED_REMOTE_REJECTED_MESSAGE = (
+    "private inference route rejected the request; no cloud fallback was attempted"
+)
 
 # The provider name every call on the lease route is dispatched and recorded
 # under.
 REMOTE_ROUTE_NAME = "remote_gpu"
 
+# The route-capabilities key that carries a lease's statement about images to
+# the strict image gate (#4698): the value of :func:`lease_accepts_image` for
+# the READY lease the call pinned.
+LEASE_IMAGE_STATEMENT = "lease_image_statement"
+
+# What ``get_backend_status()["lease_vision_statement"]`` reports (#4698,
+# rv-4698-1 item 5 and rv-4698-2 item 3): a fixed value, never provider text.
+LEASE_VISION_NO_LEASE = "no_lease"
+LEASE_VISION_NOT_REQUESTED = "not_requested"
+LEASE_VISION_ADMITS = "admits"
+LEASE_VISION_UNSTATED = "unstated"
+LEASE_VISION_CONTRADICTS_REQUEST = "contradicts_request"
+
+
+def lease_accepts_image(lease: InferenceLease) -> bool | None:
+    """What ``lease``'s provider stated about the served model taking images.
+
+    ``True`` or ``False`` from the SDK's model statement, read only on a lease
+    that is exactly the SDK's :class:`InferenceLease`; ``None`` when the
+    provider stated nothing, or the lease is any other type (rv-4698-1). The
+    statement's ``basis`` is recorded with the lease and never weighed.
+    """
+    if type(lease) is not InferenceLease:
+        return None
+    return lease.accepts_input(InferenceInputModality.IMAGE)
+
 
 @dataclass(frozen=True)
 class RemoteRouteSnapshot:
-    """One in-flight reference to the active route."""
+    """One in-flight reference to the active route.
+
+    ``accepts_image`` is :func:`lease_accepts_image` for the READY lease the
+    call pinned, after its renewal, so a READY lease that no longer states the
+    model takes images admits none (rv-4698-1 item 7).
+    """
 
     lease_id: str
     model: str
     client: openai.AsyncOpenAI
     adapter: Any
     capabilities: frozenset[str]
+    accepts_image: bool | None
 
 
 class RemoteBackendMixin:
@@ -500,6 +537,7 @@ class RemoteBackendMixin:
                     client=client,
                     adapter=self._remote_adapter,
                     capabilities=self._remote_capabilities,
+                    accepts_image=lease_accepts_image(lease),
                 )
         try:
             yield snapshot
@@ -510,14 +548,21 @@ class RemoteBackendMixin:
                     if self._remote_inflight == 0:
                         self._remote_route_condition.notify_all()
 
-    def _raise_managed_remote_failure(self, exc: BaseException) -> None:
+    def _raise_managed_remote_failure(
+        self, exc: BaseException, *, report_rejection: bool = False,
+    ) -> None:
         """Record a safe category and fail closed without provider fallback.
 
         A strict visual refusal is raised as itself, so its caller sees the
         enumerated reason, not this route's generic failure (#3712,
         rv-3712-3). So is a refusal because the host cannot write the
         attempt's record (#4699), which says nothing about the lease. Every
-        other error becomes that generic failure.
+        other error becomes that generic failure, except that a caller passing
+        ``report_rejection`` has a provider's 400 (as
+        :func:`~kestrel_sovereign.llm.retry.is_provider_bad_request` reads it)
+        raised as the marked rejection instead (rv-4714-1, #4698). Only
+        ``generate_with_messages``' lease attempt passes it; the streaming
+        lease paths and ``generate`` stay the generic failure.
         """
 
         from .service import (
@@ -533,6 +578,8 @@ class RemoteBackendMixin:
             # The host's record store refused it, not the lease (#4699).
             raise exc
         self._last_remote_error = type(exc).__name__
+        if report_rejection and is_provider_bad_request(exc):
+            raise mark_request_rejected(LLMServiceError(_MANAGED_REMOTE_REJECTED_MESSAGE)) from exc
         raise LLMServiceError(self._managed_remote_failure_message) from exc
 
     def get_backend_status(self) -> dict[str, Any]:
@@ -545,12 +592,32 @@ class RemoteBackendMixin:
             "remote_active": bool(lease and self._remote_accepting),
             "remote_metadata": lease.to_public_dict() if lease else None,
             "last_remote_error": self._last_remote_error,
+            "lease_vision_statement": self._lease_vision_statement(lease),
         }
+
+    def _lease_vision_statement(self, lease: InferenceLease | None) -> str:
+        """Whether the active lease's statement admits the vision it was asked for.
+
+        A vision request whose lease states the served model takes no images
+        shows here as ``contradicts_request``, while the lease stays valid:
+        it still serves text, and the billed capacity is not stranded
+        (rv-4698-1 item 5).
+        """
+        if lease is None:
+            return LEASE_VISION_NO_LEASE
+        if "vision" not in self._remote_capabilities:
+            return LEASE_VISION_NOT_REQUESTED
+        accepts = lease_accepts_image(lease)
+        if accepts is None:
+            return LEASE_VISION_UNSTATED
+        return LEASE_VISION_ADMITS if accepts else LEASE_VISION_CONTRADICTS_REQUEST
 
 
 __all__ = [
     "BackendType",
     "InferenceLeaseTouch",
+    "LEASE_IMAGE_STATEMENT",
     "RemoteBackendMixin",
     "RemoteRouteSnapshot",
+    "lease_accepts_image",
 ]
