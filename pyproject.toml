@@ -474,13 +474,13 @@ norecursedirs = ["scripts", ".venv", "*.egg-info", ".git", "node_modules"]
 # imports phoenix, whose config creates ~/.phoenix in the real home folder at
 # pytest startup, before any conftest runs. No test uses it (#4695).
 addopts = "-x --tb=short -p no:phoenix"
-# A test's tmp_path is removed when the test ends unless its call failed (an
-# error in setup or teardown does not keep it). A green run without
-# --basetemp also removes the whole base directory. pytest's default keeps
-# every test's directory, for the last three sessions, and the unit tier's
-# per-test SQLite files then add up: run serially in a 2 GiB scratch
-# filesystem, it filled it a quarter of the way through. With this the whole
-# tier peaked at 885 MiB there.
+# A test's tmp_path is removed when the test ends if its call passed: a
+# failure, skip or xfail in the call keeps it, an error in setup or teardown
+# does not. A green run without --basetemp also removes the whole base
+# directory. pytest's default keeps every test's directory, for the last
+# three sessions, and the unit tier's per-test SQLite files then add up: run
+# serially in a 2 GiB scratch filesystem, it filled it a quarter of the way
+# through. With this the whole tier peaked at 885 MiB there.
 tmp_path_retention_policy = "failed"
 markers = [
     "native_postgres: Resolved native_pg fixture consumers; mandatory isolated PostgreSQL CI lane",
