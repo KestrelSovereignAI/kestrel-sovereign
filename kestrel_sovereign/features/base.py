@@ -313,6 +313,9 @@ def orchestrator_result_cap() -> int:
 #: The result lists every call, so each reason stays to one short line.
 _STOPPED_REASON_CHARS = 160
 
+#: What a subagent tool call asked for after its turn was stopped returns.
+_STOPPED_CALL_REFUSAL = "stopped: the turn was stopped, so this call was not run"
+
 
 def _call_outcome(name: Any, result: Any) -> str:
     """One call as a stopped subagent reports it: its name and what it returned.
@@ -754,6 +757,10 @@ class Feature(_SdkFeature):
             turn.require_confirmed()
         if not unfinished:
             return response
+        # The decision above is a model request too, and Stop can land
+        # while it runs.
+        if stop_requested is not None and stop_requested():
+            return self._subagent_stopped_result(calls_made)
 
         logger.warning(
             "[SUBAGENT %s] Model signaled continuation without tool_calls; issuing one repair turn",
@@ -2056,6 +2063,15 @@ class Feature(_SdkFeature):
                 )
                 if feature_tools else None
             )
+            # A tool batch runs its calls after a Stop (it is joined, not
+            # cancelled), so a dispatch can start after its turn was stopped.
+            # It sends nothing then (#4821).
+            from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
+
+            stop_requested = current_turn_cancel_token(host)
+            if stop_requested is not None and stop_requested():
+                require_execution_work(host)
+                return {"success": True, "result": self._subagent_stopped_result(())}
             # The first request is gated like every later one (#4068): its
             # system prompt travels beside the user prompt, and the only model
             # known before a response is ``model_override``.
@@ -2248,10 +2264,18 @@ class Feature(_SdkFeature):
         """
         host = _dispatch_host if _dispatch_host is not None else self.agent
         turn_scope = capture_turn_scope(host)
+        from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
+
+        stop_requested = current_turn_cancel_token(host)
 
         async def _exec(name: str, args: Dict[str, Any]):
             with turn_scope.bind():
                 require_execution_work(host)
+                # The provider turn that calls this is not interrupted by Stop;
+                # each call it asks for after the Stop is refused unrun
+                # (#4821).
+                if stop_requested is not None and stop_requested():
+                    return args or {}, {"success": False, "error": _STOPPED_CALL_REFUSAL}
                 try:
                     result = await self._execute_subagent_tool(
                         tool_name=name,
@@ -3156,8 +3180,8 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         # and tool call it has left -- up to MAX_TOOL_ITERATIONS of them
         # (#4821). Checked before each tool call and each provider send, the
         # same points at which the orchestrator checks. The Codex inline
-        # executor (``_make_feature_inline_tool_executor``) runs tools outside this
-        # loop and does not check.
+        # executor (``_make_feature_inline_tool_executor``) runs tools outside
+        # this loop and refuses each one asked for after the Stop.
         from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
 
         stop_requested = current_turn_cancel_token(host)
@@ -3345,9 +3369,13 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
     def _subagent_stopped_result(self, calls_made: Sequence[str]) -> str:
         """What a subagent loop returns when it observes its turn's Stop.
 
-        No call or model request is made after this. The text is the
-        dispatch's tool result, which the turn persists before Stop unwinds
-        it, so a resumed turn can see what the subagent did. It lists each
+        The loop checks Stop before each call and model request it makes, so
+        it makes none after this. It cannot see Stop during a request: on a
+        route that runs tools inside the request (Codex), calls asked for
+        after the Stop are refused unrun by the inline executor and listed
+        with that refusal. The text is the dispatch's tool result, which the
+        turn persists before Stop unwinds it, so a resumed turn can see what
+        the subagent did. It lists each
         call with what that call returned (:func:`_call_outcome`) rather than
         a count of "completed" calls: the loop cannot see effects, and a count
         miscounted inline calls one way and refused calls the other (#4821).
@@ -3359,13 +3387,14 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         )
         text = (
             f"Stopped: the turn was stopped before the {self.name} subagent "
-            "finished. It made no call or model request after the Stop."
+            "finished. It made no further call or model request once it saw "
+            "the Stop."
         )
         if not calls_made:
             return f"{text} It had made no tool call."
         return (
-            f"{text} Its {len(calls_made)} tool call(s) before the Stop, each "
-            f"with what it returned: {'; '.join(calls_made)}."
+            f"{text} The {len(calls_made)} tool call(s) it made, each with "
+            f"what it returned: {'; '.join(calls_made)}."
         )
 
     # =========================================================================

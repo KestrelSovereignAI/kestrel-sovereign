@@ -164,6 +164,12 @@ class ApprovalPrompt:
     async def wait(self, queue: ApprovalQueue):
         conn = self.work.conn
         while not self.request.resume_event.is_set():
+            # The queue awaits this before its own Stop-aware wait, so the
+            # prompt must observe Stop itself. It returns undecided; the
+            # listener then removes the choice, so a later tap finds nothing,
+            # and the queue withdraws the request as stopped (#4821).
+            if self.request.turn_stopped():
+                return
             async with self.work.dispatch_transaction():
                 await self._check()
                 row = await conn.fetchrow(

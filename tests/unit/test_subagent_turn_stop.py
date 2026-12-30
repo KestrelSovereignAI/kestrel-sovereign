@@ -126,7 +126,7 @@ async def test_stop_ends_a_subagent_waiting_on_an_approval_inside_a_tool_batch(s
     # returned, never counted as completed.
     assert results["text"].startswith("Stopped: the turn was stopped before")
     assert results["text"].endswith(
-        "Its 1 tool call(s) before the Stop, each with what it returned: "
+        "The 1 tool call(s) it made, each with what it returned: "
         "gated: returned a failure (approval:stopped)."
     )
     assert "completed" not in results["text"]
@@ -354,7 +354,7 @@ async def test_a_stopped_subagent_counts_the_calls_its_provider_ran_inline(subag
     assert sends == []
     assert results["text"].startswith("Stopped:")
     assert results["text"].endswith(
-        "Its 2 tool call(s) before the Stop, each with what it returned: "
+        "The 2 tool call(s) it made, each with what it returned: "
         "gated: returned success; after: returned a failure (approval:stopped)."
     )
 
@@ -412,7 +412,7 @@ async def test_calls_a_repair_of_the_first_response_ran_inline_are_counted(subag
     )
     assert sends == [1]
     assert text.endswith(
-        "Its 1 tool call(s) before the Stop, each with what it returned: "
+        "The 1 tool call(s) it made, each with what it returned: "
         "inline_write: returned success."
     )
 
@@ -427,7 +427,7 @@ async def test_calls_a_later_repair_ran_inline_are_counted(subagent):
     )
     assert sends == [1, 1]
     assert text.endswith(
-        "Its 2 tool call(s) before the Stop, each with what it returned: "
+        "The 2 tool call(s) it made, each with what it returned: "
         "gated: returned success; inline_write: returned success."
     )
 
@@ -472,7 +472,7 @@ async def test_calls_a_continuation_ran_inline_are_counted(subagent):
     assert executed == ["gated"], "a call ran after the Stop"
     assert sends == [1]
     assert results["text"].endswith(
-        "Its 2 tool call(s) before the Stop, each with what it returned: "
+        "The 2 tool call(s) it made, each with what it returned: "
         "gated: returned success; inline_write: returned success."
     )
 
@@ -514,3 +514,130 @@ def test_an_inline_call_without_a_record_is_still_listed():
         "an inline call: returned",
     ]
     assert _inline_call_outcomes(_Resp(content="")) == []
+
+
+def _stopped_turn(agent, invocation_id, operation):
+    """A turn whose tool batch is ``operation``, which Stop is expected to end."""
+
+    async def turn():
+        outcome = await agent._execute_tool_operation_at_stop_boundary(
+            operation, name="orchestrator-tool-batch",
+        )
+        return raise_owned_outcome(outcome, operation="test tool batch")
+
+    return drive_native(agent, turn, invocation_id=invocation_id)
+
+
+async def _expect_stopped(run):
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(InvocationCancelledError):
+                await run
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_dispatch_that_starts_after_stop_sends_nothing(subagent):
+    """Review round 4, P2: the batch runs its remaining calls after a Stop, so
+    a feature dispatch can begin after its turn was stopped. Its first model
+    request must not go out."""
+    agent, feature = subagent
+    invocation_id = "turn-4821-late-dispatch"
+    sends, results = [], {}
+
+    async def send(*_args, **_kwargs):
+        sends.append(1)
+        return _Resp(tool_calls=[_Call("gated", id="c1")])
+
+    agent.llm_service.generate = send
+    agent.llm_service.generate_with_messages = send
+
+    async def dispatch():
+        assert agent.cancel_current_request(request_id=invocation_id)
+        results["envelope"] = await feature.execute_as_subagent(task="list the files")
+
+    await _expect_stopped(asyncio.create_task(_stopped_turn(agent, invocation_id, dispatch)))
+
+    assert sends == [], "a dispatch started after the Stop asked its model"
+    assert results["envelope"]["result"].startswith("Stopped:")
+    assert results["envelope"]["result"].endswith("It had made no tool call.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_the_inline_executor_refuses_a_call_asked_for_after_stop(subagent):
+    """Review rounds 2 and 4, P2: on Codex the provider turn runs on after a
+    Stop, calling tools through the inline executor. Each call it asks for
+    after the Stop is refused unrun, and says so."""
+    agent, feature = subagent
+    invocation_id = "turn-4821-inline-after-stop"
+    ran, results = [], {}
+
+    async def execute(*, tool_name, args, return_with_effective_args=False, **_kwargs):
+        ran.append(tool_name)
+        return args, {"success": True}
+
+    feature._execute_subagent_tool = execute
+
+    async def dispatch():
+        executor = feature._make_feature_inline_tool_executor(
+            runtime_tools=feature._compose_subagent_runtime_tools(),
+        )
+        results["before"] = await executor("gated", {"path": "/a"})
+        assert agent.cancel_current_request(request_id=invocation_id)
+        results["after"] = await executor("after", {"path": "/b"})
+
+    await _expect_stopped(asyncio.create_task(_stopped_turn(agent, invocation_id, dispatch)))
+
+    assert ran == ["gated"], "a call asked for after the Stop ran"
+    assert results["before"] == ({"path": "/a"}, {"success": True})
+    assert results["after"] == (
+        {"path": "/b"},
+        {"success": False, "error": "stopped: the turn was stopped, so this call was not run"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_stop_during_the_continuation_decision_sends_no_repair(subagent, monkeypatch):
+    """Review round 4, P3: with the decision check on, deciding whether to
+    repair is a model request of its own. A Stop that lands while it runs
+    must stop the repair request too."""
+    from kestrel_sdk.llm.decisions import DecisionError
+
+    from kestrel_sovereign import turn_completion as tc
+
+    monkeypatch.setenv(tc.CONTINUATION_CHECK_ENV, "decision")
+    monkeypatch.delenv(tc.CONTINUATION_CHECK_MODEL_ENV, raising=False)
+    agent, feature = subagent
+    invocation_id = "turn-4821-during-decision"
+    sends, decided, results = [], [], {}
+
+    async def send(**_kwargs):
+        sends.append(1)
+        return _Resp(content="Let me check the next file.")
+
+    async def decide(*_args, **_kwargs):
+        decided.append(1)
+        assert agent.cancel_current_request(request_id=invocation_id)
+        raise DecisionError("unavailable")
+
+    agent.llm_service.generate_with_messages = send
+    agent.llm_service.decide = decide
+
+    async def loop():
+        results["text"] = await feature._handle_feature_tool_calls(
+            _Resp(content="Let me check the file."),
+            tools=_SCHEMAS, system_prompt="sp", max_iterations=50,
+            runtime_tools=feature._compose_subagent_runtime_tools(),
+        )
+
+    await _expect_stopped(asyncio.create_task(_stopped_turn(agent, invocation_id, loop)))
+
+    assert decided == [1]
+    assert sends == [], "the repair request went out after the Stop"
+    assert results["text"].endswith("It had made no tool call.")

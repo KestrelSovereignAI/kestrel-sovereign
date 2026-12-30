@@ -130,6 +130,14 @@ class ApprovalRequest:
     decision_deadline: float | None = None
     channel_retirement: str | None = None
     audit_evidence: ApprovalAuditEvidence | None = field(default=None, repr=False)
+    # The raising turn's Stop flag (#4821). Never serialized. A listener that
+    # holds the wait while it prompts (a private channel) reads it through
+    # ``turn_stopped`` and returns, so Stop ends the wait it holds too.
+    stop_requested: Optional[Callable[[], bool]] = field(default=None, repr=False, compare=False)
+
+    def turn_stopped(self) -> bool:
+        """Whether the turn that raised this request was stopped."""
+        return self.stop_requested is not None and self.stop_requested()
 
     def to_dict(self) -> Dict:
         """Convert to dictionary for JSON serialization."""
@@ -922,7 +930,8 @@ class ApprovalQueue:
         # A request raised after its turn was stopped is not shown at all: it
         # would flash up and be withdrawn at the first poll.
         stop_requested = current_turn_cancel_token(self._agent)
-        if stop_requested is not None and stop_requested():
+        request.stop_requested = stop_requested
+        if request.turn_stopped():
             return await self._withdraw_for_stop(request)
         deadline = (
             asyncio.get_running_loop().time() + timeout
@@ -980,9 +989,9 @@ class ApprovalQueue:
                             request.resume_event, stop_requested
                         )
 
-                # A decision can land after Stop: between Stop and the next
-                # poll, or while a private-channel prompt held the wait. Stop
-                # wins; the call does not run after its turn was stopped.
+                # A decision can land after Stop and before the next poll,
+                # this wait's or a private-channel prompt's. Stop wins; the
+                # call does not run after its turn was stopped.
                 if stop_requested is not None and stop_requested():
                     stopped = True
                 if stopped:

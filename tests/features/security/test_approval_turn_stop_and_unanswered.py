@@ -14,6 +14,9 @@ than cancels. These tests hold the queue to two rules:
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -576,3 +579,96 @@ async def test_the_security_hook_tells_the_model_an_unanswered_call_is_final(sco
     assert output.permission_decision == PermissionDecision.DENY
     assert output.permission_reason == classify_denial(scope).refusal("SomeFeature.list_things")
     assert "Do not request it again in this turn" in output.permission_reason
+
+
+class _ChannelWork:
+    """The parts of a private-channel turn an approval prompt touches.
+
+    The database is replaced by a choice that stays undecided, so the prompt
+    waits as it does while the owner has not tapped.
+    """
+
+    def __init__(self):
+        self.deleted = 0
+        self.inbox = SimpleNamespace(sponsor_policy=None)
+        self.conn = SimpleNamespace(fetchrow=self._fetchrow, execute=self._execute)
+
+    @asynccontextmanager
+    async def dispatch_transaction(self):
+        yield
+
+    async def _fetchrow(self, *_args):
+        return {"approved": None}
+
+    async def _execute(self, query, *_args):
+        if query.startswith("DELETE FROM kestrel_private_choices"):
+            self.deleted += 1
+
+
+@pytest.mark.asyncio
+async def test_stop_ends_an_approval_held_by_a_private_channel_prompt(monkeypatch):
+    """Review rounds 2-4, P2: the queue awaits a channel prompt before its own
+    Stop-aware wait, and the prompt waits until a tap or its lifetime ends.
+    It must see Stop itself, retire its choice, and let the request be
+    withdrawn as stopped."""
+    from kestrel_sovereign.services.channel_approval import (
+        ApprovalPolicy,
+        ApprovalPrompt,
+        approval_listener,
+    )
+
+    async def active(_prompt):
+        return None
+
+    monkeypatch.setattr(ApprovalPrompt, "_check", active)
+    store, turns, added, withdrawn, sent = _Store(), _Turns(), [], [], []
+    queue = _queue(store, turns, withdrawn=withdrawn, added=added)
+    work = _ChannelWork()
+    policy = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=300), 0.05)
+
+    async def send(prompt):
+        sent.append(prompt)
+
+    with invocation_scope("turn-channel-stop"), queue.channel_approvals(
+        approval_listener(queue, work, send, policy)
+    ):
+        waiter = asyncio.create_task(queue.request_approval(
+            feature_name="FilesFeature", tool_name="write_file", tool_args={}, timeout=300.0,
+        ))
+        await _until(lambda: sent)
+        await asyncio.sleep(0.1)
+        assert not waiter.done(), "the prompt must hold the wait until Stop"
+        turns.stopped.add("turn-channel-stop")
+        async with asyncio.timeout(2):
+            assert await waiter == (False, "stopped")
+
+    (request,) = [prompt.request for prompt in sent]
+    assert request.status is ApprovalStatus.STOPPED
+    assert work.deleted == 1, "the prompt's choice must be retired so a later tap finds nothing"
+    assert queue.pending_requests == []
+    assert [reason for _, reason in withdrawn] == ["stopped"]
+
+
+@pytest.mark.asyncio
+async def test_a_channel_prompt_for_a_stopped_turn_reads_no_decision():
+    from kestrel_sovereign.features.security.approval_queue import ApprovalRequest
+    from kestrel_sovereign.services.channel_approval import (
+        ApprovalPolicy,
+        ApprovalPrompt,
+    )
+
+    class _NoDatabase:
+        def dispatch_transaction(self):
+            raise AssertionError("a stopped prompt must not read its choice")
+
+    request = ApprovalRequest(
+        id="req-stopped", feature_name="FilesFeature", tool_name="write_file", tool_args={},
+        created_at=datetime.now(UTC), stop_requested=lambda: True,
+    )
+    policy = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=300), 0.05)
+    work = _NoDatabase()
+    work.conn = None
+    prompt = ApprovalPrompt(work, policy, request, "write_file")
+    async with asyncio.timeout(1):
+        await prompt.wait(ApprovalQueue())
+    assert request.status is ApprovalStatus.PENDING
