@@ -60,10 +60,9 @@ def _index(manifest):
 
 
 @pytest.fixture(autouse=True)
-def _own_project_home(monkeypatch, tmp_path):
+def _own_project_home(monkeypatch, tmp_path, tmp_path_factory):
     monkeypatch.setenv(paths.HOME_ENV, str(tmp_path))
-    launch = tmp_path.parent / f"{tmp_path.name}-launch"
-    launch.mkdir()
+    launch = tmp_path_factory.mktemp("launch")
     monkeypatch.chdir(launch)
     monkeypatch.setattr("kestrel_sovereign.feature_registry.load_registry", lambda: {})
 

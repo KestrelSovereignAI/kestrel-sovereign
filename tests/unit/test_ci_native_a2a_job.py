@@ -1,10 +1,14 @@
 """The required native lane must exercise SQLite shutdown and foreign wire use."""
 
+import ast
 import shlex
+from pathlib import Path
 
 import yaml
 
 from tests.utils.ci_budget import CI_WORKFLOW
+
+TCK_TEST = Path(__file__).resolve().parents[1] / "interop" / "test_a2a_tck.py"
 
 
 def test_native_lane_collects_wire_and_original_shutdown_regressions():
@@ -52,3 +56,20 @@ def test_native_lane_collects_tck_and_retains_raw_results():
         "${{ runner.temp }}/kestrel-a2a-tck/**/tck-*.log",
         "${{ runner.temp }}/kestrel-a2a-tck/**/tck-*-reports/",
     } <= set(retention["with"]["path"].splitlines())
+
+
+def test_tck_results_outlive_a_passing_run():
+    """CI retains the TCK log and reports after a passing run too, and pytest
+    removes a passing test's ``tmp_path`` (``tmp_path_retention_policy =
+    "failed"``). So the TCK test writes them in a ``tmp_path_factory``
+    directory under the step's ``--basetemp``, never in its own
+    ``tmp_path`` or the environment root built from it."""
+    module = ast.parse(TCK_TEST.read_text())
+    test, = [
+        node for node in module.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "test_tck_native_requirements"
+    ]
+    source = ast.get_source_segment(TCK_TEST.read_text(), test)
+    assert "tmp_path_factory.mktemp(" in source
+    assert "environment.root" not in source
+    assert "tmp_path" not in {argument.arg for argument in test.args.args}

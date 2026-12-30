@@ -131,13 +131,13 @@ async def test_path_swap_between_lstat_and_open_cannot_follow_link(
     real_open = package_intake.os.open
     swapped = False
 
-    def swap_then_open(path, flags):
+    def swap_then_open(path, flags, mode=0o777, *, dir_fd=None):
         nonlocal swapped
         if Path(path) == source and not swapped:
             swapped = True
             source.unlink()
             source.symlink_to(target)
-        return real_open(path, flags)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(package_intake.os, "open", swap_then_open)
 
@@ -161,12 +161,12 @@ async def test_regular_file_swap_between_lstat_and_open_is_rejected(
     real_open = package_intake.os.open
     swapped = False
 
-    def swap_then_open(path, flags):
+    def swap_then_open(path, flags, mode=0o777, *, dir_fd=None):
         nonlocal swapped
         if Path(path) == source and not swapped:
             swapped = True
             os.replace(replacement, source)
-        return real_open(path, flags)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(package_intake.os, "open", swap_then_open)
 

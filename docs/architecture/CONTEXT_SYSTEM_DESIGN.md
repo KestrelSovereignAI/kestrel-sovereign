@@ -142,10 +142,19 @@ loaded-feature prompt is handled later by its own total-token gate.
 ### 3. Read canonical, session-scoped history
 
 Outside `EPHEMERAL` privacy mode, each production turn preloads at most the
-latest **50** eligible entries from the active session. Persistent history
-excludes rows marked `excluded_from_context`; `ISOLATED` history instead comes
-from the session's bounded in-memory store and has no persistent row ids. In
-`EPHEMERAL` mode Kestrel intentionally supplies the system/constitution plus an
+latest **50** eligible entries from the active session. For persistent
+history, session membership determines eligibility for the preload. The
+reader then removes rows marked `excluded_from_context`. To detect a cut,
+the native reader checks metadata for earlier rows in that session that
+are **not** marked `excluded_from_context`. It need not decrypt them.
+When the window cuts off the start of the conversation, the planner drops
+the rows before the first user turn. The load cut alone
+never retires or summarizes those rows. A full window alone does not
+establish a cut. An original agent greeting or summary can stay.
+
+`ISOLATED` history uses a session buffer and has no persistent row ids.
+The same 50-entry limit applies to the read.
+In `EPHEMERAL` mode Kestrel intentionally supplies the system/constitution plus an
 ephemeral notice, without persisted history, memory, or RAG.
 
 Conversation rows have two different content contracts:
@@ -220,6 +229,35 @@ the serving model's window is unknown, no history row is excluded: showing a row
 twice is better than losing it. A prune at serving time, for example after a
 fallback to a smaller model, is not seen by this check.
 
+The memories block shows up to five recalled rows. Each shows at most its first
+200 characters, except a summary row: the system row that compaction, a
+conversation summary or a durable salvage leaves in place of the rows it takes
+out of context. That row is the only way those rows come back without a search,
+so it is shown whole when it fits. Every cut is marked with how much is shown
+(`... [cut: 200 of 1,340 characters shown]`), and made before escaping. Summary
+text is escaped as user text is, because a summarizer can copy a forged
+delimiter out of a user turn.
+
+A long summary does not push the other memories out. It is cut until the first
+three of the others that would show without it still do, or all of them if there
+are fewer. Three things follow in a small window:
+
+- A summary is never cut below 200 characters. When that and three others do not
+  fit, others give way. For another session's summary that is one turn, since
+  once it is pinned (below) it takes no memory's place. One that is not pinned,
+  such as the session's own, takes the place on every turn that matches it, as
+  any other row of 200 characters would. This starts at a recall budget of about
+  390 tokens when the other rows are long, which is a window of 8k in a new
+  session.
+- If not even one other memory would be left, the summary is left out instead.
+  It is not pinned then, so a session with a recall budget that small goes
+  without it on every turn that also matches another memory.
+- A second summary keeps room for 200 characters of its own, so a longer or
+  better match does not hide it. When there is no room for that beside the first
+  and the three others, it is left out of that turn. If the first is then
+  pinned, it no longer competes. If not (it is the session's own, or the session
+  already has a pin), the second shows only for a question it matches better.
+
 The memory retriever is invoked read-only from context assembly. Retrieval
 results are transport material for this turn; they do not mutate the user's
 canonical utterance.
@@ -258,19 +296,27 @@ summary row of another session that a session's own recall shows is therefore
   it, so in a long session it can cost up to 10% of the payload budget in
   history. The latest exchange (the user's newest stored message and all that
   follows it) and the live message never pay for it. If they would have to, the
-  turn goes without the summary and is planned as if there were none. When the
-  exchange cannot be sent whole even then, dropping the summary would protect
-  nothing, so it stays if it fits. The plan and the prompt fitted for the serving
-  model both decide this with `prune_around_pinned_summary`, which compares what
-  is sent with the summary and without it.
+  turn goes without the summary and is planned as if there were none. When
+  the whole exchange cannot fit, `prune_around_pinned_summary` first tries to
+  keep the summary and the complete reply. The summary gives way if that lets
+  the turn retain a complete reply it would otherwise lose.
+- For the latest ordinary question and reply, `fit_latest_reply` can replace
+  the question with its marked beginning and end, down to the mark alone.
+  It cuts before escaping and measures the rendered candidate. The full
+  question remains available for recall. The history diagnostics identify
+  the original as `clipped_question_row_id`. A clip never counts as a whole
+  row sent. Durable salvage leaves the question and reply together until the
+  exchange leaves the budget. With intervening tool calls, pair fitting
+  declines and records a diagnostic. A completed tool exchange must fit whole.
 - One reply whose question was cut may follow the summary, if both fit: the last
   one before the next message from the user, with the results of the tools it
   called. It can be of an older exchange. The model then sees a reply without its
   question. The summary is a user message, so the request does not open on the
   reply. When a later call of the turn drops the summary, the reply goes with it.
   Its row stays stored, and the next plan loads it again.
-- The plan does not count the live message, so the serving prompt can fail to
-  send an exchange that the plan gave the summary for. It then takes the summary
+- The planner includes the live question, wrapped, and the dynamic user
+  context when fitting a marked pair.
+  The serving prompt can still have a different budget. It takes the summary
   back, if that fits, by the same rule. It does not when the memories block
   already shows the summary's row, or when the summary is over the 10% of the
   serving model's own budget. The summary is not cut again for that model, so one
@@ -279,14 +325,15 @@ summary row of another session that a session's own recall shows is therefore
   goes before any of them is cut. The results of earlier turns are history.
 - A question that matches the summary also gets a clip of it from recall: the
   row's first 200 characters, marked `[clip of pinned summary <row id>]`, with
-  the row's own time. The summary's message does not reach the model on every
+  the row's own time and the mark of any cut. The summary's message does not reach the model on every
   route: a reused Codex thread is sent only the live message, and a smaller
   serving window can drop it. The clip shows only when recall would have
   returned the row had it not been left out, after the same withheld and
   superseded checks. It has a place on top of the usual five memories and comes
   last, so those stay byte for byte as they are without it, and when recall's
-  tokens run out the clip is what is left out. It costs about 90 tokens for
-  English prose. A question that does not match gets no clip.
+  tokens run out the clip is what is left out. That includes every turn on which
+  another summary is recalled and cut, since that one uses the room that is left.
+  The clip costs about 100 tokens for English prose. A question that does not match gets no clip.
 - With an embedding service, recall asks the answerability judge about the
   pinned row in a call of its own, after the call for the other rows. The
   judge reads the same text of it as of any row, its first 1,200 characters.
@@ -307,9 +354,10 @@ summary row of another session that a session's own recall shows is therefore
 
 A resumed Codex thread is sent only the live message, so it does not get this
 message, and `pinned_summary_sent` is false, unless an earlier call of the same
-turn sent the summary to that thread. It holds only what the recalling
-turn showed, a 200-character excerpt of the summary. A fresh thread is reseeded
-with the pinned summary and the history.
+turn sent the summary to that thread. It holds only what the recalling turn
+showed: the whole summary, or its beginning when it was cut to fit. A fact past
+that cut does not reach the thread, except through `search_memory`. A fresh
+thread is reseeded with the pinned summary and the history.
 
 ### 6. Select cache-stable history with lumpy pruning
 
@@ -335,12 +383,20 @@ There are two additional guards:
 - a safety-net lumpy prune runs if final assembly still exceeds the total
   elastic budget.
 
-After any of these cuts, and after a cut the serving prompt makes,
-`settle_opening` decides what the history may open on: a message from the user,
-or one reply that directly follows the pinned summary. Any other reply whose
-question was cut goes too, since no adapter repairs a request that opens on an
-assistant message. A tool result whose call was cut always goes, and so does a
-reply that lacks the result of a tool it called.
+A full 50-entry window alone cannot tell us whether the reader left out a
+question. When the reader finds an older row in the same scope that is
+not marked `excluded_from_context`,
+`settle_opening` drops the detached prefix before planning recall or choosing
+a pin. The user may still recall those rows. The history section counts them
+in `messages_total` and `messages_omitted_at_load`. Only a later budget cut
+can request durable salvage. Otherwise the marker that salvage writes could
+move the window again and cause another unnecessary write.
+
+After a budget or serving cut, `settle_opening` requires a user message first
+or one reply directly behind the pinned summary. A tool result goes with its
+call, and a reply that lacks a required tool result goes too. This rule also
+applies to adapters that accept other openings. The Claude CLI, for example,
+packs history into a single user message.
 
 So a history that was loaded without any message from the user is lost whole
 once it is cut, or down to its last reply behind the pinned summary. A turn
@@ -351,9 +407,11 @@ records `history_without_user_dropped` on the assistant row it stores, and on
 its user row too when the plan was the stage that lost it. No earlier row is
 changed.
 
-A history that was not cut for space opens as it was loaded: on the session's
-own summary, on a message the agent sent first, or on a reply when the 50-entry
-preload ends between a question and its answer.
+When neither the preload nor the budget cuts the history, its first row
+can be the session's own summary or a message the agent sent first.
+When the preload starts between a question and its answer, and an older row
+not marked `excluded_from_context` shows the cut, the planner drops the
+detached answer before fitting the remaining history.
 
 A single oversized message is emitted as an in-memory head/tail excerpt with a
 pointer to the stored row. The canonical database row is not overwritten.
@@ -450,7 +508,7 @@ and the routing contract in
 - Without an active session, it returns an idle status and does not query
   storage.
 - For an active session, diagnostics load the same latest **50** eligible rows
-  as the production turn.
+  as the production turn and apply the same opening rule.
 - Diagnostics read the same anchored governing constitution as a live turn.
   That read is explicitly non-mutating: a status request never creates or
   anchors a missing constitution, and the measurement fails instead of

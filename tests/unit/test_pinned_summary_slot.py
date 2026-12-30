@@ -52,6 +52,7 @@ from kestrel_sovereign.llm.codex_app_server import CodexAppServerRuntimeChanged
 from kestrel_sovereign.llm.gemini_contents import to_gemini_contents
 from kestrel_sovereign.llm.output_ceiling import attach_stop_reason
 from kestrel_sovereign.llm.streaming import PromptAttempt, StreamingMixin as LLMStreamingMixin
+from kestrel_sovereign.prompt_templates import user_prompt_template
 from kestrel_sovereign.security.input_guardrails import append_security_addendum, wrap_user_input
 from kestrel_sovereign.storage.db import QueryError
 from kestrel_sovereign.storage.session_grouping import shared_session_id
@@ -911,6 +912,21 @@ SENT_OF_THEM = {
 OVER_THE_PLANS_SLICE = {(0.3, (0.02, 0.6)), (0.3, (0.6, 0.02))}
 
 
+def live_message(query: str, context: str = "") -> dict:
+    """Use the same wrapper and template as streaming and non-streaming turns."""
+    return {"role": "user", "content": user_prompt_template().format(
+        context=context, query=wrap_user_input(query))}
+
+
+def fill_live_tokens(counter, tokens: int) -> str:
+    """Measure the complete rendered turn, including both boundary tags."""
+    unit = " word"
+    framing = counter.count(live_message(unit)["content"]) - 1
+    query = unit * (tokens - framing)
+    assert counter.count(live_message(query)["content"]) == tokens
+    return query
+
+
 def stored_history(chat, monkeypatch) -> list:
     """The list that this session's stored messages are now read from."""
     rows = []
@@ -933,7 +949,7 @@ def named(messages) -> str:
         else "a" if m["content"].endswith("newest reply") else "?" for m in messages)
 
 
-async def served(monkeypatch, planned, live, *, history=None, after=()):
+async def served(monkeypatch, planned, live, *, history=None, after=(), security=False):
     """The prompt sent of a plan, or of ``history`` in its place, and what the reply records.
 
     ``after`` follows the live message: the calls and results of this turn's tools.
@@ -947,7 +963,10 @@ async def served(monkeypatch, planned, live, *, history=None, after=()):
         context, budget_model=attempt.budget_model,
         messages=context.messages if history is None else history,
         prompt_preamble=PromptPreamble.from_sections(text, [("constitution", text)]))
-    prompt = TurnPrompt.for_context(serving_agent(), context, "", "synthetic")
+    agent = serving_agent()
+    if security:
+        agent._assemble_post_build_system_prompt = lambda base, *a, **kw: append_security_addendum(base)
+    prompt = TurnPrompt.for_context(agent, context, "", "synthetic")
     prepared = await prompt.prepare(
         attempt, {"name": attempt.route, "adapter": object()},
         [{"role": "system", "content": text}, *context.messages, live, *after], None)
@@ -1094,19 +1113,21 @@ async def test_a_reply_that_called_tools_keeps_its_results_or_goes_with_them(
     assert ("Sa?" in sent_as) is pinned
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the 50-message load limit can fall between a question and its reply, and the load "
-    "does not say that it cut anything"))
 async def test_a_session_over_the_load_limit_does_not_open_on_a_reply(chat, monkeypatch):
     """One stray message shifts every later turn. Nothing here is cut for tokens."""
     await add_messages(chat, [f"message {n}" for n in range(64)])
     await chat.privacy_agent.add_conversation(
         "user", "Synthetic notice.", session_id=chat.session_id, metadata={"operator_signal": True})
     await add_messages(chat, ["question", "reply"])
-    assert len(await chat.stored_rows()) == 67
+    stored = await chat.stored_rows()
+    assert len(stored) == 67
     assembly = await chat.plan(FOLLOW_UP)
-    if assembly.pinned_summary is not None or len(assembly.formatted_history) != CONTEXT_HISTORY_LIMIT:
-        pytest.fail("the case must have no pin and a full load", pytrace=False)
+    assert assembly.pinned_summary is None
+    assert chat.built.sections["history"].details["messages_total"] == CONTEXT_HISTORY_LIMIT
+    assert len(assembly.formatted_history) == CONTEXT_HISTORY_LIMIT - 1
+    assert assembly.formatted_history[0].row_id == stored[-CONTEXT_HISTORY_LIMIT + 1][0]
+    assert chat.built.sections["history"].details["messages_omitted_at_load"] == 1
+    assert chat.built.pruned_span is None
     prepared, _ = await served(monkeypatch, chat.built, {"role": "user", "content": FOLLOW_UP})
     assert_sendable(prepared.messages)
 
@@ -1501,7 +1522,7 @@ def test_a_reply_kept_behind_the_slot_goes_when_a_later_pass_drops_the_slot():
 
 
 def test_a_load_that_opens_on_a_reply_keeps_it_when_only_the_slot_goes():
-    """The load limit cut its question, and not a prune. This is what is sent without a pin."""
+    """A genuine session opener needs no pin in front of it."""
     slot, history = slot_and_history()
     slot["content"] = "S" * 300
     loaded = history[1:]
@@ -1796,18 +1817,15 @@ async def test_codex_gets_the_slot_on_a_fresh_thread_and_not_on_a_reused_one(cha
     assert fresh.index(HEAD) < fresh.index(asks_for("amber")) < fresh.index("Current message:")
 
 
-#: Nine facts at the head of a long summary, as a summarizer that lists them writes it.
-VAULT_CODES = [f"SYN-{vault}{vault}{vault}{vault}" for vault in range(1, 10)]
+def vault_facts(first: int, last: int) -> tuple[list[str], str]:
+    """Synthetic codes, and a sentence that states them."""
+    codes = [f"SYN-{n}{n}{n}{n}" for n in range(first, last + 1)]
+    return codes, "; ".join(
+        f"synthetic vault {n} uses code {code}" for n, code in enumerate(codes, start=first)) + "."
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the turn that surfaces the summary shows a 200-character clip of it, and a reused "
-    "thread is sent no slot, so the thread never holds the whole summary"))
-async def test_a_reused_codex_thread_holds_every_summary_fact_after_the_first_turn(chat):
-    """What the adapter put on one thread over two turns, without a reset."""
-    facts = "; ".join(f"synthetic vault {n} uses code {code}"
-                      for n, code in enumerate(VAULT_CODES, start=1))
-    await add_summary(chat, f"[COMPACTED CONTEXT] {facts}. {long_summary()}"[:SUMMARY_CHARS])
+async def held_by_one_codex_thread(chat, codes: list[str]) -> list[str]:
+    """Which codes the adapter put on one thread over two turns, without a reset."""
     adapter = _adapter_with(_TEXT_TURN)
     for query in ("What code does synthetic vault 1 use?", FOLLOW_UP):
         assembly, sent = await chat.turn(query)
@@ -1819,8 +1837,28 @@ async def test_a_reused_codex_thread_holds_every_summary_fact_after_the_first_tu
     if sum(method == "thread/start" for method, _ in calls) != 1:
         pytest.fail("the second turn must reuse the thread", pytrace=False)
     on_thread = str([params["input"] for method, params in calls if method == "turn/start"])
-    held = [code for code in VAULT_CODES if code in on_thread]
-    assert held == VAULT_CODES, f"the thread holds {len(held)} of {len(VAULT_CODES)}: {held}"
+    return [code for code in codes if code in on_thread]
+
+
+async def test_a_reused_codex_thread_holds_every_summary_fact_after_the_first_turn(chat):
+    """Nine facts at the head of a long summary, as a summarizer that lists them writes it."""
+    codes, facts = vault_facts(1, 9)
+    await add_summary(chat, f"[COMPACTED CONTEXT] {facts} {long_summary()}"[:SUMMARY_CHARS])
+    assert await held_by_one_codex_thread(chat, codes) == codes
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "the turn that recalls a summary shows as much of it as the memories budget holds, and a "
+    "reused thread is sent no slot, so the thread never holds a fact past that cut (#4800)"))
+async def test_a_reused_codex_thread_holds_a_summary_fact_past_the_cut(chat):
+    """One fact at the head, so that recall finds the summary, and one at its tail."""
+    (head, tail), _ = vault_facts(1, 2)
+    text = f"[COMPACTED CONTEXT] synthetic vault 1 uses code {head}. {long_summary()}"
+    await add_summary(chat, f"{text[:SUMMARY_CHARS]} synthetic vault 2 uses code {tail}.")
+    held = await held_by_one_codex_thread(chat, [head, tail])
+    if head not in held:
+        pytest.fail("recall must show the head of the summary", pytrace=False)
+    assert held == [head, tail]
 
 
 # --- What the stored turn says was sent -------------------------------------
@@ -1995,26 +2033,51 @@ async def test_a_reply_that_goes_with_the_slot_stays_stored_and_is_planned_again
     chat, monkeypatch,
 ):
     """Its row is not salvaged, so nothing else would bring it back."""
-    monkeypatch.setattr(serving_module, "is_durable_salvage_enabled", lambda: True)
+    monkeypatch.setenv("KESTREL_CONTEXT_C_DURABLE_SALVAGE", "true")
     await add_summary(chat, FACT + long_summary() * 5)
     await chat.turn(asks_for("amber"))
-    chat.constitution = words(chat, 0.6)
-    for row in large_exchange(chat, 0.4, 0.02):
+    # The 30% system allocation includes the mandatory addendum.
+    security = chat.manager.counter.count(append_security_addendum(""))
+    total = create_budget(chat.manager.model, elastic=True).total_budget
+    chat.constitution = words(chat, 0.3 - security / total)
+    for row in large_exchange(chat, 0.02, 0.6):
         await chat.privacy_agent.add_conversation(
             row["role"], row["content"], session_id=chat.session_id)
-    stored, first = await chat.stored_rows(), await chat.plan(FOLLOW_UP)
+    # Leave room for the whole reply behind the slot, but not even a cut
+    # question's mark. One more token then costs the slot and its reply.
+    stored, trial = await chat.stored_rows(), await chat.plan(FOLLOW_UP)
+    count = chat.manager.counter.count_messages
+    fixed = count([{"role": "system", "content": append_security_addendum(trial.system_prompt)},
+                   trial.pinned_summary, trial.messages[-1], {"role": "user", "content": ""}])
+    query = fill_live_tokens(chat.manager.counter, chat.built.total_budget - fixed)
+    first = await chat.plan(query)
     assert named(first.messages) == "Sa"
     slot, reply = first.messages
-    count = chat.manager.counter.count_messages
-    live = {"role": "user", "content": FOLLOW_UP + " word" * (
-        chat.built.total_budget - count([slot, reply]) - count(
-            [{"role": "system", "content": first.system_prompt}]) + 50)}
+    live = live_message(query + " word")
 
-    prepared, recorded = await served(monkeypatch, chat.built, live)
+    prepared, recorded = await served(monkeypatch, chat.built, live, security=True)
 
     assert prepared.messages[1:-1] == [] and recorded is False
     assert await chat.stored_rows() == stored
-    assert (await chat.plan(FOLLOW_UP)).messages == [slot, reply]
+    assert (await chat.plan(query)).messages == [slot, reply]
+
+    # Commit the original plan. Only the displaced older exchange can be
+    # retired. Otherwise the next load would start on this reply alone.
+
+    async def reload_session():
+        return await chat.privacy_agent.get_conversation_history(
+            limit=CONTEXT_HISTORY_LIMIT, session_id=chat.session_id)
+
+    committed = await chat.manager.build_context(
+        query=query, constitution=chat.constitution, include_rag=False,
+        conversation_history=await reload_session(), session_id=chat.session_id)
+    assert committed.messages == [slot, reply]
+    after = await chat.stored_rows()
+    assert len(after) == len(stored) + 1
+    marker = json.loads(after[-1][3])
+    assert marker["original_message_ids"] == [row[0] for row in stored[-4:-2]]
+    assert after[-3:-1] == stored[-2:]
+    assert [r["id"] for r in (await reload_session())[:2]] == [r[0] for r in stored[-2:]]
 
 
 # --- A history with no message from the user ----------------------------------
@@ -2165,7 +2228,7 @@ async def test_a_turn_whose_history_must_be_salvaged_goes_without_the_slot(monke
         assert [m["content"] for m in prepared.messages[1:]] == [m["content"] for m in sent[1:]]
 
     # A reply that only the slot let in goes with it. Its row stays in the session's history.
-    # One that the load limit left in front was not cut here, and stays.
+    # A genuine first reply in an uncut session stays.
     detached, loaded = slot_and_history(2_000)[1][1:2], slot_and_history(2_000)[1][1:2]
     settle_opening(detached, cut=True, after_slot=True)
     for replayed, kept in ((detached, []), (loaded, loaded)):

@@ -31,6 +31,7 @@ from kestrel_sovereign.conversation_speakers import (
     project_conversation_message, project_conversation_role,
 )
 from kestrel_sovereign.llm.adapter import LLMAdapter
+from kestrel_sovereign.security.input_guardrails import wrap_user_input
 
 from .system_prompt_assembler import PromptPreamble
 
@@ -115,6 +116,34 @@ EPHEMERAL_NOTICE = (
 )
 
 
+def truncation_marker(removed: int, row_id: Optional[int]) -> str:
+    """Point a shortened history message back to its stored text."""
+    ref = f"db id={row_id}" if row_id is not None else "full content in conversation_history"
+    return f"\n\n...[truncated — ~{removed:,} tokens removed, {ref}]...\n\n"
+
+
+@dataclass(frozen=True)
+class QuestionEnds:
+    """The outer quarters of the latest question, for fitting each attempt.
+
+    A shorter serving window can give up the slot and so have *more* room for
+    the question. Retain its ends outside the wire dict, never the missing
+    middle. Work on characters before escaping, so neither a code point nor
+    a wrapper is split.
+    """
+
+    row_id: int
+    tokens: int
+    length: int
+    head: str = field(repr=False)
+    tail: str = field(repr=False)
+
+    def render(self) -> str:
+        removed = self.tokens - int(self.tokens * (len(self.head) + len(self.tail)) / self.length)
+        mark = truncation_marker(removed, self.row_id)
+        return wrap_user_input(self.head + mark + self.tail) if self.head else mark
+
+
 class ReplayedMessage(dict):
     """A history message as sent, which also knows the stored row it replays.
 
@@ -129,6 +158,79 @@ class ReplayedMessage(dict):
     row_id: Optional[int] = None
     opens_exchange: bool = False
     question_cut: bool = False
+    question_ends: Optional[QuestionEnds] = None
+
+
+class ClippedQuestion(ReplayedMessage):
+    """A rendered replacement for a replayed question, never the live turn."""
+
+    opens_exchange = True
+
+
+def _linked_tool_step(message: Dict[str, Any]) -> bool:
+    """A call, an addressed result, or a structured tool block on the wire."""
+    return bool(message.get("tool_calls") or message.get("tool_call_id")
+                or LLMAdapter._is_tool_result_turn(message))
+
+
+def _tool_step(message: Dict[str, Any]) -> bool:
+    return message.get("role") == "tool" or _linked_tool_step(message)
+
+
+def partial_tool_exchange(
+    kept: List[Dict[str, Any]], exchange: List[Dict[str, Any]],
+) -> bool:
+    """A final answer after a tool step needs its complete exchange.
+
+    While tools are still running, the ordinary call/result pairing rule
+    applies. Never turn a completed chain into a question and answer pair.
+    A historical tool note with no call or result identifier is ordinary
+    history. Cutting it does not orphan a call or invalidate a pinned reply.
+    """
+    if (len(kept) >= len(exchange) or not exchange
+            or exchange[-1].get("role") != "assistant" or _tool_step(exchange[-1])
+            or not any(map(_linked_tool_step, exchange[:-1]))):
+        return False
+    logger.info("Latest reply pair fitting declined for tool exchange")
+    return True
+
+
+def fit_latest_reply(
+    history: List[Dict[str, Any]], exchange: List[Dict[str, Any]], *,
+    after_slot: bool, fits: Callable[[List[Dict[str, Any]]], bool],
+) -> List[Dict[str, Any]]:
+    """When the newest question went, try its ends and its whole reply.
+
+    Only an ordinary, stored pair is eligible. Never manufacture a question
+    from a notice or move a tool result away from the call that produced it.
+    Both stages measure each actual candidate, down to the mark alone.
+    """
+    if partial_tool_exchange(history, exchange):
+        return []
+    if len(exchange) != 2 or (history[-2:] == exchange
+                              and not isinstance(exchange[0], ClippedQuestion)):
+        return history
+    question, reply = exchange
+    ends = getattr(question, "question_ends", None)
+    if (ends is None or reply.get("role") != "assistant" or not _answers_every_tool_call([reply])
+            or getattr(reply, "row_id", None) is None):
+        return history
+    if not fits([reply]):
+        return []
+    while True:
+        clip = ClippedQuestion(role="user", content=ends.render())
+        clip.question_ends = question.question_ends
+        if fits([clip, reply]):
+            return [clip, reply]
+        if not ends.head:
+            # This can be a freshly formatted reply. It may stay behind
+            # the slot only if a later pass knows to drop them together.
+            detached = [reply]
+            settle_opening(detached, cut=True, after_slot=after_slot)
+            return detached
+        size = len(ends.head) // 2
+        ends = QuestionEnds(ends.row_id, ends.tokens, ends.length,
+                            ends.head[:size], ends.tail[-size:] if size else "")
 
 
 class PinnedSummary(ReplayedMessage):
@@ -146,8 +248,8 @@ class PinnedSummary(ReplayedMessage):
 
 def opens_exchange(row: Dict[str, Any]) -> bool:
     """Whether a stored row is the user's own, not a notice stored in that role."""
-    return row.get("role") in ("user", "human") and not (
-        row.get("metadata") or {}).get("operator_signal")
+    return (row.get("role") in ("user", "human") and not _tool_step(row)
+            and not (row.get("metadata") or {}).get("operator_signal"))
 
 
 def latest_exchange(
@@ -196,8 +298,8 @@ def settle_opening(
     a user message, it may open on one reply whose question was cut: the last
     before the next message from the user, with the results of the tools it
     called, if none is missing. Such a reply goes as soon as the summary does:
-    no adapter repairs a request that opens on an assistant message, and
-    providers may refuse it. A tool result opens nothing, because the call it
+    enforce this even on routes such as the Claude CLI that serialize the
+    history inside one user message. A tool result opens nothing, because the call it
     answers is gone.
 
     A history that lost nothing opens as it was loaded, for example on the
@@ -258,9 +360,8 @@ def prune_around_pinned_summary(
 
     Older history pays first, then the summary, and never the latest
     ``exchange``. So the summary is dropped when that lets the whole exchange
-    be sent. When the exchange is not sent whole either way, dropping it would
-    protect nothing, and it stays if it fits. A reply that lost its question may
-    then follow it (:func:`settle_opening`).
+    be sent. If neither can keep it whole, keep the summary unless giving
+    it up saves a whole reply behind a clipped question.
 
     ``prune`` is the stage's own. It returns the history it sends beside the
     summary, or without one, and whether that payload fits. The rule compares
@@ -269,13 +370,16 @@ def prune_around_pinned_summary(
     what an earlier call kept cannot give the older messages back.
     """
     def whole(history: List[Dict[str, Any]]) -> bool:
-        return history[len(history) - len(exchange):] == exchange
+        return (not exchange or not isinstance(exchange[0], ClippedQuestion)) and (
+            history[len(history) - len(exchange):] == exchange)
 
     history, fits = prune(slot)
     if slot is None or (fits and whole(history)):
         return slot, history
     without, _ = prune(None)
-    if fits and not whole(without):
+    saves_reply = (len(without) == 2 and isinstance(without[0], ClippedQuestion)
+                   and history[-1:] != without[-1:])
+    if fits and not whole(without) and not saves_reply:
         return slot, history
     return None, without
 
@@ -392,6 +496,10 @@ class ContextAssembly:
     rag_chunks: int = 0
     injected_clauses: Optional[List[str]] = None
     dropped_clauses: Optional[List[str]] = None
+    # Before durable salvage, reserve the required wire additions around a
+    # fitted question. None means the serving attempt may still prune history.
+    extension_prefix: Optional[str] = field(default=None, repr=False)
+    live_suffix: str = field(default="", repr=False)
 
     @property
     def dynamic_user_context(self) -> str:
@@ -751,9 +859,17 @@ def compute_pruned_span(
     it, including an id-less row, so a mixed span's marker stays scoped to the
     already session-filtered acquisition input (#713).
     """
-    if len(formatted_history) >= len(history):
-        return None
     dropped_count = len(history) - len(formatted_history)
+    # A marked question still represents its original row. Retiring it now
+    # would leave a detached answer on the next load. The same applies when
+    # a pin alone holds a reply: retire only complete older exchanges.
+    if formatted_history and getattr(formatted_history[0], "question_cut", False):
+        for index in range(dropped_count - 1, -1, -1):
+            if opens_exchange(history[index]):
+                dropped_count = index
+                break
+    if dropped_count <= 0:
+        return None
     dropped = history[:dropped_count]
     mappable = [
         m

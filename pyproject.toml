@@ -474,6 +474,12 @@ norecursedirs = ["scripts", ".venv", "*.egg-info", ".git", "node_modules"]
 # imports phoenix, whose config creates ~/.phoenix in the real home folder at
 # pytest startup, before any conftest runs. No test uses it (#4695).
 addopts = "-x --tb=short -p no:phoenix"
+# pytest removes a passing test's tmp_path when the test ends, and keeps a
+# failing test's (its "failed" policy; pytest's documentation has the rest).
+# Its default keeps them all, and the unit tier's per-test SQLite files add
+# up: run serially in a 2 GiB scratch filesystem, it filled it a quarter of
+# the way through. With this the whole tier peaked at 885 MiB there.
+tmp_path_retention_policy = "failed"
 markers = [
     "native_postgres: Resolved native_pg fixture consumers; mandatory isolated PostgreSQL CI lane",
     "e2e: marks tests as end-to-end (slow)",
