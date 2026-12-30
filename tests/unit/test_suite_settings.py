@@ -133,6 +133,22 @@ def test_conftest_loads_no_dotenv_of_its_own():
     assert "--git-common-dir" not in source
 
 
+def test_the_test_runner_loads_the_settings_before_it_reads_them():
+    """``run_tests.py`` checks DATABASE_URL and REDIS_URL, which the settings
+    file may supply, so it loads the file before it parses its arguments.
+    """
+    tree = ast.parse((REPO_ROOT / "run_tests.py").read_text())
+    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    lines = {
+        node.func.id if isinstance(node.func, ast.Name) else node.func.attr: node.lineno
+        for node in ast.walk(main)
+        if isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute))
+    }
+
+    assert "load_suite_settings" in lines
+    assert lines["load_suite_settings"] < lines["parse_args"]
+
+
 def _run_suite_on(test_file: Path, *, cwd: Path, **settings: str):
     """Run ``test_file`` under the suite's conftest in a clean child pytest.
 
