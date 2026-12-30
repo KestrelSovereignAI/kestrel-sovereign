@@ -10,29 +10,21 @@ from kestrel_sovereign.agent.orchestrator_engine import (
 
 
 class TestBuildPersistedPreview:
-    def test_small_result_head_only(self):
-        """Result smaller than head+tail threshold gets head only."""
-        result = "x" * 2200
-        preview = _build_persisted_preview(result, "Read", len(result))
-        assert "[Large tool output" in preview
-        assert "Read" in preview
-        assert "2,200 chars" in preview
-        assert f"first {PREVIEW_HEAD_CHARS} chars" in preview
-        # No tail section for small results
-        assert "Tail" not in preview
+    @pytest.mark.parametrize("size", [1, PREVIEW_HEAD_CHARS, PREVIEW_HEAD_CHARS + 200])
+    def test_short_result_loses_no_chars(self, size):
+        result = "x" * (size - 1) + "Y"
+        assert _build_persisted_preview(result, "Read", size) == result
 
     def test_large_result_has_head_and_tail(self):
         """Result larger than head+tail gets both sections."""
-        result = "H" * 3000 + "M" * 5000 + "T" * 1000
+        result = "".join(f"{n:04d}\n" for n in range(2000))
         preview = _build_persisted_preview(result, "Bash", len(result))
         assert "[Large tool output" in preview
         assert "Bash" in preview
         assert f"first {PREVIEW_HEAD_CHARS} chars" in preview
         assert f"last {PREVIEW_TAIL_CHARS} chars" in preview
-        # Head starts with H's
-        assert "HHH" in preview
-        # Tail ends with T's
-        assert "TTT" in preview
+        assert result[:PREVIEW_HEAD_CHARS] in preview
+        assert preview.endswith(result[-PREVIEW_TAIL_CHARS:])
 
     def test_omitted_count_correct(self):
         """The omitted chars count is accurate."""
@@ -57,8 +49,7 @@ class TestBuildPersistedPreview:
         exact = PREVIEW_HEAD_CHARS + PREVIEW_TAIL_CHARS
         result = "x" * exact
         preview = _build_persisted_preview(result, "Read", exact)
-        # At exact boundary, tail is empty string (len check)
-        assert "Tail" not in preview
+        assert preview == result
 
     def test_one_char_over_boundary(self):
         """Result one char over head+tail — tail appears."""
@@ -66,3 +57,15 @@ class TestBuildPersistedPreview:
         result = "A" * PREVIEW_HEAD_CHARS + "B" + "C" * PREVIEW_TAIL_CHARS
         preview = _build_persisted_preview(result, "Read", over)
         assert "Tail" in preview
+        assert "1 chars omitted" in preview
+        assert "No continuation" in preview
+
+    @pytest.mark.parametrize("cap,total", [(900, 2200), (1000, 9100), (10, 3000)])
+    def test_small_cap_counts_what_it_really_drops(self, cap, total):
+        preview = _build_persisted_preview("x" * total, "Read", total, cap=cap)
+        assert 0 < len(preview) <= cap and preview.startswith("[")
+        if cap >= 900:
+            shown = preview.count("x")
+            assert shown > 0
+            assert f"{total - shown:,} chars omitted" in preview
+            assert "No continuation" in preview

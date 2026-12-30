@@ -43,6 +43,7 @@ from kestrel_sovereign.agent.orchestrator_engine import ToolNotRegisteredError
 from kestrel_sovereign.agent.prompt_text import error_line, inert_text
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.features.base import Feature, tool
+from kestrel_sovereign.features.paged_text import page_read_result
 from kestrel_sovereign.logging_config import exception_log_summary, exception_frames
 from kestrel_sovereign.features.enum_coerce import normalize_choice as _normalize_choice
 from kestrel_sovereign.features.storage_access import hides_persisted_user_content
@@ -2088,6 +2089,8 @@ class StrategicMemoryFeature(Feature):
         kind: str = "all",
         limit: int = 10,
         include_retired: bool = False,
+        offset: int = 0,
+        content_sha256: str = "",
     ) -> ToolResult:
         """
         Search learned patterns and blockers.
@@ -2097,6 +2100,8 @@ class StrategicMemoryFeature(Feature):
             kind: Which rows to search -- all, patterns, blockers (default all)
             limit: Maximum matches to return (default 10)
             include_retired: Include superseded patterns and resolved blockers
+            offset: Use next_offset from the previous page with the same query.
+            content_sha256: Copy content_sha256 from the first page to continue.
         """
         # search_rows has always taken this; not exposing it made this tool
         # unable to answer for retired rows, while recall_patterns/
@@ -2138,12 +2143,9 @@ class StrategicMemoryFeature(Feature):
             limit=limit,
             include_retired=include_retired,
         )
-        if not matches:
-            return ToolResult.ok(
-                confirmation=f"No ledger matches for {query!r}.",
-                data={"query": query, "kind": kind, "matches": [], "count": 0},
-            )
-        lines = [f"## Ledger matches for {query!r}"]
+        lines = [
+            f"## Ledger matches for {query!r}" if matches else f"No ledger matches for {query!r}."
+        ]
         for match in matches:
             row = match["row"]
             text = row.get("pattern") if match["kind"] == "pattern" else row.get("title")
@@ -2155,7 +2157,7 @@ class StrategicMemoryFeature(Feature):
             )
             if detail:
                 lines.append(f"  {detail}")
-        return ToolResult.ok(
+        result = ToolResult.ok(
             confirmation="\n".join(lines),
             data={
                 "query": query,
@@ -2171,6 +2173,9 @@ class StrategicMemoryFeature(Feature):
                     for m in matches
                 ],
             },
+        )
+        return page_read_result(
+            result, tool_name="strategy_search", offset=offset, content_sha256=content_sha256,
         )
 
     # ------------------------------------------------------------------

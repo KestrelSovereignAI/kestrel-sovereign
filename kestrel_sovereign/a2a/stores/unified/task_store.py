@@ -1825,7 +1825,7 @@ class TaskStore(UnifiedStoreBase):
             f"""
             SELECT {_SNAPSHOT_COLUMNS} FROM a2a_tasks
             {where}
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id ASC
             LIMIT ?
             """,
             tuple(params),

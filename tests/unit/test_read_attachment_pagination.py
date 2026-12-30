@@ -5,12 +5,11 @@ each read returns a chunk sized so the *serialized* ToolResult fits under the
 orchestrator's ``MAX_TOOL_RESULT_CHARS`` cap, plus offset/total metadata so the
 model can request the next chunk, and a confirmation that states range + total.
 
-The cap is applied downstream to ``len(json.dumps(_serialize_tool_result(res)))``
+The cap applies after DynamicTool adds the tool name and success flag
 (orchestrator_engine.py), so these tests assert against that *serialized* shape
 rather than the raw character count — JSON-escaping of quotes, backslashes, and
 non-ASCII/emoji expands content well past its ``len()``.
 """
-import json
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
@@ -38,8 +37,8 @@ def _doc_att(h, name="big.txt", mime="text/plain"):
 
 
 def _serialized_len(res):
-    from kestrel_sovereign.features.base import _serialize_tool_result
-    return len(json.dumps(_serialize_tool_result(res)))
+    from kestrel_sovereign.features.base import serialized_result_len
+    return serialized_result_len(res, tool_name="read_attachment")
 
 
 async def _read_all(feat, h):

@@ -51,8 +51,10 @@ from kestrel_sdk.tools.result import ToolResult
 from kestrel_sovereign.features.base import (
     largest_fitting_result,
     orchestrator_result_cap,
+    serialized_result_json,
     serialized_result_len,
 )
+from kestrel_sovereign.llm.provider_policy import is_command_authored
 
 _INTEGER_TEXT = re.compile(r"\s*[+-]?\d+\s*")
 
@@ -128,6 +130,37 @@ def _escaped_width(char: str) -> int:
     return len(json.dumps(char)) - 2
 
 
+def page_read_result(
+    result: ToolResult, *, tool_name: str, offset: int, content_sha256: str
+) -> ToolResult:
+    """Page only opted-in, successful reads. Each call reads the source anew.
+
+    Keep the existing shape for a result that fits. For a larger result the
+    chunks concatenate to the *whole* original wire JSON, including metadata.
+    A mutable source must match the first page even if it now fits in one.
+    """
+    try:
+        page = page_request(offset)
+    except PageRequestError as error:
+        return ToolResult.failed(str(error))
+    if not isinstance(content_sha256, str) or (
+        content_sha256 and not re.fullmatch(r"[0-9a-f]{64}", content_sha256)
+    ):
+        return ToolResult.failed("content_sha256 must be the lowercase hex digest from the first page.")
+    if page.offset and not content_sha256:
+        return ToolResult.failed("Continuation requires content_sha256 from the first page.")
+    # A typed !command renders the original result directly, outside the model cap.
+    if not content_sha256 and is_command_authored(tool_name):
+        return result
+    text = serialized_result_json(result, tool_name=tool_name)
+    if not content_sha256 and len(text) <= orchestrator_result_cap():
+        return result
+    return paged_text_result(
+        text, page, tool_name=tool_name, subject="result JSON", data={},
+        expected_digest=content_sha256,
+    )
+
+
 def paged_text_result(
     text: str,
     page: PageRequest,
@@ -135,6 +168,7 @@ def paged_text_result(
     tool_name: str,
     subject: str,
     data: Mapping[str, Any],
+    expected_digest: Optional[str] = None,
 ) -> ToolResult:
     """One chunk of ``text``, as a result that fits the tool-result cap.
 
@@ -158,8 +192,16 @@ def paged_text_result(
     """
     total = len(text)
     digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    # None selects ordinary file paging. For a result the first call
+    # supplies the empty string and every continuation pins that version.
+    pinned = expected_digest is not None
+    if expected_digest and digest != expected_digest:
+        return ToolResult.failed(
+            f"{tool_name} result changed. Discard prior pages and restart at offset=0 "
+            "without content_sha256."
+        )
     start = page.offset
-    if start > total:
+    if start > total or (pinned and start == total):
         return ToolResult.failed(
             f"offset {start} is past the end of {subject} ({total} characters)",
             data={**data, "offset": start, "total_chars": total, "content_sha256": digest},
@@ -193,7 +235,12 @@ def paged_text_result(
                 f"starts at offset={end}."
             )
         if not has_more:
-            confirmation += " End of file."
+            confirmation += " End of result." if pinned else " End of file."
+        elif pinned:
+            confirmation += (
+                f" More remains. Call {tool_name} with the same arguments, "
+                f"offset={end} and content_sha256 from this page."
+            )
         elif batch is None:
             confirmation += (
                 f" More remains; call {tool_name} again with offset={end} "
@@ -218,7 +265,9 @@ def paged_text_result(
     # only the next call, so a cap too large for two offers none. A cap of
     # zero fits no result at all, so it offers none either.
     batch_chunks = MAX_BATCH_CHARS // cap if cap > 0 else 0
-    if batch_chunks < 2:
+    # Pinned reads take an item limit, if any, independent of page size.
+    # A batch's limit argument would silently change the original query.
+    if pinned or batch_chunks < 2:
         batch_chunks = 0
     # The largest envelope any chunk of this text can have: every position it
     # names is at most ``total``, so none has more digits than ``total``, and

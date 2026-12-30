@@ -324,12 +324,21 @@ def serialized_result_len(result: Any, *, tool_name: str = "") -> int:
     from a result that called itself complete. ``tool_name`` is the caller's
     own name; leaving it empty still counts the keys.
     """
+    return len(serialized_result_json(result, tool_name=tool_name))
+
+
+def serialized_result_json(result: Any, *, tool_name: str) -> str:
+    """Serialize a successful read as DynamicTool and the orchestrator do."""
     import json as _json
 
+    # DynamicTool unwraps the result before the orchestrator walks its
+    # nested values. YAML ledger dates in particular need that second step.
+    if isinstance(result, ToolResult) and not isinstance(result, DeferredToolResult):
+        result = result.to_dict()
     payload = _serialize_tool_result(result)
     if isinstance(payload, dict):
         payload = {**payload, "tool": tool_name, "success": True}
-    return len(_json.dumps(payload))
+    return _json.dumps(payload)
 
 
 def largest_fitting_result(

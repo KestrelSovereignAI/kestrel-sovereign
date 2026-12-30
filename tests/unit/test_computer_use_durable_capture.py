@@ -1153,14 +1153,11 @@ async def test_a_captured_review_survives_the_orchestrators_own_cap(
     2,630, and the verdict was in neither window — the tail the model saw was
     artifact paths. A verdict visible in the feature's preview and invisible
     in the message the model reads is not visible."""
-    from kestrel_sovereign.agent.orchestrator_engine import _build_persisted_preview
-    from kestrel_sovereign.features.base import (
-        orchestrator_result_cap,
-        serialized_result_len,
-    )
+    from kestrel_sovereign.features.base import _serialize_tool_result, orchestrator_result_cap
 
     f = await _feature(workspace, queue)
-    env = await f.shell(
+    shell = next(tool for tool in f.get_tools() if tool.name == "shell")
+    env = await shell.execute(
         command=(
             "python3 -c \"print('REVIEW LINE ' * 40000); print('VERDICT: APPROVE')\""
         ),
@@ -1168,19 +1165,11 @@ async def test_a_captured_review_survives_the_orchestrators_own_cap(
         timeout=60,
     )
 
-    size = serialized_result_len(env)
-    assert size <= orchestrator_result_cap(), f"envelope is {size} chars"
-    # And belt-and-braces: even if it were replaced, say so loudly here
-    # rather than in a live run.
-    import json as _json
-
-    blob = _json.dumps(
-        __import__(
-            "kestrel_sovereign.features.base", fromlist=["_serialize_tool_result"]
-        )._serialize_tool_result(env)
-    )
+    assert env["tool"] == "shell"
+    assert env["success"] is True
+    blob = json.dumps(_serialize_tool_result(env))
+    assert len(blob) <= orchestrator_result_cap(), f"envelope is {len(blob)} chars"
     assert "VERDICT: APPROVE" in blob
-    assert _build_persisted_preview(blob, "shell", len(blob)) or True
 
 
 @pytest.mark.asyncio
@@ -1331,7 +1320,7 @@ async def test_the_envelope_fits_when_BOTH_streams_are_large(
     )
 
     assert env.data["stdout"] and env.data["stderr"]
-    size = serialized_result_len(env)
+    size = serialized_result_len(env, tool_name="shell")
     assert size <= orchestrator_result_cap(), f"envelope is {size} chars"
 
 
@@ -1475,7 +1464,7 @@ async def test_a_quote_heavy_capture_still_fits_the_envelope(
         command=f"python3 {script}", capture_output=True, timeout=60
     )
 
-    size = serialized_result_len(env)
+    size = serialized_result_len(env, tool_name="shell")
     assert size <= orchestrator_result_cap(), f"envelope is {size} chars"
     assert env.data["stdout"], "shrank past showing anything"
 
@@ -1498,7 +1487,7 @@ async def test_an_uncaptured_run_over_the_downstream_cap_is_not_complete(
 
     env = await f.shell(command="python3 -c \"print('z' * 40000)\"", timeout=60)
 
-    assert serialized_result_len(env) <= orchestrator_result_cap()
+    assert serialized_result_len(env, tool_name="shell") <= orchestrator_result_cap()
     assert env.data["complete"] is False
     assert env.status is ToolResultStatus.PARTIAL
     assert "capture_output=true" in (env.error or "")
@@ -1784,7 +1773,7 @@ async def test_a_tiny_cap_still_produces_a_readable_envelope(
         timeout=60,
     )
 
-    assert serialized_result_len(env) <= 1000, serialized_result_len(env)
+    assert serialized_result_len(env, tool_name="shell") <= 1000, serialized_result_len(env, tool_name="shell")
     assert env.data["manifest_path"]
     assert "complete" in env.data
 
@@ -1907,7 +1896,7 @@ async def test_fitting_keeps_a_usable_preview_rather_than_collapsing(
         command=f"python3 {script}", capture_output=True, timeout=60
     )
 
-    assert serialized_result_len(env) <= orchestrator_result_cap()
+    assert serialized_result_len(env, tool_name="shell") <= orchestrator_result_cap()
     # Shrunk to fit, not abandoned: the loop should land on a preview worth
     # reading rather than handing back the facts-only fallback.
     assert len(env.data["stdout"]) > 500, len(env.data["stdout"])
