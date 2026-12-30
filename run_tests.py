@@ -31,6 +31,9 @@ Usage:
 
     # CI/CD mode
     ./run_tests.py --ci                     # Full suite + parallel + coverage
+
+    # Before you send a pull request or a patch
+    ./run_tests.py --pr-checks              # The checks CI runs on a pull request
 """
 
 import argparse
@@ -40,6 +43,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional
@@ -576,7 +580,110 @@ def configure_ci_defaults(args: argparse.Namespace) -> None:
     args.no_fail_fast = True
 
 
+#: The checks a pull request must pass, as CI runs them, in CI's order (#4838).
+#: ``run_tests.py --pr-checks`` runs these exact commands so a contributor can
+#: check a change before sending it, including a security fix sent privately,
+#: where our CI never runs. tests/unit/test_pr_checks.py holds each command to
+#: the step in .github/workflows/ci.yml that runs it.
+PR_CHECKS_BASE_DEFAULT = "origin/main"
+F811_GATE_COMMAND = ("bash", "-e", "scripts/ci/f811_gate.sh")
+#: The unit-test job's pytest options, less sharding and CI's reporting flags.
+UNIT_TEST_OPTIONS = ("tests/unit/", "-n", "logical", "--tb=short", "--maxfail=25", "--timeout=60")
+PR_CHECKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    # (CI job, what it checks, command)
+    ("lint-and-imports", "no redefinitions in changed files (ruff F811)", F811_GATE_COMMAND),
+    ("lint-and-imports", "Python 3.11 syntax",
+     ("uv", "run", "--no-project", "--python", "3.11", "python", "-m", "compileall", "-q",
+      "kestrel_sovereign")),
+    ("lint-and-imports", "install dependencies", ("uv", "sync")),
+    ("lint-and-imports", "every module imports",
+     ("uv", "run", "python", "run_tests.py", "--kestrel", "--skip-check", "--validate-only")),
+    ("unit-tests", "install test dependencies",
+     ("uv", "sync", "--frozen", "--extra", "cloud", "--extra", "claude-plan")),
+    ("unit-tests", "provider test dependencies import",
+     ("uv", "run", "--no-sync", "python", "-c",
+      "import claude_agent_sdk; import google.cloud.run_v2; import google.cloud.secretmanager; "
+      "import azure.mgmt.appcontainers; import azure.keyvault.secrets; import azure.mgmt.msi")),
+    ("unit-tests", "install JavaScript test dependencies", ("npm", "ci", "--no-audit", "--no-fund")),
+    ("unit-tests", "unit tests", ("uv", "run", "--no-sync", "pytest", *UNIT_TEST_OPTIONS)),
+    ("unit-tests", "voice playback JavaScript tests",
+     ("node", "--test", "tests/js/test_voice_playback.mjs", "tests/js/test_voice_playback_worklet.mjs")),
+    ("unit-tests", "frontend JavaScript tests", ("npm", "run", "test:js")),
+)
+
+
+class PullRequestCheckError(Exception):
+    """A pull-request check could not start (not a failing check)."""
+
+
+def resolve_pr_checks_base(ref: str, *, cwd: Path = PROJECT_ROOT) -> str:
+    """Return the commit ``ref`` names, or raise if this clone doesn't have it."""
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        cwd=cwd, capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        raise PullRequestCheckError(
+            f"base {ref!r} is not a commit in this clone. Run `git fetch origin main`, "
+            "or pass --base with the commit your change starts from."
+        )
+    return proc.stdout.strip()
+
+
+def f811_gate_environment(base_sha: str, runner_temp: Path) -> dict[str, str]:
+    """The gate's inputs for a local change: a pull request onto ``base_sha``."""
+    return {
+        **os.environ,
+        "EVENT_NAME": "pull_request",
+        "PR_BASE_SHA": base_sha,
+        "REF": "",
+        "PUSH_BEFORE": "",
+        "CALLED_REF": "",
+        "RUNNER_TEMP": str(runner_temp),
+    }
+
+
+def run_pr_checks(base_sha: str, runner_temp: Path, *, run=subprocess.run, cwd: Path = PROJECT_ROOT) -> int:
+    """Run every pull-request check in CI's order; stop at the first failure."""
+    total = len(PR_CHECKS)
+    for number, (job, what, command) in enumerate(PR_CHECKS, start=1):
+        print(f"\n[{number}/{total}] {what} (CI job {job})\n$ {' '.join(command)}", flush=True)
+        env = f811_gate_environment(base_sha, runner_temp) if command == F811_GATE_COMMAND else None
+        result = run(list(command), cwd=cwd, env=env)
+        if result.returncode != 0:
+            print(f"\nFAILED at [{number}/{total}] {what}: exit {result.returncode}. "
+                  "CI would fail this pull request here.", flush=True)
+            return result.returncode
+    print(f"\nAll {total} pull-request checks passed.", flush=True)
+    return 0
+
+
+def pr_checks_main(argv: list[str]) -> int:
+    """``run_tests.py --pr-checks [--base REF]``: the checks CI runs on a pull request."""
+    parser = argparse.ArgumentParser(
+        prog="run_tests.py --pr-checks",
+        description="Run the checks CI runs on a pull request, in CI's order.",
+    )
+    parser.add_argument("--pr-checks", action="store_true", required=True)
+    parser.add_argument(
+        "--base", default=PR_CHECKS_BASE_DEFAULT, metavar="REF",
+        help=f"the commit your change starts from (default: {PR_CHECKS_BASE_DEFAULT})",
+    )
+    args = parser.parse_args(argv)
+    try:
+        base_sha = resolve_pr_checks_base(args.base)
+    except PullRequestCheckError as exc:
+        print(f"run_tests.py --pr-checks: {exc}", file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory(prefix="kestrel-pr-checks-") as runner_temp:
+        return run_pr_checks(base_sha, Path(runner_temp))
+
+
 def main():
+    # --pr-checks runs CI's own commands, each of which sets up its own
+    # environment, so it starts before this runner enters the project env.
+    if "--pr-checks" in sys.argv[1:]:
+        sys.exit(pr_checks_main(sys.argv[1:]))
     ensure_project_environment()
     # The service checks below read DATABASE_URL and REDIS_URL, which the test
     # settings file may supply, and every pytest this starts inherits them
@@ -612,6 +719,9 @@ Examples:
 
     # CI/CD
     ./run_tests.py --ci                     # Full + parallel + coverage
+
+    # Before you send a pull request or a patch
+    ./run_tests.py --pr-checks [--base REF] # The checks CI runs on a pull request
         """
     )
 
