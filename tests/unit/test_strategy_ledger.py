@@ -763,6 +763,37 @@ class TestProjection:
 
 class TestQueryLayer:
     @pytest.mark.asyncio
+    async def test_search_pages_the_matches_themselves(self, tmp_path):
+        import json
+
+        detail = "a" * 10500 + "decision withdrawn" + "λ" * 990
+        feature = await _feature(tmp_path, strategy={
+            "version": 1, PATTERNS_KEY: [{"pattern": "axolotls", "implication": detail}],
+        })
+        page = await feature.strategy_search("axolotls")
+        digest = page.data["content_sha256"]
+        pieces = []
+        while True:
+            assert page.status.value == "ok"
+            assert page.data["content_sha256"] == digest
+            assert page.data["offset"] == sum(map(len, pieces))
+            assert page.data["content"]
+            pieces.append(page.data["content"])
+            if page.data["next_offset"] is None:
+                break
+            page = await feature.strategy_search(
+                "axolotls", offset=page.data["next_offset"], content_sha256=digest,
+            )
+        assert len(pieces) > 1
+        wire = json.loads("".join(pieces))
+        assert wire["data"]["matches"][0]["row"]["implication"] == detail
+        assert (await feature.strategy_add_pattern("axolotls again")).status.value == "ok"
+        changed = await feature.strategy_search(
+            "axolotls", offset=len(pieces[0]), content_sha256=digest,
+        )
+        assert changed.status.value == "error" and "changed" in changed.error
+
+    @pytest.mark.asyncio
     async def test_search_reaches_a_pattern_the_prompt_would_have_truncated(
         self, tmp_path
     ):

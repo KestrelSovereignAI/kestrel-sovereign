@@ -684,7 +684,9 @@ PREVIEW_HEAD_CHARS = 2000
 PREVIEW_TAIL_CHARS = 500
 
 
-def _build_persisted_preview(result_json: str, tool_name: str, original_len: int) -> str:
+def _build_persisted_preview(
+    result_json: str, tool_name: str, original_len: int, *, cap: Optional[int] = None,
+) -> str:
     """
     Build a preview for a large tool result.
 
@@ -695,29 +697,42 @@ def _build_persisted_preview(result_json: str, tool_name: str, original_len: int
         result_json: The full serialized tool result
         tool_name: Name of the tool that produced the result
         original_len: Original length in characters
+        cap: Maximum length of the message, including the notice
 
     Returns:
         Preview string with head, tail, and size metadata
     """
-    head = result_json[:PREVIEW_HEAD_CHARS]
-    tail = result_json[-PREVIEW_TAIL_CHARS:] if original_len > PREVIEW_HEAD_CHARS + PREVIEW_TAIL_CHARS else ""
+    def compact_preview(limit: int) -> str:
+        # Budget the notice for the largest possible omitted count.
+        def notice(count: int) -> str:
+            return f"[Incomplete: {count:,} chars omitted. No continuation.]\n"
 
-    parts = [
+        room = limit - len(notice(original_len))
+        if room < 0:
+            return "[Incomplete. No continuation.]"[:max(0, limit)]
+        return notice(original_len - room) + result_json[:room]
+
+    if original_len <= PREVIEW_HEAD_CHARS + PREVIEW_TAIL_CHARS:
+        if cap is not None and original_len > cap:
+            return compact_preview(cap)
+        return result_json
+    omitted = original_len - PREVIEW_HEAD_CHARS - PREVIEW_TAIL_CHARS
+    preview = "\n".join([
         f"[Large tool output — {original_len:,} chars from {tool_name}]",
+        "Incomplete. No continuation is available for this preview. "
+        "Do not infer the missing text or repeat an action to recover it.",
         "",
         f"Preview (first {PREVIEW_HEAD_CHARS} chars):",
-        head,
-    ]
-    if tail:
-        parts.extend([
-            "",
-            f"... [{original_len - PREVIEW_HEAD_CHARS - PREVIEW_TAIL_CHARS:,} chars omitted] ...",
-            "",
-            f"Tail (last {PREVIEW_TAIL_CHARS} chars):",
-            tail,
-        ])
-
-    return "\n".join(parts)
+        result_json[:PREVIEW_HEAD_CHARS],
+        "",
+        f"... [{omitted:,} chars omitted] ...",
+        "",
+        f"Tail (last {PREVIEW_TAIL_CHARS} chars):",
+        result_json[-PREVIEW_TAIL_CHARS:],
+    ])
+    if cap is not None and len(preview) > cap:
+        return compact_preview(cap) if original_len > cap else result_json
+    return preview
 
 
 PRUNED_TOOL_RESULT_PREFIX = "[Tool result dropped for context pressure"
@@ -3276,7 +3291,9 @@ class OrchestratorEngineMixin:
 
         if len(result_json) > MAX_TOOL_RESULT_CHARS:
             original_len = len(result_json)
-            result_json = _build_persisted_preview(result_json, tool_name, original_len)
+            result_json = _build_persisted_preview(
+                result_json, tool_name, original_len, cap=MAX_TOOL_RESULT_CHARS,
+            )
             logging.info(f"{log_prefix} Large tool result ({original_len} chars) replaced with preview")
         else:
             logging.debug(

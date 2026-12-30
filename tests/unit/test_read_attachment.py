@@ -85,9 +85,8 @@ async def test_read_attachment_returns_text_document():
 
 @pytest.mark.asyncio
 async def test_read_attachment_paginates_long_text():
-    import json
     from kestrel_sovereign.kestrel_agent import MAX_TOOL_RESULT_CHARS
-    from kestrel_sovereign.features.base import _serialize_tool_result
+    from kestrel_sovereign.features.base import serialized_result_len
     h = "c" * 64
     total = MAX_TOOL_RESULT_CHARS * 2 + 500
     feat, _ = _make(
@@ -101,7 +100,7 @@ async def test_read_attachment_paginates_long_text():
     assert res.data["total"] == total
     assert res.data["next_offset"] == res.data["length"]
     # The serialized result stays under the orchestrator cap (F086).
-    assert len(json.dumps(_serialize_tool_result(res))) <= MAX_TOOL_RESULT_CHARS
+    assert serialized_result_len(res, tool_name="read_attachment") <= MAX_TOOL_RESULT_CHARS
 
 
 # --- PDF --------------------------------------------------------------------

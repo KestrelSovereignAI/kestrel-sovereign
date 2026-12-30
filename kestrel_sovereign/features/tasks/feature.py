@@ -44,6 +44,7 @@ from kestrel_sovereign.a2a.projections import (
     task_presentation,
 )
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.features.paged_text import page_read_result
 from kestrel_sovereign.features.base import (
     Feature,
     is_flat_toolresult_envelope,
@@ -169,7 +170,7 @@ class TaskFeature(Feature):
             logger.error("Failed to fetch task %s: %s", task_id, error)
             return {"ok": False, "error": str(error)}
         if snapshot is None:
-            return {"ok": False, "error": f"Task {task_id} not found"}
+            return {"ok": False, "error": f"Task {task_id} not found. Use the full task ID from list_my_tasks."}
         return {"ok": True, **task_presentation(snapshot)}
 
     @tool(
@@ -708,7 +709,9 @@ class TaskFeature(Feature):
         category=ToolCategory.UTILITY,
         command_prefix="!task-status"
     )
-    async def check_task_status(self, task_id: str) -> ToolResult:
+    async def check_task_status(
+        self, task_id: str, offset: int = 0, content_sha256: str = "",
+    ) -> ToolResult:
         """
         Check the status of a specific task.
 
@@ -743,9 +746,12 @@ class TaskFeature(Feature):
             if len(preview) > 200:
                 preview = preview[:197] + "..."
             bits.append(f"reply: {preview!r}")
-        return ToolResult.ok(
+        result = ToolResult.ok(
             confirmation=" — ".join(bits),
             data={key: value for key, value in data.items() if key != "ok"},
+        )
+        return page_read_result(
+            result, tool_name="check_task_status", offset=offset, content_sha256=content_sha256,
         )
 
     @tool(
@@ -757,6 +763,8 @@ class TaskFeature(Feature):
     async def list_my_tasks(
         self, status: Optional[str] = None, task_type: Optional[str] = None,
         limit: int = 10,
+        offset: int = 0,
+        content_sha256: str = "",
     ) -> ToolResult:
         """List native inbox tasks using committed sender ownership."""
         if not self.task_manager:
@@ -792,10 +800,13 @@ class TaskFeature(Feature):
             if len(task_list) == limit_val:
                 break
         filters = (f" with status={status}" if status else "") + (f" of type={task_type}" if task_type else "")
-        return ToolResult.ok(
+        result = ToolResult.ok(
             confirmation=f"Retrieved {len(task_list)} task(s){filters} (limit requested: {limit_val})",
             data={"tasks": task_list, "count": len(task_list), "limit_requested": limit_val,
                   "filter_status": status, "filter_task_type": task_type},
+        )
+        return page_read_result(
+            result, tool_name="list_my_tasks", offset=offset, content_sha256=content_sha256,
         )
 
     @tool(
@@ -804,7 +815,9 @@ class TaskFeature(Feature):
         category=ToolCategory.UTILITY,
         command_prefix="!task-result"
     )
-    async def get_task_result(self, task_id: str) -> ToolResult:
+    async def get_task_result(
+        self, task_id: str, offset: int = 0, content_sha256: str = "",
+    ) -> ToolResult:
         """
         Get results from a completed task.
 
@@ -831,7 +844,7 @@ class TaskFeature(Feature):
                 },
             )
 
-        return ToolResult.ok(
+        result = ToolResult.ok(
             confirmation=(
                 f"Retrieved {len(data['artifacts'])} artifact(s) from "
                 f"completed task {task_id[:8]}"
@@ -848,6 +861,9 @@ class TaskFeature(Feature):
                 "skill_hint": data["skill_hint"],
                 "sender": data["sender"],
             },
+        )
+        return page_read_result(
+            result, tool_name="get_task_result", offset=offset, content_sha256=content_sha256,
         )
 
     @tool(

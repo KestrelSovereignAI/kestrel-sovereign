@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
+from kestrel_sovereign.features.paged_text import page_read_result
 from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.features.enum_coerce import normalize_choice as _normalize_choice
 from kestrel_sovereign.storage.async_graph_store import GraphNode
@@ -691,6 +692,8 @@ class TodoFeature(Feature):
         include_done: bool = False,
         include_superseded: bool = False,
         limit: int = 50,
+        offset: int = 0,
+        content_sha256: str = "",
     ) -> ToolResult:
         """List todo items with optional filters."""
         graph = self._graph()
@@ -734,9 +737,12 @@ class TodoFeature(Feature):
                 continue
             todos.append(item)
 
-        return ToolResult.ok(
+        result = ToolResult.ok(
             confirmation=f"Retrieved {len(todos)} todo(s)",
             data={"todos": todos, "count": len(todos), "limit_requested": limit_val},
+        )
+        return page_read_result(
+            result, tool_name="todo_list", offset=offset, content_sha256=content_sha256,
         )
 
     @tool(

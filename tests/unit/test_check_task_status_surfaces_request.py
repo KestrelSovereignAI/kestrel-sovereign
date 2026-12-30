@@ -176,3 +176,40 @@ async def test_check_task_status_preserves_ordered_native_output_artifacts(inbox
     assert artifacts[0]["description"] == "operating model"
     assert artifacts[1]["metadata"] == {"kind": "reference"}
     assert artifacts[1]["parts"][0]["data"] == {"ref_type": "memory", "id": "m1"}
+
+
+async def test_native_inbox_reads_to_the_end_of_a_large_artifact(inbox):
+    import json
+
+    manager, feature, agent = inbox
+    body = "a" * 8700 + "middle-only decision" + "β" * 800
+    task = await admit(inbox, body)
+    missing = await feature.get_task_result(task.id[:8])
+    assert missing.status is ToolResultStatus.ERROR and "full task ID" in missing.error
+
+    async def read(tool, **kwargs):
+        wire = ""
+        args = {}
+        while True:
+            result = await tool(**kwargs, **args)
+            assert result.status is ToolResultStatus.OK
+            data = result.data
+            assert data["offset"] == len(wire)
+            assert data["content"]
+            wire += data["content"]
+            if data["next_offset"] is None:
+                break
+            assert len(wire) == data["next_offset"] < data["total_chars"]
+            args = {"offset": len(wire), "content_sha256": data["content_sha256"]}
+        assert args and len(wire) == data["total_chars"]
+        return json.loads(wire)["data"]
+
+    listed = await read(feature.list_my_tasks)
+    assert listed["tasks"][0]["request_content"] == body
+    await manager.add_artifact(
+        task.id, new_text_artifact("decision", body), recipient_agent_id=agent.did,
+    )
+    await feature.respond_to_a2a_task(task.id, "done")
+    for tool in (feature.check_task_status, feature.get_task_result):
+        data = await read(tool, task_id=task.id)
+        assert data["artifacts"][0]["parts"][0]["text"] == body
