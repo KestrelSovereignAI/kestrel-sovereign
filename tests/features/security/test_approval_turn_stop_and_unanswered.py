@@ -182,6 +182,34 @@ async def test_a_cancellation_without_a_stop_still_leaves_the_request_open():
 
 
 @pytest.mark.asyncio
+async def test_a_decision_that_landed_before_stop_cancelled_the_wait_stands():
+    """Stop cancels the waiter after the person's decision was recorded.
+
+    The decision is the record: the request is not re-audited as
+    ``stopped``, and no withdrawal is sent for a modal the decision closed.
+    """
+    store, turns, withdrawn = _Store(), _Turns(), []
+    queue = _queue(store, turns, withdrawn)
+    waiter = asyncio.create_task(_ask(queue, "turn-decided"))
+    await _until(lambda: queue.pending_requests)
+    (request,) = queue.pending_requests
+
+    decision = await queue.submit_decision(
+        request.id, True, "once", operator_caller=SOVEREIGN_DECIDER,
+    )
+    assert request.resume_event.is_set() and not waiter.done()
+    turns.stopped.add("turn-decided")
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    assert decision.awaiter_gone is False
+    assert request.status is ApprovalStatus.AWAITER_GONE
+    assert [row["decision"] for row in store.rows] == ["user_approved"]
+    assert withdrawn == []
+
+
+@pytest.mark.asyncio
 async def test_a_decision_submitted_as_the_turn_stops_is_reported_orphaned():
     """An approval whose audit write is still in flight when Stop lands.
 

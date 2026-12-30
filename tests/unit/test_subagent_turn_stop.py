@@ -160,3 +160,42 @@ async def test_a_stop_between_calls_ends_the_subagent_before_its_next_model_requ
     assert executed == ["gated"]
     assert sends == []
     assert results["text"].startswith("Stopped:")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_stop_during_a_model_request_sends_no_repair_request(subagent):
+    """Stop lands while the subagent's model request is in flight, and the
+    model answers with narration and no tool call. The premature-yield repair
+    would ask the model again; after a Stop it must not."""
+    agent, feature = subagent
+    invocation_id = "turn-4821-during-send"
+    sends, results = [], {}
+
+    async def execute(*, tool_name, args, tools_by_name, **_kwargs):
+        return {"success": True}
+
+    async def send(**_kwargs):
+        sends.append(1)
+        assert agent.cancel_current_request(request_id=invocation_id)
+        return _Resp(content="Let me check the next file.")
+
+    feature._execute_subagent_tool = execute
+    agent.llm_service.generate_with_messages = send
+
+    run = asyncio.create_task(drive_native(
+        agent,
+        _run_in_tool_batch(agent, feature, results=results, first_calls=[_Call("gated", id="c1")]),
+        invocation_id=invocation_id,
+    ))
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(InvocationCancelledError):
+                await run
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    assert sends == [1], "the subagent asked its model again after the Stop"
+    assert results["text"].startswith("Stopped:")
