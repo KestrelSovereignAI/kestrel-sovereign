@@ -1138,6 +1138,10 @@ def test_smoke_server_loads_no_dotenv_not_even_the_package_one(
     from kestrel_sovereign import server
 
     env, cwd, package = _smoke_server_launch(monkeypatch, tmp_path)
+    # The suite's own switch (#4826) reaches the server's environment and
+    # would keep the files out whatever the opt-out did; outside the suite the
+    # server runs without it.
+    env.pop("PYTHON_DOTENV_DISABLED", None)
     server_process_environ(env, cwd)
 
     server.load_server_dotenv(package_dir=package)

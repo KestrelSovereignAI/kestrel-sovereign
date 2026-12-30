@@ -806,7 +806,7 @@ def test_reanchor_refuses_a_data_key_that_will_not_open_the_target(
     audit. That is not a visible wrong answer; it is a governance record nobody
     can read again.
     """
-    # The repo .env that ``tests/conftest.py`` loads carries a
+    # The test settings file ``tests/conftest.py`` loads may carry a
     # ``KESTREL_DATA_KEY_TEST``, and a per-agent key legitimately outranks the
     # fleet one — so this test, which is about the fleet key, has to clear it.
     # Ambient environment leaking into a test is what #2896 was.

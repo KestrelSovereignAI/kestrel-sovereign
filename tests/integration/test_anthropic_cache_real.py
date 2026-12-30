@@ -1,9 +1,9 @@
 """Integration test: Anthropic cache_control works end-to-end (issue #705).
 
-Requires ``ANTHROPIC_API_KEY`` in env (or ``.env`` — auto-loaded via
-python-dotenv).  Skipped in CI unless the key is present; useful
-locally to confirm the cache hints are actually landing and the server
-reports cache_read_input_tokens on turn 2.
+Requires ``ANTHROPIC_API_KEY`` in the environment or in the test settings
+file (``.env.test``; see ``.env.test.example``). Skipped in CI unless the
+key is present; useful locally to confirm the cache hints are actually
+landing and the server reports cache_read_input_tokens on turn 2.
 
 The cache-hit tests use a long system prompt that exceeds the cache minimum
 for Sonnet 5.5 and Opus 4.8. If overriding the benchmark model, use one with
@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import os
 import sys
-from pathlib import Path
 from typing import Any, Dict, List
 
 import anthropic
@@ -26,15 +25,6 @@ from scripts.bench_prompt_cache_providers import (
     anthropic_bench_options,
     resolve_anthropic_bench_model,
 )
-
-# Auto-load .env so running this file directly picks up ANTHROPIC_API_KEY.
-try:
-    from dotenv import load_dotenv as _load_dotenv
-    _env = Path(__file__).resolve().parents[2] / ".env"
-    if _env.exists():
-        _load_dotenv(_env, override=False)
-except ImportError:
-    pass
 
 PADDING = "\n".join(
     f"- Reminder {i}: be helpful and consistent across turns."
