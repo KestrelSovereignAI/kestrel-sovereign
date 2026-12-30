@@ -314,8 +314,8 @@ summary row of another session that a session's own recall shows is therefore
   question. The summary is a user message, so the request does not open on the
   reply. When a later call of the turn drops the summary, the reply goes with it.
   Its row stays stored, and the next plan loads it again.
-- The planner includes the wrapped question and dynamic user context
-  when fitting a marked pair.
+- The planner includes the live question, wrapped, and the dynamic user
+  context when fitting a marked pair.
   The serving prompt can still have a different budget. It takes the summary
   back, if that fits, by the same rule. It does not when the memories block
   already shows the summary's row, or when the summary is over the 10% of the
@@ -384,8 +384,8 @@ There are two additional guards:
   elastic budget.
 
 A full 50-entry window alone cannot tell us whether the reader left out a
-question. When the reader finds an older row in the same scope that
-was not excluded by compaction,
+question. When the reader finds an older row in the same scope that is
+not marked `excluded_from_context`,
 `settle_opening` drops the detached prefix before planning recall or choosing
 a pin. The user may still recall those rows. The history section counts them
 in `messages_total` and `messages_omitted_at_load`. Only a later budget cut
@@ -409,8 +409,9 @@ changed.
 
 When neither the preload nor the budget cuts the history, its first row
 can be the session's own summary or a message the agent sent first.
-When the preload starts between a question and its answer, the planner
-drops the detached answer before fitting the remaining history.
+When the preload starts between a question and its answer, and an older row
+not marked `excluded_from_context` shows the cut, the planner drops the
+detached answer before fitting the remaining history.
 
 A single oversized message is emitted as an in-memory head/tail excerpt with a
 pointer to the stored row. The canonical database row is not overwritten.
