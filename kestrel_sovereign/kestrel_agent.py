@@ -6,7 +6,6 @@ import json
 import logging
 import math
 import os
-import re
 import sys
 import time
 import weakref
@@ -60,6 +59,11 @@ from kestrel_sovereign.llm.invocation_context import (
 )
 from kestrel_sovereign.llm.service import LLMService
 from kestrel_sovereign.privacy import PrivacyMode, privacy_mode_to_config
+from kestrel_sovereign.prompt_templates import (
+    PROMPTS_DIR,
+    load_prompt_file as _load_prompt_file,
+    user_prompt_template,
+)
 from kestrel_sovereign.security.assertion_tenant_resolver import (
     _resolve_authenticated_agent_assertion_capability,
 )
@@ -259,7 +263,7 @@ from kestrel_sovereign.agent.constitution import (
     SafeModeCause,
     safe_mode_cognition_block,
 )
-from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT
+from kestrel_sovereign.agent.context_manager import load_context_history
 from kestrel_sovereign.agent.token_counter import get_token_counter
 from kestrel_sovereign.agent.custody import (
     FEATURE_OWNER,
@@ -273,6 +277,7 @@ from kestrel_sovereign.agent.event_manager import EventManagerMixin
 from kestrel_sovereign.agent.invocation import (
     bind_async_invocation,
     mark_current_invocation_effect_checkpointed,
+    set_current_invocation_context,
 )
 from kestrel_sovereign.tools.effect_invocation import journal_async_invocation
 from kestrel_sovereign.agent.model_preference import ModelPreferenceMixin
@@ -292,6 +297,7 @@ from kestrel_sovereign.agent.streaming import (
     TurnPrompt,
     _snapshot_post_response_hooks,
     resolve_turn_invocation_context,
+    with_turn_record,
 )
 from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
 from kestrel_sovereign.agent.tool_allowlist import bump_registry_generation
@@ -373,9 +379,7 @@ except ImportError:
     ollama = None
 
 # Prompt file locations
-PROMPTS_DIR = Path(__file__).parent / "prompts"
 SYSTEM_PROMPT_FILE = PROMPTS_DIR / "system_prompt.md"
-USER_PROMPT_FILE = PROMPTS_DIR / "user_prompt.md"
 
 # Maximum tool call iterations (configurable via environment variable)
 # Increased to 50 for long-running tasks like code analysis and multi-step operations
@@ -825,6 +829,25 @@ def agent_shutdown_completion_owners(
     return tuple(owners)
 
 
+def prepare_hosted_agent_shutdown(agent, scope, *, reason: str):
+    """Revoke the host-owned generation now and return its shutdown operation.
+
+    Keep the optional one-use privacy handoff local to this shutdown. Neither
+    the agent's ordinary storage nor its children receive cleanup authority.
+    Even a rejected handoff must run the agent's mandatory resource tail.
+    """
+    from kestrel_sovereign.storage.db.ephemeral_cleanup import _HostedEphemeralRetirement
+
+    if getattr(agent, "_privacy_mode", None) is not PrivacyMode.EPHEMERAL:
+        scope.revoke(reason)
+        return agent.shutdown
+    try:
+        retirement = _HostedEphemeralRetirement(agent, scope, reason=reason)
+    except BaseException as error:
+        retirement = error
+    return partial(KestrelAgent.shutdown, agent, _ephemeral_retirement=retirement)
+
+
 async def await_agent_shutdown_completion(
     agent: object, *, prior_error: BaseException | None = None,
     withdrawals: list[BaseException] | None = None,
@@ -1205,21 +1228,6 @@ def _minimum_storage_potential_preclose_timeout(storage: Any) -> float:
 
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-
-
-def _load_prompt_file(filepath: Path, fallback: str = "") -> str:
-    """Load a prompt from file with fallback to embedded default."""
-    try:
-        if filepath.exists():
-            return filepath.read_text(encoding="utf-8").strip()
-        logging.warning(f"Prompt file not found: {filepath}, using fallback")
-        return fallback
-    except (OSError, UnicodeDecodeError) as e:
-        logging.error(f"Error loading prompt file {filepath}: {e}")
-        return fallback
-    except Exception as e:
-        logging.error(f"Error loading prompt file {filepath}: {e}", exc_info=True)
-        return fallback
 
 
 def _resolve_sync_enabled(explicit: Optional[bool] = None) -> bool:
@@ -4355,15 +4363,7 @@ class KestrelAgent(
             SYSTEM_PROMPT_FILE,
             fallback=self._get_default_system_prompt()
         )
-        self.user_prompt_template = _load_prompt_file(
-            USER_PROMPT_FILE,
-            fallback=self._get_default_user_prompt()
-        )
-        # Extract just the template portion from user prompt file
-        if "```" in self.user_prompt_template:
-            match = re.search(r'```\s*(.*?)\s*```', self.user_prompt_template, re.DOTALL)
-            if match:
-                self.user_prompt_template = match.group(1).strip()
+        self.user_prompt_template = user_prompt_template()
 
         # Check if this is a test instance and load disclosure if so
         self._is_test_instance = agent_node.properties.get("is_test_instance", False)
@@ -5664,13 +5664,20 @@ class KestrelAgent(
             self._withdraw_mcp_apps_for_privacy_transition()
             self._withdraw_mcp_oauth_for_privacy_transition()
 
-        # Record agent consent before applying the change
+        previous_mode = self._privacy_mode
+        previous_config = privacy_mode_to_config(previous_mode)
+        config = privacy_mode_to_config(mode)
+        # Reflection runs under the outgoing policy and can persist the raw
+        # response or a timeout. Both policies must permit those effects.
         consent = self.features.get("ConsentFeature") if hasattr(self, 'features') else None
-        if consent:
+        if consent and all(
+            policy.allows_cloud_llm() and policy.storage == "full"
+            for policy in (previous_config, config)
+        ):
             try:
                 await consent.request_consent(
                     "privacy_mode_change",
-                    {"from": self._privacy_mode.value, "to": mode.value},
+                    {"from": previous_mode.value, "to": mode.value},
                 )
             except Exception as e:
                 logging.debug(f"Consent request failed (non-blocking): {e}")
@@ -5708,16 +5715,11 @@ class KestrelAgent(
                         "failed). Staying in EPHEMERAL; resolve the storage "
                         "error and retry."
                     ),
-                    allows_cloud_llm=privacy_mode_to_config(
-                        self._privacy_mode
-                    ).allows_cloud_llm(),
+                    allows_cloud_llm=previous_config.allows_cloud_llm(),
                     applied=False,
                     purge_failed=True,
                 )
 
-        previous_mode = self._privacy_mode
-        previous_config = privacy_mode_to_config(previous_mode)
-        config = privacy_mode_to_config(mode)
         # One mandate change, from planning through persistence to install: a
         # model selection waits for it, and it waits for one in progress, so
         # neither lands between the other's writes.
@@ -5998,7 +6000,7 @@ class KestrelAgent(
         llm = getattr(self, "llm_service", None)
         if not llm:
             return contextlib.nullcontext()
-        return llm.mandate_change()
+        return llm.mandate_change(settle_on_exit=True)
 
     def _privacy_record_db(self):
         """The database the privacy record lives in; None in a harness without one."""
@@ -6306,7 +6308,7 @@ class KestrelAgent(
 
         return voice_switched, biometric_warning
 
-    async def _purge_ephemeral_leaks(self, *, reason: str) -> EphemeralPurgeReport:
+    async def _purge_ephemeral_leaks(self, *, reason: str, retirement=None) -> EphemeralPurgeReport:
         """Drive the EPHEMERAL hard-purge defense-in-depth (#767 / #2673).
 
         Calls into the storage wrapper's ``purge_ephemeral_session`` primitive
@@ -6329,6 +6331,7 @@ class KestrelAgent(
         primary_error = None
         try:
             from kestrel_sovereign.execution_custody import (
+                ExecutionAuthorityError,
                 ExecutionCustody,
                 ProcessRuntimeExecutionFence,
             )
@@ -6337,7 +6340,24 @@ class KestrelAgent(
             if (reason == "ephemeral-agent-shutdown" and isinstance(scope, ExecutionCustody)
                     and isinstance(scope.fence, ProcessRuntimeExecutionFence) and scope.fence._retired
                     and getattr(native, "backend_type", None) == "postgres"):
-                report = await native.purge_retired_ephemeral_session(self.storage, reason=reason)
+                from kestrel_sovereign.features.security.permission_storage import _RetiredProcessAudit
+                if retirement is None:
+                    retirement = _RetiredProcessAudit(self)
+                if (type(retirement) is not _RetiredProcessAudit or retirement.agent is not self
+                        or retirement.started or native._execution_custody is not scope):
+                    raise ExecutionAuthorityError("invalid standalone privacy shutdown")
+                retirement.started = True
+                report = await native.purge_retired_ephemeral_session(
+                    self.storage, reason=reason, process_observability=getattr(self, "observability_store", None),
+                )
+            elif retirement is not None:
+                from kestrel_sovereign.storage.db.ephemeral_cleanup import _HostedEphemeralRetirement
+                if (type(retirement) is not _HostedEphemeralRetirement or retirement.agent is not self
+                        or retirement.backend is not native or reason != "ephemeral-agent-shutdown"):
+                    raise ExecutionAuthorityError("invalid hosted privacy shutdown")
+                report = await native.purge_retired_ephemeral_session(
+                    self.storage, reason=reason, retirement=retirement,
+                )
             else:
                 report = await self.storage.purge_ephemeral_session(reason=reason)
         except BaseException as e:
@@ -6357,7 +6377,10 @@ class KestrelAgent(
 
         audit_error = None
         try:
-            if report.required_sweep_failed:
+            if retirement is not None:
+                if primary_error is None and (report.required_sweep_failed or report.leaked_rows > 0):
+                    await retirement.audit(failed=report.required_sweep_failed)
+            elif report.required_sweep_failed:
                 await self._record_ephemeral_purge_failure_audit(reason=reason, report=report)
             elif report.leaked_rows > 0:
                 await self._record_ephemeral_leak_audit(reason=reason, breakdown=dict(report))
@@ -6368,7 +6391,7 @@ class KestrelAgent(
             raise terminal
         return report
 
-    async def _purge_ephemeral_on_shutdown(self, *, timeout: float) -> None:
+    async def _purge_ephemeral_on_shutdown(self, *, timeout: float, retirement=None) -> None:
         """Run the EPHEMERAL hard-purge during shutdown, bounded by ``timeout``.
 
         The process is exiting, so there is no mode transition to block — but a
@@ -6393,9 +6416,18 @@ class KestrelAgent(
         reserve = budget * KESTREL_SHUTDOWN_AUDIT_TAIL_FRACTION
         purge_timeout = max(0.0, budget - reserve)
 
+        # The sweep and its timeout tail must share one audit attempt. A
+        # retired process can no longer enter an ordinary permission writer.
+        from kestrel_sovereign.execution_custody import ExecutionCustody, ProcessRuntimeExecutionFence
+        scope = getattr(self, "_execution_custody", None)
+        if (retirement is None and isinstance(scope, ExecutionCustody)
+                and isinstance(scope.fence, ProcessRuntimeExecutionFence) and scope.fence._retired):
+            from kestrel_sovereign.features.security.permission_storage import _RetiredProcessAudit
+            retirement = _RetiredProcessAudit(self)
+
         try:
             report = await asyncio.wait_for(
-                self._purge_ephemeral_leaks(reason="ephemeral-agent-shutdown"),
+                self._purge_ephemeral_leaks(reason="ephemeral-agent-shutdown", retirement=retirement),
                 timeout=purge_timeout,
             )
         except asyncio.CancelledError:
@@ -6411,6 +6443,7 @@ class KestrelAgent(
             await self._record_bounded_shutdown_purge_failure_audit(
                 reason="ephemeral-agent-shutdown",
                 failure="shutdown-purge-timeout",
+                retirement=retirement,
                 deadline=deadline,
                 loop=loop,
             )
@@ -6425,6 +6458,7 @@ class KestrelAgent(
             await self._record_bounded_shutdown_purge_failure_audit(
                 reason="ephemeral-agent-shutdown",
                 failure=f"shutdown-purge-error: {e!r}",
+                retirement=retirement,
                 deadline=deadline,
                 loop=loop,
             )
@@ -6442,7 +6476,7 @@ class KestrelAgent(
             )
 
     async def _record_bounded_shutdown_purge_failure_audit(
-        self, *, reason: str, failure: str, deadline: float, loop,
+        self, *, reason: str, failure: str, deadline: float, loop, retirement=None,
     ) -> None:
         """Bound the shutdown-time purge-FAILURE audit by the remaining budget.
 
@@ -6456,12 +6490,17 @@ class KestrelAgent(
         unbounded. ``CancelledError`` propagates so the shutdown durable tail is
         preserved.
         """
+        if retirement is not None and (not retirement.started or retirement.audited):
+            logging.error(
+                "[ephemeral-purge] SECURITY: retirement audit unavailable or already attempted. "
+                "Durable evidence is unconfirmed (reason=%s failure=%s)", reason, failure,
+            )
+            return
         remaining = max(0.0, deadline - loop.time())
         try:
             await asyncio.wait_for(
-                self._record_ephemeral_purge_failure_audit(
-                    reason=reason, failure=failure,
-                ),
+                (retirement.audit(failed=True) if retirement is not None
+                 else self._record_ephemeral_purge_failure_audit(reason=reason, failure=failure)),
                 timeout=remaining,
             )
         except asyncio.CancelledError:
@@ -6475,6 +6514,13 @@ class KestrelAgent(
                 "(reason=%s failure=%s) — durable evidence was not persisted "
                 "before exit; the session must be treated as potentially leaked",
                 remaining, reason, failure,
+            )
+        except Exception as error:
+            if is_execution_control_error(error):
+                raise
+            logging.error(
+                "[ephemeral-purge] SECURITY: shutdown purge-failure audit write failed: %s "
+                "(reason=%s failure=%s)", error, reason, failure,
             )
 
     async def _record_ephemeral_leak_audit(
@@ -8047,18 +8093,6 @@ Your core duties:
 
 Use `!constitution` to consult the full text. Use `!help` for available commands."""
 
-    def _get_default_user_prompt(self) -> str:
-        """Fallback user prompt template if file not found."""
-        return """
---- SITUATIONAL CONTEXT ---
-{context}
---- END CONTEXT ---
-
-Based on the instructions, documents, and context above, answer the following query.
-
-Query: {query}
-"""
-
     def _load_test_disclosure(self, agent_properties: dict) -> None:
         """Load test instance disclosure and prepend to system prompt.
 
@@ -8899,6 +8933,7 @@ Expected Duration: {expected_duration}
             use_last_identity=use_last_identity or response is not None,
         )
         kwargs = {"session_id": session_id}
+        metadata = with_turn_record(metadata)
         if wake_reply is not None:
             metadata = {**(metadata or {}), **wake_reply_metadata(wake_reply.signal_id)}
         if metadata:
@@ -9139,8 +9174,8 @@ Expected Duration: {expected_duration}
         await show_record_change_on_turn(self, session_id=session_id)
 
         try:
-            history = await self.privacy_agent.get_conversation_history(
-                limit=CONTEXT_HISTORY_LIMIT,
+            history = await load_context_history(
+                self.privacy_agent.get_conversation_history,
                 session_id=session_id,
             )
             logging.debug(
@@ -9187,7 +9222,9 @@ Expected Duration: {expected_duration}
         effective_model = model_override or await self.check_solvency()
         force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
         prepare_attempts = TurnPrompt.supports_dispatchers(getattr(self.llm_service, "generate_with_messages", None))
+        extension_prefix = TurnPrompt.snapshot_prefix(self.extension)
         context_result = await self.context_manager.build_context(
+            extension_prefix=extension_prefix,
             query=user_input,
             constitution=constitution,
             include_briefing=not self._session_briefed,
@@ -9210,6 +9247,11 @@ Expected Duration: {expected_duration}
             # already done — ``conversation_history`` above is the session's.
             session_id=session_id,
         )
+        from kestrel_sovereign.agent.context_stages import dropped_history_metadata
+        from kestrel_sovereign.agent.pinned_summary import (
+            pinned_summary_metadata,
+            unprepared_call_recorder,
+        )
         from kestrel_sovereign.agent.semantic_recall import (
             persistence_dependency_metadata,
         )
@@ -9217,6 +9259,7 @@ Expected Duration: {expected_duration}
         semantic_recall_metadata = persistence_dependency_metadata(
             getattr(context_result, "semantic_recall_dependencies", ())
         )
+        set_current_invocation_context(context_result)
 
         # B / #1309 + C / #1311: degraded-mode fail-closed.
         # ``build_context`` returns ``degraded_mode=True`` when (1) the
@@ -9280,11 +9323,11 @@ Expected Duration: {expected_duration}
 
         # Canonical/transport split (#1402): persist the raw wrapped user
         # turn as ``content`` and the rendered prompt (memories + RAG
-        # baked in) as ``rendered_content``. History-load at turn N+1
-        # replays ``rendered_content`` verbatim so Anthropic's
-        # cache_control marker at messages[-2] still compounds across
-        # turns, while every other consumer (search, audit, UI, memory
-        # ingestion) reads clean user speech from ``content``.
+        # baked in) as ``rendered_content``, the record of what was sent.
+        # History rebuilds a past turn from ``content`` with an empty context
+        # (``project_conversation_message``), so recalled text is not sent
+        # again on every later turn. Search, audit, UI and memory ingestion
+        # read clean user speech from ``content`` too.
         # A COGNITION signal wake (e.g. the restart.completed post-restart
         # verification) arrives here with its rendered instruction template in
         # the user-prompt position, so it persists as a ``user`` turn. Tag it
@@ -9298,6 +9341,8 @@ Expected Duration: {expected_duration}
         user_meta = {
             "sent_form": True,
             **semantic_recall_metadata,
+            **pinned_summary_metadata(context_result),
+            **dropped_history_metadata(context_result),
             **turn_opener_metadata(signal_wake, sender=current_turn_sender()),
         }
         user_message_id = None
@@ -9312,19 +9357,6 @@ Expected Duration: {expected_duration}
             logging.warning("DecryptionError storing user input - continuing in degraded mode")
 
         force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
-        extension_prefix = ""
-        if self.extension:
-            try:
-                prefix = self.extension.get_system_prompt_prefix()
-                if prefix:
-                    extension_prefix = f"{prefix}\n"
-            except (AttributeError, TypeError, ValueError) as e:
-                logging.warning(f"Failed to get extension system prompt prefix: {e}")
-            except Exception as e:
-                if is_execution_control_error(e):
-                    raise
-                logging.warning(f"Failed to get extension system prompt prefix: {e}", exc_info=True)
-
         attempt_prompt = TurnPrompt.for_context(self, context_result, extension_prefix, session_id)
         system_prompt = extension_prefix + (
             context_result.system_prompt if attempt_prompt else self._assemble_post_build_system_prompt(
@@ -9513,7 +9545,7 @@ Expected Duration: {expected_duration}
             # conversation while the first call had full context.
             conversation_history=context_result.messages,
             **({"prepare_attempt": partial(attempt_prompt.prepare, governance_only=True)}
-               if attempt_prompt else {}),
+               if attempt_prompt else unprepared_call_recorder(context_result)),
         )
 
         # #2675: assemble the SAME tool/narration evidence the streaming path
@@ -10740,7 +10772,7 @@ Expected Duration: {expected_duration}
         )
         return cancelled, failure
 
-    async def shutdown(self):
+    async def shutdown(self, *, _ephemeral_retirement=None):
         """Properly clean up all agent resources including async MCP connections.
 
         The whole method is a *fallible prefix* wrapped in one try/finally.
@@ -11155,8 +11187,17 @@ Expected Duration: {expected_duration}
             # restart. Shutdown stays bounded, but a failed or timed-out purge is
             # reported at ERROR severity with durable audit evidence rather than
             # swallowed as a best-effort success.
-            if getattr(self, "_privacy_mode", None) == PrivacyMode.EPHEMERAL:
-                await self._purge_ephemeral_on_shutdown(timeout=_step_budget())
+            try:
+                if isinstance(_ephemeral_retirement, BaseException):
+                    raise _ephemeral_retirement
+                if _ephemeral_retirement is not None or getattr(self, "_privacy_mode", None) == PrivacyMode.EPHEMERAL:
+                    await self._purge_ephemeral_on_shutdown(
+                        timeout=_step_budget(), retirement=_ephemeral_retirement,
+                    )
+            except BaseException as purge_failure:
+                # Keep the original result for the caller after releasing the
+                # remaining worker, feature and transport owners.
+                remember_finite(purge_failure, retain_ordinary=True)
 
             if hasattr(self, 'heartbeat_runner') and self.heartbeat_runner:
                 await _release_within(

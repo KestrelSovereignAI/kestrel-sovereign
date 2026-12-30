@@ -17,6 +17,16 @@ When reporting, please include:
 3. Potential impact
 4. Suggested fix (if any)
 
+## Payment
+
+We don't currently offer payment for security reports, and no one can promise
+payment on our behalf. Any thank-you we choose to send is at our discretion. If
+we start a program, its terms will be published in this file.
+
+Only the copy of this file on the `main` branch states our terms. Copies in
+older releases, other branches, forks or other websites are out of date and
+are not offers.
+
 ## Response Timeline
 
 * **Acknowledgment**: Within 48 hours
@@ -82,41 +92,5 @@ features, and per-feature database namespacing — is tracked as future hardenin
 
 We follow responsible disclosure practices. After a fix is released,
 we will publicly acknowledge the reporter (unless anonymity is requested).
-
----
-
-## Security Research Opportunities
-
-We're interested in working with qualified security researchers to audit Kestrel's core security systems.
-
-### Areas of Interest
-
-- **DID (Decentralized Identity) implementation** - W3C did:pkh format verification
-- **Constitutional verification system** - Genesis audit integrity checks
-- **Cryptographic key management** - Agent wallet security, key rotation
-- **Privacy mode enforcement** - EPHEMERAL through PUBLIC data isolation
-- **Agent-to-agent (A2A) protocol** - Cross-agent communication security
-
-### Qualification
-
-We're looking for security researchers with:
-
-- Published CVEs or security research
-- Contributions to security tools or frameworks
-- Verifiable track record in application security or cryptography
-- Experience with Python security audits
-
-### Paid Security Audits
-
-For experienced security researchers interested in comprehensive audits:
-
-Email security@kestrelsovereign.com with:
-1. Brief background (CVEs, publications, previous audits)
-2. Area of interest from list above
-3. Proposed scope and timeline
-
-We're building public infrastructure for sovereign AI. Help us make it secure.
-
----
 
 Thank you for helping keep Kestrel secure.

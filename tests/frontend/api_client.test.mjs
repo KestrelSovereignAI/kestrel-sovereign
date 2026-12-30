@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
     createApiClient,
@@ -1245,4 +1246,188 @@ test('streamInvoke captures dispatch agent BEFORE awaiting auth headers (PR #874
 
     stream.finish();
     for await (const _ of iter) { /* drain */ }
+});
+
+// rv-security-routes-2, item 2: a console login asks for the host key when a
+// security route refuses a lasting change with sovereign_authority_required,
+// retries once with it, and never loops on a rejected key.
+
+const SOVEREIGN_REFUSAL = {
+    detail: 'Changing security policy requires Sovereign authority.',
+    error: {
+        code: 'sovereign_authority_required',
+        message: 'Changing security policy requires Sovereign authority.',
+    },
+};
+
+function createStepUpClient(fetchFn, entered) {
+    const logger = createLogger();
+    const sessionStorage = createStorage();
+    const prompts = [];
+    const client = createApiClient({
+        fetchFn,
+        sessionStorage,
+        location: { href: '/console', pathname: '/console', search: '', hash: '' },
+        logger,
+        requestApiKey: async (options) => {
+            prompts.push(options);
+            return entered;
+        },
+    });
+    return { client, logger, sessionStorage, prompts };
+}
+
+test('a Sovereign-only refusal asks for the host key once and retries with it', async () => {
+    const fetchFn = createFetchQueue(
+        jsonResponse(403, SOVEREIGN_REFUSAL),
+        jsonResponse(200, { success: true, scope: 'always' }),
+    );
+    const { client, logger, sessionStorage, prompts } = createStepUpClient(fetchFn, 'host-key-entered');
+
+    const result = await client.request('/api/security/auto-mode', {
+        method: 'POST',
+        sovereignStepUp: true,
+        body: JSON.stringify({ scope: 'always' }),
+    });
+
+    assert.deepEqual(result, { success: true, scope: 'always' });
+    assert.deepEqual(prompts, [{ purpose: 'sovereign' }]);
+    assert.deepEqual(fetchFn.calls.map((call) => call.url), [
+        '/api/security/auto-mode',
+        '/api/security/auto-mode',
+    ]);
+    assert.equal(fetchFn.calls[0].options.headers['X-API-Key'], undefined);
+    assert.equal(fetchFn.calls[1].options.headers['X-API-Key'], 'host-key-entered');
+    assert.equal(fetchFn.calls[1].options.body, JSON.stringify({ scope: 'always' }));
+    // Kept as an entered key is kept, and never written to a log line.
+    assert.equal(sessionStorage.getItem('kestrel_api_key'), 'host-key-entered');
+    assert.equal(client.getApiKey(), 'host-key-entered');
+    assert.equal(JSON.stringify(logger.entries).includes('host-key-entered'), false);
+});
+
+test('a rejected host key is not asked for again, recovered, or kept', async () => {
+    const fetchFn = createFetchQueue(
+        jsonResponse(403, SOVEREIGN_REFUSAL),
+        jsonResponse(401, { detail: 'Invalid API key' }),
+    );
+    const { client, sessionStorage, prompts } = createStepUpClient(fetchFn, 'wrong-key');
+
+    await assert.rejects(
+        client.request('/api/security/permissions', { method: 'POST', sovereignStepUp: true, body: '{}' }),
+        (error) => error.status === 401,
+    );
+
+    assert.equal(prompts.length, 1);
+    // No bootstrap or OAuth recovery ran for the rejected candidate.
+    assert.deepEqual(fetchFn.calls.map((call) => call.url), [
+        '/api/security/permissions',
+        '/api/security/permissions',
+    ]);
+    assert.equal(sessionStorage.getItem('kestrel_api_key'), null);
+    assert.equal(client.getApiKey(), null);
+});
+
+test('a key that is still not the Sovereign\'s ends the request without a second prompt', async () => {
+    const fetchFn = createFetchQueue(
+        jsonResponse(403, SOVEREIGN_REFUSAL),
+        jsonResponse(403, SOVEREIGN_REFUSAL),
+    );
+    const { client, sessionStorage, prompts } = createStepUpClient(fetchFn, 'delegated-operator-key');
+
+    await assert.rejects(
+        client.request('/api/security/permissions', { method: 'POST', sovereignStepUp: true, body: '{}' }),
+        (error) => error.status === 403 && error.code === 'sovereign_authority_required',
+    );
+    assert.equal(prompts.length, 1);
+    assert.equal(fetchFn.calls.length, 2);
+    assert.equal(sessionStorage.getItem('kestrel_api_key'), null);
+});
+
+test('cancelling the host-key prompt surfaces the refusal and sends nothing more', async () => {
+    const fetchFn = createFetchQueue(jsonResponse(403, SOVEREIGN_REFUSAL));
+    const { client, prompts } = createStepUpClient(fetchFn, null);
+
+    await assert.rejects(
+        client.request('/api/security/permissions', { method: 'POST', sovereignStepUp: true, body: '{}' }),
+        (error) => error.status === 403 && error.code === 'sovereign_authority_required',
+    );
+    assert.equal(prompts.length, 1);
+    assert.equal(fetchFn.calls.length, 1);
+});
+
+test('only the Sovereign-authority code asks for the host key', async () => {
+    for (const refusal of [
+        { detail: 'A console operator login or the host key is required.',
+          error: { code: 'security_operator_required', message: 'operator required' } },
+        { detail: 'Forbidden' },
+    ]) {
+        const fetchFn = createFetchQueue(jsonResponse(403, refusal));
+        const { client, prompts } = createStepUpClient(fetchFn, 'host-key-entered');
+        await assert.rejects(
+            client.request('/api/security/approve', { method: 'POST', sovereignStepUp: true, body: '{}' }),
+            (error) => error.status === 403,
+        );
+        assert.equal(prompts.length, 0, JSON.stringify(refusal));
+        assert.equal(fetchFn.calls.length, 1);
+    }
+});
+
+test('a refusal on a request that did not ask to step up never opens the key prompt', async () => {
+    // Host Stop, Hold and release send the same code from routes the console
+    // reads in the background; a poll must not open a modal (review P2-1).
+    for (const call of [
+        (client) => client.requestHost('/api/host/stop/circuit'),
+        (client) => client.request('/api/security/pending'),
+        (client) => client.request('/api/security/permissions', { method: 'POST', body: '{}' }),
+    ]) {
+        const fetchFn = createFetchQueue(jsonResponse(403, SOVEREIGN_REFUSAL));
+        const { client, prompts } = createStepUpClient(fetchFn, 'host-key-entered');
+        await assert.rejects(call(client), (error) => error.status === 403);
+        assert.equal(prompts.length, 0, String(call));
+        assert.equal(fetchFn.calls.length, 1);
+    }
+});
+
+test('each console change to security policy asks to step up', () => {
+    const root = new URL('../../kestrel_sovereign/static/js/', import.meta.url);
+    const sites = {
+        'security.js': [
+            '/api/security/approve',
+            '/api/security/permissions',
+            '/api/security/permissions/feature',
+            '/api/security/auto-mode',
+        ],
+        'approvals.js': ['/api/security/approve'],
+    };
+    for (const [file, routes] of Object.entries(sites)) {
+        const source = readFileSync(new URL(file, root), 'utf8');
+        for (const route of routes) {
+            const pattern = new RegExp(
+                `API\\.request\\('${route.replace(/\//g, '\\/')}', \\{([^}]*)`,
+                'g',
+            );
+            const calls = [...source.matchAll(pattern)].filter((m) => /method: 'POST'/.test(m[1]));
+            assert.ok(calls.length > 0, `${file} posts to ${route}`);
+            for (const call of calls) {
+                assert.match(call[1], /sovereignStepUp: true/, `${file} ${route}`);
+            }
+        }
+    }
+});
+
+test('the Sovereign key prompt is a password field the operator can cancel', async () => {
+    const { documentRef, elements, body } = createMinimalDocument();
+    const entered = requestApiKeyFromOperator({ documentRef, purpose: 'sovereign' });
+    const input = elements.find((element) => element.tagName === 'input');
+    const cancel = elements.find(
+        (element) => element.tagName === 'button' && element.textContent === 'Cancel',
+    );
+    const title = elements.find((element) => element.tagName === 'h1');
+
+    assert.equal(input.type, 'password');
+    assert.equal(title.textContent, 'Sovereign approval needed');
+    assert.ok(cancel, 'the step-up prompt offers Cancel');
+    cancel.listeners.click();
+    assert.equal(await entered, null);
+    assert.equal(body.children[0].removed, true);
 });

@@ -657,6 +657,10 @@ class StopTheWorldRelease:
                 release_id=self._release_id,
             ),
         )
+        if self._profile.job_managed_identity is not None:
+            # Record only a checked binding, before quiesce. Existing records
+            # have a strict schema and notes already survive every phase.
+            self._notes.append(f"job_managed_identity={self._profile.job_managed_identity}")
 
     async def _record_restore_point(self) -> None:
         self._result.phase = ReleasePhase.RESTORE_POINT

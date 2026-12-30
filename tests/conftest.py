@@ -65,6 +65,7 @@ from tests.shared.pytest_cleanup_plugin import (
     cost_tracking,  # noqa: F401 - exposed as a pytest fixture
 )
 from tests.shared.resource_registry import registry
+from tests.shared.suite_settings import load_suite_settings
 from tests.shared.hang_backstop import (
     configure as _hang_backstop_configure,
     pytest_configure_node,  # noqa: F401 - exposed as a pytest hook
@@ -212,7 +213,7 @@ def _require_pytest_asyncio(config) -> None:
 
 
 def pytest_configure(config):
-    """Configure pytest with all plugins and load .env for skipif conditions."""
+    """Configure pytest with all plugins and load the test settings for skipif conditions."""
     _require_pytest_asyncio(config)
     _hang_backstop_configure(config)
     # Opt-in, off unless KESTREL_TEST_STALL_DIAGNOSTICS_DIR is set (#4321).
@@ -231,31 +232,14 @@ def pytest_configure(config):
     basetemp = config.option.basetemp
     if basetemp:
         allow_storage_roots((Path(os.path.abspath(basetemp)),))
-    # Load .env EARLY so that skipif decorators (evaluated at collection time)
-    # can see API keys like ANTHROPIC_API_KEY, OPENAI_API_KEY, etc. The
-    # runtime-path variables are already pinned, so it cannot restore them.
-    try:
-        from dotenv import load_dotenv
-        # Try project root (relative to this conftest)
-        env_file = Path(__file__).resolve().parent.parent / ".env"
-        if not env_file.exists():
-            # In git worktrees, .env stays in the main repo — find it via git
-            import subprocess
-            result = subprocess.run(
-                ["git", "rev-parse", "--git-common-dir"],
-                capture_output=True, text=True, timeout=5
-            )
-            if result.returncode == 0:
-                git_common = Path(result.stdout.strip())
-                env_file = git_common.parent / ".env"
-        if env_file.exists():
-            load_dotenv(env_file)
-    except (ImportError, Exception):
-        pass
+    # Settings for skipif conditions come from a test-only file, never from a
+    # checkout's .env (#4826). The runtime-path variables are already pinned,
+    # so it cannot restore them.
+    load_suite_settings(Path(__file__).resolve().parent.parent)
 
     _cleanup_configure(config)
     _feedback_configure(config)
-    # After .env: a local .env may supply TEST_POSTGRES_URL.
+    # After the settings file: it may supply TEST_POSTGRES_URL.
     _check_postgres_requirement()
     # After the check: it must see the URL the job supplied (#3383).
     config.stash[_WORKER_DATABASE_KEY] = _isolate_xdist_worker()

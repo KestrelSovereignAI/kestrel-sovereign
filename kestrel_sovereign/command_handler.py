@@ -197,18 +197,27 @@ class CommandHandler:
         if current_dispatch() is not None and command not in TURN_QUEUE_BYPASS_COMMANDS:
             raise DispatchDenied("Command has no sponsored spending bound")
 
+        from kestrel_sovereign.verified_senders.standing import current_turn_sender, turn_author
+
+        # Whose command this is: the caller, only when it wrote this turn. A
+        # key proves who carried the text, never who wrote it, so a turn with
+        # another sender (a relayed one, or none) carries no caller's
+        # authority into a command (rv-bridge-authority-1).
+        author = turn_author(caller, current_turn_sender())
+
         # Authority gate: sovereign-only commands require API key auth, and a
         # command that reaches past this agent requires the Sovereign's own.
         if requires_sovereign_authority(command):
             if (
-                caller is None
-                or not caller.is_sovereign
-                or (requires_host_authority(command) and not caller.has_host_authority)
+                author is None
+                or not author.is_sovereign
+                or (requires_host_authority(command) and not author.has_host_authority)
             ):
                 identity = caller.identity if caller else "unknown"
                 logging.warning(
                     f"GOVERNANCE COMMAND REJECTED: {command} by {identity} "
-                    f"(role={caller.role.value if caller else 'none'})"
+                    f"(role={caller.role.value if caller else 'none'}, "
+                    f"wrote_turn={author is not None})"
                 )
                 return (
                     f"🚨 Unauthorized: {command} requires sovereign authority (API key).\n"
@@ -229,7 +238,13 @@ class CommandHandler:
 
         # Try A2A TaskManager for feature-based commands
         if self.task_manager:
-            task_result = await self.task_manager.execute_command(user_input)
+            from kestrel_sovereign.auth import typed_command_scope
+
+            # The caller who typed this command, for a decision only a person
+            # may make; the model's tool calls never pass through here. A
+            # relayed turn's caller only carried the text, so nobody typed it.
+            with typed_command_scope(author):
+                task_result = await self.task_manager.execute_command(user_input)
             if task_result:
                 # ToolResult envelope detection (#1042 layer 4 / #1061).
                 # Migrated @tool methods return a ToolResult; the

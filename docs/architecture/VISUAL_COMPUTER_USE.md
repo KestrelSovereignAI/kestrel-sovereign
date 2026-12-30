@@ -424,6 +424,34 @@ reconcile one fixed consumer lease; their `/observation`, `/actions`,
 `/actions/{action_id}` and `/revoke` routes retain the original caller through
 native dispatch and private delivery. No human endpoints become model tools.
 
+The human channel needs the session's location to be granted at the time of
+each use, not only when the session was admitted (#3712, rulings rv-3712-5 and
+rv-3712-6). Local-only governs where data goes through this host, not who is
+driving, so once a remote session's location stops being granted, either
+because processing no longer permits it or because the operator withdrew
+`remote` from the permitted locations, lease activation, manual view and manual
+input are refused with the agent path's destination error, and the session's
+live lease is first retired through the owned fence-and-drain path. A refusal
+leaves that retirement to a Stop, takeover, handback, release or revocation
+that has fenced the session since the refused request read it. A Stop,
+takeover or handback that fenced just before the refused request read it, and
+has not yet recorded itself, can still be superseded by that retirement. It
+fails with 409 `visual_conflict`, or with 503 `visual_outcome_unknown` when its
+own call to the machine was in flight, and the lease is retired either way.
+Sending the same Stop or takeover again is safe and completes it; a handback
+is refused again while the location is not granted (rv-3712-8; #4781 tracks
+closing the window). Stop, takeover
+and release do not need the location to be granted: each only reduces what the
+remote machine receives, and refusing one would strand a paid remote machine.
+Release of an admitted session is never refused because its location is no
+longer granted or no longer permitted by processing. Handback does need it, so
+the agent never gets back a session whose location is no longer granted. The
+channel's status, and the status of a manual input whose outcome was not
+recorded, still go to the remote machine: they are metadata reads, never a
+frame or input. To use the channel again, restore cloud processing and the
+location grant, then take over again, since a retired lease cannot reopen and a
+new one needs a fresh takeover; or release the session.
+
 The console opens the view only on request, arms manual input independently,
 and offers explicit screen keyboard focus. Each pointer, text or key submission
 consumes one fresh human frame and retains its original action ID until receipt

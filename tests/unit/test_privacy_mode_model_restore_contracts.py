@@ -98,7 +98,8 @@ class _FakeLLMService:
         self._pref = {"vendor": None, "model": None, "route": None}
 
     @asynccontextmanager
-    async def mandate_change(self):
+    async def mandate_change(self, *, settle_on_exit=False):
+        assert settle_on_exit
         yield
 
     def get_active_model_id(self):

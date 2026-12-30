@@ -29,6 +29,8 @@ from types import SimpleNamespace
 import pytest
 
 from kestrel_sovereign import paths
+from tests.shared.environment_guard import environment_differences
+from tests.shared.suite_settings import DOTENV_DISABLED_ENV
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +54,10 @@ def home(tmp_path, monkeypatch):
     """
     monkeypatch.setenv("KESTREL_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
+    # The suite turns python-dotenv's load_dotenv off for the run (#4826). The
+    # tests here prove a constructor does not load a .env, which a load that
+    # does nothing would prove for any constructor, so turn it back on.
+    monkeypatch.delenv(DOTENV_DISABLED_ENV, raising=False)
     paths.reset_cache()
     yield tmp_path
     paths.reset_cache()
@@ -207,7 +213,7 @@ def test_load_project_env_is_a_no_op_when_the_home_has_no_dotenv(home, monkeypat
 
     paths.load_project_env(home)
 
-    assert dict(os.environ) == before
+    assert environment_differences(dict(os.environ), before) == []
 
 
 # ---------------------------------------------------------------------------

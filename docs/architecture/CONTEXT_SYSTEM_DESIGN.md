@@ -142,10 +142,19 @@ loaded-feature prompt is handled later by its own total-token gate.
 ### 3. Read canonical, session-scoped history
 
 Outside `EPHEMERAL` privacy mode, each production turn preloads at most the
-latest **50** eligible entries from the active session. Persistent history
-excludes rows marked `excluded_from_context`; `ISOLATED` history instead comes
-from the session's bounded in-memory store and has no persistent row ids. In
-`EPHEMERAL` mode Kestrel intentionally supplies the system/constitution plus an
+latest **50** eligible entries from the active session. For persistent
+history, session membership determines eligibility for the preload. The
+reader then removes rows marked `excluded_from_context`. To detect a cut,
+the native reader checks metadata for earlier rows in that session that
+are **not** marked `excluded_from_context`. It need not decrypt them.
+When the window cuts off the start of the conversation, the planner drops
+the rows before the first user turn. The load cut alone
+never retires or summarizes those rows. A full window alone does not
+establish a cut. An original agent greeting or summary can stay.
+
+`ISOLATED` history uses a session buffer and has no persistent row ids.
+The same 50-entry limit applies to the read.
+In `EPHEMERAL` mode Kestrel intentionally supplies the system/constitution plus an
 ephemeral notice, without persisted history, memory, or RAG.
 
 Conversation rows have two different content contracts:
@@ -153,18 +162,23 @@ Conversation rows have two different content contracts:
 | Field | Contract |
 |---|---|
 | `content` | Canonical conversation content used by search, recall, summarization, and user-facing history. For a user turn this is the clean input, normally in the standard user-input wrapper, without retrieved context injected into it. |
-| `rendered_content` with `metadata.sent_form=true` | Write-once transport form that was actually sent for that user/system turn, including any retrieval block. It is replayed byte-for-byte on later turns. |
+| `rendered_content` with `metadata.sent_form=true` | Write-once transport form that was actually sent for that user/system turn, including any retrieval block. It is the record of what was sent. System rows and operator notices replay it unchanged; past user turns do not. |
 
 The split prevents transient retrieval text from becoming the user's canonical
-utterance while preserving byte-stable replay for prompt caches. Both columns
-use the conversation store's configured encryption path. Legacy **user** rows
-with `sent_form` metadata that stored rendered bytes in `content` are split
-during read and opportunistically migrated.
+utterance, and from being sent again on later turns. Both columns use the
+conversation store's configured encryption path. Legacy **user** rows with
+`sent_form` metadata that stored rendered bytes in `content` are split during
+read and opportunistically migrated.
 
-`ContextBuilder.format_conversation_history()` replays rendered sent forms. A
-legacy user row without that marker is wrapped with the current anti-injection
-user wrapper. Canonical content, not injected transport text, is what manual
-compaction and conversation search consume.
+`ContextBuilder.format_conversation_history()` replays a past user turn without
+the memory and RAG text it was sent with: only the live turn carries retrieved
+context. The replayed form is rebuilt from `content` through the live user
+prompt template with an empty context. It is never cut out of
+`rendered_content`, and nothing is written back. A legacy user row without the
+`sent_form` marker is wrapped with the current anti-injection user wrapper.
+Canonical content, not injected transport text, is what manual compaction and
+conversation search consume. This governs history that Kestrel sends. A resumed
+Codex thread keeps its earlier turns on the provider's side, as they were sent.
 
 Before history rendering, microcompaction replaces older, unprotected tool
 result bodies in the in-memory history copy with compact JSON markers while
@@ -205,18 +219,157 @@ Production applies these gates:
 - Retrieval failures are recorded as warnings and do not replace canonical
   history.
 
+Recall leaves out the rows this turn already shows: those the history window
+holds whole, and the pinned summary, which it may still repeat as a clip (see
+below). A row that was pruned, or cut to fit, can
+still be recalled. History is fitted after recall, so its window is estimated
+first and checked once it is final; if the estimate was wrong in a way that
+matters, recall runs a second time inside the space the first block used. When
+the serving model's window is unknown, no history row is excluded: showing a row
+twice is better than losing it. A prune at serving time, for example after a
+fallback to a smaller model, is not seen by this check.
+
+The memories block shows up to five recalled rows. Each shows at most its first
+200 characters, except a summary row: the system row that compaction, a
+conversation summary or a durable salvage leaves in place of the rows it takes
+out of context. That row is the only way those rows come back without a search,
+so it is shown whole when it fits. Every cut is marked with how much is shown
+(`... [cut: 200 of 1,340 characters shown]`), and made before escaping. Summary
+text is escaped as user text is, because a summarizer can copy a forged
+delimiter out of a user turn.
+
+A long summary does not push the other memories out. It is cut until the first
+three of the others that would show without it still do, or all of them if there
+are fewer. Three things follow in a small window:
+
+- A summary is never cut below 200 characters. When that and three others do not
+  fit, others give way. For another session's summary that is one turn, since
+  once it is pinned (below) it takes no memory's place. One that is not pinned,
+  such as the session's own, takes the place on every turn that matches it, as
+  any other row of 200 characters would. This starts at a recall budget of about
+  390 tokens when the other rows are long, which is a window of 8k in a new
+  session.
+- If not even one other memory would be left, the summary is left out instead.
+  It is not pinned then, so a session with a recall budget that small goes
+  without it on every turn that also matches another memory.
+- A second summary keeps room for 200 characters of its own, so a longer or
+  better match does not hide it. When there is no room for that beside the first
+  and the three others, it is left out of that turn. If the first is then
+  pinned, it no longer competes. If not (it is the session's own, or the session
+  already has a pin), the second shows only for a question it matches better.
+
 The memory retriever is invoked read-only from context assembly. Retrieval
 results are transport material for this turn; they do not mutate the user's
 canonical utterance.
+
+#### The pinned summary
+
+A new session reaches an earlier session's compaction summary only through
+recall, which trivial and unrelated follow-ups do not trigger. The first
+summary row of another session that a session's own recall shows is therefore
+**pinned** for the rest of the session
+([`pinned_summary.py`](../../kestrel_sovereign/agent/pinned_summary.py)):
+
+- The turn that recalled it, and every turn after it, stores the row id as
+  `pinned_summary_id` in its user row's metadata, never the text. The pin is
+  stored data, and it is read from the session's stored rows rather than its
+  history, so it survives a restart, and a compaction that takes every such turn
+  out of context. Existing rows are not changed.
+- A pinned summary is not always a sent one. `pinned_summary_sent` on the user
+  row says whether the turn's plan held the message. The prompt is fitted again
+  for each model call, so `pinned_summary_sent` on the assistant row says whether
+  the calls a provider answered had it: true for all of them, false for none, and
+  `"some_calls"` when they differ, for example when tool output took its room
+  after the first call. The assistant row's value wins. A turn that was stopped
+  or failed stores it too, on its empty row or its tool checkpoint. A row without
+  the key adds nothing to the plan: no provider had answered, or the dispatcher
+  sends the plan as it is.
+- Each later turn reads the summary from its own row and sends it as one
+  message ahead of the history, in the `<retrieved_context>` envelope, escaped.
+  Only the row decides those bytes, so the message stays in the cached prefix.
+- It is shown whole up to 10% of the whole payload budget, and otherwise cut
+  with a mark. That limit does not follow the section slices, which change as
+  the conversation grows. `search_memory` still finds what a cut removed. A
+  superseded row is shown with a label.
+- It is paid from slack that earlier sections released, then from the history
+  slice, so live recall keeps its own slice. Older messages are pruned before
+  it, so in a long session it can cost up to 10% of the payload budget in
+  history. The latest exchange (the user's newest stored message and all that
+  follows it) and the live message never pay for it. If they would have to, the
+  turn goes without the summary and is planned as if there were none. When
+  the whole exchange cannot fit, `prune_around_pinned_summary` first tries to
+  keep the summary and the complete reply. The summary gives way if that lets
+  the turn retain a complete reply it would otherwise lose.
+- For the latest ordinary question and reply, `fit_latest_reply` can replace
+  the question with its marked beginning and end, down to the mark alone.
+  It cuts before escaping and measures the rendered candidate. The full
+  question remains available for recall. The history diagnostics identify
+  the original as `clipped_question_row_id`. A clip never counts as a whole
+  row sent. Durable salvage leaves the question and reply together until the
+  exchange leaves the budget. With intervening tool calls, pair fitting
+  declines and records a diagnostic. A completed tool exchange must fit whole.
+- One reply whose question was cut may follow the summary, if both fit: the last
+  one before the next message from the user, with the results of the tools it
+  called. It can be of an older exchange. The model then sees a reply without its
+  question. The summary is a user message, so the request does not open on the
+  reply. When a later call of the turn drops the summary, the reply goes with it.
+  Its row stays stored, and the next plan loads it again.
+- The planner includes the live question, wrapped, and the dynamic user
+  context when fitting a marked pair.
+  The serving prompt can still have a different budget. It takes the summary
+  back, if that fits, by the same rule. It does not when the memories block
+  already shows the summary's row, or when the summary is over the 10% of the
+  serving model's own budget. The summary is not cut again for that model, so one
+  that was cut to size for a larger window usually stays out.
+- The results of this turn's own tools are part of the live turn, so the summary
+  goes before any of them is cut. The results of earlier turns are history.
+- A question that matches the summary also gets a clip of it from recall: the
+  row's first 200 characters, marked `[clip of pinned summary <row id>]`, with
+  the row's own time and the mark of any cut. The summary's message does not reach the model on every
+  route: a reused Codex thread is sent only the live message, and a smaller
+  serving window can drop it. The clip shows only when recall would have
+  returned the row had it not been left out, after the same withheld and
+  superseded checks. It has a place on top of the usual five memories and comes
+  last, so those stay byte for byte as they are without it, and when recall's
+  tokens run out the clip is what is left out. That includes every turn on which
+  another summary is recalled and cut, since that one uses the room that is left.
+  The clip costs about 100 tokens for English prose. A question that does not match gets no clip.
+- With an embedding service, recall asks the answerability judge about the
+  pinned row in a call of its own, after the call for the other rows. The
+  judge reads the same text of it as of any row, its first 1,200 characters.
+  The call is made only for a row that passed the relevance floor and the rank.
+  If it fails, the other memories stay and the clip needs every word of the
+  question, as any row does when the judge fails. If the first call failed,
+  there is no second.
+- There is one slot. When the pinned row was folded into a later summary, the
+  slot follows the stored `summarized_into` link to it, if recall could show
+  that summary. The next user row records the new id, and the prompt cache
+  misses once. If history already holds the later summary, no message is sent.
+  When the pinned row can no longer be recalled, the slot is open until recall
+  shows another session's summary.
+- A session whose recall never shows a summary has no pin. Sessions store no
+  link to an earlier session, and the newest summary is never a default.
+- When storage cannot say which row is pinned, the turn goes without the
+  summary, with a warning, and records no pin. The next turn reads it again.
+
+A resumed Codex thread is sent only the live message, so it does not get this
+message, and `pinned_summary_sent` is false, unless an earlier call of the same
+turn sent the summary to that thread. It holds only what the recalling turn
+showed: the whole summary, or its beginning when it was cut to fit. A fact past
+that cut does not reach the thread, except through `search_memory`. A fresh
+thread is reseeded with the pinned summary and the history.
 
 ### 6. Select cache-stable history with lumpy pruning
 
 Within that at-most-50-entry production preload, history is not continuously
 squeezed by a few messages on every turn.
 `compute_lumpy_anchor()` selects a suffix that fits a stable target. The anchor
-uses the section's **static history allocation**, rather than the turn's
-temporary elastic slack, so a small change in retrieved material does not move
-the history boundary.
+uses the section's **history allocation**, rather than the turn's temporary
+elastic slack, so a small change in retrieved material does not move the
+history boundary. The part of a pinned summary that history pays for comes off
+that allocation first. It depends only on the tool schemas and the system
+prompt with its episodes. Those are sent ahead of the history, so a change in
+them has already ended the cached prefix.
 
 When the window must shrink, Kestrel drops an older chunk and targets 75% of
 the available budget by default. `KESTREL_PRUNE_TARGET_FRAC` can configure that
@@ -229,6 +382,36 @@ There are two additional guards:
 - history is pre-trimmed for message-wrapper overhead; and
 - a safety-net lumpy prune runs if final assembly still exceeds the total
   elastic budget.
+
+A full 50-entry window alone cannot tell us whether the reader left out a
+question. When the reader finds an older row in the same scope that is
+not marked `excluded_from_context`,
+`settle_opening` drops the detached prefix before planning recall or choosing
+a pin. The user may still recall those rows. The history section counts them
+in `messages_total` and `messages_omitted_at_load`. Only a later budget cut
+can request durable salvage. Otherwise the marker that salvage writes could
+move the window again and cause another unnecessary write.
+
+After a budget or serving cut, `settle_opening` requires a user message first
+or one reply directly behind the pinned summary. A tool result goes with its
+call, and a reply that lacks a required tool result goes too. This rule also
+applies to adapters that accept other openings. The Claude CLI, for example,
+packs history into a single user message.
+
+So a history that was loaded without any message from the user is lost whole
+once it is cut, or down to its last reply behind the pinned summary. A turn
+stores the user's message before its reply, so either that write failed or the
+50-entry preload left the message out. The stage that loses the history logs a
+warning with the session id and the number of messages loaded. The turn then
+records `history_without_user_dropped` on the assistant row it stores, and on
+its user row too when the plan was the stage that lost it. No earlier row is
+changed.
+
+When neither the preload nor the budget cuts the history, its first row
+can be the session's own summary or a message the agent sent first.
+When the preload starts between a question and its answer, and an older row
+not marked `excluded_from_context` shows the cut, the planner drops the
+detached answer before fitting the remaining history.
 
 A single oversized message is emitted as an in-memory head/tail excerpt with a
 pointer to the stored row. The canonical database row is not overwritten.
@@ -277,8 +460,12 @@ provider cache hit.
 **Shipped invariants:**
 
 - stable system/constitution bytes precede turn-dependent retrieval;
-- historical sent-form messages replay their original rendered bytes;
+- a stored message replays with the same bytes on every later turn. A user turn
+  that carried retrieved context changes once, when it goes from live to
+  history, so an automatic prefix cache misses from that turn on;
 - dynamic retrieval is attached to the current user turn;
+- the pinned summary leads the history with the same bytes on every turn. The
+  turn after it is pinned is the first to carry it, so that turn misses once;
 - the history suffix moves in chunks rather than one message at a time; and
 - provider adapters apply only the cache controls their route supports.
 
@@ -321,7 +508,7 @@ and the routing contract in
 - Without an active session, it returns an idle status and does not query
   storage.
 - For an active session, diagnostics load the same latest **50** eligible rows
-  as the production turn.
+  as the production turn and apply the same opening rule.
 - Diagnostics read the same anchored governing constitution as a live turn.
   That read is explicitly non-mutating: a status request never creates or
   anchors a missing constitution, and the measurement fails instead of
@@ -377,7 +564,9 @@ It also exposes explicit operations for:
 
 These tools are operator/agent-invoked persistence operations. In particular,
 `compact_context` creates a durable summary marker and marks original rows
-excluded; the originals remain restorable. They must not be described as proof
+excluded; the originals remain restorable. A summary marker is filed in the
+session its originals share. When they share none, it follows the newest
+stored row. These tools must not be described as proof
 that automatic Context C salvage runs on every production prune.
 
 The generated tool and command inventory remains

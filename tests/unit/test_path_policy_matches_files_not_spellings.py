@@ -204,10 +204,12 @@ def test_resolving_the_stored_spelling_never_opens_a_file(tree, monkeypatch):
     real_open = os.open
     opened: list[str] = []
 
-    def spy(path, flags, *args, **kwargs):
+    def spy(path, flags, mode=0o777, *, dir_fd=None):
         opened.append(os.fspath(path))
-        assert stat.S_ISDIR(os.lstat(path).st_mode), f"opened a non-directory: {path}"
-        return real_open(path, flags, *args, **kwargs)
+        assert stat.S_ISDIR(os.lstat(path, dir_fd=dir_fd).st_mode), (
+            f"opened a non-directory: {path}"
+        )
+        return real_open(path, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(path_identity.os, "open", spy)
     fifo = tree / "pipe"

@@ -40,10 +40,9 @@ class EphemeralSession:
             role: Message role (user/assistant/system)
             content: Canonical raw message content
             metadata: Optional metadata (not persisted)
-            rendered_content: Byte-stable transport form (#1402). Replayed
-                verbatim by ``format_conversation_history`` so prompt-cache
-                prefixes stay stable across turns within the ephemeral
-                session.
+            rendered_content: Transport form that was sent (#1402). What
+                history replays from it is decided by
+                ``project_conversation_message``.
         """
         message = {
             "role": role,

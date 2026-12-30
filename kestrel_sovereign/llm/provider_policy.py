@@ -239,8 +239,9 @@ def provenance_for_caller(caller: Any, *, via: str) -> OverrideProvenance:
     """Provenance for a write an endpoint-bound ``caller`` made directly.
 
     A sovereign caller is the Sovereign. An authenticated human principal is
-    an operator. A transport-only A2A caller, an anonymous caller and no
-    caller at all are not principals, so the write is the agent's.
+    an operator. A transport-only A2A caller, a message a gateway relays, an
+    anonymous caller and no caller at all are not principals, so the write is
+    the agent's.
     """
     from kestrel_sovereign.auth import AuthMethod, CallerRole
 
@@ -252,7 +253,8 @@ def provenance_for_caller(caller: Any, *, via: str) -> OverrideProvenance:
         source = OverrideSource.SOVEREIGN
     elif (
         getattr(caller, "role", None) is CallerRole.AUTHENTICATED
-        and getattr(caller, "auth_method", None) is not AuthMethod.A2A_TRANSPORT
+        and getattr(caller, "auth_method", None)
+        not in (AuthMethod.A2A_TRANSPORT, AuthMethod.BRIDGE_RELAY)
     ):
         source = OverrideSource.OPERATOR
     else:
@@ -337,6 +339,16 @@ def command_authored_scope(skill_id: str) -> Iterator[None]:
         _COMMAND_AUTHORED_SKILL.reset(token)
 
 
+def is_command_authored(skill_id: str) -> bool:
+    """Whether the tool ``skill_id`` is running as a typed ``!`` command.
+
+    True only inside that tool's own command execution: a tool the model
+    calls, including one a typed command's work leads the model to call, is
+    not command-authored.
+    """
+    return _COMMAND_AUTHORED_SKILL.get() == skill_id
+
+
 def tool_write_provenance(skill_id: str) -> OverrideProvenance:
     """Provenance for an override the tool ``skill_id`` is writing.
 
@@ -345,7 +357,7 @@ def tool_write_provenance(skill_id: str) -> OverrideProvenance:
     call, and the write is the agent's even inside a Sovereign's turn: being
     asked by the Sovereign is not the Sovereign choosing the provider.
     """
-    if _COMMAND_AUTHORED_SKILL.get() != skill_id:
+    if not is_command_authored(skill_id):
         return agent_provenance(via=skill_id)
     from kestrel_sovereign.auth import current_caller_context
 

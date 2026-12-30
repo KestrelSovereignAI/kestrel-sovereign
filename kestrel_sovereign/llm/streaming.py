@@ -2282,6 +2282,16 @@ class StreamingMixin:
                 provider_name, model, len(images),
             )
             return messages
+        return self._fold_images(adapter, messages, images, message_end=message_end)
+
+    @staticmethod
+    def _fold_images(adapter: Any, messages: List[Dict[str, Any]], images, *, message_end: Optional[int] = None):
+        """Attach ``images`` to the last user message before ``message_end``.
+
+        The fold alone, with no say over whether the model sees images: the
+        eager path above decides that from discovery, the strict gate from
+        its own checks.
+        """
         if message_end is None:
             return adapter.attach_images_to_last_user_message(messages, images)
         return (
@@ -2312,7 +2322,10 @@ class StreamingMixin:
                 provider, model, force_local_only, cancel_token, recover_runtime=False,
             )
             refreshed, refreshed_images = await render(replacement)
-            # The dispatch scope settles whichever notice reached its first output.
+            # The dispatch scope settles whichever notice reached its first output,
+            # and the turn records the prompt that did.
+            prepared.messages = refreshed.messages
+            prepared.sends_pinned_summary = refreshed.sends_pinned_summary
             prepared.notice = refreshed.notice
             prepared.injected_clauses = refreshed.injected_clauses
             prepared.dropped_clauses = refreshed.dropped_clauses

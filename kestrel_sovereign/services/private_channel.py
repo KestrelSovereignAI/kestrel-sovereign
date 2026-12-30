@@ -42,12 +42,36 @@ class PrivateRoute(BaseModel):
     expires_at: AwareDatetime
 
 
+class DeliveryNotice(BaseModel):
+    """A host-owned response to an applied control. Contains no participant text."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+    kind: str = Field(min_length=1, max_length=64)
+    expires_at: AwareDatetime
+
+
+def _routing_only(event: IncomingText | UnsupportedMedia):
+    if isinstance(event, IncomingText):
+        return event.model_copy(update={"text": "[redacted]"})
+    return event
+
+
 class PrivateTurn(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
     route: PrivateRoute = Field(repr=False)
     event: IncomingText | UnsupportedMedia = Field(discriminator="kind", repr=False)
     reply: str | None = Field(default=None, min_length=1, repr=False)
     quote: CostCeiling
+    delivery_rate_micros: int | None = Field(
+        default=None, strict=True, ge=0, exclude_if=lambda rate: rate is None
+    )
+    notice: DeliveryNotice | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
+    )
+
+    @property
+    def requires_model(self) -> bool:
+        return self.notice is None and isinstance(self.event, IncomingText)
 
 
 class TurnRefused(RuntimeError):
@@ -56,6 +80,9 @@ class TurnRefused(RuntimeError):
 
 Resolver = Callable[
     [asyncpg.Connection, IncomingText | IncomingSelection | UnsupportedMedia], Awaitable[PrivateRoute | None]
+]
+NoticeResolver = Callable[
+    [asyncpg.Connection, IncomingText, str], Awaitable[tuple[PrivateRoute, str] | None]
 ]
 
 
@@ -121,15 +148,19 @@ class PrivateInbox(DeliveryEvidence):
         resolve: Resolver,
         quote: CostCeiling,
         sponsor_policy: SponsorPolicy | None = None,
+        resolve_notice: NoticeResolver | None = None,
     ):
         if len(key) != 32 or not account or not quote.model or not quote.delivery:
             raise ValueError("Require an account, independent 256-bit key, and both costs")
+        if budget.delivery_rate_micros is not None and budget.delivery_rate_micros > quote.delivery:
+            raise ValueError("Reviewed delivery rate exceeds the reservation")
         super().__init__(budget, account)
         self.pool, self.cipher = pool, AESGCM(key)
         self.window, self.resolve = window, resolve
         self.evidence_retention = timedelta(days=build_channel_message_registration().retention_days)
         self.quote = quote
         self.sponsor_policy = sponsor_policy
+        self.resolve_notice = resolve_notice
 
     @staticmethod
     async def install(conn: asyncpg.Connection) -> None:
@@ -190,16 +221,50 @@ class PrivateInbox(DeliveryEvidence):
             )
         )
 
-    async def enqueue(self, conn, operation: bytes, event: IncomingText | UnsupportedMedia) -> bool:
-        route = await self.resolve(conn, event)
+    async def _notice(self, conn, event, notice: DeliveryNotice):
+        if self.resolve_notice is None or not isinstance(event, IncomingText):
+            return None
+        resolved = await self.resolve_notice(conn, event, notice.kind)
+        if resolved is None:
+            return None
+        route, reply = resolved
+        until = min(route.expires_at, notice.expires_at)
+        if not reply.strip() or until <= await conn.fetchval("SELECT clock_timestamp()"):
+            return None
+        return route.model_copy(update={"expires_at": until}), reply
+
+    async def enqueue(
+        self,
+        conn,
+        operation: bytes,
+        event: IncomingText | UnsupportedMedia,
+        *,
+        notice: DeliveryNotice | None = None,
+    ) -> bool:
+        reply = None
+        if notice is not None:
+            event = _routing_only(event)
+            resolved = await self._notice(conn, event, notice)
+            if resolved is None:
+                return False
+            route, reply = resolved
+        else:
+            route = await self.resolve(conn, event)
         if route is None:
             return False
         quote = self.quote
-        if isinstance(event, UnsupportedMedia):
+        if notice is not None or isinstance(event, UnsupportedMedia):
             quote = CostCeiling(0, quote.delivery, quote.overhead)
         if not await self.budget.reserve(conn, self.window, operation, route.session.bytes, quote):
             return False
-        turn = PrivateTurn(route=route, event=event, quote=quote)
+        turn = PrivateTurn(
+            route=route,
+            event=event,
+            quote=quote,
+            delivery_rate_micros=self.budget.delivery_rate_micros,
+            reply=reply,
+            notice=notice,
+        )
         if not await conn.fetchval(
             """
             UPDATE kestrel_private_inbox SET state='queued',session=$2,sealed=$3
@@ -342,7 +407,7 @@ class ChannelWork:
     async def is_generating(self, conn) -> bool:
         # Host binding, campaign, inbox. Same order as withdrawal.
         box, turn = self.inbox, self.turn
-        if await box.resolve(conn, turn.event) != turn.route:
+        if not turn.requires_model or await box.resolve(conn, turn.event) != turn.route:
             return False
         await box.budget.lock(conn)
         return bool(await conn.fetchval(
@@ -415,16 +480,21 @@ class ChannelWork:
         if item not in (Expense.MODEL, Expense.DELIVERY):
             raise TurnRefused("Not a dispatchable expense")
         model = item == Expense.MODEL
-        previous = "queued" if model or isinstance(turn.event, UnsupportedMedia) else "ready"
+        previous = "queued" if model or not turn.requires_model else "ready"
         current = "generating" if model else "sending"
         async with conn.transaction():
+            if turn.notice is not None:
+                if await box._notice(conn, turn.event, turn.notice) != (turn.route, turn.reply):
+                    raise TurnRefused("Notice no longer authorized")
+            elif await box.resolve(conn, turn.event) != turn.route:
+                raise TurnRefused("Expired or changed authority")
             if (
-                await box.resolve(conn, turn.event) != turn.route
-                or self.state != previous
-                or (model and not isinstance(turn.event, IncomingText))
+                self.state != previous
+                or (model and not turn.requires_model)
                 or turn.quote.delivery != box.quote.delivery
+                or turn.delivery_rate_micros != box.budget.delivery_rate_micros
                 or turn.quote.overhead != box.quote.overhead
-                or (isinstance(turn.event, IncomingText) and turn.quote.model != box.quote.model)
+                or turn.quote.model != (box.quote.model if turn.requires_model else 0)
             ):
                 raise TurnRefused("Expired or changed authority")
             if model:
@@ -460,9 +530,7 @@ class ChannelWork:
 
     def prepare_reply(self, text: str, *, buttons: list[ReplyButton] | None = None) -> PrivateReply:
         """Pass routing metadata only. Never echo private input into the outbound RPC."""
-        incoming = self.turn.event
-        if isinstance(incoming, IncomingText):
-            incoming = incoming.model_copy(update={"text": "[redacted]"})
+        incoming = _routing_only(self.turn.event)
         try:
             reply = PrivateReply(account=self.inbox.account, incoming=incoming, text=text, buttons=buttons)
             validate_host_ingress_payload(reply.model_dump(mode="json"))
@@ -471,7 +539,7 @@ class ChannelWork:
         return reply
 
     async def generated(self, text: str):
-        if not text.strip() or self.state != "generating":
+        if not self.turn.requires_model or not text.strip() or self.state != "generating":
             raise TurnRefused("No generated response")
         await self.finish_dispatch()
         self.prepare_reply(text)
@@ -491,7 +559,9 @@ class ChannelWork:
         self.state, self.turn = "ready", turn
 
     def reply(self, media_notice: str) -> PrivateReply:
-        if isinstance(self.turn.event, UnsupportedMedia) and self.state == "queued":
+        if self.turn.notice and self.state == "queued" and self.turn.reply:
+            text = self.turn.reply
+        elif isinstance(self.turn.event, UnsupportedMedia) and self.state == "queued":
             text = media_notice
         elif self.state == "ready" and self.turn.reply:
             text = self.turn.reply

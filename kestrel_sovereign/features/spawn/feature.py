@@ -27,7 +27,13 @@ from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.hold import HoldTurnRefusal
 from kestrel_sovereign._async_ownership import await_owned_task, create_owned_task, owned_task_error
 from kestrel_sovereign.execution_custody import (
-    execution_terminal_error, is_execution_control_error, retained_execution_error,
+    ExecutionAuthorityError,
+    ExecutionCustody,
+    ProcessRuntimeExecutionFence,
+    execution_terminal_error,
+    is_execution_control_error,
+    require_execution_work,
+    retained_execution_error,
 )
 from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
@@ -555,6 +561,45 @@ def _coerce_constraint_value(value: str):
     return f if math.isfinite(f) else value
 
 
+def _standalone_child_custody_factory(
+    parent: Any,
+) -> Callable[[str, str, Any], ExecutionCustody] | None:
+    """Give each PostgreSQL child of a standalone process its own lifetime.
+
+    Only the original process owner can do this. A path or an ambient request
+    is not evidence of ownership. Tenant managers supply their own authority.
+    """
+    owner = vars(parent).get("_execution_custody")
+    if not isinstance(owner, ExecutionCustody) or not isinstance(
+        owner.fence, ProcessRuntimeExecutionFence
+    ):
+        return None
+
+    from kestrel_sovereign.features.storage_access import (
+        resolve_feature_database,
+        resolve_scoped_agent_did,
+    )
+
+    database = resolve_feature_database(parent)
+    profile = getattr(parent, "storage_path", None)
+
+    def child_custody(_name: str, did: str, _config: Any) -> ExecutionCustody:
+        require_execution_work(parent)
+        if (
+            vars(parent).get("_execution_custody") is not owner
+            or not profile
+            or getattr(parent, "storage_path", None) != profile
+            or resolve_scoped_agent_did(parent) != owner.fence.agent_id
+            or resolve_feature_database(parent) is not database
+            or getattr(database, "backend_type", None) != "postgres"
+            or getattr(database.backend, "_execution_custody", None) is not owner
+        ):
+            raise ExecutionAuthorityError("Standalone spawn parent authority changed")
+        return ExecutionCustody(ProcessRuntimeExecutionFence(agent_id=did))
+
+    return child_custody
+
+
 class SpawnFeature(Feature):
     """Runtime agent spawning — create, delegate to, and manage child agents."""
 
@@ -697,6 +742,7 @@ class SpawnFeature(Feature):
                 base_data_dir=base_dir,
                 startup_roster_enabled=False,
                 standalone_spawn_tree=True,
+                execution_custody_factory=_standalone_child_custody_factory(self.agent),
                 hold_store=vars(self.agent).get("_hold_store"),
                 mcp_oauth_host_policy=vars(self.agent).get("_mcp_oauth_host_policy"),
             )

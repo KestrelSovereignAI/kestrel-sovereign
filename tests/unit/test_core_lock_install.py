@@ -98,7 +98,7 @@ def _lines(constraint_file: str) -> list:
 
 
 @pytest.fixture(autouse=True)
-def _own_project_home(monkeypatch, tmp_path):
+def _own_project_home(monkeypatch, tmp_path, tmp_path_factory):
     """A guard given no manifest reads the project directory's host manifest.
 
     Every test here gets its own project directory (``KESTREL_HOME``), so the
@@ -106,8 +106,7 @@ def _own_project_home(monkeypatch, tmp_path):
     sibling, never the project directory: the guard must not read it.
     """
     monkeypatch.setenv(paths.HOME_ENV, str(tmp_path))
-    launch = tmp_path.parent / f"{tmp_path.name}-launch"
-    launch.mkdir()
+    launch = tmp_path_factory.mktemp("launch")
     monkeypatch.chdir(launch)
 
 

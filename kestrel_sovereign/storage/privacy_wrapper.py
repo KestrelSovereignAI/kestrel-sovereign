@@ -37,6 +37,7 @@ from kestrel_sovereign._async_ownership import (
     without_owned_coordinators,
 )
 from kestrel_sovereign._async_rwlock import AsyncReaderWriterLock
+from kestrel_sovereign.conversation_speakers import ContextHistory
 from kestrel_sovereign.deidentification import (
     DEIDENTIFICATION_ASSURANCES,
     DeidentificationResult,
@@ -3619,7 +3620,7 @@ class PrivacyEnforcingStorage:
         - Others: Returns from persistent storage
         """
         if self._policy.use_session_storage:
-            return self._session_conversations[-limit:]
+            return ContextHistory.window(self._session_conversations, limit)
         return await self._storage.get_conversation_history(limit, session_id=session_id)
     
     def clear_session(self) -> int:

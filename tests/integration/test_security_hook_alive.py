@@ -29,6 +29,7 @@ from kestrel_sdk.hooks.base import HookEvent, HookInput
 from kestrel_sovereign.kestrel_agent import KestrelAgent
 from kestrel_sovereign.llm.service import LLMService
 from kestrel_sovereign.privacy import PrivacyMode
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 
 @pytest_asyncio.fixture
@@ -177,7 +178,7 @@ async def test_ungranted_tool_queues_for_approval(bare_agent):
             await queue.submit_decision(
                 queue.pending_requests[0].id,
                 approved=False,
-                scope="once",
+                scope="once", operator_caller=SOVEREIGN_DECIDER,
             )
         try:
             await asyncio.wait_for(hook_task, timeout=2.0)

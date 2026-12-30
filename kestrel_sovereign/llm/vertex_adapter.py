@@ -478,7 +478,9 @@ class VertexAIAdapter(LLMAdapter):
             ), finish_reason)
 
         except Exception as e:
-            logger.error(f"Vertex AI API error: {e}")
+            # Type only: the caller's route walk logs the text when the turn
+            # is not redacted (#4729).
+            logger.error("Vertex AI API error: %s", type(e).__name__)
             raise
 
     @genai_stream

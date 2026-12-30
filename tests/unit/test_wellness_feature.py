@@ -3,7 +3,7 @@ Unit Tests for Operational Wellness Feature.
 
 Tests each metric calculator independently and the overall
 WellnessFeature orchestration, including:
-- FrictionCalculator with mocked audit log entries
+- FrictionCalculator with a real permission store
 - ContextPressureCalculator with mocked agent
 - InteractionDepthCalculator with mocked conversation data
 - SessionContinuityCalculator with timestamped messages
@@ -14,12 +14,16 @@ WellnessFeature orchestration, including:
 - Graceful handling of missing tables
 """
 
-import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import aiosqlite
 import pytest
 import pytest_asyncio
-from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock, patch
 
+from kestrel_sovereign.features.security.permissions import PermissionStore
+from kestrel_sovereign.features.wellness.feature import WellnessFeature
 from kestrel_sovereign.features.wellness.metrics import (
     ContextPressureCalculator,
     FrictionCalculator,
@@ -27,8 +31,7 @@ from kestrel_sovereign.features.wellness.metrics import (
     MemoryHealthCalculator,
     SessionContinuityCalculator,
 )
-from kestrel_sovereign.features.wellness.feature import WellnessFeature
-
+from kestrel_sovereign.storage.async_database import AsyncDatabase
 
 # ============================================================================
 # Helpers
@@ -81,85 +84,117 @@ def _make_agent(db=None, agent_id="test-agent"):
 # ============================================================================
 
 
+@pytest_asyncio.fixture
+async def permission_store(tmp_path):
+    store = PermissionStore(str(tmp_path / "permissions.db"))
+    await store.initialize()
+    return store
+
+
 class TestFrictionCalculator:
     @pytest.mark.asyncio
-    async def test_no_db(self):
-        calc = FrictionCalculator()
-        result = await calc.measure(None, "agent-1")
+    async def test_no_store(self):
+        result = await FrictionCalculator().measure(None)
         assert result["friction_rate"] == 0.0
         assert result["available"] is False
 
     @pytest.mark.asyncio
-    async def test_table_missing(self):
-        db = _make_db(table_exists_map={"security_audit_log": False})
-        calc = FrictionCalculator()
-        result = await calc.measure(db, "agent-1")
+    @pytest.mark.parametrize("existing", [False, True])
+    async def test_missing_log_is_unavailable_and_never_created(self, tmp_path, existing):
+        path = tmp_path / "empty.db"
+        if existing:
+            path.touch()
+        result = await FrictionCalculator().measure(PermissionStore(str(path)))
         assert result["friction_rate"] == 0.0
         assert result["available"] is False
+        assert path.exists() is existing
+        if existing:
+            assert path.stat().st_size == 0
 
     @pytest.mark.asyncio
-    async def test_no_events(self):
-        db = _make_db(
-            table_exists_map={"security_audit_log": True},
-            fetchall_data=[],
+    @pytest.mark.parametrize(
+        "decisions, denied, rate",
+        [
+            ([], 0, 0.0),
+            (["auto_allowed", "user_approved", "auto_allowed"], 0, 0.0),
+            (["auto_allowed", "auto_denied", "user_approved", "user_denied", "timeout"], 3, 0.6),
+            (["auto_denied", "user_denied"], 2, 1.0),
+        ],
+    )
+    async def test_decisions(self, permission_store, decisions, denied, rate):
+        for decision in decisions:
+            await permission_store.log_decision("Photo", "view", "tool_execution", decision)
+        assert await FrictionCalculator().measure(permission_store) == {
+            "total_events": len(decisions),
+            "friction_events": denied,
+            "friction_rate": rate,
+            "available": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_friction_only_counts_events_inside_utc_lookback(self, permission_store):
+        now = datetime.now(UTC)
+        async with aiosqlite.connect(permission_store.db_path) as db:
+            for hours, decision in ((26, "blocked"), (3, "denied"), (1, "allowed")):
+                await db.execute(
+                    """INSERT INTO security_audit_log
+                       (feature_name, tool_name, action, decision, created_at)
+                       VALUES ('Photo', 'view', 'tool_execution', ?, ?)""",
+                    (decision, (now - timedelta(hours=hours)).isoformat()),
+                )
+            await db.commit()
+        calc = FrictionCalculator()
+        assert (await calc.measure(permission_store))["friction_rate"] == 0.5
+        assert (await calc.measure(permission_store, lookback_hours=2))["friction_rate"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_mixed_legacy_times_compare_at_the_same_utc_boundary(self, permission_store):
+        # An earlier UTC event sorts later as a string, and SQLite's space
+        # separator sorts before the same ISO instant on the boundary.
+        async with aiosqlite.connect(permission_store.db_path) as db:
+            await db.executemany(
+                """INSERT INTO security_audit_log
+                   (feature_name, tool_name, action, decision, created_at)
+                   VALUES ('Photo', 'view', 'tool_execution', ?, ?)""",
+                [
+                    ("blocked", "2026-07-03T15:59:59+02:00"),
+                    ("denied", "2026-07-03 14:00:00"),
+                    ("allowed", "2026-07-03T11:01:00-03:00"),
+                ],
+            )
+            await db.commit()
+        decisions = await permission_store.audit_decisions_since("2026-07-03T14:00:00Z")
+        assert sorted(decisions) == ["allowed", "denied"]
+
+    @pytest.mark.asyncio
+    async def test_wellness_uses_bound_log_despite_same_named_global_table(
+        self, sqlite_backend, permission_store
+    ):
+        db = AsyncDatabase(sqlite_backend)
+        await db.execute("CREATE TABLE security_audit_log (decision TEXT, created_at TEXT)")
+        await db.execute(
+            "INSERT INTO security_audit_log VALUES (?, ?)",
+            ("allowed", datetime.now(UTC).isoformat()),
         )
-        calc = FrictionCalculator()
-        result = await calc.measure(db, "agent-1")
-        assert result["total_events"] == 0
-        assert result["friction_rate"] == 0.0
-        assert result["available"] is True
-
-    @pytest.mark.asyncio
-    async def test_all_allowed(self):
-        rows = [("auto_allowed",), ("user_approved",), ("auto_allowed",)]
-        db = _make_db(
-            table_exists_map={"security_audit_log": True},
-            fetchall_data=rows,
+        await permission_store.log_decision("Photo", "view", "tool_execution", "blocked")
+        agent = SimpleNamespace(
+            did="did:test:viewer",
+            storage=SimpleNamespace(db=db),
+            storage_path=permission_store.db_path,
+            features={"SecurityFeature": SimpleNamespace(permission_store=permission_store)},
         )
-        calc = FrictionCalculator()
-        result = await calc.measure(db, "agent-1")
-        assert result["total_events"] == 3
-        assert result["friction_events"] == 0
-        assert result["friction_rate"] == 0.0
-
-    @pytest.mark.asyncio
-    async def test_mixed_decisions(self):
-        rows = [
-            ("auto_allowed",),
-            ("auto_denied",),
-            ("user_approved",),
-            ("user_denied",),
-            ("timeout",),
-        ]
-        db = _make_db(
-            table_exists_map={"security_audit_log": True},
-            fetchall_data=rows,
-        )
-        calc = FrictionCalculator()
-        result = await calc.measure(db, "agent-1")
-        assert result["total_events"] == 5
-        assert result["friction_events"] == 3  # denied, denied, timeout
-        assert result["friction_rate"] == 0.6
-
-    @pytest.mark.asyncio
-    async def test_all_denied(self):
-        rows = [("auto_denied",), ("user_denied",)]
-        db = _make_db(
-            table_exists_map={"security_audit_log": True},
-            fetchall_data=rows,
-        )
-        calc = FrictionCalculator()
-        result = await calc.measure(db, "agent-1")
-        assert result["friction_rate"] == 1.0
-
-    @pytest.mark.asyncio
-    async def test_db_error_returns_defaults(self):
-        db = AsyncMock()
-        db.table_exists = AsyncMock(side_effect=Exception("connection lost"))
-        calc = FrictionCalculator()
-        result = await calc.measure(db, "agent-1")
-        assert result["available"] is False
-        assert result["friction_rate"] == 0.0
+        feature = WellnessFeature(agent)
+        await feature.initialize()
+        result = await feature.wellness_check()
+        assert result.data["dimensions"]["constitutional_friction"]["friction_rate"] == 1.0
+        assert result.data["checkpoint_saved"]
+        exported = (await feature.wellness_export()).data["checkpoints"]
+        assert len(exported) == 1
+        assert exported[0]["agent_id"] == agent.did
+        assert exported[0]["dimensions"]["constitutional_friction"]["friction_events"] == 1
+        agent.features.clear()
+        empty = await feature.wellness_check()
+        assert empty.data["dimensions"]["constitutional_friction"]["available"] is False
 
 
 # ============================================================================
@@ -477,7 +512,6 @@ class TestWellnessFeature:
         db = _make_db(
             table_exists_map={
                 "wellness_checkpoints": True,
-                "security_audit_log": True,
                 "conversation_history": True,
                 "memory_episodes": True,
             },
@@ -721,7 +755,6 @@ class TestGracefulDegradation:
         db = _make_db(
             table_exists_map={
                 "wellness_checkpoints": True,
-                "security_audit_log": True,
                 "conversation_history": True,
                 "memory_episodes": True,
             },

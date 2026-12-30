@@ -19,6 +19,7 @@ import uuid
 from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from time import monotonic, perf_counter
 from typing import (
     AbstractSet, Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence,
@@ -26,6 +27,7 @@ from typing import (
 )
 
 from kestrel_sovereign._async_ownership import run_blocking_operation
+from kestrel_sovereign.conversation_speakers import ContextHistory
 from .async_database import AsyncDatabase
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from .conversation_ids import coerce_persistent_message_id
@@ -2704,9 +2706,32 @@ class AsyncConversationStore:
             row_id,
         )
 
+    async def _older_context_exists(self, probe: tuple) -> bool:
+        """Check unscoped overflow without decrypting or migrating older rows.
+
+        A compacted prefix is not a lost opening. Only if the extra row was
+        excluded do we need to look further back, then only at live metadata.
+        """
+        if not parse_message_metadata(probe[3]).get("excluded_from_context"):
+            return True
+        before = probe[0]
+        while True:
+            page = await self.db.fetchall(
+                "SELECT id, metadata FROM conversation_history "
+                "WHERE agent_id = ? AND deleted_at IS NULL AND archived_at IS NULL "
+                "AND id < ? ORDER BY id DESC LIMIT ?",
+                (self.agent_id, before, _EXACT_ID_BATCH_SIZE),
+            )
+            if any(not parse_message_metadata(row[1]).get("excluded_from_context")
+                   for row in page):
+                return True
+            if len(page) < _EXACT_ID_BATCH_SIZE:
+                return False
+            before = page[-1][0]
+
     async def get_conversation_history(
         self, limit: int = 100, session_id: str = None
-    ) -> List[Dict[str, Any]]:
+    ) -> ContextHistory:
         """Get recent conversation history with automatic decryption and migration.
 
         Args:
@@ -2715,10 +2740,11 @@ class AsyncConversationStore:
                 the read is session-scoped.
             session_id: If provided, get messages from this session only (using time-based grouping)
         """
+        history = ContextHistory()
         if session_id:
             # Session-aware retrieval: get messages from the specified session
             rows = await self._get_session_messages(
-                session_id, limit, include_archived=False
+                session_id, limit, include_archived=False, context_window=history
             )
         else:
             # Default behavior: get most recent live messages.
@@ -2730,9 +2756,11 @@ class AsyncConversationStore:
                 "FROM conversation_history "
                 "WHERE agent_id = ? AND deleted_at IS NULL AND archived_at IS NULL "
                 "ORDER BY id DESC LIMIT ?",
-                (self.agent_id, limit)
+                (self.agent_id, limit + 1 if limit > 0 else limit)
             )
-        history = []
+            if 0 < limit < len(rows):
+                history.load_cut = await self._older_context_exists(rows[limit])
+                rows = rows[:limit]
         for row in reversed(rows):  # Return in chronological order
             row_id = row[0]
             meta = json.loads(row[3]) if row[3] else None
@@ -3053,6 +3081,8 @@ class AsyncConversationStore:
         deleted_filter: str = "live",
         include_markers: bool = False,
         include_archived: bool = True,
+        *,
+        context_window: Optional[ContextHistory] = None,
     ) -> List[tuple]:
         """Get messages belonging to a specific session.
 
@@ -3082,6 +3112,8 @@ class AsyncConversationStore:
             include_archived: Include rows with ``archived_at`` set. Lifecycle
                 operations keep the default so archived sessions can be
                 unarchived/purged; normal conversation replay passes False.
+            context_window: Record overflow for model replay at the membership
+                boundary, before any older message bodies are fetched.
 
         Returns:
             List of raw rows, newest first
@@ -3095,6 +3127,7 @@ class AsyncConversationStore:
             deleted_filter=deleted_filter,
             include_markers=include_markers,
             include_archived=include_archived,
+            context_window=context_window,
         )
         del_clause = self._deleted_filter_clause(deleted_filter)
         archive_clause = "" if include_archived else " AND archived_at IS NULL"
@@ -3125,6 +3158,7 @@ class AsyncConversationStore:
         deleted_filter: str = "live",
         include_markers: bool = False,
         include_archived: bool = True,
+        context_window: Optional[ContextHistory] = None,
     ) -> list[int]:
         """Resolve a session's member ids, newest first, without message bodies.
 
@@ -3242,16 +3276,25 @@ class AsyncConversationStore:
                 ),
             )
 
+        measure_cut = context_window is not None and limit is not None and limit > 0
         member_rows = self._filter_session_rows(
             [*all_rows, *resumed_rows],
             session_id,
-            limit=limit,
+            limit=None if measure_cut else limit,
             include_markers=include_markers,
             metadata_index=1,
             created_at_index=2,
             anchor_missing=anchor_missing,
             anchor_key=anchor_key,
         )
+        if measure_cut:
+            # The raw window precedes exclusion filtering. Use the same
+            # membership walk for the extra row and for any hidden prefix.
+            context_window.load_cut = any(
+                not parse_message_metadata(row[1]).get("excluded_from_context")
+                for row in islice(member_rows, limit, None)
+            )
+            member_rows = member_rows[:limit]
         return [int(row[0]) for row in member_rows]
 
     async def _get_complete_session_message_ids(
@@ -5835,6 +5878,27 @@ class AsyncConversationStore:
             }
             history.append(entry)
         return history
+
+    async def newest_user_metadata_value(self, session_id: Optional[str], key: str) -> Any:
+        """The value of ``key`` on the session's newest live user row that has it.
+
+        Rows a compaction took out of context count: they are still what the
+        session stored. Deleted and archived rows do not. Without a session
+        there is no value, since no row's ``session_id`` equals NULL.
+        """
+        row = await self.db.fetchone(
+            "SELECT id, metadata FROM conversation_history "
+            "WHERE agent_id = ? AND session_id = ? AND role = 'user' "
+            "AND deleted_at IS NULL AND archived_at IS NULL "
+            "AND metadata LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT 1",
+            (self.agent_id, session_id, f'%"{_escape_like_session_value(key)}":%'),
+        )
+        if row is None:
+            return None
+        metadata = parse_message_metadata(row[1])
+        if key not in metadata:
+            logger.warning("Message %s has %r in metadata that cannot be read", row[0], key)
+        return metadata.get(key)
 
     #: How many of the newest rows stamped with a wake's id are read back.
     #: One wake's turn writes one reply; a redelivered wake writes another

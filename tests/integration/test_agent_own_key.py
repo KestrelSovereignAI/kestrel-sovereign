@@ -14,10 +14,7 @@ from kestrel_sovereign.testing.native_shutdown_budget import shutdown_fixture_ag
 import os
 import tempfile
 import pytest
-from dotenv import load_dotenv
 
-# Load .env before checking for keys
-load_dotenv()
 
 # Skip all tests if required keys not available
 pytestmark = [

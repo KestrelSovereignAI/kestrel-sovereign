@@ -20,6 +20,7 @@ from tests.integration.test_mcp_apps_host import (
     ALICE, BOB, apps_boundary as apps_boundary, privacy_transition_probe,
 )
 from tests.integration.test_mcp_input_store import invalid_stored_method, replace_stored_payload
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 pytestmark = [pytest.mark.mcp_integration, pytest.mark.timeout(30)]
 
@@ -436,7 +437,7 @@ async def test_response_rechecks_current_tool_permission_before_consuming_checkp
         assert len(wire(b)) == 1 and b.markers == []
         # The waiting HTTP operation does not occupy a conversation turn.
         assert b.agent.get_turn_bound_session_id() is None
-        accepted = await b.queue.submit_decision(approval.id, approved=True, scope='once')
+        accepted = await b.queue.submit_decision(approval.id, approved=True, scope='once', operator_caller=SOVEREIGN_DECIDER)
         assert accepted.in_memory and accepted.persisted
         continued = await submitted
         assert continued.status_code == 200, continued.text

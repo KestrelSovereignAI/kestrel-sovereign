@@ -77,6 +77,203 @@ async def _run(seeded: SeededRelease, recorder: Recorder = None, **overrides: An
     return await seeded.provider.run_job(**arguments)
 
 
+async def _check(seeded):
+    await seeded.provider.check_job(
+        seeded.new_image, seeded.job, COMMAND, {}, seeded.refs, TIMEOUT,
+        profile=seeded.profile, release_id=seeded.release,
+    )
+
+
+@pytest.fixture
+def separate(seeded):
+    """The two ARM reads agree on the job identity and its principal."""
+    from azure.mgmt.appcontainers.models import UserAssignedIdentity
+
+    identity = f"{seeded.identity.rsplit('/', 1)[0]}/{seeded.job}"
+    seeded.profile.job_managed_identity = identity
+    seeded.profile.job_secret_keys = ["DATABASE_URL"]
+    found = seeded.provider._get_identity_client.return_value.user_assigned_identities.get.return_value
+    found.id = identity
+    found.principal_id = "a1111111-2222-3333-4444-555555555555"
+    binding = UserAssignedIdentity()
+    binding.principal_id = found.principal_id.upper()
+    job = seeded.job_resource()
+    job.identity.user_assigned_identities = {identity.upper(): binding}
+    job.configuration.registries[0].identity = identity
+    job.configuration.secrets = [seeded.job_secret(identity=identity)]
+    return seeded
+
+
+async def test_dedicated_job_rechecks_arm_and_pins_aliases_without_touching_app(separate):
+    s = separate
+    s.profile.secrets["CATALOG_URL"] = "db-url"
+    s.refs["CATALOG_URL"] = s.refs["DATABASE_URL"]
+    s.profile.job_secret_keys.append("CATALOG_URL")
+    await _check(s)
+    assert not s.fake.starts
+    await _run(s)
+    reads = s.provider._get_identity_client.return_value.user_assigned_identities.get.call_args_list
+    assert [read.kwargs["resource_name"] for read in reads].count(s.job) == 2
+    assert s.provider.preflight(s.profile, s.new_image, s.refs) == s.identity
+    assert list(s.app().identity.user_assigned_identities) == [s.identity]
+    [(_, template, _)] = s.fake.starts
+    assert [v.name for v in template.containers[0].env if v.secret_ref] == [
+        "DATABASE_URL", "CATALOG_URL"
+    ]
+
+
+async def test_dedicated_job_gets_only_selected_keys_even_when_versions_are_shared(separate):
+    s = separate
+    s.profile.secrets["APP_ALIAS"] = "db-url"
+    s.refs["APP_ALIAS"] = s.refs["DATABASE_URL"]
+    s.profile.secrets["APP_TOKEN"] = "app-token"
+    s.refs["APP_TOKEN"] = VersionedSecretRef(SecretStoreKind.KEY_VAULT, "app-token", "b" * 32)
+    before = dict(s.refs)
+    await _check(s)
+    await _run(s)
+    [(_, template, _)] = s.fake.starts
+    assert [v.name for v in template.containers[0].env if v.secret_ref] == ["DATABASE_URL"]
+    assert s.refs == before
+    assert s.provider.preflight(s.profile, s.new_image, s.refs) == s.identity
+
+
+@pytest.mark.parametrize("keys", [
+    None, False, "DATABASE_URL", {"DATABASE_URL": True}, ["DATABASE_URL", "DATABASE_URL"],
+    ["UNKNOWN"], ["DATABASE_URL "], [None], [[]], [""],
+])
+async def test_dedicated_job_rejects_invalid_selection_before_intent(separate, keys):
+    separate.profile.job_secret_keys = keys
+    with pytest.raises(DeployManagerError, match="job_secret_keys"):
+        await _check(separate)
+    recorder = Recorder()
+    with pytest.raises(JobSubmitError) as refused:
+        await _run(separate, recorder)
+    assert refused.value.phase is JobSubmissionPhase.NOT_SUBMITTED
+    assert not recorder.intents and not separate.fake.starts and not _job_writes(separate)
+
+
+async def test_dedicated_selection_cannot_be_ignored_by_shared_job(seeded):
+    seeded.profile.job_secret_keys = []
+    with pytest.raises(DeployManagerError, match="job_secret_keys"):
+        await _check(seeded)
+
+
+@pytest.mark.parametrize("value", [
+    "", False, 123, "wrong-shape", "${JOB_ID}", SeededRelease.identity.upper(),
+    SeededRelease.identity + "/suffix", SeededRelease.identity + "-${JOB_ID}",
+])
+async def test_invalid_dedicated_binding_never_uses_the_shared_identity(seeded, value):
+    seeded.profile.job_managed_identity = value
+    with pytest.raises(DeployManagerError, match="job_managed_identity must name"):
+        await _check(seeded)
+    assert not any(call.startswith("jobs.") for call, _ in seeded.fake.calls)
+
+
+@pytest.mark.parametrize("declared", [
+    {}, {"DATABASE_URL": "another-name"}, {"DATABASE_URL": "db-url:" + "b" * 32},
+])
+async def test_dedicated_job_cannot_substitute_pins_from_another_profile(separate, declared):
+    separate.profile.secrets = declared
+    with pytest.raises(DeployManagerError, match=r"\[secrets\]"):
+        await _check(separate)
+
+
+async def test_dedicated_job_with_no_secrets_still_rejects_surplus_references(separate):
+    separate.profile.secrets = {}
+    separate.refs = {}
+    separate.profile.job_secret_keys = []
+    with pytest.raises(DeployManagerError, match="exactly its pinned"):
+        await _check(separate)
+    separate.job_resource().configuration.secrets.clear()
+    await _check(separate)
+
+
+async def test_dedicated_job_rejects_one_secret_name_bound_to_two_pins(separate):
+    separate.profile.job_secret_keys.append("SECOND")
+    separate.profile.secrets["SECOND"] = "db-url:" + "b" * 32
+    separate.refs["SECOND"] = VersionedSecretRef(SecretStoreKind.KEY_VAULT, "db-url", "b" * 32)
+    secrets = separate.job_resource().configuration.secrets
+    another = separate.job_secret(version="b" * 32, identity=separate.profile.job_managed_identity)
+    secrets.append(another)
+    await _check(separate)
+    another.name = secrets[0].name
+    with pytest.raises(DeployManagerError, match="exactly its pinned"):
+        await _check(separate)
+
+
+@pytest.mark.parametrize("drift", [
+    "second-identity", "wrong-identity", "system-assigned", "system-principal",
+    "missing-principal", "stale-principal", "invalid-principal", "zero-principal",
+    "false-principal", "wrong-resource", "wrong-job",
+    "pull-as-app", "extra-pull", "username", "password", "read-as-app", "different-version",
+    "extra-secret", "inline-secret", "missing-secret", "duplicate-secret", "unnamed-secret",
+])
+async def test_dedicated_job_rejects_drift_before_check_and_intent(separate, drift):
+    s = separate
+    await _check(s)
+    job = s.job_resource()
+    bindings = job.identity.user_assigned_identities
+    [binding] = bindings.values()
+    [registry] = job.configuration.registries
+    secrets = job.configuration.secrets
+    [secret] = secrets
+    authority = s.provider._get_identity_client.return_value.user_assigned_identities.get.return_value
+    match drift:
+        case "second-identity":
+            bindings[s.identity] = binding
+        case "wrong-identity":
+            job.identity.user_assigned_identities = {s.identity: binding}
+        case "system-assigned":
+            job.identity.type = "SystemAssigned, UserAssigned"
+        case "system-principal":
+            job.identity.principal_id = authority.principal_id
+        case "missing-principal":
+            binding.principal_id = None
+        case "stale-principal":
+            authority.principal_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        case "invalid-principal":
+            binding.principal_id = authority.principal_id = "invalid"
+        case "zero-principal":
+            binding.principal_id = authority.principal_id = "00000000-0000-0000-0000-000000000000"
+        case "false-principal":
+            binding.principal_id = authority.principal_id = False
+        case "wrong-resource":
+            authority.id = s.identity
+        case "wrong-job":
+            job.name = "sample-other-migrate"
+        case "pull-as-app":
+            registry.identity = s.identity
+        case "extra-pull":
+            job.configuration.registries.append(RegistryCredentials(server=s.registry, identity=s.identity))
+        case "username":
+            registry.username = "unexpected"
+        case "password":
+            registry.password_secret_ref = "password"
+        case "read-as-app":
+            secret.identity = s.identity
+        case "different-version":
+            secret.key_vault_url = secret.key_vault_url.replace(s.version, "b" * 32)
+        case "extra-secret":
+            secrets.append(s.job_secret(version="b" * 32, identity=s.profile.job_managed_identity))
+        case "inline-secret":
+            secret.value = "test-only"
+        case "missing-secret":
+            secrets.clear()
+        case "duplicate-secret":
+            secrets.append(secret)
+        case "unnamed-secret":
+            secret.name = None
+        case _:
+            raise AssertionError(drift)
+    recorder = Recorder()
+    with pytest.raises(DeployManagerError):
+        await _check(s)
+    with pytest.raises(JobSubmitError) as refused:
+        await _run(s, recorder)
+    assert refused.value.phase is JobSubmissionPhase.NOT_SUBMITTED
+    assert not recorder.intents and not s.fake.starts and not _job_writes(s)
+
+
 def _job_writes(seeded: SeededRelease) -> List[str]:
     return [call for call, _ in seeded.fake.calls
             if call.startswith("jobs.") and call != "jobs.get"]

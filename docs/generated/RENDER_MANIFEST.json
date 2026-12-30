@@ -186,6 +186,7 @@
         "kestrel_sovereign/agent/context_builder.py",
         "kestrel_sovereign/agent/context_manager.py",
         "kestrel_sovereign/agent/context_stages.py",
+        "kestrel_sovereign/agent/pinned_summary.py",
         "kestrel_sovereign/agent/salvage.py",
         "kestrel_sovereign/agent/streaming.py",
         "kestrel_sovereign/agent/token_budget.py",
@@ -1836,6 +1837,26 @@
       "render": "internal",
       "status": "needs-revalidation",
       "title": "Test Evidence Gates in the Agent/Talon Review Loop",
+      "type": "Architecture Spec"
+    },
+    {
+      "existing_code_refs": [
+        "kestrel_sovereign/features/visual_computer/feature.py",
+        "pyproject.toml",
+        "scripts/verify_visual_browser_sandbox.py",
+        "tests/integration/test_visual_computer_product.py",
+        "tests/integration/test_visual_computer_remote_inference.py",
+        "tests/integration/visual_product_run.py",
+        "tests/integration/visual_remote_checks.py"
+      ],
+      "findings": [],
+      "missing_code_refs": [],
+      "missing_links": [],
+      "path": "docs/architecture/testing/VISUAL_INFERENCE_LIVE_ACCEPTANCE.md",
+      "privacy": "internal",
+      "render": "internal",
+      "status": "active",
+      "title": "Visual inference live acceptance runbook (#3712)",
       "type": "Architecture Spec"
     },
     {
@@ -5170,6 +5191,18 @@
       "render": "public",
       "status": "proposed",
       "title": "Core 0.70.0",
+      "type": "Release Note"
+    },
+    {
+      "existing_code_refs": [],
+      "findings": [],
+      "missing_code_refs": [],
+      "missing_links": [],
+      "path": "docs/releases/v0.70.1.md",
+      "privacy": "public",
+      "render": "public",
+      "status": "proposed",
+      "title": "Core 0.70.1",
       "type": "Release Note"
     },
     {

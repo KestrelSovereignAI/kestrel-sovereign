@@ -20,8 +20,11 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 from kestrel_sovereign.conversation_speakers import project_conversation_message
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.logging_config import content_log_summary
-from kestrel_sovereign.security.input_guardrails import wrap_user_input
+from kestrel_sovereign.security.input_guardrails import strip_user_input_wrapper, wrap_user_input
 
+from .context_stages import (
+    QuestionEnds, ReplayedMessage, is_cleared_tool_result, opens_exchange, truncation_marker,
+)
 from .system_prompt_assembler import (
     LEGACY_MANDATORY_SYSTEM_SUBSECTIONS,
     LEGACY_PROMPT_ADAPTATION,
@@ -691,10 +694,7 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
         tail = content[-tail_chars:] if len(content) > tail_chars else ""
 
         removed = raw_tokens - self.MESSAGE_HEAD_TOKENS - self.MESSAGE_TAIL_TOKENS
-        id_ref = f"db id={msg_id}" if msg_id is not None else "full content in conversation_history"
-        marker = f"\n\n...[truncated — ~{removed:,} tokens removed, {id_ref}]...\n\n"
-
-        truncated = head + marker + tail
+        truncated = head + truncation_marker(removed, msg_id) + tail
         return truncated, self.counter.count(truncated)
 
     def format_conversation_history(
@@ -738,6 +738,7 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
         for msg in reversed(recent):
             msg_id = msg.get('id')
             role, content = project_conversation_message(msg, wrap_user_input)
+            whole_content = content
 
             # Per-message hard cap (against the emit bytes — what actually
             # goes to the LLM) before budget accounting.
@@ -756,10 +757,26 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
                     # Skip older messages to preserve newer ones
                     continue
 
-            formatted.append({
-                'role': role,
-                'content': content
-            })
+            replayed = ReplayedMessage(role=role, content=content)
+            if (
+                content == whole_content
+                and isinstance(msg_id, int)
+                and not is_cleared_tool_result(msg.get('content'))
+            ):
+                replayed.row_id = msg_id
+            replayed.opens_exchange = opens_exchange(msg)
+            if (replayed.opens_exchange and type(replayed.row_id) is int
+                    and replayed.row_id > 0 and len(formatted) == 1):
+                raw = msg.get("content")
+                if isinstance(raw, str) and raw:
+                    if (msg.get("metadata") or {}).get("sent_form"):
+                        raw = strip_user_input_wrapper(raw)
+                    if raw:
+                        size = len(raw) // 4
+                        replayed.question_ends = QuestionEnds(
+                            replayed.row_id, content_tokens, len(raw),
+                            raw[:size], raw[-size:] if size else "")
+            formatted.append(replayed)
             total_tokens += msg_tokens
 
         # Reverse to restore chronological order
@@ -1567,7 +1584,7 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
             )
         breakdown["_artifacts"] = {
             "system_prompt": plan.assembly.system_prompt,
-            "formatted_history": plan.assembly.formatted_history,
+            "formatted_history": plan.assembly.messages,
             "dynamic_user_context": plan.assembly.dynamic_user_context,
         }
         return breakdown

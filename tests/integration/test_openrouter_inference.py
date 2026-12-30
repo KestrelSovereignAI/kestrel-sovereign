@@ -9,12 +9,9 @@ Run with: uv run pytest tests/integration/test_openrouter_inference.py -v
 
 import os
 import pytest
-from dotenv import load_dotenv
 
 from tests.utils.override_writers import as_operator
 
-# Load .env before checking for the key
-load_dotenv()
 
 # Skip all tests if OpenRouter key not available
 pytestmark = pytest.mark.skipif(

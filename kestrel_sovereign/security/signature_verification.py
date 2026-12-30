@@ -199,6 +199,52 @@ def decode_verification_method_key(
         return None, f"multikey decode failed: {_bounded(str(e))}"
 
 
+def policy_for_trusted_methods(verification_methods: Any) -> VerifyPolicy:
+    """Return the signature policy a TRUSTED key set requires.
+
+    The one rule for choosing between hybrid and legacy verification. Callers
+    pass the keys they trust: a pinned trust root, the receiver's local
+    identity, or the head of a succession chain. Never pass the keys or
+    signatures an artifact brings with it. An artifact that picks its own
+    policy can downgrade itself to the classical half.
+
+    - A post-quantum signing key in the set: ``HYBRID_REQUIRED``.
+    - A set that cannot be read, fails closed to ``HYBRID_REQUIRED``:
+      - a container that is not a list;
+      - an entry that is not an object;
+      - a ``publicKeyMultibase`` that decodes as neither a signing key nor a
+        key-agreement key.
+    - Otherwise ``LEGACY_ALLOWED``. That covers classical signing keys,
+      key-agreement (KEM) Multikeys, which legitimately sit in
+      ``verificationMethod``, and methods without a ``publicKeyMultibase``
+      (legacy hex-encoded types). This codebase publishes post-quantum keys
+      only as Multikeys.
+    """
+    from .kem_suite import KEMSuiteError
+    from .multikey import multibase_to_kem_public_key
+
+    if not isinstance(verification_methods, (list, tuple)):
+        return VerifyPolicy.HYBRID_REQUIRED
+    for vm in verification_methods:
+        if not isinstance(vm, Mapping):
+            return VerifyPolicy.HYBRID_REQUIRED
+        multibase = vm.get("publicKeyMultibase")
+        if multibase is None:
+            continue
+        if not isinstance(multibase, str):
+            return VerifyPolicy.HYBRID_REQUIRED
+        key, _reason = decode_verification_method_key(vm)
+        if key is not None:
+            if key[0].is_post_quantum:
+                return VerifyPolicy.HYBRID_REQUIRED
+            continue
+        try:
+            multibase_to_kem_public_key(multibase)
+        except (KEMSuiteError, ValueError):
+            return VerifyPolicy.HYBRID_REQUIRED
+    return VerifyPolicy.LEGACY_ALLOWED
+
+
 @dataclass(frozen=True)
 class RejectedSignatureEntry:
     """One signature entry that did not verify, and why."""
@@ -346,6 +392,7 @@ __all__ = [
     "VerificationMethodIndex",
     "decode_verification_method_key",
     "index_verification_methods",
+    "policy_for_trusted_methods",
     "verification_method_kid",
     "verify_signature_entries",
 ]

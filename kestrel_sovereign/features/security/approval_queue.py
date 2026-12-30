@@ -32,9 +32,32 @@ if TYPE_CHECKING:
     from kestrel_sovereign._async_ownership import OwnedOperation
     from kestrel_sovereign.security.auto_approve import AutoApprovePolicy
 
-    from .permissions import PermissionStore
+    from .permissions import PermissionStore, ToolGrant
 
 logger = logging.getLogger(__name__)
+
+#: The inner gates a tool's own grant may resolve, each opted in by ruling
+#: (#4737: rv-4737-1 section 3, rv-4737-2 objection 1). An entry is the inner
+#: key, the owner's ``agent.features`` key, the owner's class as
+#: ``module.qualname``, and the tool. The class is named by module and
+#: qualified name, so an unrelated class that shares the bare name never
+#: matches. ``request_approval(..., on_behalf_of=...)`` grants nothing for a
+#: declaration outside this set.
+DECLARED_TOOL_GATES = frozenset({
+    ("talon", "setup_workspace", "TalonCoordinatorFeature",
+     "kestrel_feature_talon.feature.TalonCoordinatorFeature", "talon_setup_workspace"),
+})
+
+
+@dataclass(frozen=True)
+class _DeclaredGate:
+    """What both keys of a declared inner gate say (#4737).
+
+    ``grant`` is set only when nothing on either key denies or asks.
+    """
+    denies: bool
+    asks: bool
+    grant: Optional["ToolGrant"]
 
 
 class ApprovalStatus(Enum):
@@ -128,6 +151,9 @@ class DecisionResult:
     in_memory: bool
     persisted: bool
     error: Optional[str] = None
+    # Set when the decider may not make this decision: one of the
+    # ``policy_authority`` codes, which the approval route answers with.
+    code: Optional[str] = None
     # True when the decision was accepted for a request whose original
     # tool-call awaiter had already been cancelled (AWAITER_GONE). The
     # scope rule is still persisted (future calls benefit), but the
@@ -171,6 +197,12 @@ _NON_USER_DENIAL_SCOPES: Dict[str, tuple] = {
         "no interactive approver is available (headless/test instance)",
     ),
     "timeout": ("timeout", "the approval request timed out"),
+    "unverified_turn": (
+        "unverified_turn",
+        "this turn's message was relayed or its sender is not verified, so it "
+        "cannot ask the Sovereign; make the change directly in the console, "
+        "signed in with the host key",
+    ),
     "cancelled": ("cancelled", "the approval request was cancelled"),
     "cancelled_all": ("cancelled", "the approval request was cancelled"),
 }
@@ -220,6 +252,65 @@ class ChannelListener:
     def __post_init__(self):
         if not math.isfinite(self.lifetime_seconds) or self.lifetime_seconds <= 0:
             raise ValueError("Require a finite positive channel lifetime")
+
+
+OWNER_DECISION_REQUIRED = "Owner decision required"
+
+
+class _PrivateChannelTap:
+    """The owner's tap on a private-channel prompt, as the decider.
+
+    Only :meth:`ApprovalQueue.submit_channel_decision` supplies it, after
+    checking the request is an ordinary live tool call; it approves once or
+    denies, never anything lasting and never a Sovereign-only request.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "PRIVATE_CHANNEL_TAP"
+
+
+PRIVATE_CHANNEL_TAP = _PrivateChannelTap()
+
+
+def _decider_refusal(decider, approved: bool, scope: str) -> Optional[tuple[str, str]]:
+    """Why ``decider`` may not make this decision, as ``(code, message)``, or
+    ``None`` if it may.
+
+    A decision on a pending request is a person's (rv-security-routes-3).
+    Every decision names who made it, and nothing here reads the turn's
+    caller: a model tool call inherits that, so reading it would let the
+    agent approve itself or another turn.
+    """
+    from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
+    from kestrel_sovereign.auth import CallerContext
+    from kestrel_sovereign.features.security.policy_authority import (
+        OWNER_DECISION_REQUIRED_CODE,
+        SECURITY_OPERATOR_MESSAGE,
+        SECURITY_OPERATOR_REQUIRED,
+        SOVEREIGN_AUTHORITY_MESSAGE,
+        SOVEREIGN_AUTHORITY_REQUIRED,
+        holds_policy_authority,
+        is_lasting_decision,
+        is_security_operator,
+    )
+
+    lasting = is_lasting_decision(approved, scope)
+    if decider is None:
+        return OWNER_DECISION_REQUIRED_CODE, OWNER_DECISION_REQUIRED
+    if decider is PRIVATE_CHANNEL_TAP:
+        return (SOVEREIGN_AUTHORITY_REQUIRED, "A private channel decides only once") if lasting else None
+    if not isinstance(decider, CallerContext):
+        raise TypeError(f"A decision needs a CallerContext decider, not {type(decider).__name__}")
+    if current_turn_is_signal_driven():
+        # A wake, a peer's task or a scheduled turn has no person in it.
+        return OWNER_DECISION_REQUIRED_CODE, OWNER_DECISION_REQUIRED
+    if not is_security_operator(decider):
+        return SECURITY_OPERATOR_REQUIRED, SECURITY_OPERATOR_MESSAGE
+    if lasting and not holds_policy_authority(decider):
+        return SOVEREIGN_AUTHORITY_REQUIRED, SOVEREIGN_AUTHORITY_MESSAGE
+    return None
 
 
 class ApprovalQueue:
@@ -375,6 +466,7 @@ class ApprovalQueue:
         native_action: NativeActionContext | None = None,
         audit_evidence: ApprovalAuditEvidence | None = None,
         sovereign_once: bool = False,
+        on_behalf_of: tuple[object, str] | None = None,
     ) -> tuple[bool, str]:
         """
         Queue a request and wait for user decision.
@@ -401,6 +493,22 @@ class ApprovalQueue:
                 headless-test guard gives, generalized to any non-interactive
                 caller regardless of ``is_test_instance``. The AUTO fast-path and
                 policy ALLOW/DENY still resolve normally before this applies.
+            on_behalf_of: ``(owner feature instance, tool name)``: the gate
+                asks the same question as that tool's own permission, and the
+                Sovereign's grant on the tool resolves it (#4737). The key is
+                derived here, from the owner's key in the live
+                ``agent.features``; the declaration binds only when the owner
+                is that very instance, the tool is in its own ``get_tools()``,
+                and the gate is in ``DECLARED_TOOL_GATES``. A declared gate
+                reads every session override and stored row, under every
+                spelling, on both keys: DENY anywhere denies, ALWAYS_ASK (or a
+                level it cannot read) anywhere asks and skips the scoped
+                allowlist. Only a stored AUTO or ALLOW on the tool's key whose
+                origin is an operator edit grants; the call is then allowed as
+                ``(True, "tool_grant")`` after a ``tool_grant_allowed`` audit
+                row naming that row. A declaration that does not bind grants
+                nothing and asks. Combining it with ``sovereign_once`` or a
+                ``native_action`` raises ``ValueError``.
 
         Returns:
             Tuple of (approved: bool, scope: str)
@@ -417,6 +525,25 @@ class ApprovalQueue:
               as a user denial (#1542).
         """
         from kestrel_sovereign.services.sponsor_dispatch import current_dispatch
+        from kestrel_sovereign.verified_senders.standing import turn_may_ask_the_sovereign
+
+        if on_behalf_of is not None and (sovereign_once or native_action is not None):
+            raise ValueError(
+                "on_behalf_of cannot be combined with sovereign_once or native_action: "
+                "a tool's grant never resolves a Sovereign decision or a native action"
+            )
+
+        # Only a turn its caller wrote may put a decision before the
+        # Sovereign; anything else raises no request and writes no row
+        # (rv-bridge-authority-2). Checked first, so nothing below runs.
+        if sovereign_once and not turn_may_ask_the_sovereign():
+            logger.info(
+                "ApprovalQueue raised no Sovereign request for %s.%s: the turn "
+                "was not written by its caller",
+                feature_name,
+                tool_name,
+            )
+            return False, "unverified_turn"
 
         sponsor = current_dispatch()
         if (
@@ -445,8 +572,18 @@ class ApprovalQueue:
                     feature_name,
                     tool_name,
                 )
-                always_ask = level == PermissionLevel.ALWAYS_ASK
-                if level == PermissionLevel.DENY:
+                # The inner key's own DENY decides as on main: nothing about
+                # the declaration is read, so a failed read cannot turn it
+                # into a request.
+                declared = (
+                    await self._read_declared_gate(feature_name, tool_name, on_behalf_of)
+                    if on_behalf_of is not None and level != PermissionLevel.DENY
+                    else None
+                )
+                always_ask = level == PermissionLevel.ALWAYS_ASK or (
+                    declared is not None and declared.asks
+                )
+                if level == PermissionLevel.DENY or (declared is not None and declared.denies):
                     await self._permission_store.log_decision(
                         feature_name=feature_name,
                         tool_name=tool_name,
@@ -460,10 +597,30 @@ class ApprovalQueue:
                         tool_name,
                     )
                     return (False, "denied")
+                if declared is not None and declared.grant is not None:
+                    # Committed before the gate returns: a failed write raises
+                    # into the fail-closed handler below and the call asks.
+                    row_id = await self._permission_store.log_decision(
+                        feature_name=feature_name,
+                        tool_name=tool_name,
+                        action=audit_action,
+                        decision="tool_grant_allowed",
+                        args_summary=summarize_args(tool_args, audit_action=audit_action),
+                        grant=declared.grant,
+                    )
+                    if audit_evidence is not None:
+                        audit_evidence.row_id = row_id
+                    logger.info(
+                        "ApprovalQueue allowed %s.%s on the grant %s",
+                        feature_name,
+                        tool_name,
+                        declared.grant.key,
+                    )
+                    return (True, "tool_grant")
                 # Global auto mode resolves ASK/SESSION to AUTO but leaves an
                 # explicit ALLOW as ALLOW (#3503); both skip the human here,
                 # and the audit row says which grant allowed the call.
-                if not sovereign_once and self._permission_store.get_global_auto_mode() and level in (
+                if not sovereign_once and not always_ask and self._permission_store.get_global_auto_mode() and level in (
                     PermissionLevel.AUTO,
                     PermissionLevel.ALLOW,
                 ):
@@ -847,6 +1004,77 @@ class ApprovalQueue:
             if terminal is not None:
                 raise terminal
 
+    def _declared_tool_key(
+        self, feature_name: str, tool_name: str, on_behalf_of: tuple[object, str],
+    ) -> tuple[str, str] | None:
+        """The declared tool's key, or None when the declaration does not bind (#4737).
+
+        The key is derived from the live owner, never taken from the caller:
+        the owner must be, by identity, a value in ``agent.features`` (its key
+        there is the grant key's feature), the tool must be in the owner's own
+        ``get_tools()``, and the gate must be in ``DECLARED_TOOL_GATES``.
+        """
+        owner, declared_tool = on_behalf_of
+        features = getattr(self._agent, "features", None)
+        owner_key = (
+            next((key for key, feature in features.items() if feature is owner), None)
+            if isinstance(features, dict)
+            else None
+        )
+        if owner_key is None:
+            refusal = "its owner is not a feature this agent has loaded"
+        elif declared_tool not in {served.name for served in owner.get_tools()}:
+            refusal = f"{owner_key} does not serve {declared_tool}"
+        elif (
+            feature_name, tool_name, owner_key,
+            f"{type(owner).__module__}.{type(owner).__qualname__}", declared_tool,
+        ) not in DECLARED_TOOL_GATES:
+            refusal = "no ruling opted this gate in"
+        else:
+            return owner_key, declared_tool
+        logger.warning(
+            "ApprovalQueue: %s.%s declared %s, which grants nothing (%s); the gate asks",
+            feature_name, tool_name, declared_tool, refusal,
+        )
+        return None
+
+    async def _read_declared_gate(
+        self, feature_name: str, tool_name: str, on_behalf_of: tuple[object, str],
+    ) -> _DeclaredGate:
+        """Read both keys of a declared inner gate (#4737, rv-4737-2 objections 1 to 3)."""
+        from .permissions import (
+            PermissionLevel,
+            PermissionOrigin,
+            ToolGrant,
+        )
+
+        tool_key = self._declared_tool_key(feature_name, tool_name, on_behalf_of)
+        settings = await self._permission_store.permission_settings(feature_name, tool_name)
+        tool_settings = (
+            await self._permission_store.permission_settings(*tool_key) if tool_key is not None else []
+        )
+        levels = {setting.level for setting in (*settings, *tool_settings)}
+        denies = PermissionLevel.DENY in levels
+        asks = tool_key is None or PermissionLevel.ALWAYS_ASK in levels or None in levels
+        if denies or asks:
+            return _DeclaredGate(denies=denies, asks=asks, grant=None)
+        granting = sorted(
+            (
+                setting for setting in tool_settings
+                # Only a stored row carries an origin (PermissionSetting holds
+                # a session override to None), so no session override grants.
+                if setting.origin is PermissionOrigin.OPERATOR_EDIT
+                and setting.level in (PermissionLevel.AUTO, PermissionLevel.ALLOW)
+            ),
+            key=lambda setting: setting.feature_name != tool_key[0],
+        )
+        grant = (
+            ToolGrant(key=granting[0].key, level=granting[0].level.value, source=granting[0].origin.value)
+            if granting
+            else None
+        )
+        return _DeclaredGate(denies=False, asks=False, grant=grant)
+
     async def _persist_decision(
         self,
         *,
@@ -889,6 +1117,7 @@ class ApprovalQueue:
                     PermissionLevel.ALLOW,
                     scope="always",
                     reason="User approved with 'always' scope",
+                    approval_prompt=True,
                 )
             elif approved and scope == "session":
                 await self._permission_store.set_permission(
@@ -941,6 +1170,19 @@ class ApprovalQueue:
             return str(e)
         return None
 
+    @staticmethod
+    def _log_decider(decider, approved: bool, scope: str, refusal: Optional[tuple[str, str]]) -> None:
+        """One line per decision attempt, refused ones included (rv-security-routes-2 item 3)."""
+        from kestrel_sovereign.auth import CallerContext
+        from kestrel_sovereign.features.security.policy_authority import log_policy_decision
+
+        log_policy_decision(
+            decider if isinstance(decider, CallerContext) else None,
+            gate="private_channel" if decider is PRIVATE_CHANNEL_TAP else "decider",
+            action=f"{'approve' if approved else 'deny'}:{scope}",
+            outcome="admitted" if refusal is None else "refused",
+        )
+
     async def submit_channel_decision(self, request: ApprovalRequest, approved: bool) -> DecisionResult:
         """Resolve one live, ordinary tool request. Never grant a session rule or operator approval."""
         if (
@@ -953,7 +1195,10 @@ class ApprovalQueue:
         ):
             return DecisionResult(in_memory=False, persisted=False, error="Invalid channel request")
         with self.bind_channel(None):
-            result = await self.submit_decision(request.id, approved, "once" if approved else "user_denied")
+            result = await self.submit_decision(
+                request.id, approved, "once" if approved else "user_denied",
+                operator_caller=PRIVATE_CHANNEL_TAP,
+            )
             if result.in_memory:
                 request.channel_retirement = "resolved"
             return result
@@ -964,7 +1209,7 @@ class ApprovalQueue:
         approved: bool,
         scope: str = "once",
         *,
-        operator_caller=None,
+        operator_caller,
     ) -> DecisionResult:
         """
         Submit a user's decision for a pending request.
@@ -975,15 +1220,31 @@ class ApprovalQueue:
             request_id: ID of the pending request
             approved: Whether the user approved the request
             scope: Scope of approval - "once", "session", or "always"
+            operator_caller: Who decided, required and never inferred: the
+                approval route's HTTP caller, the caller who typed the
+                command, or :data:`PRIVATE_CHANNEL_TAP`. ``None`` (the model
+                calling a tool) is refused for every request. An operator may
+                approve once or deny; a lasting approval needs the Sovereign.
 
         Returns:
             DecisionResult with ``in_memory=True`` when the pending request
             accepted the decision, and ``persisted=True`` only when the
             scope/audit persistence path completed or was unnecessary.
         """
+        from kestrel_sovereign.features.security.policy_authority import (
+            OWNER_DECISION_REQUIRED_CODE,
+            SOVEREIGN_AUTHORITY_REQUIRED,
+        )
+
         if self._channel_listener.get() is not None:
             # A chat command or model tool cannot approve itself or another turn.
-            return DecisionResult(in_memory=False, persisted=False, error="Owner decision required")
+            refusal = (OWNER_DECISION_REQUIRED_CODE, OWNER_DECISION_REQUIRED)
+        else:
+            refusal = _decider_refusal(operator_caller, approved, scope)
+        self._log_decider(operator_caller, approved, scope, refusal)
+        if refusal is not None:
+            code, message = refusal
+            return DecisionResult(in_memory=False, persisted=False, error=message, code=code)
         request = self._pending.get(request_id)
         if not request:
             logger.warning(f"Decision submitted for unknown request: {request_id}")
@@ -997,7 +1258,12 @@ class ApprovalQueue:
             return DecisionResult(in_memory=False, persisted=False,
                                   error='Native actions accept only once approvals')
         if request.sovereign_once:
-            from kestrel_sovereign.auth import caller_context_scope
+            from kestrel_sovereign.auth import CallerContext, caller_context_scope
+
+            if not isinstance(operator_caller, CallerContext):
+                return DecisionResult(in_memory=False, persisted=False,
+                                      error="This approval requires the Sovereign",
+                                      code=SOVEREIGN_AUTHORITY_REQUIRED)
             from kestrel_sovereign.security.host_authority import HostAuthorityError, require_sovereign_caller
 
             # Only the interactive approval endpoint supplies its own caller.
@@ -1006,7 +1272,8 @@ class ApprovalQueue:
                 with caller_context_scope(operator_caller):
                     require_sovereign_caller("This approval")
             except HostAuthorityError as error:
-                return DecisionResult(in_memory=False, persisted=False, error=str(error))
+                return DecisionResult(in_memory=False, persisted=False, error=str(error),
+                                      code=SOVEREIGN_AUTHORITY_REQUIRED)
         if request.once_only and approved and scope != "once":
             return DecisionResult(in_memory=False, persisted=False,
                                   error=("This request accepts only once approvals"

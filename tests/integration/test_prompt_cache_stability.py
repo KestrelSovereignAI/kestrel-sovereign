@@ -179,9 +179,9 @@ async def test_messages_prefix_stable_across_turns_with_different_retrieval():
     by design — conversation storage stays clean for memory retrieval and
     UI display.  It means on msgs_t2 the position that was "retrieved
     context + wrapped query" in msgs_t1 is now "wrapped query only" (no
-    retrieved context).  A separate follow-up could close that gap by
-    storing the sent form atomically; for #703 we accept that the cache
-    miss migrates one turn forward on every subsequent request.
+    retrieved context).  We accept that the cache miss migrates one turn
+    forward on every subsequent request: replaying the sent form instead
+    put another copy of the recalled text into history on every turn.
     """
     template = _load_user_prompt_template()
 

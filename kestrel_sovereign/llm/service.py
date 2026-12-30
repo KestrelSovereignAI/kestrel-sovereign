@@ -51,6 +51,7 @@ from .error_handling import (
     LLMProviderUnavailableError,
     LLMAllProvidersFailedError,
     attempt_route,
+    provider_error_text,
     stamp_attempt_route,
 )
 from .openai_adapter import OpenAIAdapter
@@ -86,7 +87,7 @@ from .invocation_context import (
     resolve_invocation_context,
 )
 from .constitutional_awareness import ConstitutionalAwarenessMixin
-from .remote_backend import REMOTE_ROUTE_NAME, BackendType, RemoteBackendMixin
+from .remote_backend import LEASE_IMAGE_STATEMENT, REMOTE_ROUTE_NAME, BackendType, RemoteBackendMixin
 from .image_transport import (
     ADAPTER_ATTACH,
     ATTRIBUTION_FIRST_CALL,
@@ -100,6 +101,7 @@ from .image_transport import (
     IMAGE_SENT_SOME,
     IMAGE_SENT_UNKNOWN,
     LEASE_MODEL_EVIDENCE,
+    LEASE_MODEL_STATEMENT,
     MODEL_DISCOVERED,
     NOT_SENT,
     PAYLOAD_CARRIES_IMAGE,
@@ -3268,7 +3270,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         return getattr(self, "_mandate_change_holder", None)
 
     @asynccontextmanager
-    async def mandate_change(self) -> AsyncIterator[None]:
+    async def mandate_change(self, *, settle_on_exit: bool = False) -> AsyncIterator[None]:
         """Hold the model mandate for one change, from planning to persistence.
 
         A model selection holds it around setting the mandate, and a privacy
@@ -3286,6 +3288,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         refuse any caller outside it. Not reentrant: the task holding it that
         asks again is a bug, and raises rather than waiting on itself; a task
         it started waits like any other.
+
+        A privacy transition also settles the writes it starts before releasing
+        the mandate. Their embedding-profile check borrows that invocation's
+        authority, which can expire immediately on return or withdrawal.
+        Ordinary selections retain their asynchronous persistence contract.
         """
         task = asyncio.current_task()
         if task is not None and getattr(self, "_mandate_change_task", None) is task:
@@ -3297,7 +3304,27 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             token = _MANDATE_CHANGE_HELD.set(holder)
             try:
                 await self._settle_preference_persistence()
-                yield
+                if not settle_on_exit:
+                    yield
+                    return
+                body_error = None
+                try:
+                    yield
+                except BaseException as exc:
+                    # Keep the original withdrawal or failure until the writer
+                    # has settled, including when both report native control.
+                    body_error = exc
+                try:
+                    await self._settle_preference_persistence()
+                except BaseException as writer_error:
+                    if body_error is None:
+                        raise
+                    raise execution_terminal_error(
+                        body_error, writer_error, retain_originals=True,
+                        isolate_control_originals=True, prefer_cancellation=True,
+                    )
+                if body_error is not None:
+                    raise body_error
             finally:
                 self._mandate_change_holder = None
                 self._mandate_change_task = None
@@ -6796,6 +6823,11 @@ No other text or formatting.
 
         errors = {}
         route_errors: list[BaseException] = []  # attempted routes only
+        # #2674 finding 4, #4729: an enforcing-audit turn's provider text (which
+        # can embed the withheld prompt / response body) reaches no log line,
+        # telemetry event or raised message of this walk, only its type. Bound
+        # to THIS context, never global state.
+        redact = getattr(invocation_context, "redact_content", False)
         for provider_index, provider in enumerate(available_providers):
             if not explicit_selection and self._skip_paid_fallback(
                 provider, available_providers, provider_index
@@ -6871,16 +6903,12 @@ No other text or formatting.
             except LLMProviderError as e:
                 if is_tool_execution_terminal_error(e):
                     raise
-                logger.warning(f"Provider {provider['name']} failed: {e}")
+                diagnostic = provider_error_text(e, redact=redact)
+                logger.warning(f"Provider {provider['name']} failed: {diagnostic}")
                 errors[provider['name']] = e
                 route_errors.append(e)
                 # Record the failed attempt as an event on the one
                 # logical-request span (opened by the public entry method).
-                # #2674 finding 4: thread the per-invocation redaction flag so an
-                # enforcing-audit turn records only the exception class, never the
-                # raw provider error text (which can embed the withheld prompt /
-                # response body). Bound to THIS context, never global state.
-                redact = getattr(invocation_context, "redact_content", False)
                 telemetry.record_llm_attempt_failure(
                     provider["name"], e, redact_content=redact,
                 )
@@ -6889,9 +6917,8 @@ No other text or formatting.
                     # The provider answered that the request itself is broken
                     # (400), so no other route receives it, as in
                     # generate_with_messages (#4726, rv-4726-1). Read from the
-                    # wrapper's own field, one level, never a cause chain; the
-                    # route is the loop's, since the wrapper names 'unknown'.
-                    diagnostic = type(rejected).__name__ if redact else str(rejected)
+                    # wrapper's own field, one level, never a cause chain.
+                    diagnostic = provider_error_text(rejected, redact=redact)
                     logger.error(
                         f"Provider {provider['name']} rejected request (400): {diagnostic}"
                     )
@@ -6919,13 +6946,13 @@ No other text or formatting.
                         "Configured routes exhausted in get_response: preferred "
                         "vendor %s route %s failed and every remaining route is "
                         "an unconfigured vendor. Error: %s",
-                        available_providers[0].get("vendor"), provider["name"], e,
+                        available_providers[0].get("vendor"), provider["name"], diagnostic,
                     )
                     exhausted = LLMServiceError(
                         f"Preferred route {provider['name']} failed and the "
                         f"only remaining routes are unconfigured vendors; "
                         f"refusing to silently swap vendors. "
-                        f"Underlying error: {e}"
+                        f"Underlying error: {diagnostic}"
                     )
                     # This too is an aggregate of every attempted route: its
                     # verdicts describe them all, not this route's error.
@@ -6937,7 +6964,7 @@ No other text or formatting.
         # and models a route cannot serve were not attempted), and whether an
         # attempt ended unfinished. Surfaces read the verdicts, never the
         # routes' errors behind them.
-        aggregate = LLMAllProvidersFailedError(errors)
+        aggregate = LLMAllProvidersFailedError(errors, redact=redact)
         state_aggregate_verdicts(aggregate, route_errors)
         raise aggregate from aggregate.declined_wait
 
@@ -7481,10 +7508,14 @@ No other text or formatting.
         The checks run in a fixed order and each is recorded on ``admission``
         as it passes. The first that fails raises :class:`VisionAdmissionRefused`
         naming it (#3712, rv-3712-2 and rv-3712-3a). The route check runs only
-        when the route declared capabilities. A managed lease has no
-        model-level vision evidence yet (#4698), so it is refused without
-        consulting the shared model cache (rv-3712-3). The caller confirms the
-        image is in the request it sends (:meth:`_admit_sent_images`).
+        when the route declared capabilities. A managed lease's model evidence
+        is its provider's statement on the READY lease the call pinned
+        (#4698, rv-4698-1), carried in ``capabilities`` under
+        :data:`~kestrel_sovereign.llm.remote_backend.LEASE_IMAGE_STATEMENT`:
+        no statement is refused as ``lease_model_evidence``, one that leaves
+        images out as ``lease_model_statement``. The shared model cache is
+        never consulted for a lease (rv-3712-3). The caller confirms the image
+        is in the request it sends (:meth:`_admit_sent_images`).
         """
         if not images:
             return messages
@@ -7514,7 +7545,11 @@ No other text or formatting.
             # the image itself, recording both on ``admission``.
             return messages
         if provider_name == REMOTE_ROUTE_NAME:
-            refuse(LEASE_MODEL_EVIDENCE)
+            stated = (capabilities or {}).get(LEASE_IMAGE_STATEMENT)
+            if stated is not True:
+                refuse(LEASE_MODEL_STATEMENT if stated is False else LEASE_MODEL_EVIDENCE)
+            admission.passed(LEASE_MODEL_STATEMENT)
+            return self._fold_images(adapter, messages, images, message_end=message_end)
         if self._discovered_model_supports_vision(provider_name, model) is not True:
             refuse(MODEL_DISCOVERED)
         admission.passed(MODEL_DISCOVERED)
@@ -7777,7 +7812,11 @@ No other text or formatting.
                 try:
                     model = self._scrub_auto(model_override) or remote_route.model
                     attempt = PromptAttempt(REMOTE_ROUTE_NAME, REMOTE_ROUTE_NAME, model)
-                    capabilities = {"supports_vision": "vision" in remote_route.capabilities}
+                    # The SDK binds a statement to the lease's own model; a
+                    # call that sends another model has none (#4698).
+                    capabilities = {"supports_vision": "vision" in remote_route.capabilities,
+                                    LEASE_IMAGE_STATEMENT: (
+                                        remote_route.accepts_image if model == remote_route.model else None)}
                     provider = {"name": REMOTE_ROUTE_NAME, "adapter": remote_route.adapter,
                                 "capabilities": capabilities}
                     admission = VisionAdmission() if images and require_images else None
@@ -7794,10 +7833,10 @@ No other text or formatting.
                             **({"capabilities": capabilities, "admission": admission} if require_images else {}),
                             message_end=image_end,
                         )
-                        # The gate refuses every visual call here until a
-                        # lease carries model-level vision evidence (#4698).
-                        # Admitting one must hold the attempt to its payload
-                        # and record it, as the provider walk below does.
+                        # An admitted lease attempt is held to its payload and
+                        # recorded, as the provider walk below is (#4698).
+                        if admission is not None:
+                            self._admit_sent_images(admission, attempt_messages)
                         dispatched = True
                         remote_response = await self._run_provider_attempt(
                             remote_route.adapter.get_response(
@@ -7821,6 +7860,7 @@ No other text or formatting.
                                 self._managed_remote_failure_message
                             ),
                             require_completion=True,
+                            image_admission=admission,
                         )
                         if prepared:
                             await prepared.accept()
@@ -7839,7 +7879,9 @@ No other text or formatting.
                 except Exception as exc:
                     if is_execution_control_error(exc):
                         raise
-                    self._raise_managed_remote_failure(exc)
+                    # A provider's 400 is its answer to the request: marked,
+                    # as the provider walk marks it (rv-4714-1, #4698).
+                    self._raise_managed_remote_failure(exc, report_rejection=True)
 
         if remote_route is not None:
             if tools is not None or response_format is not None:

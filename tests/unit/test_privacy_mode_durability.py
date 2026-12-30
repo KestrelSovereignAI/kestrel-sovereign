@@ -427,7 +427,8 @@ class _RecordingLLM:
         self._pref = dict(UNPINNED)
 
     @asynccontextmanager
-    async def mandate_change(self):
+    async def mandate_change(self, *, settle_on_exit=False):
+        assert settle_on_exit
         yield
 
 
@@ -863,7 +864,8 @@ async def test_mandate_is_persisted_before_the_transition_is_recorded_as_applied
     agent = await _component_agent(native_tool_effect_agent, db=_OrderedRows())
 
     @asynccontextmanager
-    async def mandate_change():
+    async def mandate_change(*, settle_on_exit=False):
+        assert settle_on_exit
         # The real change begins once earlier scheduled writes have landed.
         events.append("scheduled writes finished")
         yield
@@ -1985,6 +1987,58 @@ async def test_transition_waits_for_a_model_selection_still_being_persisted(
     async with _booted_agent(tmp_path) as agent:
         _assert_consistent(agent, PrivacyMode.PUBLIC)
         assert _mandate(agent) == CLOUD
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_privacy_transition_owns_its_embedding_check(tmp_path, monkeypatch, withdraw):
+    """The invocation may retire as soon as the transition returns or is cancelled."""
+    async with _booted_agent(tmp_path) as agent:
+        await _pin_cloud_mandate(agent)
+        await agent.set_privacy_mode_with_effects(PrivacyMode.ISOLATED)
+        service = agent.llm_service
+        await service.drain_preference_persistence()
+        conversation = agent._raw_storage.conversation
+        check = conversation.check_embedding_column_dimensions
+        entered, release = asyncio.Event(), asyncio.Event()
+        waiting, completed = asyncio.Event(), asyncio.Event()
+
+        async def held_dimension_check():
+            entered.set()
+            await release.wait()
+            result = await check()
+            completed.set()
+            return result
+
+        with monkeypatch.context() as patched:
+            patched.setattr(conversation, "check_embedding_column_dimensions", held_dimension_check)
+            _observe_waiting_to_change_the_mandate(patched, service, waiting)
+            transition = asyncio.create_task(
+                agent.set_privacy_mode_with_effects(PrivacyMode.NORMAL)
+            )
+            try:
+                await _first_of(asyncio.shield(transition), waiting.wait())
+                assert waiting.is_set(), "privacy transition left its writer behind"
+                await entered.wait()
+                if withdraw:
+                    transition.cancel()
+                    await asyncio.sleep(0)
+                assert not transition.done()
+                assert not completed.is_set()
+                assert service._get_mandate_lock().locked()
+            finally:
+                release.set()
+                await asyncio.gather(transition, return_exceptions=True)
+
+        if withdraw:
+            assert transition.cancelled()
+        else:
+            assert transition.result().applied
+        assert completed.is_set()
+        assert not service._preference_persistence_tasks
+        assert not service._get_mandate_lock().locked()
+        _assert_consistent(agent, PrivacyMode.NORMAL)
+        assert await _persisted_preference(agent) == CLOUD
 
 
 @pytest.mark.asyncio

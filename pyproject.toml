@@ -1,6 +1,6 @@
 [project]
 name = "kestrel_sovereign"
-version = "0.70.0"
+version = "0.70.1"
 description = "Kestrel Sovereign AI Agent Framework - Constitutional AI with cryptographic identity"
 readme = "README.md"
 requires-python = ">=3.11.5,<3.15"
@@ -124,7 +124,9 @@ dependencies = [
     # exceeds 64 KiB, up to 1 MiB (SDK #155).
     # 0.62.0 adds ChannelMessage's typed VerifiedSender, which from_dict strips
     # unless the caller names the scheme it accepts (SDK #168, #4586).
-    "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.62.0,<1",
+    # 0.63.0 adds InferenceModelStatement, a provider's statement of what a
+    # lease's served model accepts (SDK #172, #4698).
+    "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.63.0,<1",
     # Captured native action schemas use the fixed 2020-12 validator and an
     # explicit no-network reference registry before and after policy hooks.
     "jsonschema>=4.26.0",
@@ -372,7 +374,7 @@ phoenix = [
 # deploy feature still owns CloudRunProvider directly.
 cloud = [
     # The deploy lock's object store backends (#4412 L4).
-    "kestrel-sovereign-sdk[azure,gcs]>=0.62.0,<1",
+    "kestrel-sovereign-sdk[azure,gcs]>=0.63.0,<1",
     "google-cloud-run>=0.15.0",
     "azure-mgmt-appcontainers>=3.0.0",
     "azure-identity>=1.15.0",
@@ -474,6 +476,12 @@ norecursedirs = ["scripts", ".venv", "*.egg-info", ".git", "node_modules"]
 # imports phoenix, whose config creates ~/.phoenix in the real home folder at
 # pytest startup, before any conftest runs. No test uses it (#4695).
 addopts = "-x --tb=short -p no:phoenix"
+# pytest removes a passing test's tmp_path when the test ends, and keeps a
+# failing test's (its "failed" policy; pytest's documentation has the rest).
+# Its default keeps them all, and the unit tier's per-test SQLite files add
+# up: run serially in a 2 GiB scratch filesystem, it filled it a quarter of
+# the way through. With this the whole tier peaked at 885 MiB there.
+tmp_path_retention_policy = "failed"
 markers = [
     "native_postgres: Resolved native_pg fixture consumers; mandatory isolated PostgreSQL CI lane",
     "e2e: marks tests as end-to-end (slow)",

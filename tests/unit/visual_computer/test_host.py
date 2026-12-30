@@ -4,6 +4,7 @@ This verifies host registration/authority, not real Docker readiness. The parent
 composition separately exercises the concrete driver and worker boundary.
 """
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -21,15 +22,22 @@ KEY = "visual-host-test-only-key"
 AUTH = {"X-API-Key":KEY}
 
 
-@pytest_asyncio.fixture
-async def visual_host(harness, monkeypatch):
+@asynccontextmanager
+async def serve_visual_hosts(harness, monkeypatch, *, adapter=None, **config_changes):
+    """Serve two agents' visual features through the host's real router.
+
+    ``config_changes`` extend the feature's configuration and ``adapter``
+    replaces the harness adapter, so a test can change what the host
+    permits without a second copy of this setup.
+    """
     from kestrel_sovereign import server
+    adapter = harness.adapter if adapter is None else adapter
     monkeypatch.setenv("KESTREL_API_KEY", KEY)
     monkeypatch.setenv("KESTREL_A2A_TRANSPORT_ONLY", "false")
     config = {"enabled":True, "granted_actions":[a.value for a in VisualAction],
-        "providers":{"test-provider":{}}, "drivers":{"test-driver":{}}}
+        "providers":{"test-provider":{}}, "drivers":{"test-driver":{}}, **config_changes}
     monkeypatch.setattr(feature_module, "load_section", lambda section:{"visual_computer":config})
-    monkeypatch.setattr(feature_module, "construct_adapters", lambda **kwargs:({"test-provider":harness.adapter},{"test-driver":harness.adapter}))
+    monkeypatch.setattr(feature_module, "construct_adapters", lambda **kwargs:({"test-provider":adapter},{"test-driver":adapter}))
     agents = {}
     for name in ("kite", "other"):
         agent = PolicyHolder()
@@ -58,6 +66,12 @@ async def visual_host(harness, monkeypatch):
         server._unmount_feature_routers(app)
         app.router.lifespan_context = original_lifespan
         app.state.agent, app.state.agent_manager = original_agent, original_manager
+
+
+@pytest_asyncio.fixture
+async def visual_host(harness, monkeypatch):
+    async with serve_visual_hosts(harness, monkeypatch) as served:
+        yield served
 
 
 def path(name="kite"):

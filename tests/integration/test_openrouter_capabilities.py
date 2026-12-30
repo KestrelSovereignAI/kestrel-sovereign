@@ -16,12 +16,9 @@ Run with: uv run pytest tests/integration/test_openrouter_capabilities.py -v
 import os
 import json
 import pytest
-from dotenv import load_dotenv
 
 from tests.utils.override_writers import as_operator
 
-# Load .env before checking for keys
-load_dotenv()
 
 # Skip all tests if OpenRouter key not available
 pytestmark = pytest.mark.skipif(

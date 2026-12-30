@@ -11,7 +11,6 @@ from kestrel_sdk.channels.webhook import (
     CHANNEL_ACCEPTED,
     CHANNEL_PREPARE,
     AcceptedReply,
-    IncomingText,
 )
 from kestrel_sdk.isolated_feature import ProtocolError, SubprocessIsolatedFeatureClient
 from kestrel_sdk.spending import Expense
@@ -105,7 +104,7 @@ async def dispatch_next(inbox: PrivateInbox, sender: ChannelSender, execution) -
             if work.state in ("generating", "sending"):
                 raise TurnRefused("Unresolved claim after restart")
             async with execution(work) as generate:
-                if isinstance(work.turn.event, IncomingText) and work.state == "queued":
+                if work.turn.requires_model and work.state == "queued":
                     await generate()
                 await sender.send(work)
         except (

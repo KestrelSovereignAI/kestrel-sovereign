@@ -7,6 +7,7 @@ Extracted from ContextManager to improve modularity and maintainability.
 
 import logging
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.storage.session_grouping import shared_session_id
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
@@ -135,8 +136,9 @@ class ConversationManager:
                 reseeds that session (e.g. openai:plan thread reset, #1844
                 Stage 2) sees the summary in the session-filtered history rather
                 than a marker written under an implicit/different session. When
-                ``None`` (e.g. the global ``!compact``), behaviour is unchanged:
-                compact across the agent's full history.
+                ``None`` (e.g. the global ``!compact``), compact across the
+                agent's full history. The marker is then filed in the session
+                the compacted messages share, if they share one.
             attribution_session_id: Span attribution ONLY (#2940) — the turn
                 that ASKED for the compaction, for callers whose compaction is
                 deliberately global. ``session_id`` cannot carry that fact: it
@@ -299,9 +301,10 @@ SUMMARY:"""
                     metadata=compaction_marker["metadata"],
                     # Tag the marker to the SAME session being reseeded so it
                     # appears in the session-filtered history (#1844 Stage 2).
-                    # None preserves the legacy implicit-session behaviour for
-                    # global !compact.
-                    session_id=session_id,
+                    # A global compaction names none, so the marker goes where
+                    # its messages are. When they share no session, None keeps
+                    # the implicit-session rule, which follows the newest row.
+                    session_id=session_id or shared_session_id(messages_to_compact),
                 )
 
                 # Recover the marker's id by its per-call UUID (race-free vs.
@@ -769,7 +772,8 @@ SUMMARY:"""
                 was requested from, so its ``llm.generate`` span lands in that
                 turn's Timeline band. Unlike ``compact_session``'s parameter of
                 the same name this does NOT scope the work: which messages get
-                summarized is decided solely by ``message_ids``.
+                summarized, and so which session the summary is filed in, is
+                decided solely by ``message_ids``.
 
         Returns:
             Result dict with summary and stats
@@ -889,7 +893,8 @@ SUMMARY:"""
             await conv_store.add_conversation(
                 role="system",
                 content=f"[SUMMARY of {len(summarizable)} messages]\n\n{summary_text}",
-                metadata=summary_meta
+                metadata=summary_meta,
+                session_id=shared_session_id(summarizable),
             )
 
             # Recover the marker's id by its per-call UUID (race-free vs.

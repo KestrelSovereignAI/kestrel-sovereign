@@ -1,9 +1,9 @@
 """Integration test: Anthropic cache_control works end-to-end (issue #705).
 
-Requires ``ANTHROPIC_API_KEY`` in env (or ``.env`` — auto-loaded via
-python-dotenv).  Skipped in CI unless the key is present; useful
-locally to confirm the cache hints are actually landing and the server
-reports cache_read_input_tokens on turn 2.
+Requires ``ANTHROPIC_API_KEY`` in the environment or in the test settings
+file (``.env.test``; see ``.env.test.example``). Skipped in CI unless the
+key is present; useful locally to confirm the cache hints are actually
+landing and the server reports cache_read_input_tokens on turn 2.
 
 The cache-hit tests use a long system prompt that exceeds the cache minimum
 for Sonnet 5.5 and Opus 4.8. If overriding the benchmark model, use one with
@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import os
 import sys
-from pathlib import Path
 from typing import Any, Dict, List
 
 import anthropic
@@ -26,15 +25,6 @@ from scripts.bench_prompt_cache_providers import (
     anthropic_bench_options,
     resolve_anthropic_bench_model,
 )
-
-# Auto-load .env so running this file directly picks up ANTHROPIC_API_KEY.
-try:
-    from dotenv import load_dotenv as _load_dotenv
-    _env = Path(__file__).resolve().parents[2] / ".env"
-    if _env.exists():
-        _load_dotenv(_env, override=False)
-except ImportError:
-    pass
 
 PADDING = "\n".join(
     f"- Reminder {i}: be helpful and consistent across turns."
@@ -193,9 +183,8 @@ async def test_anthropic_cache_compounds_across_three_turns_with_two_history_mar
     ``messages[-2]`` at T2. This test controls for that by constructing
     T3's messages as ``messages_t2 + [assistant_t2, user_t3]`` so the
     shared prefix is literally identical bytes. In the live application,
-    that invariant is upheld by the atomic-storage contract
-    (``metadata.sent_form=True`` on user rows —
-    see ``agent/context_builder.py`` and ``agent/streaming.py``).
+    both are history rows, which replay with the same bytes on every turn
+    (``conversation_speakers.project_conversation_message``).
 
     If T3 read == T2 read: either the [-4] marker is missing or the
     bytes at [-4] of T3 don't match [-2] of T2. Investigate prefix

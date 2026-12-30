@@ -19,10 +19,16 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict
 
-from kestrel_sovereign.features.base import Feature, tool
-from kestrel_sovereign.features.storage_access import resolve_feature_database
 from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
+
+from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.features.base import Feature, tool
+from kestrel_sovereign.features.storage_access import (
+    resolve_audit_binding,
+    resolve_feature_database,
+    resolve_scoped_agent_did,
+)
 
 from .metrics import (
     ContextPressureCalculator,
@@ -73,7 +79,7 @@ class WellnessFeature(Feature):
         self._db = resolve_feature_database(self.agent)
 
         # Agent identity (DID is the canonical source of truth)
-        self._agent_id = self.agent.did
+        self._agent_id = resolve_scoped_agent_did(self.agent)
 
         # Create wellness_checkpoints table
         if self._db:
@@ -97,6 +103,8 @@ class WellnessFeature(Feature):
                 )
                 logger.info("WellnessFeature initialized")
             except Exception as e:
+                if is_execution_control_error(e):
+                    raise
                 logger.warning(f"WellnessFeature: could not create table: {e}")
 
         # Initialize calculators
@@ -130,11 +138,12 @@ class WellnessFeature(Feature):
         failed_dimensions: list[str] = []
 
         # 1. Constitutional Friction
+        store, owner_scope = resolve_audit_binding(self.agent, self._agent_id)
         try:
-            metrics["constitutional_friction"] = await self._friction.measure(
-                self._db, self._agent_id
-            )
+            metrics["constitutional_friction"] = await self._friction.measure(store)
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"Friction calculator error: {e}")
             metrics["constitutional_friction"] = {
                 "friction_rate": 0.0,
@@ -148,6 +157,8 @@ class WellnessFeature(Feature):
                 self.agent
             )
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"Context pressure calculator error: {e}")
             metrics["context_pressure"] = {"pressure": 0.0, "error": str(e)}
             failed_dimensions.append("context_pressure")
@@ -158,6 +169,8 @@ class WellnessFeature(Feature):
                 self._db, self._agent_id
             )
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"Interaction depth calculator error: {e}")
             metrics["interaction_depth"] = {"depth_score": 0.0, "error": str(e)}
             failed_dimensions.append("interaction_depth")
@@ -168,6 +181,8 @@ class WellnessFeature(Feature):
                 self._db, self._agent_id
             )
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"Session continuity calculator error: {e}")
             metrics["session_continuity"] = {
                 "continuity_score": 0.0,
@@ -181,6 +196,8 @@ class WellnessFeature(Feature):
                 self._db, self._agent_id
             )
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"Memory health calculator error: {e}")
             metrics["memory_health"] = {"health_score": 0.0, "error": str(e)}
             failed_dimensions.append("memory_health")
@@ -203,7 +220,7 @@ class WellnessFeature(Feature):
                     """,
                     (
                         checkpoint_id,
-                        self._agent_id,
+                        owner_scope,
                         json.dumps(metrics),
                         overall,
                         now,
@@ -211,6 +228,8 @@ class WellnessFeature(Feature):
                 )
                 checkpoint_saved = True
             except Exception as e:
+                if is_execution_control_error(e):
+                    raise
                 logger.warning(f"Failed to save wellness checkpoint: {e}")
 
         data = {
@@ -277,6 +296,7 @@ class WellnessFeature(Feature):
         if not self._db:
             return ToolResult.failed(error="Database not available")
 
+        _, owner_scope = resolve_audit_binding(self.agent, self._agent_id)
         try:
             exists = await self._db.table_exists("wellness_checkpoints")
             if not exists:
@@ -293,7 +313,7 @@ class WellnessFeature(Feature):
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (self._agent_id, limit_val),
+                (owner_scope, limit_val),
             )
 
             checkpoints = []
@@ -335,6 +355,8 @@ class WellnessFeature(Feature):
             )
 
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"Failed to get wellness history: {e}")
             return ToolResult.failed(error=str(e))
 
@@ -359,6 +381,7 @@ class WellnessFeature(Feature):
         if not self._db:
             return ToolResult.failed(error="Database not available")
 
+        _, owner_scope = resolve_audit_binding(self.agent, self._agent_id)
         try:
             exists = await self._db.table_exists("wellness_checkpoints")
             if not exists:
@@ -379,7 +402,7 @@ class WellnessFeature(Feature):
                 WHERE agent_id = ?
                 ORDER BY created_at ASC
                 """,
-                (self._agent_id,),
+                (owner_scope,),
             )
 
             checkpoints = []
@@ -392,7 +415,7 @@ class WellnessFeature(Feature):
                 checkpoints.append(
                     {
                         "id": row[0],
-                        "agent_id": row[1],
+                        "agent_id": self._agent_id,
                         "overall_score": row[2],
                         "dimensions": metrics,
                         "created_at": row[4],
@@ -410,6 +433,8 @@ class WellnessFeature(Feature):
             )
 
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"Failed to export wellness data: {e}")
             return ToolResult.failed(error=str(e))
 

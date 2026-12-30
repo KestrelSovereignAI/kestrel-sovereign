@@ -12,7 +12,9 @@ from kestrel_sovereign.services.private_channel import (
     PrivateRoute,
     TurnRefused,
 )
+from kestrel_sovereign.services.sponsor_budget import BudgetConflict, SponsorBudget
 from tests.integration import test_sponsor_budget
+from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 
 ledger = test_sponsor_budget.ledger
 native_pg = test_sponsor_budget.native_pg
@@ -44,19 +46,137 @@ async def channel(ledger):
 
     key = os.urandom(32)
 
-    def restart(policy=None):
+    def restart(policy=None, *, rate=None, confirm=False):
+        async def notice(conn, event, kind):
+            assert isinstance(event, IncomingText) and event.text == "[redacted]"
+            route = await resolve(conn, event)
+            if kind == "welcome" and route:
+                return route, "Welcome"
+
         return PrivateInbox(
             pool=pool,
             account="channel",
             sponsor_policy=policy,
             key=key,
             resolve=resolve,
+            resolve_notice=notice if confirm else None,
             quote=CostCeiling(100, 20, 5),
             window=window,
-            budget=budget,
+            budget=budget if rate is None else SponsorBudget(budget.campaign, delivery_rate_micros=rate),
         )
 
     return restart
+
+
+async def test_control_notice_one_delivery_without_inference(channel):
+    from asyncio import gather
+
+    from kestrel_sovereign.services.channel_runtime import generate_private_reply
+    from kestrel_sovereign.services.private_channel import DeliveryNotice
+
+    box = channel(confirm=True)
+    operation = b"n" * 32
+    incoming = IncomingText(
+        peer="one", timestamp=1, message_id="private", text="private command"
+    )
+    notice = DeliveryNotice(kind="welcome", expires_at=box.window.ends_at)
+
+    async def accept():
+        async with box.pool.acquire() as conn, conn.transaction():
+            return await box.observe(conn, operation) and await box.enqueue(
+                conn, operation, incoming, notice=notice
+            )
+
+    assert sorted(await gather(accept(), accept())) == [False, True]
+    async with box.next() as work:
+        assert work.turn.quote == CostCeiling(0, 20, 5)
+        assert "private command" not in work.turn.model_dump_json()
+        assert not work.turn.requires_model
+        assert work.reply("not media").text == "Welcome"
+        with pytest.raises(TurnRefused, match="No private text turn"):
+            await generate_private_reply(work, None, channel="synthetic")
+        with pytest.raises(TurnRefused):
+            await work.claim(Expense.MODEL)
+        with pytest.raises(TurnRefused):
+            await work.generated("replacement")
+    async with channel().next() as work:
+        with pytest.raises(TurnRefused):
+            await work.claim(Expense.DELIVERY)
+    async with channel(confirm=True).next() as work:
+        await work.claim(Expense.DELIVERY)
+        await work.accepted(b"once")
+        async with work.conn.transaction():
+            assert await box.delivered(work.conn, b"once")
+            assert not await box.delivered(work.conn, b"once")
+            snapshot = await box.budget.snapshot(work.conn)
+            assert (snapshot.held, snapshot.committed) == (0, 25)
+            assert not await work.conn.fetchval(
+                "SELECT count(*) FROM kestrel_sponsor_expenses WHERE component='model'"
+            )
+
+
+async def test_control_notice_keeps_first_real_turn_in_order(channel):
+    from kestrel_sovereign.services.private_channel import DeliveryNotice
+
+    box = channel(confirm=True)
+    info = {"peer": "one", "timestamp": 1, "message_id": "m"}
+    text = IncomingText(**info, text="private command")
+    notice = DeliveryNotice(kind="welcome", expires_at=box.window.ends_at)
+    async with box.pool.acquire() as conn, conn.transaction():
+        for key, event, request in [
+            (b"a", UnsupportedMedia(**info), notice),
+            (b"b", text, notice.model_copy(update={"kind": "unknown"})),
+        ]:
+            assert await box.observe(conn, key * 32)
+            assert not await box.enqueue(conn, key * 32, event, notice=request)
+        assert await box.observe(conn, b"c" * 32)
+        assert await box.enqueue(conn, b"c" * 32, text, notice=notice)
+    assert await submit(box, b"d", "one")
+    async with box.next() as first:
+        assert first.reply("unused").text == "Welcome"
+        async with channel(confirm=True).next() as blocked:
+            assert blocked is None
+        await first.claim(Expense.DELIVERY)
+        await first.accepted(b"receipt")
+    async with channel(confirm=True).next() as second:
+        assert second.turn.route.session == first.turn.route.session
+        assert second.turn.requires_model and second.turn.event.text == "private-one"
+        await second.claim(Expense.MODEL)
+        await second.generated("Hello")
+        assert second.reply("unused").text == "Hello"
+
+
+@pytest.mark.parametrize("loss", ["generation", "pause", "withdrawal", "expiry"])
+async def test_control_notice_refuses_changed_authority(channel, loss):
+    from datetime import UTC, datetime, timedelta
+
+    from kestrel_sovereign.services.private_channel import DeliveryNotice
+
+    box = channel(confirm=True)
+    operation = b"n" * 32
+    event = IncomingText(peer="one", timestamp=1, message_id="m", text="sensitive")
+    expiry = datetime.now(UTC) + timedelta(seconds=1) if loss == "expiry" else box.window.ends_at
+    async with box.pool.acquire() as conn, conn.transaction():
+        assert await box.observe(conn, operation)
+        assert await box.enqueue(
+            conn, operation, event, notice=DeliveryNotice(kind="welcome", expires_at=expiry)
+        )
+    async with box.next() as work:
+        assert work.reply("media").text == "Welcome"
+        async with box.pool.acquire() as conn, conn.transaction():
+            if loss == "generation":
+                await conn.execute("UPDATE bindings SET generation=2")
+            elif loss == "pause":
+                await box.budget.pause(conn)
+            elif loss == "withdrawal":
+                await box.forget(conn, work.turn.route.session)
+            else:
+                await conn.execute("SELECT pg_sleep_until($1)", expiry)
+        with pytest.raises(TurnRefused):
+            await work.claim(Expense.DELIVERY)
+        await work.discard()
+        status = await box.budget.snapshot(work.conn)
+        assert status.held == status.committed == 0
 
 
 async def submit(box, key, peer, media=False):
@@ -145,6 +265,67 @@ async def test_media_early_receipt_and_ambiguous_claim(channel):
         assert work is None
 
 
+@pytest.mark.parametrize("rate", [0, 7])
+@pytest.mark.parametrize("early", [False, True])
+async def test_confirmed_delivery_rate_keeps_the_hold_until_matching_evidence(channel, rate, early):
+    box = channel(rate=rate)
+    assert await submit(box, b"a", "one", media=True)
+    async with box.next() as work:
+        assert work.turn.model_dump()["delivery_rate_micros"] == rate
+        await work.claim(Expense.DELIVERY)
+        with pytest.raises(TurnRefused):
+            await work.claim(Expense.DELIVERY)
+        if early:
+            async with work.conn.transaction():
+                assert not await box.delivered(work.conn, b"receipt")
+        reserved = await box.budget.snapshot(work.conn)
+        assert (reserved.held, reserved.committed) == (20, 5)
+        await work.accepted(b"receipt")
+    # A receipt-only worker need not know which rate applied at dispatch.
+    cold = channel()
+    async with box.pool.acquire() as conn, conn.transaction():
+        if not early:
+            assert not await cold.delivered(conn, b"wrong")
+            assert (await box.budget.snapshot(conn)).held == 20
+            assert await cold.delivered(conn, b"receipt")
+        assert not await cold.delivered(conn, b"receipt")
+        status = await box.budget.snapshot(conn)
+        assert (status.held, status.committed) == (0, 5 + rate)
+        assert await conn.fetchval("SELECT state FROM kestrel_private_inbox") == "delivered"
+        assert await box.budget.audit_statement(
+            conn, fixed_micros=0,
+            charges={(b"a" * 32, Expense.DELIVERY): rate, (b"a" * 32, Expense.OVERHEAD): 5},
+        )
+        with pytest.raises(BudgetConflict, match="Conflicting settlement"):
+            await box.budget.reconcile(conn, b"a" * 32, Expense.DELIVERY, 20)
+        assert not await box.budget.audit_statement(
+            conn, fixed_micros=0,
+            charges={(b"a" * 32, Expense.DELIVERY): 20, (b"a" * 32, Expense.OVERHEAD): 5},
+        )
+        assert (await box.budget.snapshot(conn)).paused
+
+
+async def test_explicit_rate_requires_valid_bounds_and_cannot_reprice_paid_work(channel):
+    for rate in (-1, False, 21):
+        with pytest.raises(ValueError):
+            channel(rate=rate)
+    box = channel()
+    assert await submit(box, b"a", "one", media=True)
+    free = channel(rate=0)
+    async with free.next() as work:
+        # Existing paid turns remain readable by a prior host on rollback.
+        assert "delivery_rate_micros" not in work.turn.model_dump()
+        with pytest.raises(TurnRefused):
+            await work.claim(Expense.DELIVERY)
+    async with box.next() as work:
+        await work.claim(Expense.DELIVERY)
+        await work.accepted(b"receipt")
+        async with work.conn.transaction():
+            assert await free.delivered(work.conn, b"receipt")
+            assert not await box.delivered(work.conn, b"receipt")
+            assert (await box.budget.snapshot(work.conn)).committed == 25
+
+
 async def test_discard_releases_only_unclaimed_after_offline_deletion(channel):
     box = channel()
     assert await submit(box, b"a", "one")
@@ -188,7 +369,8 @@ async def test_rollback_and_erasure_after_acceptance(channel):
 
 @pytest.mark.parametrize("approve", [True, False])
 @pytest.mark.parametrize("early", [None, b"receipt", b"wrong"])
-async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channel, approve, early):
+@pytest.mark.parametrize("rate", [None, 0])
+async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channel, approve, early, rate):
     import time
     from datetime import timedelta
 
@@ -201,7 +383,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
         record_selection,
     )
 
-    box = channel()
+    box = channel(rate=rate)
     queue = ApprovalQueue()
     policy = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=30), 0.05)
     assert await submit(box, b"a", "one")
@@ -209,7 +391,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
         await work.claim(Expense.MODEL)
 
         async def notify(request):
-            assert not await queue.submit_decision(request.id, True, "always")
+            assert not await queue.submit_decision(request.id, True, "always", operator_caller=SOVEREIGN_DECIDER)
             prompt = ApprovalPrompt(work, policy, request, request.tool_name)
             reply = prompt.reply("")
             await prompt.claim(Expense.DELIVERY)
@@ -225,7 +407,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
                     in_reply_to="original",
                     choice_id=reply.buttons[index].choice_id,
                 )
-                replica = channel()
+                replica = channel(rate=rate)
                 async with replica.pool.acquire() as conn, conn.transaction():
                     selected = await record_selection(replica, conn, event, receipt)
                     assert await conn.fetchval(
@@ -249,7 +431,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
             async with work.conn.transaction():
                 assert await DeliveryEvidence(box.budget, box.account).delivered(work.conn, b"receipt")
                 assert not await box.delivered(work.conn, b"receipt")
-            assert (await box.budget.snapshot(work.conn)).committed == 30
+            assert (await box.budget.snapshot(work.conn)).committed == (30 if rate is None else 10)
 
         with queue.channel_approvals(ChannelListener(notify, 5)):
             result = await queue.request_approval("TaskFeature", "list_my_tasks", {}, timeout=5)

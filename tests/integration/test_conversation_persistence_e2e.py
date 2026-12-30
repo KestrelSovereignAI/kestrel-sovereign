@@ -9,11 +9,8 @@ from fastapi.testclient import TestClient
 import sys
 import os
 from pathlib import Path
-from dotenv import load_dotenv
 
-# Load .env from project root FIRST (before importing server)
 project_root = Path(__file__).parent.parent.parent
-load_dotenv(project_root / ".env")
 
 sys.path.insert(0, str(project_root))
 from server import app

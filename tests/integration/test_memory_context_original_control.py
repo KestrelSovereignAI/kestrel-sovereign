@@ -81,6 +81,7 @@ async def test_actual_memory_context_keeps_original_native_read_control(
                 {"memory_min_score": 0, "memory_min_relevance": 0},
                 include_memories=True,
                 trivial_turn=False,
+                max_tokens=512,
             )
     except BaseException as error:
         failure = error

@@ -60,6 +60,10 @@ from kestrel_sovereign.a2a.stores.unified.observability_store import (
     infer_tool_result_status,
     tool_result_size_bytes,
 )
+from kestrel_sovereign.agent.context_stages import (
+    ClippedQuestion, PinnedSummary, fit_latest_reply, latest_exchange, opens_exchange,
+    prune_around_pinned_summary, settle_opening,
+)
 from kestrel_sovereign.agent.direct_tool_arguments import (
     ToolArgumentRewriteError,
     hook_rewrite_argument_error,
@@ -1457,6 +1461,7 @@ class OrchestratorEngineMixin:
         request: Optional[str] = None,
         images: Optional[list[bytes]] = None,
         prepare_attempt=None,
+        note_call=None,
     ) -> Union[str, LLMResponse]:
         """Give the model one more step when it narrates continuing but emits no tool call.
 
@@ -1509,6 +1514,7 @@ class OrchestratorEngineMixin:
                 if request_id else None
             ),
             invocation_context=invocation_context,
+            note_call=note_call,
             **({"images": images, "require_images": False} if images else {}),
             **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
         )
@@ -1675,6 +1681,7 @@ class OrchestratorEngineMixin:
         self,
         *,
         executor_session_id: Optional[str],
+        note_call: Optional[Callable[[list], None]] = None,
         **call_kwargs: Any,
     ) -> Union[str, LLMResponse]:
         """``llm_service.generate_with_messages`` under the turn's inactivity bound.
@@ -1684,6 +1691,8 @@ class OrchestratorEngineMixin:
         premature-yield repair all go through here, so none can hold the turn
         lock indefinitely. The call's inline tool executor, built for
         ``executor_session_id``, suspends the bound while a tool runs.
+
+        ``note_call`` is told the messages of a call that the model answered.
         """
         from kestrel_sovereign.tools.effect_journal import tool_input_suspension
         watchdog = LLMCallWatchdog.for_call(
@@ -1693,7 +1702,7 @@ class OrchestratorEngineMixin:
             streaming=False,
         )
         try:
-            return await watchdog.call(self.llm_service.generate_with_messages(
+            response = await watchdog.call(self.llm_service.generate_with_messages(
                 tool_executor=self._make_inline_tool_executor(
                     executor_session_id, watchdog=watchdog,
                 ),
@@ -1707,10 +1716,14 @@ class OrchestratorEngineMixin:
                 self, exc, session_id=call_kwargs.get("session_id"),
             )
             raise
+        if note_call is not None:
+            note_call(call_kwargs["messages"])
+        return response
 
     async def _stream_with_tool_detection_bounded(
         self,
         watchdog: LLMCallWatchdog,
+        note_call: Optional[Callable[[list], None]] = None,
         **call_kwargs: Any,
     ) -> AsyncIterator[Any]:
         """``llm_service.stream_with_tool_detection`` under ``watchdog``.
@@ -1719,7 +1732,8 @@ class OrchestratorEngineMixin:
         the turn's first streamed call and each tool-loop follow-up go through
         here, bounded by the same inactivity watchdog (#3552), and a call that
         raises is settled by :meth:`_settle_failed_generation` before the
-        error reaches the turn.
+        error reaches the turn. ``note_call`` is told the messages of a call
+        at its first output.
         """
         from kestrel_sovereign.tools.effect_journal import tool_input_suspension
         try:
@@ -1727,6 +1741,9 @@ class OrchestratorEngineMixin:
                 self.llm_service.stream_with_tool_detection(**call_kwargs)
             )) as stream:
                 async for item in stream:
+                    if note_call is not None:
+                        note_call(call_kwargs["messages"])
+                        note_call = None
                     yield item
         except Exception as exc:
             suspension = tool_input_suspension(exc)
@@ -4309,9 +4326,9 @@ class OrchestratorEngineMixin:
 
         Returns ``(messages, history_ids)``. ``history_ids`` identifies the
         replayed rows by object identity so the prefix bounds can be
-        RE-derived on every pass (see :meth:`_prefix_bounds`) rather than
-        computed once here — a tool turn can prune between iterations, which
-        shifts every seed-time index.
+        RE-derived for every list (see :meth:`_prefix_bounds`) rather than
+        computed once here — a prune can shed some of them, which shifts
+        every seed-time index.
         """
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
@@ -4349,10 +4366,9 @@ class OrchestratorEngineMixin:
     ) -> tuple[int, int]:
         """Derive ``(protected_prefix, history_len)`` for the CURRENT array.
 
-        Must be recomputed before every prune, not cached from seed time. A
-        multi-iteration tool turn prunes between iterations, and a prune that
-        sheds replayed history shortens ``messages`` — so a seed-time
-        ``protected_prefix`` would, on the next pass, reach past the current
+        Must be recomputed for every list, not cached from seed time. A prune
+        that sheds replayed history returns a shorter list — so a seed-time
+        ``protected_prefix`` would, in that list, reach past the current
         user turn and misclassify this turn's own tool exchange as sheddable
         history. That could drop the live request or an assistant ``tool_use``
         while leaving its ``tool_result`` orphaned, which providers reject
@@ -4362,7 +4378,9 @@ class OrchestratorEngineMixin:
         own dicts and the prune only ever drops or replaces whole entries, never
         rewrites a replayed row in place.
         """
-        history_len = sum(1 for m in messages if id(m) in history_ids)
+        # A newly rendered clip took a replayed row's place and therefore
+        # has a different identity. It must never displace the live turn.
+        history_len = sum(1 for m in messages if id(m) in history_ids or isinstance(m, ClippedQuestion))
         return 1 + history_len + (1 if has_user_message else 0), history_len
 
     async def _handle_orchestrator_response(
@@ -4380,6 +4398,7 @@ class OrchestratorEngineMixin:
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         continuation_user_content: Optional[str] = None,
         prepare_attempt=None,
+        note_call=None,
     ) -> str:
         """Run the non-streaming loop behind a completed-effect Stop fence."""
 
@@ -4401,6 +4420,7 @@ class OrchestratorEngineMixin:
                 conversation_history=conversation_history,
                 continuation_user_content=continuation_user_content,
                 prepare_attempt=prepare_attempt,
+                note_call=note_call,
             )
         except asyncio.CancelledError as error:
             state = current_invocation_effect_checkpoint()
@@ -4436,6 +4456,7 @@ class OrchestratorEngineMixin:
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         continuation_user_content: Optional[str] = None,
         prepare_attempt=None,
+        note_call=None,
     ) -> str:
         """
         Handle the orchestrator's response, executing any tool calls.
@@ -4482,8 +4503,9 @@ class OrchestratorEngineMixin:
                 # helper appends another exchange and calls the provider WITHOUT
                 # pruning. Size it here or a near-budget turn overflows on the
                 # repair call (codex review r5).
+                sent = messages
                 if prepare_attempt is None:
-                    messages = OrchestratorEngineMixin._prune_repair_messages(
+                    sent = OrchestratorEngineMixin._prune_repair_messages(
                         self, messages, feature_tools, history_ids,
                         bool(continuation_user_content or user_message),
                         effective_model, invocation_context=invocation_context,
@@ -4491,8 +4513,9 @@ class OrchestratorEngineMixin:
                 response = await self._repair_premature_turn_yield(
                     response=response,
                     request=continuation_user_content or user_message,
-                    messages=messages,
+                    messages=sent,
                     tools=feature_tools,
+                    note_call=note_call,
                     force_local_only=force_local_only,
                     effective_model=effective_model,
                     session_id=session_id,
@@ -4556,25 +4579,28 @@ class OrchestratorEngineMixin:
 
             # Continue conversation with tool results
             all_tools = self._build_all_tools()
-            # Re-derive on every pass: a prior iteration's prune may have
-            # shed replayed history, shifting all seed-time indexes (#2841).
+            # ``messages`` keeps the whole turn, and every pass is pruned from
+            # it. A later pass can drop the pinned summary, and then sends the
+            # older messages again that an earlier pass dropped for it.
+            sent = messages
             if prepare_attempt is None:
                 protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
                     messages, history_ids, bool(continuation_user_content or user_message)
                 )
-                messages = self._prune_orchestrator_messages(
+                sent = self._prune_orchestrator_messages(
                     messages, all_tools, protected_prefix=protected_prefix,
                     history_len=history_len, model=effective_model,
                 )
 
-            logging.info(f"[ORCHESTRATOR] Calling LLM with {len(messages)} messages, {len(all_tools)} tools")
+            logging.info(f"[ORCHESTRATOR] Calling LLM with {len(sent)} messages, {len(all_tools)} tools")
             # #2614: propagate the caller's explicit invocation_context (if
             # any) so each tool-loop continuation keeps the original turn's
             # correlation identity for metering/tracing.
             response = await OrchestratorEngineMixin._generate_with_messages_bounded(
                 self,
                 executor_session_id=session_id,
-                messages=messages,
+                note_call=note_call,
+                messages=sent,
                 tools=all_tools or None,
                 force_local_only=force_local_only,
                 model_override=effective_model,
@@ -4599,8 +4625,9 @@ class OrchestratorEngineMixin:
                     response = await self._repair_premature_turn_yield(
                         response=response,
                         request=continuation_user_content or user_message,
-                        messages=messages,
+                        messages=sent,
                         tools=all_tools,
+                        note_call=note_call,
                         force_local_only=force_local_only,
                         effective_model=effective_model,
                         session_id=session_id,
@@ -4848,31 +4875,44 @@ class OrchestratorEngineMixin:
         # ``protected``) are structural and never dropped.
         if history_len and measure_messages(protected + middle) > message_budget:
             head = protected[:1]
-            history = list(protected[1:1 + history_len])
-            tail = list(protected[1 + history_len:])
-            shed = 0
-            while history and (
-                measure_messages(head + history + tail + middle) > message_budget
-            ):
-                history.pop(0)
-                shed += 1
-            if shed:
-                # A shed cuts mid-exchange: dropping a user row while keeping
-                # its assistant reply leaves the replayed span opening on a
-                # detached answer with no question. Anthropic's conversion path
-                # does not repair that, and providers reject a leading
-                # assistant turn outright. Advance to the next user boundary
-                # (codex review, #2841).
-                while history and history[0].get("role") != "user":
+            replayed = protected[1:1 + history_len]
+            slot = replayed[0] if isinstance(replayed[0], PinnedSummary) else None
+            replayed = replayed[slot is not None:]
+            tail = protected[1 + history_len:]
+
+            def newest_that_fit(pinned) -> tuple[list, bool]:
+                """The newest messages that fit beside ``pinned``, and whether all of it fits."""
+                lead = head + ([] if pinned is None else [pinned])
+
+                def fits(history) -> bool:
+                    return measure_messages(lead + history + tail + middle) <= message_budget
+
+                history = list(replayed)
+                while history and not fits(history):
                     history.pop(0)
-                    shed += 1
+                # A shed cuts mid-exchange (codex review, #2841).
+                settle_opening(
+                    history, cut=len(history) < len(replayed), after_slot=pinned is not None)
+                history = fit_latest_reply(
+                    history, exchange, after_slot=pinned is not None, fits=fits)
+                return history, fits(history)
+
+            exchange = latest_exchange(replayed, lambda message: getattr(
+                message, "opens_exchange", opens_exchange(message)))
+            kept, history = prune_around_pinned_summary(slot, exchange, newest_that_fit)
+            if kept is not slot:
+                logging.warning(
+                    "[ORCHESTRATOR] Context pressure — left the pinned summary "
+                    "out of the continuation.")
+            shed = len(replayed) - len(history)
+            if shed:
                 logging.warning(
                     "[ORCHESTRATOR] Context pressure — dropped %d/%d oldest "
                     "replayed history message(s) from the continuation.",
                     shed,
-                    history_len,
+                    len(replayed),
                 )
-            protected = head + history + tail
+            protected = head + ([] if kept is None else [kept]) + history + tail
 
         if not prune_tool_results:
             return protected + middle
@@ -4915,6 +4955,7 @@ class OrchestratorEngineMixin:
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         continuation_user_content: Optional[str] = None,
         prepare_attempt=None,
+        note_call=None,
     ):
         """
         Streaming version of _handle_orchestrator_response.
@@ -4984,8 +5025,9 @@ class OrchestratorEngineMixin:
             if (not tool_effect_input_waiting(self) and feature_tools
                     and OrchestratorEngineMixin._signals_unfinished_tool_work(response.content or "")):
                 # #2841: see the non-streaming site — prune before repairing.
+                sent = messages
                 if prepare_attempt is None:
-                    messages = OrchestratorEngineMixin._prune_repair_messages(
+                    sent = OrchestratorEngineMixin._prune_repair_messages(
                         self, messages, feature_tools, history_ids,
                         bool(continuation_user_content or user_message),
                         effective_model, invocation_context=invocation_context,
@@ -4993,8 +5035,9 @@ class OrchestratorEngineMixin:
                 response = await self._repair_premature_turn_yield(
                     response=response,
                     request=continuation_user_content or user_message,
-                    messages=messages,
+                    messages=sent,
                     tools=feature_tools,
+                    note_call=note_call,
                     force_local_only=force_local_only,
                     effective_model=effective_model,
                     session_id=session_id,
@@ -5148,18 +5191,18 @@ class OrchestratorEngineMixin:
                 return
 
             all_tools = self._build_all_tools()
-            # Re-derive on every pass: a prior iteration's prune may have
-            # shed replayed history, shifting all seed-time indexes (#2841).
-            protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
-                messages, history_ids, bool(continuation_user_content or user_message)
-            )
+            # Pruned from the whole turn on every pass: see the non-streaming loop.
+            sent = messages
             if prepare_attempt is None:
-                messages = self._prune_orchestrator_messages(
+                protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
+                    messages, history_ids, bool(continuation_user_content or user_message)
+                )
+                sent = self._prune_orchestrator_messages(
                     messages, all_tools, protected_prefix=protected_prefix,
                     history_len=history_len, model=effective_model,
                 )
 
-            logging.info(f"[ORCHESTRATOR-STREAM] Checking for more tool calls with {len(messages)} messages, {len(all_tools)} tools")
+            logging.info(f"[ORCHESTRATOR-STREAM] Checking for more tool calls with {len(sent)} messages, {len(all_tools)} tools")
             # Replaced the prior generate_with_messages → stream_with_messages
             # ("double LLM call per iteration") pattern with a single
             # stream_with_tool_detection call. The old shape buffered the
@@ -5208,7 +5251,8 @@ class OrchestratorEngineMixin:
                     OrchestratorEngineMixin._stream_with_tool_detection_bounded(
                         self,
                         watchdog,
-                        messages=messages,
+                        note_call=note_call,
+                        messages=sent,
                         tools=all_tools or None,
                         force_local_only=force_local_only,
                         model_override=effective_model,
@@ -5332,8 +5376,9 @@ class OrchestratorEngineMixin:
                         response = await self._repair_premature_turn_yield(
                             response=response,
                             request=continuation_user_content or user_message,
-                            messages=messages,
+                            messages=sent,
                             tools=all_tools,
+                            note_call=note_call,
                             force_local_only=force_local_only,
                             effective_model=effective_model,
                             session_id=session_id,

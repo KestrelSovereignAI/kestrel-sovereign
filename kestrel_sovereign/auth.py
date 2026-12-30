@@ -34,6 +34,7 @@ class AuthMethod(str, Enum):
     A2A_TRANSPORT = "a2a_transport"
     MCP_TRANSPORT = "mcp_transport"
     MCP_OAUTH = "mcp_oauth"
+    BRIDGE_RELAY = "bridge_relay"  # A message a gateway relays for someone else
     INTERNAL = "internal"  # Agent-to-agent or system calls
 
 
@@ -126,6 +127,21 @@ class CallerContext:
             role=CallerRole.AUTHENTICATED,
             auth_method=AuthMethod.A2A_TRANSPORT,
             identity="a2a_transport",
+        )
+
+    @staticmethod
+    def bridge_relay() -> "CallerContext":
+        """The caller of a turn a gateway relays through the bridge.
+
+        The gateway's key proves who carried the message, never who wrote it,
+        so the turn gets transport admission only, whatever key the gateway
+        presented, the host key included (rv-bridge-authority-1).
+        """
+
+        return CallerContext(
+            role=CallerRole.AUTHENTICATED,
+            auth_method=AuthMethod.BRIDGE_RELAY,
+            identity="bridge_relay",
         )
 
     @staticmethod
@@ -262,6 +278,43 @@ turn_scoped(
     capture=lambda _agent: capture_caller_context_binding(),
     bind=caller_context_binding_scope,
 )
+
+
+@dataclass(frozen=True)
+class _TypedCommand:
+    caller: Optional[CallerContext]
+
+
+_typed_command: ContextVar[Optional[_TypedCommand]] = ContextVar(
+    "kestrel_typed_command_caller", default=None,
+)
+
+
+@contextmanager
+def typed_command_scope(caller: Optional[CallerContext]):
+    """Bind the caller who typed the ``!`` command now being executed.
+
+    Only ``CommandHandler.handle`` binds this, around the one command it is
+    executing. It is not the turn's caller: a model tool call inherits the
+    turn's caller, so a decision only a person may make (approving or denying
+    a pending request) reads this instead, together with
+    :func:`~kestrel_sovereign.llm.provider_policy.is_command_authored` for the
+    tool itself (rv-security-routes-3). It is deliberately not turn-scoped, so
+    a task re-presenting a turn's context does not carry it.
+    """
+    if caller is not None and not isinstance(caller, CallerContext):
+        raise TypeError("typed command caller must be a CallerContext")
+    token = _typed_command.set(_TypedCommand(caller))
+    try:
+        yield
+    finally:
+        _typed_command.reset(token)
+
+
+def typed_command_caller() -> Optional[CallerContext]:
+    """The caller :func:`typed_command_scope` bound, or ``None``."""
+    bound = _typed_command.get()
+    return bound.caller if bound is not None else None
 
 
 @contextmanager

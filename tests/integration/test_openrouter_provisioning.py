@@ -10,10 +10,7 @@ Run with: uv run pytest tests/integration/test_openrouter_provisioning.py -v
 import os
 import pytest
 import uuid
-from dotenv import load_dotenv
 
-# Load .env before checking for the key
-load_dotenv()
 
 # Skip all tests if management key not available
 pytestmark = pytest.mark.skipif(

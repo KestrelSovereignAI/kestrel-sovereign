@@ -552,9 +552,10 @@ def test_the_session_pre_pin_leaves_nothing_for_a_dotenv_load_to_fill(
 ):
     """``server.py``'s import-time ``load_dotenv(override=False)`` restores nothing.
 
-    Importing ``server`` during collection loads the operator's checkout env
-    file. A registered variable the harness had merely *removed* would be
-    filled back in with the operator's path; one that is pinned cannot be.
+    Importing ``server`` loads the operator's checkout env file wherever
+    python-dotenv is not switched off (the suite switches it off, #4826). A
+    registered variable the harness had merely *removed* would be filled back
+    in with the operator's path; one that is pinned cannot be.
     """
     from dotenv import load_dotenv
 

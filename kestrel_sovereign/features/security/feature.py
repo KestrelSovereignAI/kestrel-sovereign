@@ -220,6 +220,16 @@ _DEFAULT_PERMISSION_BY_TOOL: Dict[str, Dict[str, PermissionLevel]] = {
         # from when termination only stopped a restartable child.
         "terminate_child": PermissionLevel.ALWAYS_ASK,
     },
+    "SecurityFeature": {
+        # The model may call it, and the call reaches the Sovereign: the
+        # method raises its own sovereign_once request before writing
+        # anything (rv-security-routes-2). A tool prompt in front of that
+        # would ask twice for one change, so the method's request is the
+        # only one (rv-security-routes-4). SecurityFeature stores no rows for
+        # its own tools, so this is a code default, and a stored DENY on it
+        # still wins.
+        "set_permission": PermissionLevel.ALLOW,
+    },
     "InferenceLeaseFeature": {
         # Acquisition starts billable infrastructure and remains a hard
         # approval rail. Status is read-only; release is owner-scoped and stops
@@ -249,11 +259,25 @@ from kestrel_sdk.tools.base import AgentTool, ToolCategory
 from kestrel_sdk.tools.result import ToolResult
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
+from kestrel_sovereign.auth import CallerContext, current_caller_context, typed_command_caller
 from kestrel_sovereign.features.security.approval_queue import (
+    OWNER_DECISION_REQUIRED,
     ApprovalQueue,
     ApprovalRequest,
+    classify_denial,
 )
 from kestrel_sovereign.features.security.hooks import SecurityHook
+from kestrel_sovereign.features.security.policy_authority import (
+    SOVEREIGN_APPROVAL_SECONDS,
+    log_policy_decision,
+)
+from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence
+from kestrel_sovereign.llm.provider_policy import is_command_authored
+from kestrel_sovereign.verified_senders.standing import (
+    current_turn_sender,
+    describe_turn_sender,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -289,6 +313,31 @@ def permission_tool_names(
         names.add(dispatcher)
     return names
 
+
+
+def _typed_decider(skill_id: str) -> Optional[CallerContext]:
+    """Who decides when the ``skill_id`` tool approves or denies a request.
+
+    The caller who typed the command, when this tool is itself the typed
+    command; otherwise nobody, so the queue refuses. The model calling the
+    tool is never a decider, at any scope, in any turn (rv-security-routes-3).
+    """
+    return typed_command_caller() if is_command_authored(skill_id) else None
+
+
+def _decision_error(error: Optional[str]) -> Optional[str]:
+    """Say what to do when a decision needs a person.
+
+    The reader is usually the model, refused because it tried to decide:
+    point it at the person and the console, not at another way to retry
+    (rv-security-routes-4).
+    """
+    if error == OWNER_DECISION_REQUIRED:
+        return (
+            f"{error}. Only a person can approve or deny a pending request. "
+            "Ask the person you are working with to decide it in the console."
+        )
+    return error
 
 class SecurityFeature(Feature):
     """
@@ -330,11 +379,17 @@ class SecurityFeature(Feature):
 
     async def initialize(self):
         """Initialize the security feature."""
-        # Get database path from agent
-        db_path = getattr(self.agent, "storage_path", "kestrel_prime.db")
+        if self._init_lock is None:
+            self._init_lock = asyncio.Lock()
+        async with self._init_lock:
+            if self.permission_store is not None:
+                self.permission_store.require_owner(self.agent)
+            if self._initialized:
+                return
+            await self._initialize_security()
 
-        # Initialize permission store
-        self.permission_store = PermissionStore(db_path)
+    async def _initialize_security(self):
+        self.permission_store = PermissionStore.for_agent(self.agent)
 
         # Build the scoped auto-approve policy from kestrel.toml's
         # [security] section + the Sovereign-curated DB allowlist. This is
@@ -379,16 +434,10 @@ class SecurityFeature(Feature):
             self.permission_store, self.approval_queue, agent=self.agent,
         )
 
-        # Initialize lock for async init
-        self._init_lock = asyncio.Lock()
-
-        # Complete async initialization directly (no longer need to schedule as task)
-        await self._async_init()
-
-        # #1936 — enable non-interactive approval for tagged test instances.
+        await self.permission_store.initialize()
         await self._maybe_enable_test_instance_auto_approve()
-
-        logger.info("SecurityFeature initialized (async setup pending)")
+        self._initialized = True
+        logger.info("SecurityFeature initialized")
 
     async def _maybe_enable_test_instance_auto_approve(self) -> bool:
         """Enable non-interactive approval for a tagged test instance (#1936).
@@ -434,7 +483,9 @@ class SecurityFeature(Feature):
                 decision="auto_mode_allowed",
                 user_choice="is_test_instance_opt_in",
             )
-        except Exception:  # noqa: BLE001 - auditing is best-effort, never fatal
+        except Exception as exc:  # noqa: BLE001 - best effort for ordinary audit errors
+            if is_execution_control_error(exc):
+                raise
             logger.debug("Failed to audit test-instance auto-approve", exc_info=True)
         logger.warning(
             "SecurityFeature: NON-INTERACTIVE approval ENABLED for test "
@@ -448,7 +499,7 @@ class SecurityFeature(Feature):
     async def _ensure_initialized(self):
         """Ensure async initialization is complete before operations."""
         if not self._initialized:
-            await self._async_init()
+            await self.initialize()
 
     def get_hooks(self) -> List[Hook]:
         """Return the security hook for auto-registration."""
@@ -475,31 +526,13 @@ class SecurityFeature(Feature):
         try:
             await self.permission_store.migrate_legacy_feature_aliases(aliases)
         except Exception as exc:  # never fail startup on migration
+            if is_execution_control_error(exc) or self.permission_store.owner_scope is not None:
+                raise
             logger.warning(
                 "Legacy permission alias migration skipped: %s", exc,
             )
         await self._register_all_tools()
         logger.info("Security permissions registered for all features")
-
-    async def _async_init(self):
-        """Async initialization (database setup)."""
-        async with self._init_lock:
-            if self._initialized:
-                return
-
-            # Initialize database tables
-            await self.permission_store.initialize()
-
-        # NOTE: Hook registration is now handled automatically by the
-        # Feature lifecycle via get_hooks(). No manual registration needed.
-
-        # NOTE: _register_all_tools() is called by the agent AFTER all
-        # features are registered, not here. If called here, features
-        # registered after SecurityFeature (alphabetically later) would
-        # be missing from the permission tree.
-
-        self._initialized = True
-        logger.info("SecurityFeature async initialization complete")
 
     async def _register_all_tools(self):
         """Register all agent tools with sensible per-feature default permissions.
@@ -556,6 +589,12 @@ class SecurityFeature(Feature):
                     tool_name=SEARCH_TOOL_NAME,
                     default_level=PermissionLevel.ALLOW,
                 )
+                for tool_name, level in _DEFAULT_PERMISSION_BY_TOOL.get(
+                    feature_name, {},
+                ).items():
+                    self.permission_store.declare_code_default(
+                        feature_name, tool_name, level,
+                    )
                 continue
             await self.register_feature_tools(
                 feature_name,
@@ -870,6 +909,69 @@ class SecurityFeature(Feature):
             },
         )
 
+    async def _sovereign_approval(self, tool_name: str, change: Dict) -> Optional[ToolResult]:
+        """Ask the Sovereign, once, before a chat-path change to lasting policy.
+
+        A typed command and the model calling this feature's tools both
+        arrive here, so neither global Auto nor a console login's once
+        approval of the tool call can change policy on its own
+        (rv-security-routes-2, item 1). The request is ``sovereign_once``:
+        Auto never promotes it, the auto-approve allowlist never matches it,
+        a private channel cannot answer it, and only a Sovereign caller may
+        approve it. It is asked on every call, including in a turn the
+        Sovereign opened.
+
+        Returns ``None`` when the Sovereign approved this one change, else the
+        refusal to return in place of making it.
+        """
+        caller = current_caller_context()
+        action = f"SecurityFeature.{tool_name}"
+        evidence = ApprovalAuditEvidence()
+        approved, scope = await self.approval_queue.request_approval(
+            "SecurityFeature",
+            tool_name,
+            # The Sovereign decides without seeing the turn, so say whose it
+            # was: a relayed stranger's ask must not read as the Sovereign's.
+            {**change, "requested_in": describe_turn_sender(current_turn_sender())},
+            timeout=SOVEREIGN_APPROVAL_SECONDS,
+            # A signal-driven turn holds its conversation lock and has no
+            # Sovereign in its conversation (#3439); do not wait in it.
+            allow_blocking=not current_turn_is_signal_driven(),
+            audit_action="permission_change",
+            audit_evidence=evidence,
+            sovereign_once=True,
+        )
+        if approved and scope == "once" and evidence.row_id is not None:
+            log_policy_decision(
+                caller, gate="sovereign_approval", action=action, outcome="approved",
+            )
+            return None
+        denial = classify_denial(scope) if not approved else None
+        log_policy_decision(
+            caller, gate="sovereign_approval", action=action,
+            outcome=denial.reason if denial is not None else "unrecorded_approval",
+        )
+        if denial is not None and denial.is_user_denial:
+            return ToolResult.failed(
+                "The Sovereign declined this change. Nothing was changed.",
+                data={"change": change, "sovereign_approval": "declined"},
+            )
+        if denial is not None and denial.reason == "unverified_turn":
+            return ToolResult.failed(
+                f"This change needs the Sovereign, and {denial.description}. "
+                "Nothing was changed.",
+                data={"change": change, "sovereign_approval": denial.reason},
+            )
+        reason = denial.description if denial is not None else (
+            "the approval was not recorded as a one-time Sovereign decision"
+        )
+        return ToolResult.failed(
+            "This change needs the Sovereign's approval: approve it in the "
+            f"console, signed in with the host key. It was not approved ({reason}). "
+            "Nothing was changed.",
+            data={"change": change, "sovereign_approval": denial.reason if denial else "unrecorded"},
+        )
+
     @tool(
         name="set_permission",
         description=(
@@ -920,6 +1022,27 @@ class SecurityFeature(Feature):
         if unknown is not None:
             return unknown
 
+        change = (
+            {
+                "change": "tool permission",
+                "feature": feature_name,
+                "tool": tool_name,
+                "from": (await self.permission_store.get_permission(
+                    feature_name, tool_name,
+                )).value,
+                "to": perm_level.value,
+            }
+            if tool_name
+            else {
+                "change": "every tool in a feature",
+                "feature": feature_name,
+                "to": perm_level.value,
+            }
+        )
+        refused = await self._sovereign_approval("set_permission", change)
+        if refused is not None:
+            return refused
+
         try:
             if tool_name:
                 await self.permission_store.set_permission(
@@ -951,6 +1074,8 @@ class SecurityFeature(Feature):
                 },
             )
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"set_permission failed: {e}", exc_info=True)
             return ToolResult.failed(str(e))
 
@@ -1038,10 +1163,12 @@ class SecurityFeature(Feature):
         # submit_decision returns a result object: ``in_memory`` means the
         # queue accepted the decision, while ``persisted`` reports whether
         # the durable scope/audit write completed.
-        decision = await self.approval_queue.submit_decision(full_id, True, scope)
+        decision = await self.approval_queue.submit_decision(
+            full_id, True, scope, operator_caller=_typed_decider("approve"),
+        )
         if not decision.in_memory:
             return ToolResult.failed(
-                f"Request '{request_id}' was not approved: {decision.error}",
+                f"Request '{request_id}' was not approved: {_decision_error(decision.error)}",
                 data={"request_id": full_id, "decision_attempted": "approved",
                       "decision_error": decision.error},
             )
@@ -1133,7 +1260,7 @@ class SecurityFeature(Feature):
         # block as one (#1542). The resulting ``request.user_decision`` still
         # audits as ``user_denied`` via ``_persist_decision``.
         decision = await self.approval_queue.submit_decision(
-            full_id, False, "user_denied"
+            full_id, False, "user_denied", operator_caller=_typed_decider("deny"),
         )
         if decision.in_memory and decision.persisted:
             return ToolResult.ok(
@@ -1164,7 +1291,7 @@ class SecurityFeature(Feature):
                 },
             )
         return ToolResult.failed(
-            f"Request '{request_id}' was not denied: {decision.error}",
+            f"Request '{request_id}' was not denied: {_decision_error(decision.error)}",
             data={"request_id": full_id, "decision_attempted": "denied",
                   "decision_error": decision.error},
         )
@@ -1195,6 +1322,8 @@ class SecurityFeature(Feature):
         try:
             logs = await self.permission_store.get_audit_log(limit_val)
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"security_audit failed: {e}", exc_info=True)
             return ToolResult.failed(str(e))
 
@@ -1403,6 +1532,8 @@ class SecurityFeature(Feature):
                 limit=MAX_DISCLOSING_MATCHES,
             )
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error(f"security_audit_search failed: {e}", exc_info=True)
             return ToolResult.failed(str(e))
 
@@ -1586,6 +1717,8 @@ class SecurityFeature(Feature):
         try:
             tree = await self.permission_store.get_permission_tree()
         except Exception as exc:  # pragma: no cover - defensive
+            if is_execution_control_error(exc) or self.permission_store.owner_scope is not None:
+                raise
             logger.warning(
                 "set_permission could not validate target against permission "
                 "tree (%s); proceeding without name validation",

@@ -95,7 +95,8 @@ Run tests in order: Unit → Integration → E2E. Fix failures before moving up.
 If you dispatched the work, you own it to merge. Nobody is watching the PR for
 you, and an agent that stops at "pushed, awaiting review" has handed its work to
 a queue with no reader. This is the standing procedure, and it needs no
-permission each time.
+permission each time, unless Jason has said he keeps the decision (see § Keep
+going; take questions to the right Kestrel agent).
 
 ### 1. Review your own full diff before asking anyone else to
 
@@ -312,12 +313,24 @@ Agent".
 |---|---|
 | Strategy, product direction, architecture, a design or policy ruling, a choice between options | **Meridian** (architect) |
 | Development management for Kestrel and Frinz: priorities, who owns what, which lane or session takes a job, dispatch | **Emma** |
+| Whether work goes out beyond your own PR: publish a package, put a fix on prod, change an agent's tool permissions (this row, not Meridian's, covers permission changes) | **Emma**, who gets Nellie's audit when it loosens a fence. Vigil runs the update and restart that a prod fix needs |
 | How a Talon job the fleet dispatched is implemented: its run state, its branch | **Claw** (dispatches the fleet's Talon work on Emma's orders) |
 | An independent second opinion: auditing evidence, a ruling that loosens a fence, whether a finding is real | **Nellie** (critic) |
 | Fleet health, restarts, daily operations | **Vigil** |
-| Money, accounts, signatures, consent to share private data, a go/no-go Jason kept for himself | Jason, through the operator session |
+| Money, accounts, signatures, consent to share private data, a decision Jason has said he keeps | Jason, through the operator session, which holds the list of what he has kept: ask it before treating a decision as his |
 
 Ask one agent, the right one. Don't fan a question out to the whole team.
+
+**Finished work does not wait on Jason.** Unless he has said he keeps the
+decision, pushing, opening and merging your own PR need no one's permission:
+the gates in § Closing your own loop are the approval. Beyond
+your own PR, a decision with an owner other than Jason in this table is not
+his, even when it publishes a package or puts a fix on prod, unless he has said
+he keeps it. Ask the owner, act on the answer, and tell Jason what was done. A
+list of yes-or-no questions for Jason about pushes, releases or deploys he has
+not kept is the failure this section exists to prevent: on 2026-12-28 an
+operator session held a dozen reviewed changes for him that he could not
+answer and had never asked to decide.
 
 ### How to ask
 
@@ -450,7 +463,7 @@ GITHUB_HUMAN_REVIEWER=username    # Human for blocked issues (optional)
 
 ### Refreshing your dev checkout
 
-After someone else lands a PR you need locally — or after your own PR merges and you want the agents to pick it up — run a single verb:
+After someone else lands a PR you need locally — or after your own PR merges and you want the agents on a dev host you own to pick it up — run a single verb. On the shared production host, don't run it: every update there is a prod update, so Emma decides and Vigil runs it.
 
 ```bash
 kestrel update                    # git pull + install + reconcile + feature sync + restart all agents
@@ -598,6 +611,8 @@ require the feature-owned consent and evidence gates.
 2. Build: `uv run kestrel deploy build --tag <tag>` (builds + pushes both images to GCR; `latest` is refused)
 3. Deploy: `uv run kestrel deploy dev --tag <tag>` or `uv run kestrel deploy prod --tag <tag>`
 4. Or push a `v*` tag to trigger `.github/workflows/deploy.yml` automatically (which calls the same Python entry points)
+
+Whether a deploy to prod happens is Emma's decision (§ Keep going; take questions to the right Kestrel agent).
 
 Profiles, secrets, and env vars are configured in `deploy_config.toml`. See `docs/deployment/README.md` for the operator runbook.
 

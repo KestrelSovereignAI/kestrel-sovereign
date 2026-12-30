@@ -2283,29 +2283,17 @@ async def _acquire_context_status_measurement(
 ) -> _ContextStatusMeasurement:
     """Acquire one dry-run production plan for a session."""
 
-    from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT
+    from kestrel_sovereign.agent.context_manager import load_context_history
     from kestrel_sovereign.agent.token_counter import get_token_counter
 
     privacy_agent = getattr(agent, "privacy_agent", None)
     history_reader = getattr(
         privacy_agent, "get_conversation_history", None
     )
-    if (
-        callable(history_reader)
-        and not type(privacy_agent).__module__.startswith("unittest.mock")
-    ):
-        # This is the live turn's acquisition path. It is load-bearing for
-        # ISOLATED/EPHEMERAL buffers, which do not live in persistent storage.
-        history = await history_reader(
-            limit=CONTEXT_HISTORY_LIMIT,
-            session_id=session_id,
-        )
-    else:
+    if not callable(history_reader) or type(privacy_agent).__module__.startswith("unittest.mock"):
         # Compatibility for partial endpoint fixtures and older hosts.
-        history = await agent.storage.get_conversation_history(
-            limit=CONTEXT_HISTORY_LIMIT,
-            session_id=session_id,
-        )
+        history_reader = agent.storage.get_conversation_history
+    history = await load_context_history(history_reader, session_id=session_id)
     model_identity = _latest_assistant_model_identity(history)
     current_model = model_identity["context_model"] or LEGACY_CONTEXT_MODEL
     counter = get_token_counter(current_model)

@@ -40,14 +40,15 @@ from kestrel_sovereign.features.security.args_summary import (
     summarize_args,
 )
 from kestrel_sovereign.features.security.feature import permission_tool_names
+from kestrel_sovereign.features.security.permission_storage import PeerFeatureChangeRefused
 from kestrel_sovereign.features.security.permissions import PermissionChangeRefused
 from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence
+from kestrel_sovereign.features.security.policy_authority import SOVEREIGN_APPROVAL_SECONDS
 from kestrel_sovereign.security.host_authority import (
     HostAuthorityError,
     require_sovereign_caller,
 )
 
-_APPROVAL_SECONDS = 300
 # Emma's turn owns its own conversation lock. Bound only admission to the
 # peer's locks, so a peer that is waiting on Emma cannot deadlock this turn.
 _ADMISSION_SECONDS = 5
@@ -60,10 +61,6 @@ _RESTART_REASONS = {
     "web_routes": "It adds web routes, which are mounted only when the agent starts.",
 }
 logger = logging.getLogger(__name__)
-
-
-class PeerFeatureChangeRefused(ValueError):
-    """A diagnostic safe to share in the requesting chat."""
 
 
 def _resolve_peer(admin, agent_name: str):
@@ -460,7 +457,7 @@ async def request_peer_feature_change(
             admin.name,
             tool_name,
             details,
-            timeout=_APPROVAL_SECONDS,
+            timeout=SOVEREIGN_APPROVAL_SECONDS,
             sovereign_once=True,
             audit_action=PEER_PERMISSION_ACTION if plan else "peer_feature_change",
             audit_evidence=evidence,

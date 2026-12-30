@@ -12,7 +12,8 @@ Tests the new lifecycle methods on the Feature base class:
 """
 
 from typing import Dict, List, Optional
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from kestrel_sdk.hooks.base import Hook, HookEvent, HookInput, HookOutput
@@ -383,20 +384,18 @@ class TestSecurityFeatureGetHooks:
         assert feature.get_hooks() == []
 
     @pytest.mark.asyncio
-    async def test_security_feature_get_hooks_after_init(self, mock_agent):
+    async def test_security_feature_get_hooks_after_init(self, tmp_path):
         """After initialize, SecurityFeature.get_hooks() returns the SecurityHook."""
         from kestrel_sovereign.features.security.feature import SecurityFeature
 
-        mock_agent.storage_path = ":memory:"
-        feature = SecurityFeature(mock_agent)
-
-        # Patch out the database initialization
-        with patch.object(feature, '_async_init', new_callable=AsyncMock):
-            await feature.initialize()
-
-        hooks = feature.get_hooks()
-        assert len(hooks) == 1
-        assert hooks[0].name == "security_guard"
+        feature = SecurityFeature(SimpleNamespace(storage_path=str(tmp_path / "security.db")))
+        await feature.initialize()
+        try:
+            hooks = feature.get_hooks()
+            assert len(hooks) == 1
+            assert hooks[0].name == "security_guard"
+        finally:
+            await feature.shutdown()
 
 
 # === Tests: Disabled Skills ===

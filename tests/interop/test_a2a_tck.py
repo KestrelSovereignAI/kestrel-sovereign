@@ -18,7 +18,9 @@ from tests.utils.native_tck_report import validate_tck_report
 
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("level", ["must", "full"])
-async def test_tck_native_requirements(native_go_environment, a2a_tck_source, level):
+async def test_tck_native_requirements(
+    native_go_environment, a2a_tck_source, tmp_path_factory, level
+):
     environment = native_go_environment
     environment.set_business_handler(partial(
         execute_tck_task, manager=environment.recipient.task_manager,
@@ -38,8 +40,12 @@ async def test_tck_native_requirements(native_go_environment, a2a_tck_source, le
         KESTREL_TCK_GO_PEER=str(environment.binary),
         PYTHONPATH=os.pathsep.join([str(Path(__file__).parent), str(tck_root)]),
     )
-    log_path = environment.root / f"tck-{level}.log"
-    reports = environment.root / f"tck-{level}-reports"
+    # CI keeps the log and reports as evidence whether the run passed or
+    # failed, so they go beside the session's TCK checkout and not in this
+    # test's tmp_path, which pytest removes when the test passes.
+    evidence = tmp_path_factory.mktemp(f"tck-{level}-evidence")
+    log_path = evidence / f"tck-{level}.log"
+    reports = evidence / f"tck-{level}-reports"
     source_reports = tck_root / "reports"
     # MUST and full runs share the test-owned runner checkout, never evidence.
     # A crash must not be evaluated against the previous invocation's report.
