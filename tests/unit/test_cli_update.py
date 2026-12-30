@@ -866,7 +866,7 @@ def test_update_aborts_when_detached_head_has_diverged(stub_project_dir):
     assert later == []
 
 
-def test_reattach_helper_against_real_repo(tmp_path):
+def test_reattach_helper_against_real_repo(tmp_path, tmp_path_factory):
     """`_git_reattach_if_safely_detached` reattaches a no-loss detached HEAD and
     refuses a diverged one, against a real git repo."""
     from kestrel_sovereign.cli_lifecycle import _git_reattach_if_safely_detached
@@ -876,7 +876,7 @@ def test_reattach_helper_against_real_repo(tmp_path):
                               capture_output=True, text=True, check=True)
 
     # origin (bare) + local clone with a commit on main.
-    origin = tmp_path.parent / (tmp_path.name + "-origin.git")
+    origin = tmp_path_factory.mktemp("origin") / "origin.git"
     subprocess.run(["git", "init", "--bare", str(origin)], check=True,
                    capture_output=True)
     subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)

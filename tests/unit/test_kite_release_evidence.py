@@ -1282,13 +1282,13 @@ def test_kite_signing_rejects_trusted_home_replacement_while_opening_key(
     original_open = kite_evidence_signing.os.open
     replaced = False
 
-    def replace_before_open(path, flags, mode=0o777):
+    def replace_before_open(path, flags, mode=0o777, *, dir_fd=None):
         nonlocal replaced
         if not replaced and Path(path) == home / ".kite-evidence-ed25519.key":
             replaced = True
             home.rename(displaced)
             replacement.rename(home)
-        return original_open(path, flags, mode)
+        return original_open(path, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(kite_evidence_signing.os, "open", replace_before_open)
     with pytest.raises(KiteEvidenceSigningError, match="changed while opening"):

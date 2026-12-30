@@ -14,15 +14,14 @@ PROFILE = UPDATE_PROFILES["sovereign_local_uv_sync"]
 
 
 @pytest.fixture(autouse=True)
-def _project_home(monkeypatch, tmp_path):
+def _project_home(monkeypatch, tmp_path, tmp_path_factory):
     """``KESTREL_HOME`` is this test's own directory, and the cwd a sibling.
 
     The profile reads the project directory's manifest, the one the host reads
     its feature enablement from, and never the host process cwd (#3502).
     """
     monkeypatch.setenv(paths.HOME_ENV, str(tmp_path))
-    launch = tmp_path.parent / f"{tmp_path.name}-launch"
-    launch.mkdir()
+    launch = tmp_path_factory.mktemp("launch")
     monkeypatch.chdir(launch)
     return launch
 

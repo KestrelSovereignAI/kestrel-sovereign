@@ -64,11 +64,10 @@ def _lock_text(also_at_2=()) -> str:
 
 
 @pytest.fixture(autouse=True)
-def _own_project_home(monkeypatch, tmp_path):
+def _own_project_home(monkeypatch, tmp_path, tmp_path_factory):
     """The project directory is this test's own, and the cwd a sibling of it."""
     monkeypatch.setenv(paths.HOME_ENV, str(tmp_path))
-    launch = tmp_path.parent / f"{tmp_path.name}-launch"
-    launch.mkdir()
+    launch = tmp_path_factory.mktemp("launch")
     monkeypatch.chdir(launch)
 
 
