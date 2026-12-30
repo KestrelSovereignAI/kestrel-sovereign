@@ -1,33 +1,53 @@
-"""The public policy files offer no payment for security work.
+"""The public policy files offer no payment for security work, and exist once.
 
-The bug bounty was withdrawn in #1436, but a copy of it stayed in the
-public-repository mirror, and a "Paid Security Audits" offer stayed in both
-copies of SECURITY.md. Outside researchers read either as a standing offer.
+The bug bounty was withdrawn in #1436, but a second copy of SECURITY.md under
+``scripts/public_repo_files/`` kept offering it, and a "Paid Security Audits"
+offer stayed in both copies. Outside researchers read either as a standing
+offer. The copies are gone; these tests keep them gone and keep the one
+remaining copy of each file honest.
 """
 
 from __future__ import annotations
 
 import re
-from pathlib import Path
+import subprocess
+from pathlib import Path, PurePosixPath
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-MIRROR = ROOT / "scripts" / "public_repo_files"
 
-#: Mirrored files that must match their root copy byte for byte.
-#: CONTRIBUTING.md is rendered with a header by scripts/sync_public_repo_files.py.
-VERBATIM_MIRRORS = ("SECURITY.md", "CODE_OF_CONDUCT.md", "LICENSE")
+#: Files that state what the project offers or asks of outside contributors.
+#: Each exists exactly once, at the repository root.
+POLICY_FILE_NAMES = ("SECURITY.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md")
 
-PUBLIC_POLICY_FILES = sorted(
-    {ROOT / name for name in ("SECURITY.md", "CONTRIBUTING.md", "README.md")}
-    | set(MIRROR.iterdir())
-)
+PUBLIC_POLICY_FILES = [ROOT / name for name in (*POLICY_FILE_NAMES, "README.md")]
 
 PAYMENT_OFFER = re.compile(
     r"bount|pay[- ]?out|\bpaid\b|\breward|compensat|honorari",
     re.IGNORECASE,
 )
+
+
+def _tracked_paths() -> list[PurePosixPath]:
+    listing = subprocess.check_output(
+        ["git", "--no-optional-locks", "ls-files", "-z"], cwd=ROOT
+    ).decode()
+    return [PurePosixPath(name) for name in listing.split("\0") if name]
+
+
+def test_each_policy_file_exists_once_at_the_root():
+    """A second copy drifts from the first, and the stale one still reads as an offer."""
+    tracked = _tracked_paths()
+    for name in POLICY_FILE_NAMES:
+        assert PurePosixPath(name) in tracked, f"{name} is missing from the repository root"
+    names = {name.upper() for name in POLICY_FILE_NAMES}
+    copies = sorted(
+        str(path)
+        for path in tracked
+        if path.name.upper() in names and str(path) not in POLICY_FILE_NAMES
+    )
+    assert copies == []
 
 
 @pytest.mark.parametrize("path", PUBLIC_POLICY_FILES, ids=lambda p: str(p.relative_to(ROOT)))
@@ -38,11 +58,6 @@ def test_no_public_policy_file_offers_payment(path):
         if PAYMENT_OFFER.search(line)
     ]
     assert hits == []
-
-
-@pytest.mark.parametrize("name", VERBATIM_MIRRORS)
-def test_the_public_mirror_matches_its_root_copy(name):
-    assert (MIRROR / name).read_bytes() == (ROOT / name).read_bytes()
 
 
 def test_the_security_policy_says_no_payment_and_disowns_old_copies():
