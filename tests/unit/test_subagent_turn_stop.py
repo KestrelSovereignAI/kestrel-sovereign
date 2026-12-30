@@ -410,3 +410,45 @@ async def test_calls_a_later_repair_ran_inline_are_counted(subagent):
     )
     assert sends == [1, 1]
     assert "2 of its tool call(s) had completed" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_calls_a_continuation_ran_inline_are_counted(subagent):
+    """The continuation runs one call inline and returns another; Stop lands
+    during it. The Stopped result counts the loop's call and the inline one."""
+    agent, feature = subagent
+    invocation_id = "turn-4821-continuation-inline"
+    executed, sends, results = [], [], {}
+
+    async def execute(*, tool_name, args, tools_by_name, **_kwargs):
+        executed.append(tool_name)
+        return {"success": True}
+
+    async def send(**_kwargs):
+        sends.append(1)
+        assert agent.cancel_current_request(request_id=invocation_id)
+        nxt = _Resp(tool_calls=[_Call("after", id="next")])
+        nxt.executed_tool_calls = [{"name": "gated"}]
+        return nxt
+
+    feature._execute_subagent_tool = execute
+    agent.llm_service.generate_with_messages = send
+
+    run = asyncio.create_task(drive_native(
+        agent,
+        _run_in_tool_batch(agent, feature, results=results, first_calls=[_Call("gated", id="c1")]),
+        invocation_id=invocation_id,
+    ))
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(InvocationCancelledError):
+                await run
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    assert executed == ["gated"], "a call ran after the Stop"
+    assert sends == [1]
+    assert "2 of its tool call(s) had completed" in results["text"]
