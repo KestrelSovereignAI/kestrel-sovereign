@@ -154,6 +154,40 @@ async def test_the_approval_answers_one_pass_only():
 
 
 @pytest.mark.asyncio
+async def test_an_approved_tool_call_grants_nothing_to_its_repeat():
+    """Only the dispatch gate's approval carries. A call approved at
+    PRE_TOOL_USE, such as one a subagent makes, does not let its identical
+    repeat through."""
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        assert _allowed(await gate.run_answered(HookEvent.PRE_TOOL_USE, True))
+        repeat = await gate.run_answered(HookEvent.PRE_TOOL_USE, False)
+
+    assert not _allowed(repeat)
+    assert len(gate.asked) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_outlives_its_dispatch_cannot_use_the_approval():
+    """A grant left unused when the dispatch ended (another hook refused its
+    second pass) is not available to a task the dispatch started."""
+    gate = _Gate()
+    later = asyncio.Event()
+
+    async def straggler():
+        await later.wait()
+        return await gate.run_answered(HookEvent.PRE_TOOL_USE, False)
+
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        task = asyncio.create_task(straggler())
+    later.set()
+
+    assert not _allowed(await task)
+    assert len(gate.asked) == 2
+
+
+@pytest.mark.asyncio
 async def test_another_dispatch_with_the_same_call_is_asked_about():
     gate = _Gate()
     async with feature_dispatch_scope():
