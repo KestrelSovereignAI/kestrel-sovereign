@@ -864,13 +864,14 @@ def test_no_test_asserts_on_whole_environments_directly():
     """Comparing two whole environments in an assertion prints both when it
     fails, values included; :func:`environment_differences` names variables only."""
     tests_root = Path(__file__).resolve().parents[1]
-    offenders = [
-        f"{path.relative_to(tests_root)}:{node.lineno}"
-        for path in sorted(tests_root.rglob("*.py"))
-        for node in ast.walk(ast.parse(path.read_text(), filename=str(path)))
-        if isinstance(node, ast.Assert) and _prints_an_environment(node)
-    ]
+    scanned, offenders = [], []
+    for path in sorted(tests_root.rglob("*.py")):
+        scanned.append(path)
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if isinstance(node, ast.Assert) and _prints_an_environment(node):
+                offenders.append(f"{path.relative_to(tests_root)}:{node.lineno}")
 
+    assert Path(__file__).resolve() in scanned
     assert offenders == []
 
 
