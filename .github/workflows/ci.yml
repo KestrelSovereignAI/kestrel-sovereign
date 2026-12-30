@@ -1064,6 +1064,11 @@ jobs:
   # publish.yml's release gate, where skipped jobs still let the `ci` job
   # report success. `!= 'false'` means only an explicit skip decision skips.
   integration-tests:
+    name: integration-tests (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: ubuntu-latest
     # Explicit `contents: read` so this job does NOT inherit the wider grant
     # publish.yml's `ci:` job holds. Jobs of a called workflow inherit the
@@ -1131,67 +1136,23 @@ jobs:
         run: uv sync
 
       - name: Run integration tests
-        # NOT parallelized: integration tests share a single Postgres
-        # database and Redis instance. Measured scope of that sharing is
-        # narrower than it looks — 151 of the 1249 selected tests, in 9
-        # files — so the per-worker-database work needed to add ``-n auto``
-        # here is tractable. Tracked in #2794.
-        #
-        # ``not bench`` excludes test_performance_vs_cloud, a wall-clock
-        # throughput assertion costing ~33s (4.5% of this tier). Timing
-        # thresholds are the least trustworthy thing to assert on a shared
-        # runner. It still runs weekly via weekly-analysis.yml, which
-        # invokes run_tests.py with no marker filter.
-        run: uv run pytest tests/integration/ -v --tb=short -x --timeout=120 --session-timeout=2700 -m "not native_postgres and not docker_mcp and not mcp_integration and not cloud_resource and not bench"
-        # 20 was too tight, then 30 was too tight, each for the same reason
-        # 10 was too tight on the unit tier above: they started killing
-        # PASSING runs. #3212 is the third instance, and the repetition is
-        # the point — each budget was sized to the worst runner ratio seen
-        # SO FAR, which guarantees the next worse one re-teaches the lesson
-        # by discarding a green suite.
-        #
-        # What a slow runner costs, measured on ONE tree rather than
-        # inferred (PR #3208, run 33843748702): attempt 1 was killed at
-        # exactly 30:00 with every test already passed — pytest printed
-        # `1472 passed ... in 1789.82s (0:29:49)` and the step died 11s
-        # later. The rerun of the same commit finished the step in 16:11.
-        # That is a 1.85x runner-speed swing on identical code, and the
-        # 30 min budget was 1.81x the median: the ceiling sat BELOW the
-        # variance already demonstrated.
-        #
-        # The distribution is not the problem; the suite has not drifted.
-        # Across the last 19 successful runs the step took 15.7-20.6 min,
-        # median 16.5, p90 17.5 — tight. So the budget is sized against
-        # runner speed, not growth: the slowest pass ever observed (20.6),
-        # on the slowest runner ever observed (1.85x), is 38.1 min. The
-        # `--session-timeout=2700` above (45 min) clears that by ~18%, and
-        # `budget-basis(integration)` below states those inputs where a test
-        # can check them — because the previous version of this comment made
-        # the same argument in prose and was falsified without anything
-        # noticing.
-        #
-        # Two numbers, and the order between them is the point. pytest owns
-        # the deadline, the runner owns the backstop: when a run really is
-        # too slow, `--session-timeout` stops it and prints
-        # `session-timeout: 2700.0 sec exceeded` with exit 1, which is a
-        # greppable failure. The runner's own kill prints
-        # `##[error]The action ... has timed out` with no `FAILED tests/`
-        # line anywhere, which is why #3212's red read as a test failure
-        # until someone tailed the log.
-        #
-        # 50 rather than 46 because the session deadline is checked BETWEEN
-        # tests, not during one: a run that crosses it inside a test keeps
-        # going until that test ends, up to the per-test `--timeout=120`.
-        # So the runner budget has to clear 45 + 2, and 50 leaves 3 min for
-        # teardown and reporting on top.
-        #
-        # This does not mask a hang. Per-test `--timeout=120` catches a
-        # stuck test in 2 min, and `-x` exits on the first real failure; a
-        # healthy run still finishes and exits at ~16 min. The wall clock
-        # only decides how much passing work gets thrown away.
-        # Parallelizing this tier (#2794) is the fix that would actually
-        # lower the number; runner sizing is #2795.
-        #
+        # #4397 / #2794: assign whole files after marker selection. Each
+        # runner owns its Postgres and Redis services. Keep order within a
+        # file and verify outcomes against the full eligible list below.
+        # Benchmarks still run in weekly-analysis.yml.
+        run: >-
+          uv run pytest tests/integration/ -v --tb=short -x
+          --timeout=120 --session-timeout=2700
+          -m "not native_postgres and not docker_mcp and not mcp_integration and not cloud_resource and not bench"
+          -p tests.utils.unit_sharding --integration-shard=${{ matrix.shard }}
+          --shard-count=2 --shard-manifests=integration-shard-manifests
+          --integration-revision="$(git rev-parse HEAD)"
+        # The serial tier grew to the 45-minute session deadline (#4397).
+        # Keep the original budget inputs and ceilings until live shard
+        # timings can replace them. A replay of 17 passing PRs estimated
+        # at least 20 minutes of pytest margin with two file shards.
+        # pytest checks between cases. Allow 3 minutes for the longest
+        # marked test plus teardown before the runner's 50-minute kill.
         # budget-basis(integration): slowest-pass=20.6 worst-runner-ratio=1.85 samples=19 longest-test=180
         timeout-minutes: 50
         env:
@@ -1218,10 +1179,40 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: stall-diagnostics-integration-${{ github.run_attempt }}
+          name: stall-diagnostics-integration-${{ matrix.shard }}-${{ github.run_attempt }}
           path: stall-diagnostics/
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Upload integration shard results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: integration-shard-${{ matrix.shard }}
+          path: integration-shard-manifests/*.json
+          if-no-files-found: error
+          # A failed-job rerun replaces only its own manifest.
+          overwrite: true
+
+  integration-shard-coverage:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    needs: integration-tests
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: integration-shard-*
+          path: integration-shard-manifests
+          merge-multiple: true
+      - name: Verify exactly one outcome per eligible integration test
+        run: >-
+          python tests/utils/unit_sharding.py --verify integration-shard-manifests
+          --count 2 --integration-revision="$(git rev-parse HEAD)"
 
   # Native fixture consumers own disposable schemas and must not silently skip
   # when the generic integration job provides DATABASE_URL but not the explicit

@@ -55,8 +55,8 @@ def test_actual_pytest_shards_execute_every_collected_test_once(tmp_path, distri
     for child in results:
         assert child.returncode == 0, child.stdout
     result = verify_manifests(reports, 2)
-    assert result == dict(complete=True, shard_count=2, worker_manifests=len(list(reports.glob('*.json'))),
-        collected_tests=8, assigned_tests=8)
+    assert result == {'complete': True, 'shard_count': 2, 'worker_manifests': len(list(reports.glob('*.json'))),
+                      'collected_tests': 8, 'assigned_tests': 8}
     assert sorted(witness.read_text().splitlines()) == sorted(
         ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta'])
 
@@ -174,3 +174,138 @@ def test_late_lastfailed_wrapper_cannot_certify_unexecuted_tests(tmp_path):
     with pytest.raises(ValueError, match='No unit shard'):
         verify_manifests(reports, 2)
     assert not witness.exists(), 'A filtered shard started execution before final collection validation'
+
+
+def _integration_trial(tmp_path, *, extra=(), conftest=''):
+    """Drive both jobs, including marker assignment from a later hook."""
+    reports = tmp_path / 'reports'
+    children = []
+    for index in (1, 2):
+        cwd = tmp_path / str(index)
+        cwd.mkdir()
+        (cwd / 'test_three.py').write_text("""import pytest
+
+@pytest.mark.parametrize('value', [1, 2])
+def test_group(value, subtests):
+    with subtests.test(value=value):
+        assert value > 0
+
+@pytest.mark.skip(reason="fixture absent")
+def test_skipped():
+    raise AssertionError
+""")
+        children.append(run_child_pytest(
+            cwd, conftest="""import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if item.name == 'test_native':
+            item.add_marker('native_postgres')
+""" + conftest, test_file='test_one.py',
+            source="""import pytest
+
+def test_ordinary():
+    assert 1 + 1 == 2
+
+def test_native():
+    raise AssertionError
+
+@pytest.mark.bench
+def test_bench():
+    raise AssertionError
+""", args=['-q', '-p', 'tests.utils.unit_sharding',
+           '--integration-shard', str(index), '--shard-count', '2',
+           '--integration-revision', 'same-tree', '--shard-manifests', str(reports),
+           '-m', 'not native_postgres and not bench', *extra], timeout=15,
+        ))
+    return reports, children
+
+
+def test_integration_requires_real_outcomes_for_each_file(tmp_path):
+    reports, children = _integration_trial(tmp_path)
+    for child in children:
+        assert child.returncode == 0, child.stdout
+    verified = verify_manifests(reports, 2, revision='same-tree')
+    assert verified == {'complete': True, 'shard_count': 2, 'worker_manifests': 2, 'collected_tests': 4,
+                        'assigned_tests': 4, 'revision': 'same-tree', 'passed': 3, 'skipped': 1}
+    with pytest.raises(ValueError, match='revision'):
+        verify_manifests(reports, 2, revision='other-tree')
+    with pytest.raises(ValueError, match='manifest fields'):
+        verify_manifests(reports, 2)
+    path = reports / 'shard-2-controller.json'
+    data = json.loads(path.read_text())
+    assert {name.split('::')[0] for name in data['selected_nodeids']} == {'test_three.py'}
+    first, second, third = data['outcomes']
+    for invalid in ([first, second], [first, first, third], [first, second, ['foreign', 'passed']],
+                    [first, second, [third[0], 'failed']], [first, second, 'invalid'], None):
+        path.write_text(json.dumps(dict(data, outcomes=invalid)))
+        with pytest.raises(ValueError, match='outcome|result'):
+            verify_manifests(reports, 2, revision='same-tree')
+
+
+def test_integration_rejects_additional_filter_before_execution(tmp_path):
+    reports, children = _integration_trial(tmp_path, extra=('-k', 'not ordinary'))
+    assert children[0].returncode == 4, children[0].stdout
+    assert 'Integration shard final collection changed' in children[0].stdout
+    assert children[1].returncode == 0, children[1].stdout
+    with pytest.raises(ValueError, match='Missing'):
+        verify_manifests(reports, 2, revision='same-tree')
+
+
+def test_integration_cannot_certify_collect_only(tmp_path):
+    reports, children = _integration_trial(tmp_path, extra=('--collect-only',))
+    assert all(c.returncode == 4 and 'executing pytest process' in c.stdout for c in children)
+    assert not reports.exists()
+
+
+def test_integration_detects_successful_loop_that_never_executed_tests(tmp_path):
+    reports, children = _integration_trial(tmp_path, conftest="""
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtestloop(session):
+    return True
+""")
+    for child in children:
+        assert child.returncode == 0, child.stdout
+    with pytest.raises(ValueError, match='one result'):
+        verify_manifests(reports, 2, revision='same-tree')
+
+
+def test_ci_integration_shards_preserve_services_filters_and_verified_checkout():
+    import shlex
+
+    from tests.utils.unit_sharding import INTEGRATION_EXCLUSIONS
+
+    jobs = yaml.safe_load(CI_WORKFLOW.read_text())['jobs']
+    job = jobs['integration-tests']
+    assert job['strategy'] == {'fail-fast': False, 'matrix': {'shard': [1, 2]}}
+    assert set(job['services']) == {'postgres', 'redis'}
+    step, = [s for s in job['steps'] if s.get('name') == 'Run integration tests']
+    args = shlex.split(step['run'].replace('${{ matrix.shard }}', 'SHARD'))
+    assert args[:4] == ['uv', 'run', 'pytest', 'tests/integration/']
+    assert args[args.index('-p') + 1] == 'tests.utils.unit_sharding'
+    assert '--integration-shard=SHARD' in args and '--shard-count=2' in args
+    assert '--shard-manifests=integration-shard-manifests' in args
+    assert '--integration-revision=$(git rev-parse HEAD)' in args
+    assert set(args[args.index('-m') + 1].split(' and ')) == {
+        'not ' + marker for marker in INTEGRATION_EXCLUSIONS
+    }
+    assert '--timeout=120' in args and '--session-timeout=2700' in args
+    assert step['timeout-minutes'] == 50
+    uploads = {s['with']['name']: s for s in job['steps']
+               if s.get('uses', '').startswith('actions/upload-artifact@')}
+    results = uploads['integration-shard-${{ matrix.shard }}']
+    assert results['if'] == 'always()'
+    assert results['with']['path'] == 'integration-shard-manifests/*.json'
+    assert results['with']['if-no-files-found'] == 'error' and results['with']['overwrite'] is True
+    assert 'stall-diagnostics-integration-${{ matrix.shard }}-${{ github.run_attempt }}' in uploads
+    coverage = jobs['integration-shard-coverage']
+    assert coverage['needs'] == 'integration-tests'
+    checkout, download, verify = coverage['steps']
+    assert checkout['with']['ref'] == '${{ inputs.ref }}'
+    assert download['with'] == {'pattern': 'integration-shard-*',
+                                 'path': 'integration-shard-manifests', 'merge-multiple': True}
+    assert shlex.split(verify['run']) == [
+        'python', 'tests/utils/unit_sharding.py', '--verify', 'integration-shard-manifests',
+        '--count', '2', '--integration-revision=$(git rev-parse HEAD)',
+    ]
