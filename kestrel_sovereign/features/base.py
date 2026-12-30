@@ -3108,8 +3108,25 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         if user_prompt:
             messages.append({"role": "user", "content": user_prompt})
 
+        # This whole loop is ONE call in the parent turn's tool batch, and
+        # Stop never cancels a batch: it joins it, then unwinds the turn
+        # (``_execute_tool_batch_at_stop_boundary``). The orchestrator's own
+        # loop checks for Stop between batches; this nested loop has to check
+        # between its own calls, or a Stop waits out every model round-trip
+        # and tool call it has left -- up to MAX_TOOL_ITERATIONS of them
+        # (#4821). Checked before each tool call and each provider send, the
+        # same points at which the orchestrator checks. The Codex inline
+        # executor (``_make_feature_inline_tool_executor``) runs tools outside this
+        # loop and does not check.
+        from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
+
+        stop_requested = current_turn_cancel_token(host)
+        completed_calls = 0
+
         # Check if response has tool_calls attribute
         if not hasattr(response, 'tool_calls') or not response.tool_calls:
+            if stop_requested is not None and stop_requested():
+                return self._subagent_stopped_result(completed_calls)
             response = await self._repair_subagent_premature_yield(
                 response,
                 messages,
@@ -3139,19 +3156,6 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         # security-denied tool back into the map (the model was not offered
         # them, so policy held by omission alone) and left lent tools out.
         tools_by_name = {t.name: t for t in (runtime_tools or self.get_tools())}
-
-        # This whole loop is ONE call in the parent turn's tool batch, and
-        # Stop never cancels a batch: it joins it, then unwinds the turn
-        # (``_execute_tool_batch_at_stop_boundary``). The orchestrator's own
-        # loop checks for Stop between batches; this nested loop has to check
-        # between its own calls, or a Stop waits out every model round-trip
-        # and tool call it has left -- up to MAX_TOOL_ITERATIONS of them
-        # (#4821). Checked before each tool call and each provider send, the
-        # same points at which the orchestrator checks.
-        from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
-
-        stop_requested = current_turn_cancel_token(host)
-        completed_calls = 0
 
         for iteration in range(max_iterations):
             # Warn when approaching iteration limit

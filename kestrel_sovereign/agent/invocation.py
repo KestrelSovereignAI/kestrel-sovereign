@@ -65,10 +65,11 @@ class InvocationEffectCheckpoint:
     #: The turn's ``ContextResult``, once it is planned. Each row the turn then
     #: stores for the assistant says what the calls made from it were sent.
     context: Any = None
-    #: The id of this turn's first approval request that timed out with no
-    #: answer. Once one has, nobody is answering this turn's approvals, and
-    #: the approval queue raises no further request in it (#4821).
-    unanswered_approval: str | None = None
+    #: For each kind of approver, the id of this turn's first approval
+    #: request they could answer that timed out with no answer. Once one has,
+    #: that approver is not answering this turn, and the approval queue raises
+    #: no further request in it that only they could answer (#4821).
+    unanswered_approvals: dict[str, str] = dataclass_field(default_factory=dict)
 
 
 _current_effect_checkpoint: ContextVar[InvocationEffectCheckpoint | None] = (
@@ -461,22 +462,22 @@ def set_current_invocation_context(context: Any) -> None:
         state.context = context
 
 
-def record_unanswered_approval(request_id: str) -> None:
-    """Record that one of the current turn's approval requests went unanswered.
+def record_unanswered_approval(answerer: str, request_id: str) -> None:
+    """Record that a request ``answerer`` could answer went unanswered.
 
-    Only the first is kept: it is the one a later refusal names.
+    Only the first per answerer is kept: it is the one a later refusal names.
     """
 
     state = _current_effect_checkpoint.get()
-    if state is not None and state.unanswered_approval is None:
-        state.unanswered_approval = request_id
+    if state is not None:
+        state.unanswered_approvals.setdefault(answerer, request_id)
 
 
-def current_unanswered_approval() -> str | None:
-    """The current turn's first unanswered approval request, if it had one."""
+def current_unanswered_approval(answerer: str) -> str | None:
+    """The current turn's first unanswered request ``answerer`` could answer."""
 
     state = _current_effect_checkpoint.get()
-    return None if state is None else state.unanswered_approval
+    return None if state is None else state.unanswered_approvals.get(answerer)
 
 
 def mark_current_invocation_effect_checkpointed() -> None:

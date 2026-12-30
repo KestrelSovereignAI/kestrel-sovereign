@@ -199,3 +199,47 @@ async def test_a_stop_during_a_model_request_sends_no_repair_request(subagent):
 
     assert sends == [1], "the subagent asked its model again after the Stop"
     assert results["text"].startswith("Stopped:")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_stop_before_the_first_response_is_handled_sends_no_repair_request(subagent):
+    """Stop lands during the subagent's first model request, which answers
+    with narration and no tool call. The repair of that first answer must
+    not ask the model again either."""
+    agent, feature = subagent
+    invocation_id = "turn-4821-first-response"
+    sends, results = [], {}
+
+    async def send(**_kwargs):
+        sends.append(1)
+        return _Resp(content="Let me check the next file.")
+
+    agent.llm_service.generate_with_messages = send
+
+    async def loop():
+        assert agent.cancel_current_request(request_id=invocation_id)
+        results["text"] = await feature._handle_feature_tool_calls(
+            _Resp(content="Let me check the file."),
+            tools=[], system_prompt="sp", max_iterations=50,
+            runtime_tools=feature._compose_subagent_runtime_tools(),
+        )
+
+    async def turn():
+        outcome = await agent._execute_tool_operation_at_stop_boundary(
+            loop, name="orchestrator-tool-batch",
+        )
+        return raise_owned_outcome(outcome, operation="test tool batch")
+
+    run = asyncio.create_task(drive_native(agent, turn, invocation_id=invocation_id))
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(InvocationCancelledError):
+                await run
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    assert sends == [], "the subagent asked its model again after the Stop"
+    assert results["text"].startswith("Stopped:")

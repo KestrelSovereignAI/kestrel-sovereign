@@ -223,13 +223,12 @@ _NON_USER_DENIAL_SCOPES: Dict[str, tuple] = {
     "timeout": ("timeout", "the approval request timed out"),
     "unanswered": (
         "unanswered",
-        "an earlier approval request in this turn timed out with no answer, "
-        "so no operator is answering this turn's approvals and this request "
-        "was not queued",
+        "an earlier approval request in this turn, for the same approver, "
+        "timed out with no answer, so this request was not queued",
     ),
     "stopped": (
         "stopped",
-        "the approval request was cancelled because the turn was stopped",
+        "the turn was stopped, so the approval request was withdrawn",
     ),
     "unverified_turn": (
         "unverified_turn",
@@ -857,34 +856,6 @@ class ApprovalQueue:
         from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
         from kestrel_sovereign.llm.cancellation import wait_event_or_cancelled
 
-        # A request in this turn already waited its whole window with no
-        # answer, so nobody is answering this turn's approvals. Raising
-        # another would hold the turn (and its conversation lock) for one more
-        # window that ends the same way: a model that retries the refused
-        # call, or reaches for the next gated one, did that 7 times in a row
-        # in #4821. Refused like ``no_approver``: before queuing, audited, and
-        # not a user denial.
-        unanswered = current_unanswered_approval()
-        if unanswered is not None:
-            await self._persist_decision(
-                feature_name=feature_name,
-                tool_name=tool_name,
-                tool_args=tool_args,
-                approved=False,
-                scope="unanswered",
-                audit_action=audit_action,
-                native_action=native_action,
-            )
-            logger.warning(
-                "ApprovalQueue: %s.%s requires approval, but approval request %s "
-                "timed out earlier in this turn with no answer; not queuing "
-                "another.",
-                feature_name,
-                tool_name,
-                unanswered[:8],
-            )
-            return (False, "unanswered")
-
         once_only = kite_prepared or sovereign_once
         channel = self._live_channel()
         request = ApprovalRequest(
@@ -901,14 +872,56 @@ class ApprovalQueue:
             once_only=once_only,
             sovereign_once=sovereign_once,
         )
+        offered = channel is not None and (channel.offers is None or channel.offers(request))
         # A channel must never reserve the interactive turn indefinitely. Keep
         # an existing finite native deadline for actions restricted to the UI.
         if channel is not None:
             if timeout is None or not math.isfinite(timeout):
                 timeout = channel.lifetime_seconds
-            elif channel.offers is None or channel.offers(request):
+            elif offered:
                 timeout = min(timeout, channel.lifetime_seconds)
             request.timeout_seconds = timeout
+
+        # Who can answer this request. A timeout shows only that THEY are not
+        # answering: a Sovereign-only request is hidden from every other
+        # operator's pending list, and a request offered on a private channel
+        # has that channel's shorter window (#4821 review).
+        answerer = (
+            "sovereign" if sovereign_once else "channel" if offered else "console"
+        )
+        # A request this approver could answer already waited its whole
+        # window in this turn with no answer. Raising another would hold the
+        # turn (and its conversation lock) for one more window that ends the
+        # same way: a model that retries the refused call, or reaches for the
+        # next gated one, did that 7 times in a row in #4821. Refused like
+        # ``no_approver``: before queuing, audited, and not a user denial.
+        unanswered = current_unanswered_approval(answerer)
+        if unanswered is not None:
+            await self._persist_decision(
+                feature_name=feature_name,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                approved=False,
+                scope="unanswered",
+                audit_action=audit_action,
+                native_action=native_action,
+            )
+            logger.warning(
+                "ApprovalQueue: %s.%s requires approval, but approval request %s, "
+                "which the same approver (%s) could answer, timed out earlier in "
+                "this turn with no answer; not queuing another.",
+                feature_name,
+                tool_name,
+                unanswered[:8],
+                answerer,
+            )
+            return (False, "unanswered")
+
+        # A request raised after its turn was stopped is not shown at all: it
+        # would flash up and be withdrawn at the first poll.
+        stop_requested = current_turn_cancel_token(self._agent)
+        if stop_requested is not None and stop_requested():
+            return await self._withdraw_for_stop(request)
         deadline = (
             asyncio.get_running_loop().time() + timeout
             if timeout is not None and (once_only or channel is not None) else None
@@ -946,7 +959,6 @@ class ApprovalQueue:
         # after a Stop, and so did every request the turn raised next.
         timed_out = False
         stopped = False
-        stop_requested = current_turn_cancel_token(self._agent)
         local_error: BaseException | None = None
         try:
             try:
@@ -987,7 +999,7 @@ class ApprovalQueue:
                     raise
                 request.status = ApprovalStatus.TIMEOUT
                 timed_out = True
-                record_unanswered_approval(request.id)
+                record_unanswered_approval(answerer, request.id)
                 logger.warning(
                     f"Approval request {request.id[:8]} timed out after {timeout}s"
                 )
@@ -1183,7 +1195,9 @@ class ApprovalQueue:
         The request is no longer answerable -- an approval would release a
         call that cannot run -- so it is marked STOPPED and audited here; the
         caller's ``finally`` removes it from the queue and withdraws the modal.
-        Callers settle only a request no decision has reached.
+        A request whose turn was stopped before it was queued is settled here
+        too, and never shown. Callers settle only a request no decision has
+        reached.
         """
         request.status = ApprovalStatus.STOPPED
         request.user_decision = "stopped"

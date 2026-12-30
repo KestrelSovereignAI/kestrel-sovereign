@@ -18,13 +18,16 @@ import asyncio
 import pytest
 
 from kestrel_sovereign.agent.invocation import current_unanswered_approval, invocation_scope
+from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.features.security.approval_queue import (
     ApprovalQueue,
     ApprovalStatus,
+    ChannelListener,
     classify_denial,
 )
 from kestrel_sovereign.features.security.permissions import PermissionLevel
 from tests.shared.approval_deciders import SOVEREIGN_DECIDER
+from tests.shared.caller_turn import caller_turn
 
 
 class _Store:
@@ -299,7 +302,78 @@ async def test_when_two_requests_time_out_together_the_first_is_remembered():
         second = ask("/srv/b", 0.2)
         await _until(lambda: len(added) == 2)
         assert await asyncio.gather(first, second) == [(False, "timeout")] * 2
-        assert current_unanswered_approval() == added[0]
+        assert current_unanswered_approval("console") == added[0]
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_sovereign_request_refuses_only_sovereign_requests(monkeypatch):
+    """A Sovereign-only request is hidden from every other operator's pending
+    list, so its timeout says nothing about whether the turn's operator is
+    answering. Their next ordinary request is still raised (#4821 review)."""
+    credential = "test-4821-sovereign-credential"
+    monkeypatch.setenv("KESTREL_API_KEY", credential)
+    store, turns, added = _Store(), _Turns(), []
+    queue = _queue(store, turns, added=added)
+
+    def ask(**kwargs):
+        return queue.request_approval(
+            feature_name="SecurityFeature", tool_name="set_permission",
+            tool_args={"level": "allow"}, **kwargs,
+        )
+
+    with invocation_scope("turn-sovereign"), caller_turn(CallerContext.sovereign(credential=credential)):
+        assert await ask(timeout=0.05, sovereign_once=True) == (False, "timeout")
+        assert await ask(timeout=0.05, sovereign_once=True) == (False, "unanswered")
+        ordinary = asyncio.create_task(ask(timeout=300.0))
+        try:
+            await _until(lambda: len(added) == 2)
+            assert not ordinary.done()
+        finally:
+            ordinary.cancel()
+            await asyncio.gather(ordinary, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_channel_offer_refuses_only_channel_offers():
+    """A request offered on a private channel waits that channel's shorter
+    window. Its timeout does not refuse a request only the console can
+    answer (#4821 review)."""
+    store, turns, added = _Store(), _Turns(), []
+    queue = _queue(store, turns, added=added)
+
+    async def offer(_request):
+        return None
+
+    listener = ChannelListener(offer, 0.05, lambda request: request.tool_name == "offered")
+
+    def ask(tool):
+        return queue.request_approval(
+            feature_name="FilesFeature", tool_name=tool, tool_args={}, timeout=300.0,
+        )
+
+    with invocation_scope("turn-channel"), queue.channel_approvals(listener):
+        assert await ask("offered") == (False, "timeout")
+        assert await ask("offered") == (False, "unanswered")
+        console = asyncio.create_task(ask("console_only"))
+        try:
+            await _until(lambda: len(added) == 2)
+            assert not console.done()
+        finally:
+            console.cancel()
+            await asyncio.gather(console, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_request_raised_after_its_turn_stopped_is_never_shown():
+    store, turns, added, withdrawn = _Store(), _Turns(), [], []
+    queue = _queue(store, turns, withdrawn=withdrawn, added=added)
+    turns.stopped.add("turn-already-stopped")
+
+    assert await _ask(queue, "turn-already-stopped") == (False, "stopped")
+    assert added == []
+    assert queue.pending_requests == []
+    assert withdrawn == []
+    assert [row["decision"] for row in store.rows] == ["stopped"]
 
 
 @pytest.mark.asyncio
