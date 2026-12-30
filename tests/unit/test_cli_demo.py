@@ -34,6 +34,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from kestrel_sovereign import cli_demo
+from tests.shared.environment_guard import environment_differences
 
 
 # ---------------------------------------------------------------------------
@@ -1151,7 +1152,7 @@ def test_smoke_server_loads_no_dotenv_not_even_the_package_one(
         if key in os.environ
     }
     assert leaked == {}, f"the smoke server loaded a .env file: {leaked}"
-    assert dict(os.environ) == env
+    assert environment_differences(dict(os.environ), env) == []
 
 
 def test_without_the_opt_out_the_planted_dotenvs_do_reach_the_server(
@@ -1189,7 +1190,7 @@ def test_server_refuses_an_unrecognised_dotenv_opt_out(
 
     with pytest.raises(ValueError, match=SKIP_DOTENV_ENV):
         server.load_server_dotenv(package_dir=package)
-    assert dict(os.environ) == env
+    assert environment_differences(dict(os.environ), env) == []
 
 
 def test_server_reads_dotenv_files_only_through_its_opt_out_aware_loader():
