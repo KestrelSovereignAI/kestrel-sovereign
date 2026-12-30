@@ -461,6 +461,31 @@ async def test_an_answer_after_a_timeout_lifts_the_mark():
 
 
 @pytest.mark.asyncio
+async def test_a_cancelled_request_does_not_lift_the_mark():
+    """Review round 3, P3: a cancellation is not an answer. A channel prompt
+    that fails to send or expires cancels its request; that must not tell
+    the turn its approver is answering again."""
+    store, turns, added = _Store(), _Turns(), []
+    queue = _queue(store, turns, added=added)
+
+    def ask(path, timeout):
+        return asyncio.create_task(queue.request_approval(
+            feature_name="computer_use", tool_name="fs-list",
+            tool_args={"path": path}, timeout=timeout,
+        ))
+
+    with invocation_scope("turn-cancelled"):
+        waiting = ask("/srv/a", 300.0)
+        await _until(lambda: len(added) == 1)
+        assert await ask("/srv/b", 0.05) == (False, "timeout")
+        assert queue.cancel_request(added[0])
+        assert await waiting == (False, "cancelled")
+        assert current_unanswered_approval("console") == added[1]
+        assert await ask("/srv/c", 300.0) == (False, "unanswered")
+        assert len(added) == 2
+
+
+@pytest.mark.asyncio
 async def test_a_decision_in_flight_at_the_deadline_is_not_unanswered():
     """Review round 2, P3: the operator clicked before the deadline and the
     decision was still being written when it passed. That is an answer."""

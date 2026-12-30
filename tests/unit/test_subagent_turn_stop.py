@@ -122,8 +122,14 @@ async def test_stop_ends_a_subagent_waiting_on_an_approval_inside_a_tool_batch(s
     assert [row["decision"] for row in store.rows] == ["stopped"]
     assert executed == ["gated"], "a call ran after the Stop"
     assert sends == [], "the subagent asked its model again after the Stop"
+    # Review round 3, P1: the withdrawn call is reported with what it
+    # returned, never counted as completed.
     assert results["text"].startswith("Stopped: the turn was stopped before")
-    assert "1 of its tool call(s) had completed" in results["text"]
+    assert results["text"].endswith(
+        "Its 1 tool call(s) before the Stop, each with what it returned: "
+        "gated: returned a failure (approval:stopped)."
+    )
+    assert "completed" not in results["text"]
 
 
 @pytest.mark.asyncio
@@ -259,6 +265,7 @@ async def test_a_stop_before_the_first_response_is_handled_sends_no_repair_reque
 
     assert sends == [], "the subagent asked its model again after the Stop"
     assert results["text"].startswith("Stopped:")
+    assert results["text"].endswith("It had made no tool call.")
 
 
 @pytest.mark.asyncio
@@ -304,7 +311,8 @@ async def test_a_finished_answer_stands_when_stop_lands_during_its_request(subag
 async def test_a_stopped_subagent_counts_the_calls_its_provider_ran_inline(subagent):
     """Review round 2, P1: on the Codex route tools run inside the model
     call and come back as ``executed_tool_calls``. The Stopped result must
-    count them, or a resumed turn is told nothing ran."""
+    list them with what each returned, or a resumed turn is told nothing
+    ran. Only the first line of a reason is quoted."""
     agent, feature = subagent
     invocation_id = "turn-4821-inline-count"
     sends, results = [], {}
@@ -315,7 +323,10 @@ async def test_a_stopped_subagent_counts_the_calls_its_provider_ran_inline(subag
 
     agent.llm_service.generate_with_messages = send
     first = _Resp(content="Let me check the next file.")
-    first.executed_tool_calls = [{"name": "gated"}, {"name": "after"}]
+    first.executed_tool_calls = [
+        {"name": "gated", "result": {"success": True}},
+        {"name": "after", "result": {"success": False, "error": "approval:stopped\nsecond line"}},
+    ]
 
     async def loop():
         assert agent.cancel_current_request(request_id=invocation_id)
@@ -342,7 +353,10 @@ async def test_a_stopped_subagent_counts_the_calls_its_provider_ran_inline(subag
 
     assert sends == []
     assert results["text"].startswith("Stopped:")
-    assert "2 of its tool call(s) had completed" in results["text"]
+    assert results["text"].endswith(
+        "Its 2 tool call(s) before the Stop, each with what it returned: "
+        "gated: returned success; after: returned a failure (approval:stopped)."
+    )
 
 
 async def _stopped_after_repair(agent, feature, invocation_id, first, *, first_calls=None):
@@ -359,7 +373,7 @@ async def _stopped_after_repair(agent, feature, invocation_id, first, *, first_c
             return _Resp(content="Let me check the next file.")
         assert agent.cancel_current_request(request_id=invocation_id)
         repaired = _Resp(tool_calls=[_Call("after", id="after-repair")])
-        repaired.executed_tool_calls = [{"name": "gated"}]
+        repaired.executed_tool_calls = [{"name": "inline_write", "result": {"success": True}}]
         return repaired
 
     feature._execute_subagent_tool = execute
@@ -397,7 +411,10 @@ async def test_calls_a_repair_of_the_first_response_ran_inline_are_counted(subag
         agent, feature, "turn-4821-first-repair", _Resp(content="Let me check the file."),
     )
     assert sends == [1]
-    assert "1 of its tool call(s) had completed" in text
+    assert text.endswith(
+        "Its 1 tool call(s) before the Stop, each with what it returned: "
+        "inline_write: returned success."
+    )
 
 
 @pytest.mark.asyncio
@@ -409,7 +426,10 @@ async def test_calls_a_later_repair_ran_inline_are_counted(subagent):
         _Resp(tool_calls=[_Call("gated", id="c1")]), first_calls=[],
     )
     assert sends == [1, 1]
-    assert "2 of its tool call(s) had completed" in text
+    assert text.endswith(
+        "Its 2 tool call(s) before the Stop, each with what it returned: "
+        "gated: returned success; inline_write: returned success."
+    )
 
 
 @pytest.mark.asyncio
@@ -429,7 +449,7 @@ async def test_calls_a_continuation_ran_inline_are_counted(subagent):
         sends.append(1)
         assert agent.cancel_current_request(request_id=invocation_id)
         nxt = _Resp(tool_calls=[_Call("after", id="next")])
-        nxt.executed_tool_calls = [{"name": "gated"}]
+        nxt.executed_tool_calls = [{"name": "inline_write", "result": {"success": True}}]
         return nxt
 
     feature._execute_subagent_tool = execute
@@ -451,4 +471,46 @@ async def test_calls_a_continuation_ran_inline_are_counted(subagent):
 
     assert executed == ["gated"], "a call ran after the Stop"
     assert sends == [1]
-    assert "2 of its tool call(s) had completed" in results["text"]
+    assert results["text"].endswith(
+        "Its 2 tool call(s) before the Stop, each with what it returned: "
+        "gated: returned success; inline_write: returned success."
+    )
+
+
+@pytest.mark.parametrize(
+    ("result", "line"),
+    [
+        ({"success": True, "output": "x"}, "fs_write: returned success"),
+        ({"success": False, "error": "approval:stopped"}, "fs_write: returned a failure (approval:stopped)"),
+        ({"success": False}, "fs_write: returned a failure (no reason given)"),
+        ({"success": False, "error": "  disk full\nTraceback ..."}, "fs_write: returned a failure (disk full)"),
+        ({"success": False, "error": "e" * 400}, f"fs_write: returned a failure ({'e' * 160})"),
+        ({"output": "no success flag"}, "fs_write: returned"),
+        ("plain text", "fs_write: returned"),
+        (None, "fs_write: returned"),
+    ],
+)
+def test_a_stopped_result_gives_each_call_what_it_returned_and_no_verdict(result, line):
+    """Review round 3, P1: a failure may have acted first, and a refusal can
+    come after the tool's body began, so a call is described only by what it
+    returned."""
+    from kestrel_sovereign.features.base import _call_outcome
+
+    assert _call_outcome("fs_write", result) == line
+
+
+def test_an_inline_call_without_a_record_is_still_listed():
+    from kestrel_sovereign.features.base import _inline_call_outcomes
+
+    response = _Resp(content="")
+    response.executed_tool_calls = [
+        {"name": "fs_list", "result": {"success": True}},
+        {"result": {"success": True}},
+        "not a record",
+    ]
+    assert _inline_call_outcomes(response) == [
+        "fs_list: returned success",
+        "an inline call: returned success",
+        "an inline call: returned",
+    ]
+    assert _inline_call_outcomes(_Resp(content="")) == []

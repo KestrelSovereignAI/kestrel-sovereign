@@ -19,6 +19,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -308,9 +309,35 @@ def orchestrator_result_cap() -> int:
     return max(0, int(MAX_TOOL_RESULT_CHARS))
 
 
-def _inline_call_count(response: Any) -> int:
-    """How many tool calls a route ran inside the model call that returned ``response``."""
-    return len(getattr(response, "executed_tool_calls", None) or ())
+#: How much of a failed call's reason a Stopped subagent result quotes.
+#: The result lists every call, so each reason stays to one short line.
+_STOPPED_REASON_CHARS = 160
+
+
+def _call_outcome(name: Any, result: Any) -> str:
+    """One call as a stopped subagent reports it: its name and what it returned.
+
+    The loop sees what a call returned, not which effects it had. A call that
+    returned a failure may have acted first, and a gate can refuse after the
+    tool's body began. So the line gives the tool's own reason and no verdict
+    such as "completed" or "not run" (#4821).
+    """
+    if isinstance(result, dict) and isinstance(result.get("success"), bool):
+        if result["success"]:
+            return f"{name}: returned success"
+        lines = str(result.get("error") or "").strip().splitlines()
+        reason = lines[0][:_STOPPED_REASON_CHARS] if lines else "no reason given"
+        return f"{name}: returned a failure ({reason})"
+    return f"{name}: returned"
+
+
+def _inline_call_outcomes(response: Any) -> list[str]:
+    """The calls a route ran inside the model call that returned ``response``."""
+    outcomes = []
+    for entry in getattr(response, "executed_tool_calls", None) or ():
+        record = entry if isinstance(entry, dict) else {}
+        outcomes.append(_call_outcome(record.get("name") or "an inline call", record.get("result")))
+    return outcomes
 
 
 def serialized_result_len(result: Any, *, tool_name: str = "") -> int:
@@ -675,7 +702,7 @@ class Feature(_SdkFeature):
         budget_route: Optional[str] = None,
         _dispatch_host: Optional[Any] = None,
         stop_requested: Optional[Callable[[], bool]] = None,
-        completed_calls: int = 0,
+        calls_made: Sequence[str] = (),
     ) -> Any:
         """Give a feature subagent one more step when it narrates but emits no tool.
 
@@ -712,7 +739,7 @@ class Feature(_SdkFeature):
         # says how far the subagent got (#4821). A finished answer returned
         # above, Stop or not.
         if stop_requested is not None and stop_requested():
-            return self._subagent_stopped_result(completed_calls)
+            return self._subagent_stopped_result(calls_made)
         # The pattern is usually a finished answer's plan; confirm it first
         # when the decision check is on (#3527).
         require_execution_work(host)
@@ -3134,9 +3161,10 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
 
         stop_requested = current_turn_cancel_token(host)
-        # A route that runs tools inside the model call (Codex) reports them
-        # on the response; they completed too.
-        completed_calls = _inline_call_count(response)
+        # What each call returned, for the result a Stop ends the loop with. A
+        # route that runs tools inside the model call (Codex) reports them on
+        # the response.
+        calls_made = _inline_call_outcomes(response)
 
         # Check if response has tool_calls attribute
         if not hasattr(response, 'tool_calls') or not response.tool_calls:
@@ -3153,10 +3181,10 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                 budget_route=effective_route,
                 _dispatch_host=host,
                 stop_requested=stop_requested,
-                completed_calls=completed_calls,
+                calls_made=calls_made,
             )
             if response is not narrated:
-                completed_calls += _inline_call_count(response)
+                calls_made += _inline_call_outcomes(response)
             effective_model, effective_route = self._subagent_bound_target(
                 response, model_override=model_override,
                 model=effective_model, route=effective_route,
@@ -3183,7 +3211,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             # Execute each tool call
             for tool_call in response.tool_calls:
                 if stop_requested is not None and stop_requested():
-                    return self._subagent_stopped_result(completed_calls)
+                    return self._subagent_stopped_result(calls_made)
                 tool_name = tool_call.name
 
                 # arguments is already a dict from our ToolCall dataclass
@@ -3223,7 +3251,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     tool_name, call_ms, content_log_summary(result_str),
                 )
 
-                completed_calls += 1
+                calls_made.append(_call_outcome(tool_name, result))
 
                 # Add tool result to messages
                 messages.append({
@@ -3249,7 +3277,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             # provider error the initial subagent call avoided
             # (codex round 1 P2 on #1461 follow-up).
             if stop_requested is not None and stop_requested():
-                return self._subagent_stopped_result(completed_calls)
+                return self._subagent_stopped_result(calls_made)
             require_execution_work(host)
             response = await self._subagent_measured_send(
                 check,
@@ -3266,7 +3294,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                 _dispatch_host=host,
             )
             require_execution_work(host)
-            completed_calls += _inline_call_count(response)
+            calls_made += _inline_call_outcomes(response)
 
             effective_model, effective_route = self._subagent_bound_target(
                 response, model_override=model_override,
@@ -3294,10 +3322,10 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     budget_route=effective_route,
                     _dispatch_host=host,
                     stop_requested=stop_requested,
-                    completed_calls=completed_calls,
+                    calls_made=calls_made,
                 )
                 if response is not narrated:
-                    completed_calls += _inline_call_count(response)
+                    calls_made += _inline_call_outcomes(response)
                 effective_model, effective_route = self._subagent_bound_target(
                     response, model_override=model_override,
                     model=effective_model, route=effective_route,
@@ -3314,23 +3342,30 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
 
         return "Error: Maximum tool call iterations exceeded"
 
-    def _subagent_stopped_result(self, completed_calls: int) -> str:
+    def _subagent_stopped_result(self, calls_made: Sequence[str]) -> str:
         """What a subagent loop returns when it observes its turn's Stop.
 
-        Every call it ran had completed and returned; none runs after this.
-        The text is the dispatch's tool result, which the turn persists
-        before Stop unwinds it, so it says how far the subagent got.
+        No call or model request is made after this. The text is the
+        dispatch's tool result, which the turn persists before Stop unwinds
+        it, so a resumed turn can see what the subagent did. It lists each
+        call with what that call returned (:func:`_call_outcome`) rather than
+        a count of "completed" calls: the loop cannot see effects, and a count
+        miscounted inline calls one way and refused calls the other (#4821).
         """
         logger.info(
-            "[SUBAGENT %s] Stop requested for this turn; ending after %d "
-            "completed tool call(s)",
+            "[SUBAGENT %s] Stop requested for this turn; ending after %d tool call(s)",
             self.name,
-            completed_calls,
+            len(calls_made),
         )
-        return (
+        text = (
             f"Stopped: the turn was stopped before the {self.name} subagent "
-            f"finished. {completed_calls} of its tool call(s) had completed; "
-            "no further call or model request was made."
+            "finished. It made no call or model request after the Stop."
+        )
+        if not calls_made:
+            return f"{text} It had made no tool call."
+        return (
+            f"{text} Its {len(calls_made)} tool call(s) before the Stop, each "
+            f"with what it returned: {'; '.join(calls_made)}."
         )
 
     # =========================================================================

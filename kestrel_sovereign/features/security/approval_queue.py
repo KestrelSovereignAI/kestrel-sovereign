@@ -993,7 +993,13 @@ class ApprovalQueue:
 
                 approved = request.status == ApprovalStatus.APPROVED
                 scope = request.user_decision or "once"
-                if request.status in (ApprovalStatus.APPROVED, ApprovalStatus.DENIED):
+                # Only a person's decision shows the approver is answering. A
+                # cancellation (a channel prompt that failed to send or
+                # expired, a torn-down task) is no answer (#4821).
+                if approved or (
+                    request.status == ApprovalStatus.DENIED
+                    and classify_denial(request.user_decision).is_user_denial
+                ):
                     record_approval_answered(answerer, asyncio.get_running_loop().time())
 
                 logger.info(
