@@ -641,3 +641,44 @@ async def test_a_stop_during_the_continuation_decision_sends_no_repair(subagent,
     assert decided == [1]
     assert sends == [], "the repair request went out after the Stop"
     assert results["text"].endswith("It had made no tool call.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_stop_before_the_continuation_decision_skips_the_decision(subagent, monkeypatch):
+    """With the decision check on, deciding whether to repair is itself a
+    model request. A Stop that lands during the continuation request must
+    stop that decision too, not only the repair after it."""
+    from kestrel_sovereign import turn_completion as tc
+
+    monkeypatch.setenv(tc.CONTINUATION_CHECK_ENV, "decision")
+    monkeypatch.delenv(tc.CONTINUATION_CHECK_MODEL_ENV, raising=False)
+    agent, feature = subagent
+    invocation_id = "turn-4821-before-decision"
+    sends, decided, results = [], [], {}
+
+    async def execute(*, tool_name, args, tools_by_name, **_kwargs):
+        return {"success": True}
+
+    async def send(**_kwargs):
+        sends.append(1)
+        assert agent.cancel_current_request(request_id=invocation_id)
+        return _Resp(content="Let me check the next file.")
+
+    async def decide(*_args, **_kwargs):
+        decided.append(1)
+        raise AssertionError("the decision ran after the Stop")
+
+    feature._execute_subagent_tool = execute
+    agent.llm_service.generate_with_messages = send
+    agent.llm_service.decide = decide
+
+    await _expect_stopped(asyncio.create_task(drive_native(
+        agent,
+        _run_in_tool_batch(agent, feature, results=results, first_calls=[_Call("gated", id="c1")]),
+        invocation_id=invocation_id,
+    )))
+
+    assert sends == [1]
+    assert decided == [], "the continuation decision was asked after the Stop"
+    assert results["text"].endswith("gated: returned success.")
