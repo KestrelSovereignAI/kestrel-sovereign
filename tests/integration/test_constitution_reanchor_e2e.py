@@ -104,8 +104,8 @@ async def _seed_legacy_dangling_governance_edge(
 @pytest.fixture(autouse=True)
 def _no_ambient_trust_root(monkeypatch):
     """These tests pass explicit per-test trust-root paths. An operator
-    machine's pinned ``KESTREL_SOVEREIGN_TRUST_ROOT_PATH`` (loaded from the
-    checkout's ``.env`` by conftest) would conflict with them and fail every
+    machine's pinned ``KESTREL_SOVEREIGN_TRUST_ROOT_PATH`` (from a shell or the
+    test settings file) would conflict with them and fail every
     forced run with an ambiguity error, so drop it for the test's duration.
     """
     monkeypatch.delenv("KESTREL_SOVEREIGN_TRUST_ROOT_PATH", raising=False)

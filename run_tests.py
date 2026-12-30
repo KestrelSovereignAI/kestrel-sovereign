@@ -578,6 +578,12 @@ def configure_ci_defaults(args: argparse.Namespace) -> None:
 
 def main():
     ensure_project_environment()
+    # The service checks below read DATABASE_URL and REDIS_URL, which the test
+    # settings file may supply, and every pytest this starts inherits them
+    # (#4826). Imported here: it needs the project environment entered above.
+    from tests.shared.suite_settings import load_suite_settings
+
+    load_suite_settings(Path(__file__).resolve().parent)
 
     parser = argparse.ArgumentParser(
         description="Kestrel Smart Test Runner - Unified Test System",

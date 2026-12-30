@@ -11,8 +11,12 @@ import textwrap
 
 import pytest
 
+from dotenv import load_dotenv
+
+from tests.shared.child_pytest import child_pytest_env, run_in_own_group
 from tests.shared.environment_guard import unset_environment
 from tests.shared.suite_settings import (
+    DOTENV_DISABLED_ENV,
     SETTINGS_FILE_ENV,
     SETTINGS_FILE_NAME,
     load_suite_settings,
@@ -21,6 +25,9 @@ from tests.shared.suite_settings import (
 
 PROBE = "KESTREL_SUITE_SETTINGS_PROBE"
 REPO_ROOT = Path(__file__).resolve().parents[2]
+#: The switches CI's test jobs set to stop ``.env`` loads. A child run that
+#: tests the suite's own switching must start without them.
+CI_DOTENV_SWITCHES = (DOTENV_DISABLED_ENV, "KESTREL_SKIP_DOTENV")
 
 
 def _git(*args: str, cwd: Path) -> None:
@@ -90,6 +97,27 @@ def test_the_named_file_replaces_the_checkouts_and_must_exist(tmp_path):
         suite_settings_file(tmp_path, {SETTINGS_FILE_ENV: str(tmp_path / "absent")})
 
 
+def test_loading_turns_every_other_dotenv_load_off(tmp_path, monkeypatch):
+    unset_environment(monkeypatch, PROBE, SETTINGS_FILE_ENV, DOTENV_DISABLED_ENV)
+    (tmp_path / ".env").write_text(f"{PROBE}=dummy-from-dotenv\n")
+
+    load_suite_settings(tmp_path)
+    load_dotenv(tmp_path / ".env")
+
+    assert os.environ.get(DOTENV_DISABLED_ENV) == "1"
+    assert os.environ.get(PROBE) is None
+
+
+def test_the_settings_file_loads_when_dotenv_loads_are_already_off(tmp_path, monkeypatch):
+    unset_environment(monkeypatch, PROBE, SETTINGS_FILE_ENV)
+    monkeypatch.setenv(DOTENV_DISABLED_ENV, "1")
+    (tmp_path / SETTINGS_FILE_NAME).write_text(f"{PROBE}=from-the-settings-file\n")
+
+    load_suite_settings(tmp_path)
+
+    assert os.environ.get(PROBE) == "from-the-settings-file"
+
+
 def test_conftest_loads_no_dotenv_of_its_own():
     """The settings file is the conftest's only route into ``os.environ``."""
     source = (REPO_ROOT / "tests" / "conftest.py").read_text()
@@ -105,6 +133,27 @@ def test_conftest_loads_no_dotenv_of_its_own():
     assert "--git-common-dir" not in source
 
 
+def _run_suite_on(test_file: Path, *, cwd: Path, **settings: str):
+    """Run ``test_file`` under the suite's conftest in a clean child pytest.
+
+    The child takes nothing from this run: not its probe value, not a
+    settings file it names, and not the ``.env`` switches CI sets, which would
+    hide whether the conftest sets them itself.
+    """
+    env = {
+        name: value for name, value in child_pytest_env().items()
+        if name not in (PROBE, SETTINGS_FILE_ENV, *CI_DOTENV_SWITCHES)
+    }
+    env.update(settings)
+    return run_in_own_group(
+        [sys.executable, "-m", "pytest", "-p", "pytest_asyncio.plugin",
+         "-p", "anyio.pytest_plugin", "-p", "tests.conftest", str(test_file),
+         "-q", "-p", "no:cacheprovider", "--rootdir", str(test_file.parent),
+         "-o", "addopts="],
+        cwd=cwd, env=env, timeout=300,
+    )
+
+
 def test_the_suite_loads_the_named_settings_file_at_configure(tmp_path):
     """The conftest's ``pytest_configure`` really loads the settings file."""
     settings = tmp_path / "settings.env"
@@ -116,15 +165,29 @@ def test_the_suite_loads_the_named_settings_file_at_configure(tmp_path):
         def test_probe():
             assert os.environ.get({PROBE!r}) == "loaded-at-configure"
     """))
-    env = {k: v for k, v in os.environ.items() if k != PROBE}
-    env[SETTINGS_FILE_ENV] = str(settings)
 
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "tests.conftest", str(probe),
-         "-q", "-p", "no:cacheprovider", "-p", "no:randomly",
-         "--rootdir", str(tmp_path), "-o", "addopts="],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=300,
-    )
+    result = _run_suite_on(probe, cwd=REPO_ROOT, **{SETTINGS_FILE_ENV: str(settings)})
+
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+    assert "1 passed" in result.stdout
+
+
+def test_a_dotenv_in_the_run_directory_stays_out_when_a_test_imports_the_server(tmp_path):
+    """Importing ``kestrel_sovereign.server`` loads ``./.env``; under the suite
+    it must load nothing, even with a ``.env`` in the directory the run starts in.
+    """
+    (tmp_path / ".env").write_text(f"{PROBE}=dummy-from-dotenv\n")
+    probe = tmp_path / "test_server_import.py"
+    probe.write_text(textwrap.dedent(f"""
+        import os
+
+        import kestrel_sovereign.server  # noqa: F401  (loads .env files as it is imported)
+
+        def test_probe():
+            assert os.environ.get({PROBE!r}) is None
+    """))
+
+    result = _run_suite_on(probe, cwd=tmp_path)
 
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
     assert "1 passed" in result.stdout

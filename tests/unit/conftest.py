@@ -165,7 +165,7 @@ def _no_delegated_obligations_in_the_checkout():
 def _no_ambient_restore_tier(monkeypatch):
     """No unit test cold-restores from a snapshot tier it did not configure.
 
-    A local run loads the operator's ``.env`` (``tests/conftest.py``), and an
+    A shell or the test settings file can set these, and an
     agent booted without a database file restores in boot phase 1 from every
     configured tier: Lighthouse on ``LIGHTHOUSE_API_KEY``, GCS on
     ``GCS_BACKUP_BUCKET`` (#4368). Left set, the live account and bucket that
