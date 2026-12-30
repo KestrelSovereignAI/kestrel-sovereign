@@ -81,12 +81,11 @@ _ROOT_DID = "did:pkh:eip155:1:0x0000000000000000000000000000000000001118"
 def _no_operator_trust_root(monkeypatch):
     """Keep the developer's real Sovereign trust root out of these tests.
 
-    ``tests/conftest.py``'s ``pytest_configure`` loads the **main repo's**
-    ``.env`` into the test process — deliberately, and it follows
-    ``git-common-dir`` so worktrees inherit it too. On a machine where the
-    Sovereign trust root is configured, that exports
-    ``KESTREL_SOVEREIGN_TRUST_ROOT_PATH``, and every test here also passes its
-    own ``sovereign_trust_root_path``. Two sources naming different files is
+    A shell or the test settings file (``tests/shared/suite_settings.py``)
+    can export ``KESTREL_SOVEREIGN_TRUST_ROOT_PATH``. Until #4826 the suite
+    also loaded the main checkout's ``.env``, which does on a machine where the
+    Sovereign trust root is configured. Every test here also passes its own
+    ``sovereign_trust_root_path``. Two sources naming different files is
     exactly what ``load_sovereign_trust_root`` refuses:
 
         Ambiguous external Sovereign trust-root configuration: explicit
