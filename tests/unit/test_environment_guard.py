@@ -7,6 +7,7 @@ fixture has been torn down).
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import textwrap
 import xml.etree.ElementTree as ElementTree
@@ -21,6 +22,7 @@ from tests.shared import environment_guard
 from tests.shared.child_pytest import run_child_pytest
 from tests.shared.environment_guard import (
     PLUGIN_NAME,
+    environment_differences,
     restore_environment,
     snapshot_environment,
     unset_environment,
@@ -773,8 +775,39 @@ def test_restore_environment_puts_back_every_kind_of_change(monkeypatch):
         "  GUARD_UNIT_REMOVED: removed",
         "  GUARD_UNIT_SET: set",
     ]
-    assert snapshot_environment() == expected
+    assert environment_differences(snapshot_environment(), expected) == []
     assert restore_environment(expected) == []
+
+
+def test_environment_differences_names_each_variable_and_no_value():
+    before = {"KEPT": "same", "REMOVED": "value-one", "CHANGED": "value-two"}
+    after = {"KEPT": "same", "CHANGED": "value-three", "SET": "value-four"}
+
+    changes = environment_differences(after, before)
+
+    assert changes == [
+        "  CHANGED: changed",
+        "  REMOVED: removed",
+        "  SET: set",
+    ]
+    assert "value-" not in "".join(changes)
+    assert environment_differences(before, dict(before)) == []
+
+
+def test_no_test_compares_whole_environments_directly():
+    """Comparing two whole environments in an assertion prints both when it
+    fails, values included; :func:`environment_differences` names variables only."""
+    tests_root = Path(__file__).resolve().parents[1]
+    whole = r"(dict\(os\.environ\)|snapshot_environment\(\)|os\.environ\.copy\(\))"
+    direct = re.compile(rf"assert\s+({whole}\s*[!=]=|[^#\n]*[!=]=\s*{whole})")
+    offenders = [
+        f"{path.relative_to(tests_root)}:{number}"
+        for path in sorted(tests_root.rglob("*.py"))
+        for number, line in enumerate(path.read_text().splitlines(), start=1)
+        if direct.search(line)
+    ]
+
+    assert offenders == []
 
 
 def test_restore_environment_ignores_the_variable_pytest_rewrites_per_phase(

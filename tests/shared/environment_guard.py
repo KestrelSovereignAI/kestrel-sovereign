@@ -100,24 +100,36 @@ def snapshot_environment() -> dict[str, str]:
     return environment
 
 
-def restore_environment(expected: Mapping[str, str]) -> list[str]:
-    """Put ``os.environ`` back to ``expected``; return one line per variable it changed.
+def environment_differences(
+    current: Mapping[str, str], expected: Mapping[str, str]
+) -> list[str]:
+    """One line per variable whose value differs between two environments.
 
-    The lines name variables, never their values: a leaked variable is often a
-    credential, and these lines go to the CI log.
+    The lines name variables, never their values: a test's environment can hold
+    credentials, and these lines go to the CI log. An assertion that compares two
+    environments directly prints both whole when it fails, so compare them
+    through this instead: ``assert environment_differences(now, before) == []``.
     """
-    current = snapshot_environment()
     changes = []
     for name in sorted(current.keys() | expected.keys()):
         if name not in expected:
             changes.append(f"  {name}: set")
-            del os.environ[name]
         elif name not in current:
             changes.append(f"  {name}: removed")
-            os.environ[name] = expected[name]
         elif current[name] != expected[name]:
             changes.append(f"  {name}: changed")
-            os.environ[name] = expected[name]
+    return changes
+
+
+def restore_environment(expected: Mapping[str, str]) -> list[str]:
+    """Put ``os.environ`` back to ``expected``; return :func:`environment_differences` as it was."""
+    current = snapshot_environment()
+    changes = environment_differences(current, expected)
+    for name in current.keys() - expected.keys():
+        del os.environ[name]
+    for name, value in expected.items():
+        if current.get(name) != value:
+            os.environ[name] = value
     return changes
 
 

@@ -29,6 +29,7 @@ from types import SimpleNamespace
 import pytest
 
 from kestrel_sovereign import paths
+from tests.shared.environment_guard import environment_differences
 
 
 @pytest.fixture(autouse=True)
@@ -207,7 +208,7 @@ def test_load_project_env_is_a_no_op_when_the_home_has_no_dotenv(home, monkeypat
 
     paths.load_project_env(home)
 
-    assert dict(os.environ) == before
+    assert environment_differences(dict(os.environ), before) == []
 
 
 # ---------------------------------------------------------------------------
