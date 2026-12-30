@@ -1,14 +1,11 @@
-"""The suite removes a passing test's ``tmp_path`` as soon as the test ends.
+"""The suite uses pytest's ``failed`` retention for ``tmp_path``.
 
-pytest's default retention keeps every test's temporary directory, for the
-last three sessions. The unit tier writes a SQLite file or more per test, and
-in a fixed scratch space (a container's 2 GiB tmpfs) that filled it a quarter
-of the way through a serial run. ``failed`` removes the directory of a test
-whose call passed and keeps the rest (a failure, skip or xfail in the call),
-where a failure's is wanted for debugging; one that errors in setup or
-teardown loses it.
+pytest then removes a passing test's temporary directory when the test ends
+and keeps a failing test's for debugging. Its default keeps them all, and the
+unit tier writes a SQLite file or more per test: in a fixed scratch space (a
+container's 2 GiB tmpfs) a serial run filled it a quarter of the way through.
 """
 
 
-def test_a_passing_tests_tmp_path_is_removed_when_it_ends(pytestconfig):
+def test_the_suite_uses_failed_retention_for_tmp_path(pytestconfig):
     assert pytestconfig.getini("tmp_path_retention_policy") == "failed"
