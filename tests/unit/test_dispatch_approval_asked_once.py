@@ -21,8 +21,8 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-
 from kestrel_sdk.hooks.base import HookEvent, HookInput
+
 from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
 from kestrel_sovereign.features.security.hooks import SecurityHook
 from kestrel_sovereign.features.security.permissions import PermissionLevel
@@ -31,7 +31,9 @@ from kestrel_sovereign.hooks.decision_gate import (
     feature_dispatch_scope,
 )
 from kestrel_sovereign.hooks.manager import HooksManager
-from kestrel_sovereign.testing.fixtures import native_tool_effect_agent as native_tool_effect_agent
+from kestrel_sovereign.testing.fixtures import (
+    native_tool_effect_agent as native_tool_effect_agent,
+)
 from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 from tests.unit.test_execute_named_tool import _make_orchestrator, _SubagentFeature
 from tests.unit.test_orchestrator_hook_arg_rewrites import RewriteFeature

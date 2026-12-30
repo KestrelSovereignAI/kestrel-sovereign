@@ -17,7 +17,10 @@ import asyncio
 
 import pytest
 
-from kestrel_sovereign.agent.invocation import current_unanswered_approval, invocation_scope
+from kestrel_sovereign.agent.invocation import (
+    current_unanswered_approval,
+    invocation_scope,
+)
 from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.features.security.approval_queue import (
     ApprovalQueue,
@@ -374,6 +377,114 @@ async def test_a_request_raised_after_its_turn_stopped_is_never_shown():
     assert queue.pending_requests == []
     assert withdrawn == []
     assert [row["decision"] for row in store.rows] == ["stopped"]
+
+
+@pytest.mark.asyncio
+async def test_an_approval_that_lands_after_stop_does_not_release_the_call():
+    """Review round 2, P2: a decision can land between Stop and the wait's
+    next poll (or while a channel prompt holds the wait). Stop wins: the
+    call is not released after its turn was stopped."""
+    store, turns, withdrawn = _Store(), _Turns(), []
+    queue = _queue(store, turns, withdrawn)
+    waiter = asyncio.create_task(_ask(queue, "turn-late-approve"))
+    await _until(lambda: queue.pending_requests)
+    (request,) = queue.pending_requests
+
+    turns.stopped.add("turn-late-approve")
+    await queue.submit_decision(request.id, True, "once", operator_caller=SOVEREIGN_DECIDER)
+    async with asyncio.timeout(2):
+        result = await waiter
+
+    assert result == (False, "stopped")
+    assert request.status is ApprovalStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_an_approver_who_answered_in_this_turn_is_not_silenced_by_a_timeout():
+    """Review round 2, P3: two requests wait at once; the operator answers
+    one and the other times out. The operator is answering, so the turn's
+    next request is still raised."""
+    store, turns, added = _Store(), _Turns(), []
+    queue = _queue(store, turns, added=added)
+
+    def ask(path, timeout):
+        return asyncio.create_task(queue.request_approval(
+            feature_name="computer_use", tool_name="fs-list",
+            tool_args={"path": path}, timeout=timeout,
+        ))
+
+    with invocation_scope("turn-answering"):
+        answered = ask("/srv/a", 300.0)
+        await _until(lambda: len(added) == 1)
+        lapsed = ask("/srv/b", 0.2)
+        await _until(lambda: len(added) == 2)
+        await queue.submit_decision(added[0], True, "once", operator_caller=SOVEREIGN_DECIDER)
+        assert await answered == (True, "once")
+        assert await lapsed == (False, "timeout")
+        assert current_unanswered_approval("console") is None
+        nxt = ask("/srv/c", 300.0)
+        try:
+            await _until(lambda: len(added) == 3)
+        finally:
+            nxt.cancel()
+            await asyncio.gather(nxt, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_after_a_timeout_lifts_the_mark():
+    """One of two waiting requests times out before anyone answers, then the
+    operator answers the other. They are answering after all, so the turn's
+    next request is raised."""
+    store, turns, added = _Store(), _Turns(), []
+    queue = _queue(store, turns, added=added)
+
+    def ask(path, timeout):
+        return asyncio.create_task(queue.request_approval(
+            feature_name="computer_use", tool_name="fs-list",
+            tool_args={"path": path}, timeout=timeout,
+        ))
+
+    with invocation_scope("turn-late-answer"):
+        waiting = ask("/srv/a", 300.0)
+        await _until(lambda: len(added) == 1)
+        assert await ask("/srv/b", 0.05) == (False, "timeout")
+        assert current_unanswered_approval("console") == added[1]
+        await queue.submit_decision(added[0], True, "once", operator_caller=SOVEREIGN_DECIDER)
+        assert await waiting == (True, "once")
+        assert current_unanswered_approval("console") is None
+        nxt = ask("/srv/c", 300.0)
+        try:
+            await _until(lambda: len(added) == 3)
+        finally:
+            nxt.cancel()
+            await asyncio.gather(nxt, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_decision_in_flight_at_the_deadline_is_not_unanswered():
+    """Review round 2, P3: the operator clicked before the deadline and the
+    decision was still being written when it passed. That is an answer."""
+    store, turns = _Store(hold="user_approved"), _Turns()
+    queue = _queue(store, turns)
+    with invocation_scope("turn-late-click"):
+        waiter = asyncio.create_task(queue.request_approval(
+            feature_name="computer_use", tool_name="fs-list",
+            tool_args={"path": "/srv/a"}, timeout=0.3,
+        ))
+        await _until(lambda: queue.pending_requests)
+        (request,) = queue.pending_requests
+        submit = asyncio.create_task(
+            queue.submit_decision(request.id, True, "once", operator_caller=SOVEREIGN_DECIDER)
+        )
+        async with asyncio.timeout(2):
+            await store.holding.wait()
+        # The deadline passes while the decision is still being written.
+        await _until(lambda: request.status is ApprovalStatus.TIMEOUT)
+        store.release.set()
+        async with asyncio.timeout(2):
+            assert await waiter == (False, "timeout")
+            await submit
+        assert current_unanswered_approval("console") is None
 
 
 @pytest.mark.asyncio

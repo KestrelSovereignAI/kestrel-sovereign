@@ -21,8 +21,14 @@ import pytest_asyncio
 
 from kestrel_sovereign._async_ownership import raise_owned_outcome
 from kestrel_sovereign.agent.invocation import InvocationCancelledError
-from kestrel_sovereign.features.security.approval_queue import ApprovalQueue, ApprovalStatus
-from tests.features.security.test_approval_turn_stop_and_unanswered import _Store, _until
+from kestrel_sovereign.features.security.approval_queue import (
+    ApprovalQueue,
+    ApprovalStatus,
+)
+from tests.features.security.test_approval_turn_stop_and_unanswered import (
+    _Store,
+    _until,
+)
 from tests.unit.test_subagent_runtime_toolset import _Call, _Resp, _StubFeature, _tool
 from tests.utils.native_tool_effects import drive_native
 
@@ -35,13 +41,23 @@ async def subagent(native_tool_effect_agent):
     return agent, feature
 
 
+#: The schemas a real subagent offers its model. A repair is attempted only
+#: when the subagent has tools, so tests of the repair path must offer some.
+_SCHEMAS = [
+    {"type": "function", "function": {
+        "name": name, "description": name, "parameters": {"type": "object", "properties": {}},
+    }}
+    for name in ("gated", "after")
+]
+
+
 def _run_in_tool_batch(agent, feature, *, first_calls, results):
     """A turn whose one tool call is ``feature``'s subagent loop."""
 
     async def loop():
         results["text"] = await feature._handle_feature_tool_calls(
             _Resp(tool_calls=first_calls),
-            tools=[], system_prompt="sp", max_iterations=50,
+            tools=_SCHEMAS, system_prompt="sp", max_iterations=50,
             runtime_tools=feature._compose_subagent_runtime_tools(),
         )
 
@@ -221,7 +237,7 @@ async def test_a_stop_before_the_first_response_is_handled_sends_no_repair_reque
         assert agent.cancel_current_request(request_id=invocation_id)
         results["text"] = await feature._handle_feature_tool_calls(
             _Resp(content="Let me check the file."),
-            tools=[], system_prompt="sp", max_iterations=50,
+            tools=_SCHEMAS, system_prompt="sp", max_iterations=50,
             runtime_tools=feature._compose_subagent_runtime_tools(),
         )
 
@@ -243,3 +259,154 @@ async def test_a_stop_before_the_first_response_is_handled_sends_no_repair_reque
 
     assert sends == [], "the subagent asked its model again after the Stop"
     assert results["text"].startswith("Stopped:")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_finished_answer_stands_when_stop_lands_during_its_request(subagent):
+    """Review round 2, P1: Stop guards only a NEW model request. An answer
+    that needs no repair is the subagent's result, not "Stopped"."""
+    agent, feature = subagent
+    invocation_id = "turn-4821-finished-answer"
+    sends, results = [], {}
+
+    async def execute(*, tool_name, args, tools_by_name, **_kwargs):
+        return {"success": True}
+
+    async def send(**_kwargs):
+        sends.append(1)
+        assert agent.cancel_current_request(request_id=invocation_id)
+        return _Resp(content="Listed three files: a, b and c.")
+
+    feature._execute_subagent_tool = execute
+    agent.llm_service.generate_with_messages = send
+
+    run = asyncio.create_task(drive_native(
+        agent,
+        _run_in_tool_batch(agent, feature, results=results, first_calls=[_Call("gated", id="c1")]),
+        invocation_id=invocation_id,
+    ))
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(InvocationCancelledError):
+                await run
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    assert sends == [1]
+    assert results["text"] == "Listed three files: a, b and c."
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_stopped_subagent_counts_the_calls_its_provider_ran_inline(subagent):
+    """Review round 2, P1: on the Codex route tools run inside the model
+    call and come back as ``executed_tool_calls``. The Stopped result must
+    count them, or a resumed turn is told nothing ran."""
+    agent, feature = subagent
+    invocation_id = "turn-4821-inline-count"
+    sends, results = [], {}
+
+    async def send(**_kwargs):
+        sends.append(1)
+        return _Resp(content="Let me check the next file.")
+
+    agent.llm_service.generate_with_messages = send
+    first = _Resp(content="Let me check the next file.")
+    first.executed_tool_calls = [{"name": "gated"}, {"name": "after"}]
+
+    async def loop():
+        assert agent.cancel_current_request(request_id=invocation_id)
+        results["text"] = await feature._handle_feature_tool_calls(
+            first, tools=_SCHEMAS, system_prompt="sp", max_iterations=50,
+            runtime_tools=feature._compose_subagent_runtime_tools(),
+        )
+
+    async def turn():
+        outcome = await agent._execute_tool_operation_at_stop_boundary(
+            loop, name="orchestrator-tool-batch",
+        )
+        return raise_owned_outcome(outcome, operation="test tool batch")
+
+    run = asyncio.create_task(drive_native(agent, turn, invocation_id=invocation_id))
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(InvocationCancelledError):
+                await run
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    assert sends == []
+    assert results["text"].startswith("Stopped:")
+    assert "2 of its tool call(s) had completed" in results["text"]
+
+
+async def _stopped_after_repair(agent, feature, invocation_id, first, *, first_calls=None):
+    """Run the loop; the repair request stops the turn and returns a call the
+    loop then refuses to run, plus one call its provider ran inline."""
+    sends, results = [], {}
+
+    async def execute(*, tool_name, args, tools_by_name, **_kwargs):
+        return {"success": True}
+
+    async def send(**kwargs):
+        sends.append(1)
+        if first_calls is not None and len(sends) == 1:
+            return _Resp(content="Let me check the next file.")
+        assert agent.cancel_current_request(request_id=invocation_id)
+        repaired = _Resp(tool_calls=[_Call("after", id="after-repair")])
+        repaired.executed_tool_calls = [{"name": "gated"}]
+        return repaired
+
+    feature._execute_subagent_tool = execute
+    agent.llm_service.generate_with_messages = send
+
+    async def loop():
+        results["text"] = await feature._handle_feature_tool_calls(
+            first, tools=_SCHEMAS, system_prompt="sp", max_iterations=50,
+            runtime_tools=feature._compose_subagent_runtime_tools(),
+        )
+
+    async def turn():
+        outcome = await agent._execute_tool_operation_at_stop_boundary(
+            loop, name="orchestrator-tool-batch",
+        )
+        return raise_owned_outcome(outcome, operation="test tool batch")
+
+    run = asyncio.create_task(drive_native(agent, turn, invocation_id=invocation_id))
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(InvocationCancelledError):
+                await run
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+    return sends, results["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_calls_a_repair_of_the_first_response_ran_inline_are_counted(subagent):
+    agent, feature = subagent
+    sends, text = await _stopped_after_repair(
+        agent, feature, "turn-4821-first-repair", _Resp(content="Let me check the file."),
+    )
+    assert sends == [1]
+    assert "1 of its tool call(s) had completed" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_calls_a_later_repair_ran_inline_are_counted(subagent):
+    agent, feature = subagent
+    sends, text = await _stopped_after_repair(
+        agent, feature, "turn-4821-later-repair",
+        _Resp(tool_calls=[_Call("gated", id="c1")]), first_calls=[],
+    )
+    assert sends == [1, 1]
+    assert "2 of its tool call(s) had completed" in text

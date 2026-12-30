@@ -849,8 +849,10 @@ class ApprovalQueue:
             return (False, "no_approver")
 
         from kestrel_sovereign.agent.invocation import (
+            approval_answered_since,
             current_invocation_id,
             current_unanswered_approval,
+            record_approval_answered,
             record_unanswered_approval,
         )
         from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
@@ -928,6 +930,7 @@ class ApprovalQueue:
         )
         request.decision_deadline = deadline
 
+        waited_from = asyncio.get_running_loop().time()
         self._pending[request.id] = request
         logger.info(
             f"Approval request queued: {request.id[:8]} "
@@ -977,6 +980,11 @@ class ApprovalQueue:
                             request.resume_event, stop_requested
                         )
 
+                # A decision can land after Stop: between Stop and the next
+                # poll, or while a private-channel prompt held the wait. Stop
+                # wins; the call does not run after its turn was stopped.
+                if stop_requested is not None and stop_requested():
+                    stopped = True
                 if stopped:
                     return await self._withdraw_for_stop(request)
 
@@ -985,6 +993,8 @@ class ApprovalQueue:
 
                 approved = request.status == ApprovalStatus.APPROVED
                 scope = request.user_decision or "once"
+                if request.status in (ApprovalStatus.APPROVED, ApprovalStatus.DENIED):
+                    record_approval_answered(answerer, asyncio.get_running_loop().time())
 
                 logger.info(
                     f"Approval request {request.id[:8]} resolved: "
@@ -997,9 +1007,14 @@ class ApprovalQueue:
                 if is_execution_control_error(error):
                     request.status = ApprovalStatus.AWAITER_GONE
                     raise
+                # A decision still being written when the window closed, or
+                # one this approver gave another request meanwhile, shows they
+                # are answering: only silence marks them unanswered.
+                decided = request.status in (ApprovalStatus.APPROVED, ApprovalStatus.DENIED)
                 request.status = ApprovalStatus.TIMEOUT
                 timed_out = True
-                record_unanswered_approval(answerer, request.id)
+                if not decided and not approval_answered_since(answerer, waited_from):
+                    record_unanswered_approval(answerer, request.id)
                 logger.warning(
                     f"Approval request {request.id[:8]} timed out after {timeout}s"
                 )
@@ -1196,8 +1211,9 @@ class ApprovalQueue:
         call that cannot run -- so it is marked STOPPED and audited here; the
         caller's ``finally`` removes it from the queue and withdraws the modal.
         A request whose turn was stopped before it was queued is settled here
-        too, and never shown. Callers settle only a request no decision has
-        reached.
+        too, and never shown. So is one a decision reached after Stop: the
+        decision's own audit row stays, and this one records that the call
+        did not run.
         """
         request.status = ApprovalStatus.STOPPED
         request.user_decision = "stopped"

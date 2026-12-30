@@ -70,6 +70,10 @@ class InvocationEffectCheckpoint:
     #: that approver is not answering this turn, and the approval queue raises
     #: no further request in it that only they could answer (#4821).
     unanswered_approvals: dict[str, str] = dataclass_field(default_factory=dict)
+    #: For each kind of approver, when (event-loop time) they last answered
+    #: one of this turn's requests. A request that timed out while its
+    #: approver was answering another does not mark them unanswered.
+    approval_answered_at: dict[str, float] = dataclass_field(default_factory=dict)
 
 
 _current_effect_checkpoint: ContextVar[InvocationEffectCheckpoint | None] = (
@@ -478,6 +482,27 @@ def current_unanswered_approval(answerer: str) -> str | None:
 
     state = _current_effect_checkpoint.get()
     return None if state is None else state.unanswered_approvals.get(answerer)
+
+
+def record_approval_answered(answerer: str, at: float) -> None:
+    """Record that ``answerer`` decided one of the current turn's requests at ``at``.
+
+    They are answering, so an earlier mark that they were not is dropped.
+    """
+
+    state = _current_effect_checkpoint.get()
+    if state is not None:
+        state.approval_answered_at[answerer] = at
+        state.unanswered_approvals.pop(answerer, None)
+
+
+def approval_answered_since(answerer: str, since: float) -> bool:
+    """Whether ``answerer`` decided one of the current turn's requests at or after ``since``."""
+
+    state = _current_effect_checkpoint.get()
+    if state is None or answerer not in state.approval_answered_at:
+        return False
+    return state.approval_answered_at[answerer] >= since
 
 
 def mark_current_invocation_effect_checkpointed() -> None:

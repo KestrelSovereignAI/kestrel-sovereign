@@ -308,6 +308,11 @@ def orchestrator_result_cap() -> int:
     return max(0, int(MAX_TOOL_RESULT_CHARS))
 
 
+def _inline_call_count(response: Any) -> int:
+    """How many tool calls a route ran inside the model call that returned ``response``."""
+    return len(getattr(response, "executed_tool_calls", None) or ())
+
+
 def serialized_result_len(result: Any, *, tool_name: str = "") -> int:
     """Length of a result exactly as the orchestrator measures it.
 
@@ -669,6 +674,8 @@ class Feature(_SdkFeature):
         budget_model: Optional[str] = None,
         budget_route: Optional[str] = None,
         _dispatch_host: Optional[Any] = None,
+        stop_requested: Optional[Callable[[], bool]] = None,
+        completed_calls: int = 0,
     ) -> Any:
         """Give a feature subagent one more step when it narrates but emits no tool.
 
@@ -700,6 +707,12 @@ class Feature(_SdkFeature):
         content = getattr(response, "content", "") or ""
         if not tools or not self._signals_unfinished_tool_work(content):
             return response
+        # Confirming and repairing each ask a model again. After the turn was
+        # stopped neither may: the narration is not an answer, so the result
+        # says how far the subagent got (#4821). A finished answer returned
+        # above, Stop or not.
+        if stop_requested is not None and stop_requested():
+            return self._subagent_stopped_result(completed_calls)
         # The pattern is usually a finished answer's plan; confirm it first
         # when the decision check is on (#3527).
         require_execution_work(host)
@@ -3121,12 +3134,13 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
 
         stop_requested = current_turn_cancel_token(host)
-        completed_calls = 0
+        # A route that runs tools inside the model call (Codex) reports them
+        # on the response; they completed too.
+        completed_calls = _inline_call_count(response)
 
         # Check if response has tool_calls attribute
         if not hasattr(response, 'tool_calls') or not response.tool_calls:
-            if stop_requested is not None and stop_requested():
-                return self._subagent_stopped_result(completed_calls)
+            narrated = response
             response = await self._repair_subagent_premature_yield(
                 response,
                 messages,
@@ -3138,7 +3152,11 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                 budget_model=effective_model,
                 budget_route=effective_route,
                 _dispatch_host=host,
+                stop_requested=stop_requested,
+                completed_calls=completed_calls,
             )
+            if response is not narrated:
+                completed_calls += _inline_call_count(response)
             effective_model, effective_route = self._subagent_bound_target(
                 response, model_override=model_override,
                 model=effective_model, route=effective_route,
@@ -3248,6 +3266,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                 _dispatch_host=host,
             )
             require_execution_work(host)
+            completed_calls += _inline_call_count(response)
 
             effective_model, effective_route = self._subagent_bound_target(
                 response, model_override=model_override,
@@ -3259,11 +3278,10 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                 return response
 
             if not hasattr(response, 'tool_calls') or not response.tool_calls:
-                if stop_requested is not None and stop_requested():
-                    return self._subagent_stopped_result(completed_calls)
                 # The repair gates its own request, narration and repair prompt
                 # included, right before it sends; a final answer that needs no
                 # repair sends nothing and is not refused.
+                narrated = response
                 response = await self._repair_subagent_premature_yield(
                     response,
                     messages,
@@ -3275,7 +3293,11 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     budget_model=effective_model,
                     budget_route=effective_route,
                     _dispatch_host=host,
+                    stop_requested=stop_requested,
+                    completed_calls=completed_calls,
                 )
+                if response is not narrated:
+                    completed_calls += _inline_call_count(response)
                 effective_model, effective_route = self._subagent_bound_target(
                     response, model_override=model_override,
                     model=effective_model, route=effective_route,
