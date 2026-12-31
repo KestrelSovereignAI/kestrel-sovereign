@@ -493,6 +493,34 @@ async def test_a_call_rewritten_only_in_type_is_asked_about_again(approved, rewr
     assert len(gate.asked) == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "approved, rewritten",
+    [
+        (ARGS, {**ARGS, "deadline": "now"}),
+        (ARGS, {"task": ARGS["task"]}),
+        ({**ARGS, "ids": [1]}, {**ARGS, "ids": [1, 2]}),
+        ({**ARGS, "ids": [1, 2]}, {**ARGS, "ids": [1]}),
+    ],
+    ids=["argument-added", "argument-dropped", "item-added", "item-dropped"],
+)
+async def test_a_call_with_an_entry_added_or_dropped_between_the_passes_is_asked_about_again(
+    approved, rewritten,
+):
+    """Every entry the approved call had, and no other. An argument or a list
+    item added to the call is not something the person approved, and one
+    dropped makes it another call."""
+    assert same_arguments(approved, rewritten) is False
+    assert same_arguments(rewritten, approved) is False
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True, args=approved)
+        envelope = await gate.run_answered(HookEvent.PRE_TOOL_USE, False, args=rewritten)
+
+    assert not _allowed(envelope)
+    assert len(gate.asked) == 2
+
+
 @contextmanager
 def _dispatch_site(queue, site=None):
     """The dispatch's site, its own input ``site``, while its call check is
