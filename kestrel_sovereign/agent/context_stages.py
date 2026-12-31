@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -553,23 +553,60 @@ class HistoryPlanSignal:
     A reused Codex thread is sent only the live message, but the planner
     still fits the whole loaded history on every turn. These figures say
     whether a fresh thread seeded from that history would hold all of it, and
-    how much room was left. ``history_allocation`` is the ceiling the lumpy
-    anchor applied (``budget.history``), and ``last_row_id`` the newest loaded
-    row, so a later reader can tell which rows were stored after this plan.
+    against what allocation. ``history_allocation`` is the ceiling the lumpy
+    anchor applied (``budget.history``), after the pinned summary took
+    ``pinned_summary_from_history`` of it. ``message_count`` is the row count
+    the budget was sized for, and ``mandatory_system_tokens`` and
+    ``tools_tokens`` the floor and tool reserve it was built with, so a later
+    check can size another count's allocation with the same budget
+    (rv-4800-4).
     """
 
     dropped_rows: int
     history_tokens: int
     history_allocation: int
-    last_row_id: Optional[int]
+    pinned_summary_from_history: int
+    message_count: int
+    mandatory_system_tokens: int
+    tools_tokens: int
 
     @property
     def kept_every_row(self) -> bool:
         return self.dropped_rows == 0
 
     @property
-    def headroom(self) -> int:
-        return self.history_allocation - self.history_tokens
+    def allocation_before_pin(self) -> int:
+        """The history allocation before the pinned summary took its part."""
+        return self.history_allocation + self.pinned_summary_from_history
+
+    def with_rows_not_sent(self, count: int) -> "HistoryPlanSignal":
+        """This signal, for a prompt that left out ``count`` more of its rows."""
+        return replace(self, dropped_rows=self.dropped_rows + count) if count else self
+
+
+def _stored_row_id(row: Dict[str, Any]) -> Optional[int]:
+    value = row.get("id")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def rows_not_sent_whole(loaded: List[Dict[str, Any]], formatted: List[Dict[str, Any]]) -> int:
+    """How many of ``loaded`` rows ``formatted`` leaves out or does not send whole.
+
+    ``formatted`` keeps the newest rows, so it lines up with the end of
+    ``loaded``. A row counts as sent whole only when it is: a cut opening
+    question, or a stored row shortened to fit or over the per-message cap, is
+    represented but not whole. A tool result cleared by microcompaction is sent
+    that way on any thread.
+    """
+    missing = max(0, len(loaded) - len(formatted))
+    return missing + sum(
+        1 for index, (stored, sent) in enumerate(zip(loaded[missing:], formatted))
+        if (index == 0 and isinstance(sent, ClippedQuestion)) or (
+            getattr(sent, "row_id", None) is None
+            and _stored_row_id(stored) is not None
+            and not is_cleared_tool_result(stored.get("content"))
+        )
+    )
 
 
 def history_plan_signal(
@@ -579,33 +616,20 @@ def history_plan_signal(
     omitted_at_load: int,
     history_tokens: int,
     history_allocation: int,
+    pinned_summary_from_history: int,
+    message_count: int,
+    mandatory_system_tokens: int,
+    tools_tokens: int,
 ) -> HistoryPlanSignal:
-    """The signal for a plan that fitted ``loaded`` into ``formatted``.
-
-    ``formatted`` keeps the newest rows, so it lines up with the end of
-    ``loaded``. A row counts as kept only when it is sent whole: a cut opening
-    question, or a stored row shortened to fit, is represented but not whole.
-    A tool result cleared by microcompaction is sent that way on any thread.
-    """
-    def row_id(row: Dict[str, Any]) -> Optional[int]:
-        value = row.get("id")
-        return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-    missing = max(0, len(loaded) - len(formatted))
-    shortened = sum(
-        1 for index, (stored, sent) in enumerate(zip(loaded[missing:], formatted))
-        if (index == 0 and isinstance(sent, ClippedQuestion)) or (
-            getattr(sent, "row_id", None) is None
-            and row_id(stored) is not None
-            and not is_cleared_tool_result(stored.get("content"))
-        )
-    )
-    ids = [value for value in map(row_id, loaded) if value is not None]
+    """The signal for a plan that fitted ``loaded`` into ``formatted``."""
     return HistoryPlanSignal(
-        dropped_rows=omitted_at_load + missing + shortened,
+        dropped_rows=omitted_at_load + rows_not_sent_whole(loaded, formatted),
         history_tokens=history_tokens,
         history_allocation=history_allocation,
-        last_row_id=max(ids) if ids else None,
+        pinned_summary_from_history=pinned_summary_from_history,
+        message_count=message_count,
+        mandatory_system_tokens=mandatory_system_tokens,
+        tools_tokens=tools_tokens,
     )
 
 

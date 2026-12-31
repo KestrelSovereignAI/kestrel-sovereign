@@ -10,7 +10,8 @@ session, beside its session-to-thread mapping:
   Kestrel's count of the thread's instructions and tool schemas, which the
   default fixed cost adds to the configured Codex base (rv-4800-3 item 3);
 * the history plan of the latest turn that reached Codex, with the thread it
-  reached (rv-4800-2 Q2.1);
+  reached (rv-4800-2 Q2.1), as the attempt Codex was sent: a prepared prompt
+  that left out rows the plan kept counts them as dropped;
 * the reseed marker: the estimate a reset without compaction was decided on,
   and how many turns have reached Codex since (rv-4800-1 Q4);
 * a forced compaction, set when the reseed turn's own plan did not keep every
@@ -87,10 +88,18 @@ class CodexSeedLedger:
     def _record(self, session_id: str) -> _SessionSeed:
         return self._sessions.setdefault(session_id, _SessionSeed())
 
-    def note_plan(self, session_id: Optional[str], plan: Any) -> None:
-        """Hold the plan of the turn about to be sent, until Codex accepts it."""
-        if session_id:
-            self._record(session_id).pending_plan = plan
+    def note_plan(self, session_id: Optional[str], plan: Any, *, served: bool = False) -> None:
+        """Hold the plan of the turn about to be sent, until Codex accepts it.
+
+        ``served`` marks the plan as the attempt being prepared renders it. It
+        replaces the turn's plan only while that is still held: a later call
+        in the same turn goes to a thread that already has the turn.
+        """
+        if not session_id:
+            return
+        record = self._record(session_id)
+        if not served or record.pending_plan is not _NOT_NOTED:
+            record.pending_plan = plan
 
     def thread_started(
         self,
@@ -129,7 +138,7 @@ class CodexSeedLedger:
         if plan is None:
             reason = "the reseed turn's plan recorded no history signal"
         elif plan.dropped_rows > 0:
-            reason = f"the reseed turn's plan dropped {plan.dropped_rows} loaded row(s)"
+            reason = f"the reseed turn dropped {plan.dropped_rows} loaded row(s)"
         else:
             return
         record.forced_compaction = reason

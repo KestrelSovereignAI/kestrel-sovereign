@@ -504,10 +504,15 @@ under the configured Codex base (`KESTREL_OPENAI_PLAN_RESEED_FIXED_TOKENS`,
 default 8,650) plus Kestrel's count of the thread's instructions and tools.
 When the seed fits under the threshold and would hold the whole session
 history, Kestrel resets the thread alone and stores nothing. The history is
-whole only when the load was not cut at its row limit and the planner's
-recorded plan for the thread's latest turn
+whole only when the load was not cut at its row limit, no row is over the
+per-message cap, the planner's recorded plan for the thread's latest turn
 ([`HistoryPlanSignal`](../../kestrel_sovereign/agent/context_stages.py)) kept
-every row with headroom for the rows stored since and the incoming message.
+every row as that turn's prompt was sent, and the whole history, the pinned
+summary and the incoming message fit the smaller of that plan's history
+allocation and the one the reseed turn will plan with. The second is sized by
+the planner's own budget at the current row count, because the history share
+steps down at 10 and 30 rows; a check that fails only against it is logged as
+"allocation moved".
 Otherwise, or when the estimate cannot be computed, Kestrel makes a
 best-effort attempt to compact durable session history and resets the Codex
 thread only after that compaction reports success. Too-short history and any
@@ -515,8 +520,9 @@ compaction error leave the thread unchanged and allow the turn to proceed.
 
 Two rules stop a reset without compaction from repeating: a thread that is
 back at the threshold within four turns of one compacts without a new
-estimate, and a reseed turn whose own plan did not keep every loaded row
-compacts at the next turn at any occupancy. The adapter keeps these facts per
+estimate, and a reseed turn that did not send every loaded row whole (in its
+plan or in the prompt prepared for Codex) compacts at the next turn at any
+occupancy. The adapter keeps these facts per
 session in
 [`llm/codex_thread_seed.py`](../../kestrel_sovereign/llm/codex_thread_seed.py).
 The 50-row history load still cuts most sessions long before the threshold, so

@@ -18,9 +18,10 @@ from types import SimpleNamespace
 import pytest
 
 from kestrel_sovereign.agent.codex_reseed import (
-    CUT_ALLOCATION, CUT_HEADROOM, CUT_ROW_LIMIT, CUT_SIGNAL_MISSING,
+    CUT_ALLOCATION, CUT_ALLOCATION_MOVED, CUT_HEADROOM, CUT_MESSAGE_CAP, CUT_ROW_LIMIT,
+    CUT_SIGNAL_MISSING,
     DEFAULT_RESEED_FIXED_TOKENS, RESEED_FIXED_TOKENS_ENV, RESEED_GUARD_TURNS,
-    FreshSeedEstimate, SeedEstimateUnavailable, decide_reseed,
+    FreshSeedEstimate, SeedEstimateUnavailable, decide_reseed, history_cut,
 )
 from kestrel_sovereign.agent.context_manager import (
     CONTEXT_HISTORY_LIMIT, ContextManager, load_context_history,
@@ -28,7 +29,8 @@ from kestrel_sovereign.agent.context_manager import (
 from kestrel_sovereign.agent.context_stages import (
     ClippedQuestion, HistoryPlanSignal, ReplayedMessage, history_plan_signal,
 )
-from kestrel_sovereign.agent.token_counter import get_token_counter
+from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE, ElasticTokenBudget, create_budget
+from kestrel_sovereign.agent.token_counter import _discovered_context_limits, get_token_counter
 from kestrel_sovereign.kestrel_agent import KestrelAgent
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.prompt_templates import user_prompt_template
@@ -40,14 +42,22 @@ WINDOW = 100_000  # the default 70% threshold is 70,000 tokens
 INSTRUCTIONS_TOOLS = 2_000
 DEFAULT_FIXED = DEFAULT_RESEED_FIXED_TOKENS + INSTRUCTIONS_TOOLS
 INCOMING = "What did we decide about the synthetic depot?"
-FITTING_PLAN = HistoryPlanSignal(
-    dropped_rows=0, history_tokens=3_000, history_allocation=40_000, last_row_id=19)
+def plan_signal(**overrides) -> HistoryPlanSignal:
+    figures = dict(dropped_rows=0, history_tokens=3_000, history_allocation=40_000,
+                   pinned_summary_from_history=0, message_count=20,
+                   mandatory_system_tokens=1_000, tools_tokens=500)
+    figures.update(overrides)
+    return HistoryPlanSignal(**figures)
+
+
+FITTING_PLAN = plan_signal()
 _UNSET = object()
 
 
 def estimate(**overrides) -> FreshSeedEstimate:
     figures = dict(rows=20, load_cut=False, history_tokens=3_000, pinned_summary_tokens=500,
-                   incoming_tokens=50, retrieval_tokens=10_000, rows_since_plan_tokens=200)
+                   incoming_tokens=50, retrieval_tokens=10_000, history_allocation_now=40_000,
+                   shortened_rows=0)
     figures.update(overrides)
     return FreshSeedEstimate(**figures)
 
@@ -161,7 +171,8 @@ async def test_the_estimate_reads_the_turns_own_history_load():
 
 async def test_a_seed_over_the_threshold_compacts(caplog):
     caplog.set_level(logging.INFO)
-    codex, planner = codex_at(85), Planner(estimate(history_tokens=60_000))
+    codex = codex_at(85, plan=plan_signal(history_allocation=70_000))
+    planner = Planner(estimate(history_tokens=60_000, history_allocation_now=70_000))
     await check(agent_for(codex, planner))
     assert planner.compactions == 1
     [line] = lines(caplog, "cannot be reset without compacting")
@@ -185,6 +196,16 @@ async def test_a_cut_load_compacts_even_when_the_tokens_fit(caplog):
     assert planner.compactions == 1
     [line] = lines(caplog, "cannot be reset without compacting")
     assert f"history cut: {CUT_ROW_LIMIT}" in line
+
+
+async def test_a_row_over_the_per_message_cap_compacts_even_when_the_tokens_fit(caplog):
+    """A row the cap shortens is not sent whole, whatever the recorded plan kept."""
+    caplog.set_level(logging.INFO)
+    codex, planner = codex_at(85), Planner(estimate(shortened_rows=1))
+    await check(agent_for(codex, planner))
+    assert planner.compactions == 1
+    [line] = lines(caplog, "cannot be reset without compacting")
+    assert f"history cut: {CUT_MESSAGE_CAP}" in line
 
 
 # --- rv-4800-1 Q3 and rv-4800-3 item 3: the fixed cost ------------------------
@@ -298,8 +319,7 @@ async def test_a_thread_the_adapter_replaces_keeps_the_marker():
 
 async def test_a_previous_plan_that_dropped_rows_compacts_under_the_row_limit(caplog):
     caplog.set_level(logging.INFO)
-    dropped = HistoryPlanSignal(dropped_rows=3, history_tokens=39_000,
-                                history_allocation=40_000, last_row_id=19)
+    dropped = plan_signal(dropped_rows=3, history_tokens=39_000)
     codex, planner = codex_at(85, plan=dropped), Planner(estimate(rows=30))
     await check(agent_for(codex, planner))
     assert planner.compactions == 1
@@ -307,16 +327,77 @@ async def test_a_previous_plan_that_dropped_rows_compacts_under_the_row_limit(ca
     assert f"history cut: {CUT_ALLOCATION}" in line
 
 
-@pytest.mark.parametrize("since, fits", [(36_950, True), (36_951, False)])
-async def test_headroom_must_cover_the_rows_since_and_the_incoming_message(caplog, since, fits):
-    """Headroom 37,000 = allocation 40,000 - counted history 3,000; incoming 50."""
+NEED = 3_000 + 500 + 50  # the history, the pinned summary and the incoming message
+
+
+@pytest.mark.parametrize("recorded, now, cut", [
+    (NEED, NEED, None),
+    (NEED - 1, NEED, CUT_HEADROOM),
+    (NEED, NEED - 1, CUT_ALLOCATION_MOVED),
+    (NEED - 1, NEED - 1, CUT_HEADROOM),
+])
+async def test_the_history_must_fit_the_smaller_of_the_recorded_and_this_turns_allocation(
+    caplog, recorded, now, cut,
+):
+    """rv-4800-4: the reseed turn plans with this turn's allocation, which can be smaller."""
     caplog.set_level(logging.INFO)
-    codex, planner = codex_at(85), Planner(estimate(rows_since_plan_tokens=since))
+    codex = codex_at(85, plan=plan_signal(history_allocation=recorded))
+    planner = Planner(estimate(history_allocation_now=now))
+    await check(agent_for(codex, planner))
+    assert planner.compactions == (0 if cut is None else 1)
+    if cut is not None:
+        [line] = lines(caplog, "cannot be reset without compacting")
+        assert line.endswith(f"history cut: {cut}")
+        assert f"history allocation {recorded} at the recorded plan's 20 rows, {now} at" in line
+
+
+@pytest.mark.parametrize("from_history, fits", [(500, True), (499, False), (0, False)])
+async def test_the_pinned_summary_counts_once(caplog, from_history, fits):
+    """The recorded allocation is taken from before the pin paid its part (rv-4800-4 item 3).
+
+    The plan had 3,050 tokens left after the pin took ``from_history``. History
+    and the incoming message fill them, so the 500-token pin fits only if it
+    paid all of it from there; with none, the history fits only without it.
+    """
+    caplog.set_level(logging.INFO)
+    plan = plan_signal(history_allocation=3_050, pinned_summary_from_history=from_history)
+    codex, planner = codex_at(85, plan=plan), Planner(estimate(history_allocation_now=NEED))
     await check(agent_for(codex, planner))
     assert planner.compactions == (0 if fits else 1)
     if not fits:
         [line] = lines(caplog, "cannot be reset without compacting")
-        assert f"history cut: {CUT_HEADROOM}" in line
+        assert line.endswith(f"history cut: {CUT_HEADROOM}")
+
+
+def test_without_a_boundary_or_a_restored_row_the_check_decides_as_before():
+    """#4856 as built: headroom (allocation - planned history) >= rows since + incoming.
+
+    With no pin, no restored row and the same share, the current history is the
+    planned one plus the rows since, and both checks decide alike.
+    """
+    planned = 3_000
+    for since in range(0, 400, 7):
+        for allocation in range(3_000, 3_450, 11):
+            old = allocation - planned >= since + 50
+            seed = estimate(history_tokens=planned + since, pinned_summary_tokens=0,
+                            history_allocation_now=allocation)
+            new = decide_reseed(
+                used_tokens=85_000, window_tokens=WINDOW, occupancy_percent=85.0,
+                threshold_pct=70, estimate=seed,
+                plan=plan_signal(history_tokens=planned, history_allocation=allocation),
+                plan_missing=None, measured_fixed_tokens=None,
+                instructions_tools_tokens=INSTRUCTIONS_TOOLS,
+            )
+            assert new.fits is old, (since, allocation)
+
+
+async def test_an_allocation_that_was_not_sized_compacts(caplog):
+    caplog.set_level(logging.INFO)
+    codex, planner = codex_at(85), Planner(estimate(history_allocation_now=None))
+    await check(agent_for(codex, planner))
+    assert planner.compactions == 1
+    [line] = lines(caplog, "cannot be reset without compacting")
+    assert "this turn's history allocation was not sized" in line
 
 
 @pytest.mark.parametrize("plan, plan_thread, detail", [
@@ -331,15 +412,6 @@ async def test_a_missing_or_foreign_plan_compacts_and_logs(caplog, plan, plan_th
     assert planner.compactions == 1
     [line] = lines(caplog, "cannot be reset without compacting")
     assert f"history cut: {CUT_SIGNAL_MISSING} ({detail})" in line
-
-
-async def test_rows_that_cannot_be_told_apart_from_the_plan_compact(caplog):
-    caplog.set_level(logging.INFO)
-    codex, planner = codex_at(85), Planner(estimate(rows_since_plan_tokens=None))
-    await check(agent_for(codex, planner))
-    assert planner.compactions == 1
-    [line] = lines(caplog, "cannot be reset without compacting")
-    assert "the rows stored since the plan cannot be told apart" in line
 
 
 # --- rv-4800-2 condition 5, rv-4800-3 item 4: the reseed turn's own plan -----
@@ -364,7 +436,7 @@ async def send(codex, messages=MESSAGES, **kwargs):
 
 
 @pytest.mark.parametrize("plan", [
-    HistoryPlanSignal(dropped_rows=2, history_tokens=100, history_allocation=200, last_row_id=9),
+    plan_signal(dropped_rows=2),
     None,
 ])
 async def test_a_reseed_turn_that_lost_rows_compacts_on_the_next_pass_under_the_threshold(
@@ -508,12 +580,16 @@ def sent(row: dict, *, whole: bool = True, cls=ReplayedMessage) -> ReplayedMessa
     return message
 
 
+BUDGET_FIGURES = dict(pinned_summary_from_history=30, message_count=6,
+                      mandatory_system_tokens=40, tools_tokens=20)
+
+
 def test_a_plan_that_sends_every_row_whole_keeps_them_all():
     loaded = [stored(n) for n in range(1, 7)]
     signal = history_plan_signal(loaded, [sent(r) for r in loaded], omitted_at_load=0,
-                                 history_tokens=60, history_allocation=100)
-    assert signal == HistoryPlanSignal(0, 60, 100, 6)
-    assert signal.kept_every_row and signal.headroom == 40
+                                 history_tokens=60, history_allocation=100, **BUDGET_FIGURES)
+    assert signal == HistoryPlanSignal(0, 60, 100, 30, 6, 40, 20)
+    assert signal.kept_every_row and signal.allocation_before_pin == 130
 
 
 @pytest.mark.parametrize("case, dropped", [
@@ -533,7 +609,7 @@ def test_a_plan_that_leaves_out_or_cuts_rows_records_how_many(case, dropped):
     else:
         formatted[0] = sent(loaded[0], cls=ClippedQuestion)
     signal = history_plan_signal(loaded, formatted, omitted_at_load=omitted,
-                                 history_tokens=50, history_allocation=100)
+                                 history_tokens=50, history_allocation=100, **BUDGET_FIGURES)
     assert signal.dropped_rows == dropped and not signal.kept_every_row
 
 
@@ -541,7 +617,7 @@ def test_a_tool_result_cleared_on_every_thread_is_not_a_dropped_row():
     loaded = [stored(1), {"id": 2, "role": "tool", "content": '{"cleared": true}'}, stored(3)]
     formatted = [sent(loaded[0]), sent(loaded[1], whole=False), sent(loaded[2])]
     signal = history_plan_signal(loaded, formatted, omitted_at_load=0,
-                                 history_tokens=10, history_allocation=100)
+                                 history_tokens=10, history_allocation=100, **BUDGET_FIGURES)
     assert signal.kept_every_row
 
 
@@ -572,13 +648,14 @@ def test_an_unknown_occupancy_or_window_cannot_be_decided(used, window):
 
 
 def test_a_seed_at_the_threshold_does_not_fit():
-    at = estimate(history_tokens=3_000 + 70_000 - FITS_TOKENS)
+    at = estimate(history_tokens=3_000 + 70_000 - FITS_TOKENS, history_allocation_now=60_000)
     decision = decide_reseed(
         used_tokens=85_000, window_tokens=WINDOW, occupancy_percent=85.0, threshold_pct=70,
-        estimate=at, plan=FITTING_PLAN, plan_missing=None, measured_fixed_tokens=None,
-        instructions_tools_tokens=INSTRUCTIONS_TOOLS,
+        estimate=at, plan=plan_signal(history_allocation=60_000), plan_missing=None,
+        measured_fixed_tokens=None, instructions_tools_tokens=INSTRUCTIONS_TOOLS,
     )
     assert decision.estimate_tokens == 70_000 and not decision.fits
+    assert decision.reason == "the reseed does not fit under the threshold"
 
 
 # --- Wiring: both transports --------------------------------------------------
@@ -606,6 +683,96 @@ async def test_both_transports_check_before_the_turn_and_hand_over_its_plan(tran
     agent._note_codex_history_plan.assert_called_once_with("session-1", planned[0])
 
 
+# --- What the serving attempt sends (Opus review of #4856, P2) -----------------
+
+
+from kestrel_sovereign.llm.model_catalog import get_catalog_service  # noqa: E402
+from kestrel_sovereign.llm.streaming import PromptAttempt  # noqa: E402
+from tests.unit.test_pinned_summary_slot import serving_turn, slot_and_history  # noqa: E402
+
+CODEX_ATTEMPT = PromptAttempt("openai:plan", "openai", "gpt-5.5")
+
+
+async def prepared_for(monkeypatch, codex, window, *, budget_model=CODEX_ATTEMPT.budget_model):
+    """Prepare a planned turn for a fresh Codex thread with ``window`` tokens of room."""
+    # A route cap an earlier Codex turn reported would outrank the window set here.
+    monkeypatch.setattr(get_catalog_service(), "_discovered_route_context_caps", {})
+    _, history = slot_and_history(2_000)
+    context, prompt, messages = serving_turn(
+        monkeypatch, CODEX_ATTEMPT, window, slot=None, history=history, session_id=SESSION)
+    context.budget_model, context.history_plan = budget_model, FITTING_PLAN
+    codex.note_history_plan(SESSION, FITTING_PLAN)
+    prepared = await prompt.prepare(
+        CODEX_ATTEMPT, {"name": CODEX_ATTEMPT.route, "adapter": codex}, messages, None)
+    unsent = sum(1 for message in history if message not in prepared.messages)
+    return prepared, unsent
+
+
+@pytest.mark.parametrize("window, budget_model, recorded", [
+    (50_000, CODEX_ATTEMPT.budget_model, "the plan"),
+    (700, CODEX_ATTEMPT.budget_model, "rows left out"),
+    (50_000, "synthetic:api/scripted", None),
+])
+async def test_a_turn_records_the_plan_as_its_prompt_was_sent(
+    monkeypatch, window, budget_model, recorded,
+):
+    codex = CodexAdapter()
+    _, unsent = await prepared_for(monkeypatch, codex, window, budget_model=budget_model)
+    codex._seeds.turn_submitted(SESSION, "t1")
+    plan = codex.thread_seed_state(SESSION).history_plan
+    if recorded == "the plan":
+        assert unsent == 0 and plan is FITTING_PLAN
+    elif recorded == "rows left out":
+        assert unsent > 0 and plan == plan_signal(dropped_rows=unsent)
+    else:
+        assert plan is None, "a prompt prepared for another model's plan"
+
+
+async def test_a_reseed_turn_whose_prompt_left_out_rows_compacts_at_the_next_turn(
+    monkeypatch, caplog,
+):
+    """The plan kept every row; the prepared prompt did not (rv-4800-2 condition 5)."""
+    caplog.set_level(logging.INFO)
+    codex = CodexAdapter()
+    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS)
+    _, unsent = await prepared_for(monkeypatch, codex, 700)
+    codex._seeds.turn_submitted(SESSION, "t1")
+    assert unsent > 0
+    [warning] = lines(caplog, "compacts at any occupancy")
+    assert f"the reseed turn dropped {unsent} loaded row(s)" in warning
+    planner = Planner()
+    await check(agent_for(codex, planner))
+    assert planner.compactions == 1
+
+
+async def test_a_prompt_prepared_after_codex_took_the_turn_changes_nothing(monkeypatch):
+    """A later call in the same turn goes to a thread that already holds it."""
+    codex = CodexAdapter()
+    codex.note_history_plan(SESSION, FITTING_PLAN)
+    codex._seeds.turn_submitted(SESSION, "t1")
+    codex.note_history_plan(SESSION, None, served=True)
+    codex._seeds.turn_submitted(SESSION, "t1")
+    assert codex.thread_seed_state(SESSION).history_plan is FITTING_PLAN
+
+
+async def test_a_pinned_summary_the_estimate_cannot_fund_is_not_counted_as_nothing(
+    tmp_path, monkeypatch,
+):
+    async with booted(tmp_path / "kestrel.db", str(uuid.uuid4())) as chat:
+        planner_window(monkeypatch, chat)
+        await add_summary(chat, FACT)
+        await chat.turn(asks_for("amber"))
+        history = await load_context_history(
+            chat.privacy_agent.get_conversation_history, session_id=chat.session_id)
+        seed = await chat.manager.estimate_fresh_seed(
+            history, session_id=chat.session_id, query=FOLLOW_UP, plan=None)
+        assert seed.pinned_summary_tokens > 0, "control: the pin is counted"
+        monkeypatch.setattr(ElasticTokenBudget, "fund", lambda *_a, **_k: None)
+        with pytest.raises(SeedEstimateUnavailable, match="pinned summary could not be counted"):
+            await chat.manager.estimate_fresh_seed(
+                history, session_id=chat.session_id, query=FOLLOW_UP, plan=None)
+
+
 # --- On a real planner and real storage ------------------------------------------
 
 
@@ -617,9 +784,23 @@ from tests.unit.test_pinned_summary_slot import FACT, FOLLOW_UP, HEAD, add_summa
 LONG_WINDOW = 475_000  # measurement 1's window; the threshold is 332,500
 
 
-async def test_the_estimate_counts_the_history_and_the_slot_as_the_plan_does(tmp_path):
+#: A model whose window the tests below set. The planner records no history
+#: signal for a window it does not know. At SMALL_BUDGET the history share's
+#: steps (60% under 10 rows, 40% under 30, 25% from 30) fall at a few thousand
+#: tokens.
+SYNTHETIC_MODEL = "synthetic:plan/reseed"
+SMALL_BUDGET = 20_000
+
+
+def planner_window(monkeypatch, chat, budget: int = LONG_WINDOW - RESPONSE_RESERVE) -> None:
+    monkeypatch.setitem(_discovered_context_limits, SYNTHETIC_MODEL, budget + RESPONSE_RESERVE)
+    chat.manager.model = SYNTHETIC_MODEL
+
+
+async def test_the_estimate_counts_the_history_and_the_slot_as_the_plan_does(tmp_path, monkeypatch):
     """rv-4800-1 Q1.1: one loader and one counter for the turn and the estimate."""
     async with booted(tmp_path / "kestrel.db", str(uuid.uuid4())) as chat:
+        planner_window(monkeypatch, chat)
         await add_summary(chat, FACT)
         for query in (asks_for("amber"), "Synthetic depot one.", "Synthetic depot two."):
             await chat.turn(query)
@@ -635,28 +816,190 @@ async def test_the_estimate_counts_the_history_and_the_slot_as_the_plan_does(tmp
     assert seed.rows == len(assembly.formatted_history) == 6
     assert seed.pinned_summary_tokens == chat.manager.counter.count_messages(
         [assembly.pinned_summary])
-    assert seed.rows_since_plan_tokens == 0 and not seed.load_cut
+    assert not seed.load_cut and seed.shortened_rows == 0
+    # The same row count, floor and tool reserve: the planner's own budget
+    # gives the allocation the plan had before the pin paid its part.
+    assert seed.history_allocation_now == signal.allocation_before_pin
     live = user_prompt_template().format(context="", query=wrap_user_input(FOLLOW_UP))
     assert seed.incoming_tokens == chat.manager.counter.count_messages(
         [{"role": "user", "content": live}])
     assert seed.retrieval_tokens > 0
 
 
-async def test_the_rows_stored_after_a_plan_are_counted_apart(tmp_path):
+async def store_rows(chat, count: int, tokens: int, *, start: int = 0) -> list[int]:
+    """``count`` rows of about ``tokens`` tokens, a user row first; their ids."""
+    line, measure = "synthetic depot ledger entry ", chat.manager.counter.count
+    repeats = max(1, tokens // measure(line))
+    while measure(line * repeats) < tokens:
+        repeats = repeats * tokens // measure(line * repeats) + 1
+    text = line * repeats
+    ids = []
+    for n in range(start, start + count):
+        ids.append(await chat.privacy_agent.add_conversation(
+            "user" if n % 2 == 0 else "assistant", f"{n}: {text}", session_id=chat.session_id))
+    return ids
+
+
+async def reseed_check(chat, plan, caplog):
+    """The pre-turn check at 85% occupancy, on the real planner and storage."""
+    compactions = []
+
+    async def compact_session(*_args, **_kwargs):
+        compactions.append(1)
+        return {"success": True, "tokens_saved": 1, "messages_compacted": 1}
+
+    codex = codex_at(85, plan=plan)
+    agent = agent_for(codex, chat.manager)
+    agent.privacy_agent = chat.privacy_agent
+    chat.manager.compact_session = compact_session
+    caplog.clear()
+    await KestrelAgent._maybe_compact_codex_thread(agent, SESSION, FOLLOW_UP)
+    return compactions, [r.getMessage() for r in caplog.records if "(#4800)" in r.getMessage()]
+
+
+async def test_a_window_the_planner_does_not_know_gives_no_signal_and_no_estimate(
+    tmp_path, monkeypatch,
+):
+    """A plan or an allocation sized on a guessed window says nothing (rv-4800-1 Q1)."""
+    async with booted(tmp_path / "kestrel.db", SESSION) as chat:
+        await store_rows(chat, 4, 200)
+        history = await load_context_history(
+            chat.privacy_agent.get_conversation_history, session_id=SESSION)
+        assert chat.manager.counter.resolved_context_limit() is None, "the default model"
+        await chat.plan(FOLLOW_UP)
+        assert chat.built.history_plan is None
+        with pytest.raises(SeedEstimateUnavailable, match="context window of auto is unknown"):
+            await chat.manager.estimate_fresh_seed(
+                history, session_id=SESSION, query=FOLLOW_UP, plan=FITTING_PLAN)
+        planner_window(monkeypatch, chat, SMALL_BUDGET)
+        await chat.plan(FOLLOW_UP)
+        assert chat.built.history_plan is not None, "control: a known window"
+        with pytest.raises(SeedEstimateUnavailable, match="this turn's history allocation"):
+            await chat.manager.estimate_fresh_seed(
+                history, session_id=SESSION, query=FOLLOW_UP,
+                plan=plan_signal(tools_tokens=SMALL_BUDGET + 1))
+
+
+SYNTHETIC_TOOLS = [{"type": "function", "function": {
+    "name": "synthetic_lookup", "description": "Look up a synthetic depot record. " * 1_500,
+    "parameters": {"type": "object", "properties": {}}}}]
+
+
+async def test_this_turns_allocation_is_the_plans_at_the_same_count(tmp_path, monkeypatch):
+    """rv-4800-4 items 1 and 3: the planner's own budget, its floor and tool reserve, and
+    the allocation from before the pin paid its part."""
+    async with booted(tmp_path / "kestrel.db", SESSION) as chat:
+        planner_window(monkeypatch, chat, SMALL_BUDGET)
+        # A system prompt that uses its share leaves little slack, so the
+        # pinned summary pays part of its cost from the history allocation.
+        chat.constitution = "Synthetic constitution clause on depot records. " * 300
+        await add_summary(chat, FACT + " " + "Synthetic depot summary detail. " * 400)
+        await chat.turn(asks_for("amber"))
+        await chat.plan(FOLLOW_UP, tools=SYNTHETIC_TOOLS)
+        plan = chat.built.history_plan
+        history = await load_context_history(
+            chat.privacy_agent.get_conversation_history, session_id=SESSION)
+        seed = await chat.manager.estimate_fresh_seed(
+            history, session_id=SESSION, query=FOLLOW_UP, plan=plan)
+        unreserved = create_budget(SYNTHETIC_MODEL, plan.message_count, elastic=True).history
+    assert plan.pinned_summary_from_history > 0, "the pin paid part of its cost from history"
+    assert plan.tools_tokens > 0 and plan.mandatory_system_tokens > 0
+    assert plan.allocation_before_pin < unreserved, "the tool reserve reached the history"
+    assert seed.rows == plan.message_count
+    assert seed.history_allocation_now == plan.allocation_before_pin
+
+
+@pytest.mark.parametrize("before, after, rows_of", [(8, 10, 1_000), (28, 30, 220)])
+async def test_crossing_a_share_step_after_the_plan_compacts_as_allocation_moved(
+    tmp_path, monkeypatch, caplog, before, after, rows_of,
+):
+    """rv-4800-4: the history fits the plan's share, not the one the reseed turn plans with."""
+    caplog.set_level(logging.INFO)
+    async with booted(tmp_path / "kestrel.db", SESSION) as chat:
+        planner_window(monkeypatch, chat, SMALL_BUDGET)
+        await store_rows(chat, before, rows_of)
+        await chat.plan(FOLLOW_UP)
+        plan = chat.built.history_plan
+        assert plan.kept_every_row and plan.message_count == before
+        await store_rows(chat, after - before, rows_of, start=before)
+        history = await load_context_history(
+            chat.privacy_agent.get_conversation_history, session_id=SESSION)
+        seed = await chat.manager.estimate_fresh_seed(
+            history, session_id=SESSION, query=FOLLOW_UP, plan=plan)
+        compactions, logged = await reseed_check(chat, plan, caplog)
+    need = seed.history_tokens + seed.pinned_summary_tokens + seed.incoming_tokens
+    assert seed.rows == after
+    assert seed.history_allocation_now < need <= plan.allocation_before_pin
+    assert compactions == [1]
+    [line] = [text for text in logged if "cannot be reset without compacting" in text]
+    assert line.endswith(f"history cut: {CUT_ALLOCATION_MOVED}")
+
+
+async def test_without_a_step_the_same_history_resets_alone(tmp_path, monkeypatch, caplog):
+    """Control for the test above: the same rows, planned at the count they are now."""
+    caplog.set_level(logging.INFO)
+    async with booted(tmp_path / "kestrel.db", SESSION) as chat:
+        planner_window(monkeypatch, chat, SMALL_BUDGET)
+        await store_rows(chat, 12, 500)
+        await chat.plan(FOLLOW_UP)
+        plan = chat.built.history_plan
+        await store_rows(chat, 2, 500, start=12)
+        compactions, logged = await reseed_check(chat, plan, caplog)
+    assert plan.kept_every_row and plan.message_count == 12
+    assert compactions == []
+    assert any("reset the thread without compacting" in text for text in logged), logged
+
+
+@pytest.mark.parametrize("restored", [False, True])
+async def test_a_row_restored_with_an_old_id_is_counted(tmp_path, monkeypatch, caplog, restored):
+    """rv-4800-4: the whole history is counted, not only the rows newer than the plan."""
+    caplog.set_level(logging.INFO)
+    async with booted(tmp_path / "kestrel.db", SESSION) as chat:
+        planner_window(monkeypatch, chat, SMALL_BUDGET)
+        await store_rows(chat, 2, 1_000)
+        [old] = await store_rows(chat, 1, 6_500, start=3)
+        await store_rows(chat, 4, 1_000, start=4)
+        await chat.raw.delete_message(old)
+        await chat.plan(FOLLOW_UP)
+        plan = chat.built.history_plan
+        if restored:
+            assert await chat.raw.restore_message(old)
+        compactions, logged = await reseed_check(chat, plan, caplog)
+    assert plan.kept_every_row and plan.message_count == 6
+    if restored:
+        assert compactions == [1]
+        [line] = [text for text in logged if "cannot be reset without compacting" in text]
+        assert line.endswith(f"history cut: {CUT_HEADROOM}")
+    else:
+        assert compactions == []
+
+
+async def test_a_row_over_the_per_message_cap_stored_after_a_plan_is_counted_as_cut(
+    tmp_path, monkeypatch,
+):
+    """The plan kept every row; the row stored after it is shortened on any thread."""
     async with booted(tmp_path / "kestrel.db", str(uuid.uuid4())) as chat:
+        planner_window(monkeypatch, chat)
         for query in ("Synthetic depot one.", "Synthetic depot two."):
             await chat.turn(query)
         await chat.plan(FOLLOW_UP)
         signal = chat.built.history_plan
-        await chat.turn(FOLLOW_UP)
-        history = await load_context_history(
-            chat.privacy_agent.get_conversation_history, session_id=chat.session_id)
-        seed = await chat.manager.estimate_fresh_seed(
-            history, session_id=chat.session_id, query=FOLLOW_UP, plan=signal)
-        newer = [row for row in history if row["id"] > signal.last_row_id]
-        expected = chat.manager.counter.count_messages(
-            chat.manager.context_builder.format_conversation_history(history=newer))
-    assert len(newer) == 2 and seed.rows_since_plan_tokens == expected > 0
+
+        async def seed():
+            history = await load_context_history(
+                chat.privacy_agent.get_conversation_history, session_id=chat.session_id)
+            return await chat.manager.estimate_fresh_seed(
+                history, session_id=chat.session_id, query=FOLLOW_UP, plan=signal)
+
+        assert signal.kept_every_row and (await seed()).shortened_rows == 0, "control"
+        oversized = "synthetic depot manifest line " * 6_000
+        cap = chat.manager.context_builder.MAX_MESSAGE_TOKENS
+        assert chat.manager.counter.count(oversized) > cap
+        await chat.privacy_agent.add_conversation(
+            "assistant", oversized, session_id=chat.session_id)
+        after = await seed()
+    assert after.shortened_rows == 1
+    assert history_cut(after, signal, None) == CUT_MESSAGE_CAP
 
 
 def tool_session(steps: int = 8) -> list:
@@ -669,8 +1012,9 @@ def tool_session(steps: int = 8) -> list:
     return rows
 
 
-async def test_the_estimate_clears_stale_tool_results_as_the_plan_does(tmp_path):
+async def test_the_estimate_clears_stale_tool_results_as_the_plan_does(tmp_path, monkeypatch):
     async with booted(tmp_path / "kestrel.db", str(uuid.uuid4())) as chat:
+        planner_window(monkeypatch, chat)
         rows = tool_session()
         plan = await chat.manager.build_context_plan(
             query=FOLLOW_UP, constitution="Synthetic constitution.", include_memories=False,
@@ -707,11 +1051,12 @@ async def test_a_session_that_loads_whole_from_its_compaction_summary_is_not_cut
 
 
 async def test_a_reset_without_compaction_keeps_every_row_and_reseeds_the_pinned_summary(
-    tmp_path, caplog,
+    tmp_path, caplog, monkeypatch,
 ):
     """Acceptance 2 and 4, through the real planner, estimate and adapter."""
     caplog.set_level(logging.INFO)
     async with booted(tmp_path / "kestrel.db", str(uuid.uuid4())) as chat:
+        planner_window(monkeypatch, chat)
         await add_summary(chat, FACT)
         codex = _adapter_with(usage_turn(9_000, window=LONG_WINDOW))
         agent = agent_for(codex, chat.manager)

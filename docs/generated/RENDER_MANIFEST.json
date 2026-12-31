@@ -183,6 +183,7 @@
     {
       "existing_code_refs": [
         "KESTREL_FEATURES.md",
+        "kestrel_sovereign/agent/codex_reseed.py",
         "kestrel_sovereign/agent/context_builder.py",
         "kestrel_sovereign/agent/context_manager.py",
         "kestrel_sovereign/agent/context_stages.py",
@@ -195,6 +196,7 @@
         "kestrel_sovereign/features/context/feature.py",
         "kestrel_sovereign/kestrel_agent.py",
         "kestrel_sovereign/llm",
+        "kestrel_sovereign/llm/codex_thread_seed.py",
         "kestrel_sovereign/llm/model_catalog.py",
         "kestrel_sovereign/storage/async_conversation_store.py",
         "tests/unit/test_canonical_transport_split.py",

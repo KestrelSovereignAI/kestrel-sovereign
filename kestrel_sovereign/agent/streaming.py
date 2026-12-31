@@ -54,8 +54,8 @@ from kestrel_sovereign.llm.error_handling import LLMError
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.llm.streaming import PromptAttempt
 from kestrel_sovereign.agent.context_stages import (
-    ClippedQuestion, PinnedSummary, dropped_history_metadata, fit_latest_reply, settle_opening,
-    warn_history_without_user_dropped,
+    ClippedQuestion, HistoryPlanSignal, PinnedSummary, dropped_history_metadata,
+    fit_latest_reply, settle_opening, warn_history_without_user_dropped,
 )
 from kestrel_sovereign.agent.pinned_summary import (
     PINNED_SUMMARY_SHARE,
@@ -190,6 +190,24 @@ class TurnPrompt:
             frozenset(id(message) for message in (
                 *context.messages, context.spare_pinned_summary) if message is not None),
         )
+
+    def served_history_plan(
+        self, same_attempt: bool, sent: list[dict[str, Any]],
+    ) -> Optional[HistoryPlanSignal]:
+        """The plan's history signal for the prompt this attempt sends (#4800).
+
+        A fresh Codex thread is seeded from the prepared prompt, which can
+        leave out or shorten rows the plan kept. A prompt prepared for another
+        model than the plan's says nothing about this one's allocation.
+        """
+        plan = self.context.history_plan
+        if plan is None or not same_attempt:
+            return None
+        kept = set(map(id, sent))
+        return plan.with_rows_not_sent(sum(
+            1 for message in self.context.messages
+            if not isinstance(message, PinnedSummary) and id(message) not in kept
+        ))
 
     async def prepare(
         self,
@@ -396,6 +414,9 @@ class TurnPrompt:
         human_end, _ = OrchestratorEngineMixin._prefix_bounds(rendered, self.history_ids, True)
         if notice.injected_message is not None and notice.batch.fallback:
             rendered.insert(human_end, OperatorInstruction(rendered.pop()))
+        if isinstance(adapter, CodexAdapter) and self.session_id:
+            adapter.note_history_plan(
+                self.session_id, self.served_history_plan(same_attempt, rendered), served=True)
         injected = assembly.injected_clauses
         dropped = [
             name for name in (self.context.dropped_clauses or ())

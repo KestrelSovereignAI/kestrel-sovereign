@@ -42,7 +42,8 @@ class _FakeContextManager:
         self.estimate_calls += 1
         return FreshSeedEstimate(
             rows=len(history), load_cut=True, history_tokens=1, pinned_summary_tokens=0,
-            incoming_tokens=1, retrieval_tokens=1, rows_since_plan_tokens=None)
+            incoming_tokens=1, retrieval_tokens=1, rows_since_plan_tokens=None,
+            shortened_rows=0)
 
     async def compact_session(self, llm_service, *a, **k):
         self.compact_calls += 1

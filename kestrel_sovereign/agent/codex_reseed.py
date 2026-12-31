@@ -17,17 +17,22 @@ configured Codex base plus Kestrel's count of the thread's instructions and
 tools: the measurement subtracts only the turn text, so both cover the same
 three things.
 
-The history "fits" only when no row would be left out: not by the load's row
-limit (``ContextHistory.load_cut``), and not by the history allocation. The
-allocation is the planner's to apply, so the planner records what its last
-plan did (:class:`~.context_stages.HistoryPlanSignal`) beside the Codex thread,
-and the check reads it here: that plan kept every row, and its headroom covers
-the rows stored since and the incoming message.
+The history "fits" only when no row would be left out or cut: not by the
+load's row limit (``ContextHistory.load_cut``), not by the per-message cap, and
+not by the history allocation. The allocation is the planner's to apply, so
+the planner records what its last plan did
+(:class:`~.context_stages.HistoryPlanSignal`) beside the Codex thread, and the
+check reads it here: that plan kept every row, and the whole history, the
+pinned summary and the incoming message fit the smaller of that plan's
+allocation and the one the reseed turn will plan with. The second is sized by
+the planner's own budget at this turn's row count, with the recorded plan's
+system floor and tool reserve, because the history share steps down as a
+session grows (rv-4800-4).
 
 The adapter keeps the facts only it sees (the fixed cost, the recorded plan,
 the reseed marker) in ``kestrel_sovereign.llm.codex_thread_seed``.
 
-Design rulings: rv-4800-1, rv-4800-2 and rv-4800-3 on #4800.
+Design rulings: rv-4800-1 to rv-4800-4 on #4800.
 """
 
 from __future__ import annotations
@@ -56,8 +61,10 @@ DEFAULT_RESEED_FIXED_TOKENS = 8650
 
 #: Why a fresh thread would not hold the whole session history.
 CUT_ROW_LIMIT = "row limit"
+CUT_MESSAGE_CAP = "a row over the per-message cap"
 CUT_ALLOCATION = "allocation (previous plan dropped rows)"
 CUT_HEADROOM = "insufficient headroom"
+CUT_ALLOCATION_MOVED = "allocation moved"
 CUT_SIGNAL_MISSING = "signal missing"
 
 
@@ -93,9 +100,14 @@ class FreshSeedEstimate:
     pinned_summary_tokens: int
     incoming_tokens: int
     retrieval_tokens: int
-    #: Tokens of the rows stored after the planner's recorded plan, or None
-    #: when there is no plan to compare with.
-    rows_since_plan_tokens: Optional[int]
+    #: The history allocation the reseed turn will plan with, before the
+    #: pinned summary takes its part: the planner's budget at ``rows``, with
+    #: the recorded plan's system floor and tool reserve. None without a plan.
+    history_allocation_now: Optional[int]
+    #: Loaded rows a fresh thread would not be sent whole (the per-message
+    #: cap shortens a row on any plan, so the recorded plan cannot vouch for
+    #: one stored after it).
+    shortened_rows: int
 
     @property
     def tokens(self) -> int:
@@ -131,17 +143,24 @@ def history_cut(
     """Why a fresh thread would leave out stored history, or None when it would not.
 
     ``missing`` says why ``plan`` is None (see :func:`recorded_history_plan`).
+    The pinned summary counts once: the recorded allocation is taken from
+    before it paid its part, and this turn's is sized without it.
     """
     if estimate.load_cut:
         return CUT_ROW_LIMIT
+    if estimate.shortened_rows:
+        return CUT_MESSAGE_CAP
     if plan is None:
         return f"{CUT_SIGNAL_MISSING} ({missing})"
     if not plan.kept_every_row:
         return CUT_ALLOCATION
-    if estimate.rows_since_plan_tokens is None:
-        return f"{CUT_SIGNAL_MISSING} (the rows stored since the plan cannot be told apart)"
-    if plan.headroom < estimate.rows_since_plan_tokens + estimate.incoming_tokens:
+    if estimate.history_allocation_now is None:
+        return f"{CUT_SIGNAL_MISSING} (this turn's history allocation was not sized)"
+    need = estimate.history_tokens + estimate.pinned_summary_tokens + estimate.incoming_tokens
+    if need > plan.allocation_before_pin:
         return CUT_HEADROOM
+    if need > estimate.history_allocation_now:
+        return CUT_ALLOCATION_MOVED
     return None
 
 
@@ -158,6 +177,7 @@ class ReseedDecision:
     fixed_tokens: int
     fixed_source: str
     estimate: FreshSeedEstimate
+    plan: Optional[HistoryPlanSignal]
 
     @property
     def estimate_tokens(self) -> int:
@@ -172,7 +192,17 @@ class ReseedDecision:
             f"{self.fixed_tokens}, {self.fixed_source}; history "
             f"{seed.history_tokens} in {seed.rows} rows; pinned summary "
             f"{seed.pinned_summary_tokens}; incoming message {seed.incoming_tokens}; "
-            f"retrieval ceiling {seed.retrieval_tokens}); reason: {self.reason}"
+            f"retrieval ceiling {seed.retrieval_tokens}){self._allocations()}; "
+            f"reason: {self.reason}"
+        )
+
+    def _allocations(self) -> str:
+        if self.plan is None or self.estimate.history_allocation_now is None:
+            return ""
+        return (
+            f"; history allocation {self.plan.allocation_before_pin} at the recorded "
+            f"plan's {self.plan.message_count} rows, "
+            f"{self.estimate.history_allocation_now} at this turn's {self.estimate.rows}"
         )
 
 
@@ -225,4 +255,5 @@ def decide_reseed(
         fixed_tokens=fixed,
         fixed_source=source,
         estimate=estimate,
+        plan=plan,
     )

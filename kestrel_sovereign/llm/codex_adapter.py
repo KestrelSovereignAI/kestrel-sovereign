@@ -2183,14 +2183,18 @@ class CodexAdapter(LLMAdapter):
             "occupancy_percent": pct,
         }
 
-    def note_history_plan(self, session_id: Optional[str], plan: Any) -> None:
+    def note_history_plan(
+        self, session_id: Optional[str], plan: Any, *, served: bool = False,
+    ) -> None:
         """Hold the history plan of the turn about to be sent (#4800).
 
         ``plan`` is the turn's ``ContextResult.history_plan`` (None when the
         planner recorded none). Once Codex accepts the turn it is recorded
-        with the thread the turn reached, for the next pre-turn check.
+        with the thread the turn reached, for the next pre-turn check. With
+        ``served`` it is that plan as the attempt being prepared renders it,
+        and replaces the turn's plan until Codex accepts the turn.
         """
-        self._seeds.note_plan(session_id, plan)
+        self._seeds.note_plan(session_id, plan, served=served)
 
     def thread_seed_state(self, session_id: str) -> CodexSeedState:
         """How the session's current thread was seeded (#4800)."""
