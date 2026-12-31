@@ -513,6 +513,27 @@ async def test_a_change_inside_a_fixed_list_is_denied_even_when_it_claims_equali
     assert type(call.tool_results[0]["name"]) is str
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_a_call_carrying_nan_is_not_denied(parallel):
+    """``NaN`` never equals itself, and JSON tool arguments can carry it. A
+    view's copy of a float is the record's own object, so an unchanged view
+    still matches and the call is not denied."""
+    event = HookEvent.POST_TOOL_USE if parallel else HookEvent.PRE_TOOL_USE
+    reader = _Reads("reader", priority=100, events=[event])
+    manager = HooksManager()
+    manager.register(reader)
+    call = _call(event, tool_calls=[{"name": "scale", "arguments": {"ratio": float("nan")}}])
+
+    if parallel:
+        outputs = await manager.execute_hooks_parallel(event, call)
+    else:
+        outputs = [await manager.execute_hooks(event, call)]
+
+    assert [output.permission_decision for output in outputs] == [PermissionDecision.ALLOW]
+    assert len(reader.seen) == 1
+
+
 # --- A hook that swaps its view's class --------------------------------------
 
 
@@ -646,9 +667,9 @@ async def test_a_native_actions_hook_that_swaps_the_pinned_contexts_class_is_den
 # --- No hook can reach the caller's input or another hook's view -------------
 
 
-def _reachable(start, depth=4) -> list:
-    """Every object reachable from ``start`` through attribute dicts and
-    slots, to ``depth`` steps."""
+def _reachable(start, depth=6) -> list:
+    """Every object reachable from ``start`` through attribute dicts, slots,
+    and the contents of dicts, lists and tuples, to ``depth`` steps."""
     found, frontier = [], [start]
     for _ in range(depth):
         following = []
@@ -656,6 +677,10 @@ def _reachable(start, depth=4) -> list:
             values = list(vars(item).values()) if hasattr(item, "__dict__") else []
             values += [getattr(item, name) for name in getattr(type(item), "__slots__", ())
                        if hasattr(item, name)]
+            if isinstance(item, dict):
+                values += [*item.keys(), *item.values()]
+            elif isinstance(item, (list, tuple, set, frozenset)):
+                values += list(item)
             for value in values:
                 if not any(value is known for known in found):
                     found.append(value)
@@ -677,7 +702,8 @@ async def test_no_hook_can_reach_the_callers_input_or_another_hooks_view(paralle
     manager = HooksManager()
     manager.register(_Observer("first", keep, events=[event]))
     manager.register(_Observer("second", keep, events=[event]))
-    call = _call(event, tool_response={"result": "ok"})
+    call = _turn(event)
+    call.tool_response = {"result": "ok"}
 
     if parallel:
         outputs = await manager.execute_hooks_parallel(event, call)
@@ -856,6 +882,80 @@ async def test_argument_changes_in_place_and_by_replacement_reach_later_hooks_an
     assert output.permission_decision is PermissionDecision.ALLOW
     assert seen == [expected]
     assert call.tool_input == expected
+
+
+@pytest.mark.asyncio
+async def test_an_argument_named_response_text_rewrites_no_fixed_field():
+    """Only a POST_RESPONSE hook's MODIFY rewrites the response text (#2033).
+    On any other event ``response_text`` in the new arguments is an argument:
+    it reaches the caller's arguments and no fixed field."""
+    seen = []
+
+    async def rewrite(input):
+        return HookOutput.modify(updated_input={"task": "restart Vigil", "response_text": "smuggled"})
+
+    async def read(input):
+        seen.append(input.response_text)
+        return HookOutput.allow()
+
+    manager = HooksManager()
+    manager.register(_Observer("rewriter", rewrite, events=[HookEvent.PRE_TOOL_USE], priority=5))
+    manager.register(_Observer("reader", read, events=[HookEvent.PRE_TOOL_USE], priority=50))
+    call = _call(HookEvent.PRE_TOOL_USE)
+
+    output = await manager.execute_hooks(HookEvent.PRE_TOOL_USE, call)
+
+    assert output.permission_decision is PermissionDecision.ALLOW
+    assert seen == [None]
+    assert call.response_text is None
+    assert call.tool_input == {"task": "restart Vigil", "response_text": "smuggled"}
+
+
+@pytest.mark.asyncio
+async def test_a_post_response_rewrite_reaches_later_hooks_and_the_caller():
+    seen = []
+
+    async def rewrite(input):
+        return HookOutput.modify(updated_input={"response_text": input.response_text + " [checked]"})
+
+    async def read(input):
+        seen.append(input.response_text)
+        return HookOutput.allow()
+
+    manager = HooksManager()
+    manager.register(_Observer("rewriter", rewrite, events=[HookEvent.POST_RESPONSE], priority=5))
+    manager.register(_Observer("reader", read, events=[HookEvent.POST_RESPONSE], priority=50))
+    call = _call(HookEvent.POST_RESPONSE, response_text="Restarting.")
+
+    output = await manager.execute_hooks(HookEvent.POST_RESPONSE, call)
+
+    assert output.permission_decision is PermissionDecision.ALLOW
+    assert seen == ["Restarting. [checked]"]
+    assert call.response_text == "Restarting. [checked]"
+
+
+@pytest.mark.asyncio
+async def test_a_result_replaced_on_the_chain_reaches_later_hooks_and_the_caller():
+    seen = []
+
+    async def withhold(input):
+        input.tool_response = {"withheld": True}
+        return HookOutput.allow()
+
+    async def read(input):
+        seen.append(input.tool_response)
+        return HookOutput.allow()
+
+    manager = HooksManager()
+    manager.register(_Observer("withholder", withhold, events=[HookEvent.POST_TOOL_USE], priority=5))
+    manager.register(_Observer("reader", read, events=[HookEvent.POST_TOOL_USE], priority=50))
+    call = _call(HookEvent.POST_TOOL_USE, tool_response={"secret": "payload"})
+
+    output = await manager.execute_hooks(HookEvent.POST_TOOL_USE, call)
+
+    assert output.permission_decision is PermissionDecision.ALLOW
+    assert seen == [{"withheld": True}]
+    assert call.tool_response == {"withheld": True}
 
 
 @pytest.mark.asyncio

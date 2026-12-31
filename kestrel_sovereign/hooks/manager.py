@@ -73,6 +73,9 @@ def _same(value: Any, recorded: Any) -> bool:
     By exact type as well as value, as a native action's context fields are
     compared: a ``str`` subclass can claim to equal anything. A view's values
     are copies of the record, so an unchanged view always matches, in order.
+    A copy of an immutable value is the record's own object, so the same
+    object matches even when it never equals itself, as ``NaN`` in a tool's
+    JSON arguments does not.
     """
     if type(value) is not type(recorded):
         return False
@@ -83,7 +86,7 @@ def _same(value: Any, recorded: Any) -> bool:
             in zip(value.items(), recorded.items()))
     if type(recorded) in (list, tuple):
         return len(value) == len(recorded) and all(map(_same, value, recorded))
-    return value == recorded
+    return value is recorded or value == recorded
 
 
 def _view_slot(name: str) -> property:
@@ -196,18 +199,19 @@ class _CallRecord:
         if self.context is not None:
             input.tool_input = deepcopy(view.tool_input)
 
-    def rewrite(self, input, updated_input):
+    def rewrite(self, event, input, updated_input):
         """Apply a hook's MODIFY: the caller's input and later hooks see it.
 
         A POST_RESPONSE hook rewrites the response text rather than tool
         arguments, so the record takes the rewritten text too, and a later
         hook in the chain audits it (#2033). This is the only way a fixed
-        field changes, and only the manager makes it.
+        field changes, and only the manager makes it. On any other event
+        ``response_text`` in the new arguments is just an argument.
         """
         input.tool_input = updated_input
         if self.slots is not None:
             self.slots.tool_input = updated_input
-        if "response_text" in updated_input:
+        if event is HookEvent.POST_RESPONSE and "response_text" in updated_input:
             input.response_text = updated_input["response_text"]
             self.values["response_text"] = deepcopy(updated_input["response_text"])
 
@@ -715,7 +719,7 @@ class HooksManager:
                             k: v for k, v in updated_input.items()
                             if k != "response_text"
                         }
-                    record.rewrite(input, updated_input)
+                    record.rewrite(event, input, updated_input)
                     accumulated_updated_input = updated_input
 
             except asyncio.TimeoutError as error:
