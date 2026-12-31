@@ -101,6 +101,14 @@ class _AllowlistMatch:
         )
 
 
+class _AllowlistMatchOnce(_AllowlistMatch):
+    """Matches the first call only, as if its rule were removed after it."""
+
+    async def evaluate(self, **call):
+        match = await super().evaluate(**call)
+        return match if len(self.asked) == 1 else None
+
+
 class _Gate:
     """The security hook in a real hooks manager, over a real approval queue."""
 
@@ -353,6 +361,47 @@ async def test_an_auto_approved_dispatch_grants_nothing():
     assert len(allowlist.asked) == 2
     assert len(gate.store.auto_approvals) == 2
     assert [row["decision"] for row in gate.store.rows] == ["auto_approved", "auto_approved"]
+
+
+@pytest.mark.asyncio
+async def test_an_auto_approval_never_stands_in_for_a_person():
+    """The allowlist rule that approved the dispatch is gone by its second
+    pass. Nobody approved the call, so a person is asked: the auto-approval
+    is not carried over as if a person had given it."""
+    gate = _Gate(auto_approve_policy=_AllowlistMatchOnce())
+    async with feature_dispatch_scope():
+        async with asyncio.timeout(2.0):
+            dispatch = await gate.run(HookEvent.PRE_SUBAGENT_CALL)
+        envelope = await gate.run_answered(HookEvent.PRE_TOOL_USE, False)
+
+    assert _allowed(dispatch)
+    assert not _allowed(envelope)
+    assert len(gate.asked) == 1
+    assert "approved_at_dispatch" not in [row.get("user_choice") for row in gate.store.rows]
+
+
+@pytest.mark.asyncio
+async def test_an_approval_made_in_a_task_that_outlives_the_dispatch_is_not_used():
+    """A task started inside the dispatch gets its own call approved, then
+    outlives the dispatch. Its context still holds the dispatch's scope, but
+    the scope is over: its next pass asks."""
+    gate = _Gate()
+    granted, later = asyncio.Event(), asyncio.Event()
+
+    async def task_started_inside():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        granted.set()
+        await later.wait()
+        return await gate.run_answered(HookEvent.PRE_TOOL_USE, False)
+
+    async with feature_dispatch_scope():
+        task = asyncio.create_task(task_started_inside())
+        async with asyncio.timeout(2.0):
+            await granted.wait()
+    later.set()
+
+    assert not _allowed(await task)
+    assert len(gate.asked) == 2
 
 
 @pytest.mark.asyncio
