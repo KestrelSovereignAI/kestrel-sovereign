@@ -546,6 +546,69 @@ class ContextSectionPlan:
         return self.status is SectionStatus.INCLUDED
 
 
+@dataclass(frozen=True)
+class HistoryPlanSignal:
+    """What one turn's plan did with the history it loaded (#4800).
+
+    A reused Codex thread is sent only the live message, but the planner
+    still fits the whole loaded history on every turn. These figures say
+    whether a fresh thread seeded from that history would hold all of it, and
+    how much room was left. ``history_allocation`` is the ceiling the lumpy
+    anchor applied (``budget.history``), and ``last_row_id`` the newest loaded
+    row, so a later reader can tell which rows were stored after this plan.
+    """
+
+    dropped_rows: int
+    history_tokens: int
+    history_allocation: int
+    last_row_id: Optional[int]
+
+    @property
+    def kept_every_row(self) -> bool:
+        return self.dropped_rows == 0
+
+    @property
+    def headroom(self) -> int:
+        return self.history_allocation - self.history_tokens
+
+
+def history_plan_signal(
+    loaded: List[Dict[str, Any]],
+    formatted: List[Dict[str, Any]],
+    *,
+    omitted_at_load: int,
+    history_tokens: int,
+    history_allocation: int,
+) -> HistoryPlanSignal:
+    """The signal for a plan that fitted ``loaded`` into ``formatted``.
+
+    ``formatted`` keeps the newest rows, so it lines up with the end of
+    ``loaded``. A row counts as kept only when it is sent whole: a cut opening
+    question, or a stored row shortened to fit, is represented but not whole.
+    A tool result cleared by microcompaction is sent that way on any thread.
+    """
+    def row_id(row: Dict[str, Any]) -> Optional[int]:
+        value = row.get("id")
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    missing = max(0, len(loaded) - len(formatted))
+    shortened = sum(
+        1 for index, (stored, sent) in enumerate(zip(loaded[missing:], formatted))
+        if (index == 0 and isinstance(sent, ClippedQuestion)) or (
+            getattr(sent, "row_id", None) is None
+            and row_id(stored) is not None
+            and not is_cleared_tool_result(stored.get("content"))
+        )
+    )
+    ids = [value for value in map(row_id, loaded) if value is not None]
+    return HistoryPlanSignal(
+        dropped_rows=omitted_at_load + missing + shortened,
+        history_tokens=history_tokens,
+        history_allocation=history_allocation,
+        last_row_id=max(ids) if ids else None,
+    )
+
+
 @dataclass
 class ContextBuildPlan:
     """Read-only description of one production context build.
@@ -579,6 +642,9 @@ class ContextBuildPlan:
     durable_salvage_enabled: bool = False
     measurement_complete: bool = True
     microcompacted_tool_results: int = 0
+    #: None when the plan did not fit the history itself (a degraded or
+    #: ephemeral plan, or a window it could only estimate).
+    history_plan: Optional[HistoryPlanSignal] = None
 
     @property
     def utilization_percent(self) -> float:

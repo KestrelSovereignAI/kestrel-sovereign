@@ -2,8 +2,15 @@
 
 Codex occupancy is a declared component input to the real adapter cache; no
 Codex session, provider subscription request, Agent genesis or READY is claimed.
+
+Before it compacts, the pre-turn check reads the session's history to estimate
+a reset without compaction (#4800). The ``estimate`` door is that read; for
+the compaction doors the estimate reads a snapshot taken before the doors are
+armed, so each of them still selects the compaction's own statement. No turn
+recorded a history plan, so the estimate never resets the thread alone here.
 """
 
+import functools
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -17,8 +24,10 @@ from kestrel_sovereign.execution_custody import (
     execution_commit_outcome,
     is_execution_control_error,
 )
+from kestrel_sovereign.features.privacy.feature import PrivacyAgent
 from kestrel_sovereign.kestrel_agent import KestrelAgent
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+from kestrel_sovereign.privacy import PrivacyMode
 from kestrel_sovereign.storage.db.postgres import PostgresPoolAdapter
 from tests.integration.native_memory_original_control import (
     native_memory_owners as native_memory_owners,
@@ -31,7 +40,7 @@ from tests.integration.test_execution_authority_postgres import native_pg as nat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("door", ["read", "marker", "metadata"])
+@pytest.mark.parametrize("door", ["estimate", "read", "marker", "metadata"])
 @pytest.mark.parametrize("kind", ["native-control", "ordinary", "healthy"])
 async def test_actual_preturn_compaction_keeps_original_control(
     native_memory_owners, monkeypatch, door, kind
@@ -62,11 +71,20 @@ async def test_actual_preturn_compaction_keeps_original_control(
     n.service.providers.append(
         {"name": "openai:plan", "vendor": "openai", "route": "plan", "adapter": codex}
     )
-    agent = SimpleNamespace(llm_service=n.service, context_manager=context)
-    agent._codex_adapter = lambda: KestrelAgent._codex_adapter(agent)
-    agent._codex_compact_threshold_pct = lambda: (
-        KestrelAgent._codex_compact_threshold_pct(agent)
+    reader = PrivacyAgent(n.pg_storage, PrivacyMode.NORMAL).get_conversation_history
+    if door != "estimate":
+        snapshot = await reader(limit=100, session_id=session)
+
+        async def reader(*, limit, session_id):
+            return snapshot[-limit:]
+
+    agent = SimpleNamespace(
+        llm_service=n.service, context_manager=context,
+        privacy_agent=SimpleNamespace(get_conversation_history=reader),
     )
+    for name in ("_codex_adapter", "_codex_compact_threshold_pct",
+                 "_decide_codex_reseed", "_compact_codex_session"):
+        setattr(agent, name, functools.partial(getattr(KestrelAgent, name), agent))
 
     db, pool, armed = n.pg_storage.db, n.backend._pool, False
     reached, sources, fired = [], [], []
@@ -81,6 +99,7 @@ async def test_actual_preturn_compaction_keeps_original_control(
             raise original
 
     target = {
+        "estimate": "FROM CONVERSATION_HISTORY",
         "read": "FROM CONVERSATION_HISTORY",
         "marker": "INSERT INTO CONVERSATION_HISTORY",
         "metadata": "UPDATE CONVERSATION_HISTORY",
@@ -114,7 +133,9 @@ async def test_actual_preturn_compaction_keeps_original_control(
     failure = None
     try:
         try:
-            await KestrelAgent._maybe_compact_codex_thread(agent, session)
+            await KestrelAgent._maybe_compact_codex_thread(
+                agent, session, "Native preturn next message."
+            )
         except BaseException as error:
             failure = error
         assert reached, (
@@ -138,15 +159,17 @@ async def test_actual_preturn_compaction_keeps_original_control(
             assert session in codex._session_threads, (
                 "uncertain compaction cannot reset native thread"
             )
-            assert len(rows) == (10 if door == "read" else 11)
+            assert len(rows) == (10 if door in ("estimate", "read") else 11)
             excluded = sum(
                 bool(json.loads(r[0]).get("excluded_from_context")) for r in rows
             )
             assert excluded == (1 if door == "metadata" else 0)
         else:
             assert failure is None
-            assert (session in codex._session_threads) is (kind == "ordinary")
-            if kind == "healthy":
+            # An ordinary failure of the estimate's read compacts as before.
+            compaction_failed = kind == "ordinary" and door != "estimate"
+            assert (session in codex._session_threads) is compaction_failed
+            if not compaction_failed:
                 assert len(rows) == 11
                 assert (
                     sum(
@@ -155,7 +178,10 @@ async def test_actual_preturn_compaction_keeps_original_control(
                     )
                     == 4
                 )
-        assert len(n.requests) == (0 if door == "read" and kind != "healthy" else 1)
+        no_summary = kind != "healthy" and (
+            door == "read" or (door == "estimate" and kind == "native-control")
+        )
+        assert len(n.requests) == (0 if no_summary else 1)
         assert codex._client is None, (
             "component cache test must not start a Codex process"
         )

@@ -29,6 +29,7 @@ from kestrel_sovereign.prompt_templates import user_prompt_template
 from kestrel_sovereign.security.input_guardrails import append_security_addendum, wrap_user_input
 from kestrel_sovereign.storage.db.interface import DatabaseError
 
+from .codex_reseed import FreshSeedEstimate, SeedEstimateUnavailable
 from .context_builder import ContextBuilder, _count_tool_schema_tokens
 from .context_stages import (
     ClippedQuestion,
@@ -37,6 +38,7 @@ from .context_stages import (
     ContextBuildPlan,
     ContextSectionPlan,
     EPHEMERAL_NOTICE,
+    HistoryPlanSignal,
     PinnedSummary,
     SectionDestination,
     SectionResult,
@@ -50,6 +52,7 @@ from .context_stages import (
     emit_content_for_msg,
     finalize_section,
     fit_latest_reply,
+    history_plan_signal,
     latest_exchange,
     loaded_without_user,
     microcompact_tool_results,
@@ -278,6 +281,9 @@ class ContextResult:
     budget_model: Optional[str] = None
     budgeted_plan_model: Optional[str] = None
     prompt_preamble: Optional[PromptPreamble] = None
+    # What the plan did with the loaded history. The turn hands it to a Codex
+    # thread's record, where the next pre-turn check reads it (#4800).
+    history_plan: Optional[HistoryPlanSignal] = None
 
 
 class ContextManager:
@@ -1240,6 +1246,13 @@ class ContextManager:
             },
         )
 
+        # A deferred history budget leaves the allocation cut to the serving
+        # attempt, so this plan cannot say whether a fresh thread gets it all.
+        history_plan = None if defer_history_budget else history_plan_signal(
+            history, assembly.formatted_history, omitted_at_load=omitted_at_load,
+            history_tokens=history_tokens, history_allocation=budget.history,
+        )
+
         pruned_span = compute_pruned_span(
             history, assembly.formatted_history, self.counter.count)
         salvage_requirement = None
@@ -1353,6 +1366,7 @@ class ContextManager:
                 for section in sections.values()
             ),
             microcompacted_tool_results=microcompact_savings,
+            history_plan=history_plan,
         )
 
     async def _commit_and_render_plan(
@@ -1484,6 +1498,7 @@ class ContextManager:
             semantic_recall_dependencies=ContextManager._semantic_recall_dependencies(
                 plan
             ),
+            history_plan=plan.history_plan,
         )
 
     @staticmethod
@@ -2967,6 +2982,65 @@ class ContextManager:
         return await self.conversation_manager.compact_session(
             llm_service, self.counter, preserve_recent, force, session_id=session_id,
             attribution_session_id=attribution_session_id,
+        )
+
+    async def estimate_fresh_seed(
+        self,
+        history: List[Dict],
+        *,
+        session_id: Optional[str],
+        query: Optional[str],
+        plan: Optional[HistoryPlanSignal],
+    ) -> FreshSeedEstimate:
+        """What a fresh Codex thread seeded from ``history`` would carry (#4800).
+
+        ``history`` is the turn's own load (``load_context_history``). Its rows
+        are formatted and counted as the planner sends them, stale tool
+        results cleared and without the context they were first sent with
+        (#4795), and the pinned summary is read as the planner reads it
+        (#4797). The incoming message and the
+        ceiling of the turn's retrieval budget count too: the fresh thread
+        carries both. ``plan`` is the planner's last recorded signal; the rows
+        stored after it are counted so its headroom can be checked. Reads only.
+        """
+        from kestrel_sovereign.agent.operator_signals import strip_replayed_governance_notices
+
+        load_cut = isinstance(history, ContextHistory) and history.load_cut
+        # As the planner does: its own copy, stale tool results cleared.
+        rows = strip_replayed_governance_notices(deepcopy(history))
+        self._microcompact_tool_results(rows)
+        budget = create_budget(self.model, len(rows), elastic=True)
+        retrieval_tokens = budget.memories + budget.rag
+        assembly = ContextAssembly()
+        _, recorded = await self._recorded_pin(session_id, assembly, include_memories=True)
+        await self._load_pinned_summary(recorded, assembly, budget, rows, {})
+        unavailable = [w for w in assembly.warnings if w.startswith("Pinned summary unavailable")]
+        if unavailable:
+            raise SeedEstimateUnavailable("; ".join(unavailable))
+        pinned = assembly.pinned_summary
+        incoming = (
+            [{"role": "user", "content": user_prompt_template().format(
+                context="", query=wrap_user_input(query))}]
+            if query else []
+        )
+
+        def tokens(messages: List[Dict]) -> int:
+            return self.counter.count_messages(
+                self.context_builder.format_conversation_history(history=messages))
+
+        rows_since: Optional[int] = None
+        if plan is not None and plan.last_row_id is not None:
+            ids = [row.get("id") for row in rows]
+            if all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
+                rows_since = tokens([row for row in rows if row["id"] > plan.last_row_id])
+        return FreshSeedEstimate(
+            rows=len(rows),
+            load_cut=load_cut,
+            history_tokens=tokens(rows),
+            pinned_summary_tokens=self.counter.count_messages([pinned]) if pinned is not None else 0,
+            incoming_tokens=self.counter.count_messages(incoming) if incoming else 0,
+            retrieval_tokens=retrieval_tokens,
+            rows_since_plan_tokens=rows_since,
         )
 
     async def check_compaction_needed(self, utilization_threshold: float = 70.0) -> Dict[str, Any]:

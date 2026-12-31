@@ -1806,7 +1806,7 @@ class StreamingMixin:
         # ``await MagicMock()`` TypeError (codex review r9).
         _compact_hook = getattr(self, "_maybe_compact_codex_thread", None)
         if inspect.iscoroutinefunction(_compact_hook):
-            await _compact_hook(session_id)
+            await _compact_hook(session_id, user_input)
 
         # Build full context using context_manager (same as process_input)
         force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
@@ -1893,6 +1893,11 @@ class StreamingMixin:
             getattr(context_result, "semantic_recall_dependencies", ())
         )
         set_current_invocation_context(context_result)
+        # #4800: the Codex adapter records this plan with the thread the turn
+        # reaches. Optional for the same reason as the compaction hook above.
+        _note_plan = getattr(self, "_note_codex_history_plan", None)
+        if callable(_note_plan):
+            _note_plan(session_id, context_result)
 
         # B / #1309 + C / #1311 degraded-mode fail-closed (streaming
         # path). When ``build_context`` returns ``degraded_mode=True``

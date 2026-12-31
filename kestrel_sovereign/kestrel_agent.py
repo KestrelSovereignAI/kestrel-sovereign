@@ -263,6 +263,13 @@ from kestrel_sovereign.agent.constitution import (
     SafeModeCause,
     safe_mode_cognition_block,
 )
+from kestrel_sovereign.agent.codex_reseed import (
+    RESEED_GUARD_TURNS,
+    ReseedDecision,
+    SeedEstimateUnavailable,
+    decide_reseed,
+    recorded_history_plan,
+)
 from kestrel_sovereign.agent.context_manager import load_context_history
 from kestrel_sovereign.agent.token_counter import get_token_counter
 from kestrel_sovereign.agent.custody import (
@@ -448,6 +455,11 @@ class _PrivacyModelPlan:
     # local-only mode forces, the original writer for a mandate it restores.
     # None for a mandate already in force, which keeps its own.
     provenance: Optional[OverrideProvenance] = None
+
+
+def _occupancy_text(pct: Optional[float]) -> str:
+    """A codex thread's occupancy for a log line, which may be unknown."""
+    return f"{pct:.1f}%" if isinstance(pct, (int, float)) else "unknown"
 
 
 def _live_mandate_provenance(llm) -> Optional[OverrideProvenance]:
@@ -8886,6 +8898,8 @@ Expected Duration: {expected_duration}
                 adapter is not None
                 and hasattr(adapter, "get_thread_occupancy")
                 and hasattr(adapter, "reset_thread")
+                and hasattr(adapter, "thread_seed_state")
+                and hasattr(adapter, "note_history_plan")
             ):
                 return adapter
         return None
@@ -8957,7 +8971,7 @@ Expected Duration: {expected_duration}
         return message_id
 
     async def _maybe_compact_codex_thread(
-        self, session_id: Optional[str],
+        self, session_id: Optional[str], user_input: str,
     ) -> None:
         """Pre-turn Kestrel-owned compaction for openai:plan (#1844 Stage 2).
 
@@ -8972,6 +8986,21 @@ Expected Duration: {expected_duration}
         survives — observable and recoverable — instead of codex doing it
         invisibly.
 
+        Codex keeps every turn as it was sent, retrieved context included,
+        so a fresh thread seeded from Kestrel's own history can be far
+        smaller. At the threshold the thread is therefore reset alone,
+        without compacting, when a fresh seed would hold the whole session
+        history and fit under the threshold (#4800, ``agent/codex_reseed``):
+
+        * a reseed turn whose plan did not keep every loaded row compacts at
+          the next turn, at any occupancy and without an estimate;
+        * a thread that is back at the threshold within
+          ``RESEED_GUARD_TURNS`` turns of a reset without compaction
+          compacts without an estimate, so the two cannot alternate;
+        * otherwise the seed is estimated, and an estimate that cannot be
+          computed compacts as before.
+
+        ``user_input`` is the incoming message, which the fresh seed carries.
         Ordinary availability failures log and leave the turn to proceed
         (codex's own auto-compaction remains the backstop). Original native
         control is not availability: it must stop this pre-turn gate.
@@ -8981,18 +9010,99 @@ Expected Duration: {expected_duration}
         adapter = self._codex_adapter()
         if adapter is None:
             return
+        if getattr(self, "context_manager", None) is None:
+            return
+        seed = adapter.thread_seed_state(session_id)
         # FACTUAL gate: codex records occupancy only for sessions it served, so
         # a high reading means codex built (and owns) this session's thread —
         # no route prediction needed.
         occ = adapter.get_thread_occupancy(session_id)
         pct = occ.get("occupancy_percent") if occ else None
+        if seed.forced_compaction is not None:
+            logging.warning(
+                "openai:plan: compacting session %s without a reseed estimate, "
+                "at %s occupancy: %s (#4800)",
+                session_id, _occupancy_text(pct), seed.forced_compaction,
+            )
+            await self._compact_codex_session(adapter, session_id, pct)
+            return
         if not isinstance(pct, (int, float)):
             return
         threshold = self._codex_compact_threshold_pct()
         if pct < threshold:
             return
-        if getattr(self, "context_manager", None) is None:
+        if seed.reseeded_estimate is not None and seed.reseed_turns <= RESEED_GUARD_TURNS:
+            logging.warning(
+                "openai:plan: the thread reset without compaction is at %.1f%% "
+                "occupancy (%s of %s tokens) within %d of its turns; its reseed "
+                "was estimated at %d tokens. Compacting without a new estimate "
+                "(#4800)",
+                pct, occ.get("used_tokens"), occ.get("window_tokens"),
+                seed.reseed_turns, seed.reseeded_estimate,
+            )
+            await self._compact_codex_session(adapter, session_id, pct)
             return
+        decision = await self._decide_codex_reseed(
+            session_id, user_input, occ, pct, threshold, seed)
+        if decision is None:
+            await self._compact_codex_session(adapter, session_id, pct)
+            return
+        if decision.fits:
+            adapter.reset_thread(session_id, reseeded_estimate=decision.estimate_tokens)
+            logging.info(
+                "openai:plan: reset the thread without compacting (#4800): %s",
+                decision.describe(),
+            )
+            return
+        logging.info(
+            "openai:plan: the thread cannot be reset without compacting (#4800): %s",
+            decision.describe(),
+        )
+        await self._compact_codex_session(adapter, session_id, pct)
+
+    async def _decide_codex_reseed(
+        self, session_id: str, user_input: str, occ: dict, pct: float,
+        threshold: float, seed,
+    ) -> Optional[ReseedDecision]:
+        """Estimate a fresh seed from the turn's own history load (#4800).
+
+        Returns None, after logging why, when the estimate cannot be
+        computed: the caller then compacts as before (rv-4800-1 Q1).
+        """
+        plan, plan_missing = recorded_history_plan(seed)
+        try:
+            history = await load_context_history(
+                self.privacy_agent.get_conversation_history,
+                session_id=session_id,
+            )
+            estimate = await self.context_manager.estimate_fresh_seed(
+                history, session_id=session_id, query=user_input, plan=plan,
+            )
+            return decide_reseed(
+                used_tokens=occ.get("used_tokens"),
+                window_tokens=occ.get("window_tokens"),
+                occupancy_percent=pct,
+                threshold_pct=threshold,
+                estimate=estimate,
+                plan=plan,
+                plan_missing=plan_missing,
+                measured_fixed_tokens=seed.measured_fixed_tokens,
+                instructions_tools_tokens=seed.instructions_tools_tokens,
+            )
+        except Exception as e:  # noqa: BLE001 - any failure compacts, as ruled (rv-4800-1 Q1)
+            if is_execution_control_error(e):
+                raise
+            logging.warning(
+                "openai:plan: the reseed estimate could not be computed at "
+                "%.1f%% occupancy (%s); compacting as before (#4800)",
+                pct, e, exc_info=not isinstance(e, SeedEstimateUnavailable),
+            )
+            return None
+
+    async def _compact_codex_session(
+        self, adapter, session_id: str, pct: Optional[float],
+    ) -> None:
+        """Compact the session durably, then reset its codex thread."""
         try:
             # Scope to THIS session so the summary marker lands in the same
             # session-filtered history the fresh codex thread will reseed from.
@@ -9012,24 +9122,37 @@ Expected Duration: {expected_duration}
             if is_execution_control_error(e):
                 raise
             logging.warning(
-                "openai:plan auto-compaction failed at %.1f%% occupancy: %s",
-                pct, e, exc_info=True,
+                "openai:plan auto-compaction failed at %s occupancy: %s",
+                _occupancy_text(pct), e, exc_info=True,
             )
             return
         if isinstance(result, dict) and result.get("success"):
             adapter.reset_thread(session_id)
             logging.info(
-                "openai:plan: Kestrel compacted at %.1f%% codex-thread "
+                "openai:plan: Kestrel compacted at %s codex-thread "
                 "occupancy (saved %s tokens, %s msgs) and reset the thread to "
                 "reseed the compacted history (#1844 Stage 2)",
-                pct, result.get("tokens_saved"), result.get("messages_compacted"),
+                _occupancy_text(pct), result.get("tokens_saved"),
+                result.get("messages_compacted"),
             )
         else:
             reason = result.get("reason") if isinstance(result, dict) else "unknown"
             logging.info(
-                "openai:plan: compaction at %.1f%% occupancy not applied (%s)",
-                pct, reason,
+                "openai:plan: compaction at %s occupancy not applied (%s)",
+                _occupancy_text(pct), reason,
             )
+
+    def _note_codex_history_plan(self, session_id: Optional[str], context_result) -> None:
+        """Hand the turn's history plan to the Codex adapter (#4800).
+
+        The adapter records it with the thread the turn reaches, where the
+        next pre-turn check reads it (rv-4800-2 Q2.1).
+        """
+        if not session_id:
+            return
+        adapter = self._codex_adapter()
+        if adapter is not None:
+            adapter.note_history_plan(session_id, context_result.history_plan)
 
     async def _process_input_traced_locked(
         self,
@@ -9137,7 +9260,7 @@ Expected Duration: {expected_duration}
         # this turn's context — so the fresh thread reseeds the compacted view
         # rather than letting codex auto-compact opaquely. Gated on the codex
         # adapter's own recorded occupancy (not route prediction). Best-effort.
-        await self._maybe_compact_codex_thread(session_id)
+        await self._maybe_compact_codex_thread(session_id, user_input)
 
         # Use unified ContextManager for token-aware context assembly
         # This handles: system prompt, episodes, memories, RAG, history
@@ -9260,6 +9383,7 @@ Expected Duration: {expected_duration}
             getattr(context_result, "semantic_recall_dependencies", ())
         )
         set_current_invocation_context(context_result)
+        self._note_codex_history_plan(session_id, context_result)
 
         # B / #1309 + C / #1311: degraded-mode fail-closed.
         # ``build_context`` returns ``degraded_mode=True`` when (1) the
