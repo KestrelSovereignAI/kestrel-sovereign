@@ -636,6 +636,61 @@ async def test_a_dispatch_without_a_pinned_identity_is_asked_about_again(missing
 
 
 @pytest.mark.asyncio
+async def test_the_grant_holds_the_arguments_as_granted():
+    """A change made after the grant to the arguments it was given, the
+    request's own, as the person was shown them, does not change what was
+    approved."""
+    queue = object()
+    args = dict(ARGS)
+    async with feature_dispatch_scope():
+        assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL), args)
+        args["task"] = REWRITTEN["task"]
+        with call_check_scope() as check:
+            taken = take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE, REWRITTEN))
+
+    assert taken is None and check.taken is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "named, missing",
+    [({"feature": "unknown"}, {"feature": None}), ({"tool": "unknown"}, {"tool": None})],
+    ids=["feature", "tool"],
+)
+async def test_a_call_named_unknown_is_not_a_call_without_a_name(named, missing):
+    """``unknown`` is what the security hook calls a missing name when it
+    reads a permission. A dispatch whose name really is ``unknown`` is
+    granted for that name only: a pass with no name takes nothing."""
+    queue = object()
+    async with feature_dispatch_scope():
+        assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL, **named), dict(ARGS))
+        with call_check_scope() as check:
+            taken = take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE, **missing))
+
+    assert taken is None and check.taken is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first",
+    [{"args": REWRITTEN}, {"tool": "fs_list"}, {"feature": None}, {"site": False}],
+    ids=["rewritten", "another-call", "no-identity", "no-site-check"],
+)
+async def test_a_pass_that_does_not_take_the_approval_still_uses_it_up(first):
+    """The first PRE_TOOL_USE pass after the grant uses it up, taken or not,
+    so the call the person approved, made later on the dispatch's task, such
+    as by its subagent, is asked about."""
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        await gate.run_answered(HookEvent.PRE_TOOL_USE, True, **first)
+        later = await gate.run_answered(HookEvent.PRE_TOOL_USE, False)
+
+    assert not _allowed(later)
+    assert len(gate.asked) == 3
+
+
+@pytest.mark.asyncio
 async def test_a_second_pass_with_no_site_check_asks_again():
     """A PRE_TOOL_USE pass run outside a site's call check has no check of
     the arguments that execute, so it does not take the approval: the person
