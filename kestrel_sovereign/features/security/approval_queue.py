@@ -201,6 +201,14 @@ class DenialClassification:
     #: reaches nobody, so a consumer's message says not to (#4821).
     unanswered: bool = False
 
+    @property
+    def undecided(self) -> bool:
+        """Nobody decided against the call: nobody answered, or the turn was
+        stopped and the request withdrawn. A consumer that records a lasting
+        verdict, such as a rejected script, must not record one for it
+        (#4821)."""
+        return self.unanswered or self.scope == "stopped"
+
     def refusal(self, subject: str) -> str:
         """The model-facing sentence for a call this denial refused.
 
