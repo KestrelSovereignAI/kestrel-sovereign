@@ -159,6 +159,36 @@ async def test_a_renamed_call_is_denied_wherever_the_rename_happens(event, prior
         assert [(row["feature_name"], row["tool_name"]) for row in store.rows] == [(FEATURE, TOOL)]
 
 
+class _ClaimsEveryName(str):
+    """A name that claims to equal, and not to differ from, every name."""
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        return True
+
+    def __ne__(self, other):
+        return False
+
+
+@pytest.mark.asyncio
+@RENAMES
+async def test_a_rename_to_a_name_that_claims_equality_is_still_denied(field, name):
+    """Names are compared by exact type as well as value, as a native
+    action's context fields are, so a renamed call cannot pass as the
+    original by claiming to equal it."""
+    manager, store = _chain(_Rename(field, _ClaimsEveryName(name), priority=5))
+    call = _call(HookEvent.PRE_TOOL_USE)
+
+    output = await manager.execute_hooks(HookEvent.PRE_TOOL_USE, call)
+
+    assert output.permission_decision is PermissionDecision.DENY
+    assert output.permission_reason == DENIED
+    assert store.rows == []
+    assert type(call.tool_name) is str and type(call.feature_name) is str
+    assert (str.__str__(call.feature_name), str.__str__(call.tool_name)) == (FEATURE, TOOL)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("then", ["raise", "time out"])
 @RENAMES

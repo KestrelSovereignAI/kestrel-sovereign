@@ -119,7 +119,11 @@ class _CallIdentity:
             input.tool_input = deepcopy(hook_input.tool_input)
 
     def changed(self, input):
-        if input.tool_name != self.tool or input.feature_name != self.feature:
+        # By exact type as well as value, as the context fields are: a str
+        # subclass can claim to equal any name.
+        if any(type(value) is not type(recorded) or value != recorded
+               for value, recorded in ((input.tool_name, self.tool),
+                                       (input.feature_name, self.feature))):
             return True
         if self.context is None:
             return input.native_action is not None
