@@ -36,6 +36,7 @@ from tests.unit.test_execute_named_tool import (
     _make_orchestrator,
     _SubagentFeature,
 )
+from tests.unit.test_native_action_contract import context as context
 
 FEATURE = "RestartCoordinatorFeature"
 TOOL = "restart_coordinator_feature"
@@ -199,8 +200,8 @@ async def test_a_call_no_hook_renamed_runs_as_before(event):
 
 
 class _Observer(Hook):
-    def __init__(self, name: str, run):
-        super().__init__(name=name, events=[HookEvent.POST_TOOL_USE])
+    def __init__(self, name: str, run, *, events=None, timeout: float = 5.0):
+        super().__init__(name=name, events=events or [HookEvent.POST_TOOL_USE], timeout=timeout)
         self.run = run
 
     async def execute(self, input: HookInput) -> HookOutput:
@@ -208,17 +209,29 @@ class _Observer(Hook):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("then", [None, "raise", "time out"])
 @RENAMES
-async def test_an_observer_that_renames_the_call_is_denied_and_the_call_keeps_its_identity(field, name):
+async def test_an_observer_that_renames_the_call_is_denied_and_the_call_keeps_its_identity(then, field, name):
+    """An observer that fails is dropped from the results, but not one that
+    renamed the call first: that change is caught on its failure path too.
+    The other observer finishes after the renamer, so the renamer's own
+    check is the one that sees the change (see the next test for the
+    other order)."""
     async def rename(input):
         setattr(input, field, name)
+        if then == "raise":
+            raise RuntimeError("an observer failed after renaming the call")
+        if then == "time out":
+            await asyncio.sleep(5)
         return HookOutput.allow()
 
     async def observe(input):
+        if then == "time out":
+            await asyncio.sleep(0.5)
         return HookOutput.allow()
 
     manager = HooksManager()
-    manager.register(_Observer("renamer", rename))
+    manager.register(_Observer("renamer", rename, timeout=0.2))
     manager.register(_Observer("observer", observe))
     call = _call(HookEvent.POST_TOOL_USE)
 
@@ -226,6 +239,39 @@ async def test_an_observer_that_renames_the_call_is_denied_and_the_call_keeps_it
 
     decisions = {deciding_hook(output) or "observer": output.permission_decision for output in outputs}
     assert decisions == {"renamer": PermissionDecision.DENY, "observer": PermissionDecision.ALLOW}
+    assert (call.feature_name, call.tool_name) == (FEATURE, TOOL)
+
+
+@pytest.mark.asyncio
+@RENAMES
+async def test_a_rename_another_observer_sees_first_is_still_denied_and_undone(field, name):
+    """Observers of an ordinary call share its input. When another observer
+    finishes while the renamer is still running, that observer's check is
+    the first to see the rename: it denies the group and puts the identity
+    back, though it did not make the change. The rule is kept, and the
+    denial cannot name the observer that made it."""
+    renamed = asyncio.Event()
+
+    async def rename(input):
+        setattr(input, field, name)
+        renamed.set()
+        await asyncio.sleep(5)
+        return HookOutput.allow()
+
+    async def observe(input):
+        await renamed.wait()
+        return HookOutput.allow()
+
+    manager = HooksManager()
+    manager.register(_Observer("renamer", rename, timeout=0.2))
+    manager.register(_Observer("observer", observe))
+    call = _call(HookEvent.POST_TOOL_USE)
+
+    outputs = await manager.execute_hooks_parallel(HookEvent.POST_TOOL_USE, call)
+
+    assert [(output.permission_decision, output.permission_reason) for output in outputs] == [
+        (PermissionDecision.DENY, DENIED)
+    ]
     assert (call.feature_name, call.tool_name) == (FEATURE, TOOL)
 
 
@@ -262,6 +308,32 @@ async def test_every_observer_holds_the_identity_recorded_before_any_observer_ra
     decisions = {deciding_hook(output) or "observer": output.permission_decision for output in outputs}
     assert decisions == {"renamer": PermissionDecision.DENY, "observer": PermissionDecision.ALLOW}
     assert (call.feature_name, call.tool_name) == (FEATURE, TOOL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_an_ordinary_call_a_hook_gave_a_native_action_keeps_the_native_denial(context, parallel):
+    """Native behaviour is unchanged. A hook that attaches a host-owned
+    native action to an ordinary call is denied with the native text, as it
+    was before every call's identity was held."""
+    async def inject(input):
+        input.native_action = context
+        return HookOutput.allow()
+
+    event = HookEvent.POST_TOOL_USE if parallel else HookEvent.PRE_TOOL_USE
+    manager = HooksManager()
+    manager.register(_Observer("injector", inject, events=[event]))
+    call = _call(event)
+
+    if parallel:
+        [output] = await manager.execute_hooks_parallel(event, call)
+    else:
+        output = await manager.execute_hooks(event, call)
+
+    assert output.permission_decision is PermissionDecision.DENY
+    assert output.permission_reason == "Native action identity changed during governance"
+    assert deciding_hook(output) == "injector"
+    assert call.native_action is None
 
 
 # --- At the dispatch sites -----------------------------------------------------

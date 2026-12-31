@@ -695,7 +695,9 @@ class HooksManager:
         # another observer's context while the parallel group is awaiting.
         # Every slot is recorded before the first observer runs: a call's
         # observers share its input, so a slot recorded later could take an
-        # identity another observer had already changed (#4847).
+        # identity another observer had already changed (#4847). For the
+        # same reason a change is denied, and undone, by the first observer
+        # whose check sees it, which need not be the observer that made it.
         identities = [_CallIdentity(input) for _ in matching_hooks]
 
         async def execute_with_timeout(hook: Hook, identity: _CallIdentity) -> Optional[HookOutput]:
