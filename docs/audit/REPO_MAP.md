@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-30
-**Scope:** 4230 tracked files (3274 `.py`, 422 `.md`, 534 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-31
+**Scope:** 4226 tracked files (3275 `.py`, 419 `.md`, 532 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -567,7 +567,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/features/audit_anchor/hasher.py** — Deterministic hashing of audit log entries.
   - `class AuditHasher`
 - **kestrel_sovereign/features/base.py** — —
-  - `def report_flattened_outcome_unknown(error)`; `class SubagentContextBudgetExceeded`; `def is_flat_toolresult_envelope(value)`; `def is_isolated_proxy_feature(feature)`; `def feature_hook_name(feature)`; `def orchestrator_result_cap()`; `def serialized_result_len(result)`; `def largest_fitting_result(build, lo, hi)`; `…`
+  - `def report_flattened_outcome_unknown(error)`; `class SubagentContextBudgetExceeded`; `def is_flat_toolresult_envelope(value)`; `def is_isolated_proxy_feature(feature)`; `def feature_hook_name(feature)`; `def orchestrator_result_cap()`; `def serialized_result_len(result)`; `def serialized_result_json(result)`; `…`
 - **kestrel_sovereign/features/bootstrap/__init__.py** — Bootstrap feature for agent wake-up, discovery commands, and file convention.
 - **kestrel_sovereign/features/bootstrap/feature.py** — Bootstrap Feature - Commands for agent wake-up and discovery management.
   - `class RenameOutcome`; `async def rename_agent_core(agent, new_name)`; `class BootstrapFeature`
@@ -761,7 +761,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/features/model/feature.py** — —
   - `class FleetModelRoster`; `class ModelAgent`
 - **kestrel_sovereign/features/paged_text.py** — Ranged reads of a text, each chunk sized to the tool-result cap (#3740).
-  - `class PageRequestError`; `class PageRequest`; `def page_request(offset, limit)`; `def paged_text_result(text, page)`
+  - `class PageRequestError`; `class PageRequest`; `def page_request(offset, limit)`; `def page_read_result(result)`; `def paged_text_result(text, page)`
 - **kestrel_sovereign/features/peer_administration.py** — Sovereign-approved feature changes on a running agent of the same host.
   - `def inspect_peer_features(admin, agent_name, feature_name)`; `async def request_peer_feature_change(admin, tool_name, agent_name, feature_name, …)`
 - **kestrel_sovereign/features/peers/__init__.py** — —
@@ -2169,11 +2169,6 @@ Repo entry points and standard project files.
   - `def prepare_key_agreement(document, agent_data, slug)`; `def main()`
 - **scripts/provision_agent_openrouter.py** — Provision an OpenRouter API key for an agent and persist it.
   - `async def provision_agent_key(db_path, agent_label, limit_usd, limit_reset)`; `def parse_args()`
-- **scripts/public_repo_files/.gitignore** — —
-- **scripts/public_repo_files/CODE_OF_CONDUCT.md** — Contributor Covenant Code of Conduct — ## Our Pledge
-- **scripts/public_repo_files/CONTRIBUTING.md** — Contributing to Kestrel — Thank you for your interest in contributing.
-- **scripts/public_repo_files/LICENSE** — —
-- **scripts/public_repo_files/SECURITY.md** — Security Policy — ## Reporting a Vulnerability
 - **scripts/quantum_destroy_legacy_key.py** — Secure-delete the legacy ECDSA private key for an agent that has completed the hybrid-rotation ceremony — the documented step 7 of ``docs/architecture/security/SUCCESSION_RUNBOOK.md``.
   - `def main()`
 - **scripts/quantum_kestrel_1_ceremony.py** — Live hybrid-rotation ceremony for Kestrel #1 (a.k.a.
@@ -2203,8 +2198,6 @@ Repo entry points and standard project files.
   - `async def main()`
 - **scripts/submit_nurse_gen.py** — Submit generation jobs to Vertex AI using GCS LoRAs.
   - `async def main()`
-- **scripts/sync_public_repo_files.py** — Synchronize public-repository mirrors of contributor-facing documents.
-  - `def render_public_contributing()`; `def contributing_copy_is_current()`; `def sync_contributing_copy()`; `def main()`
 - **scripts/sync_session_to_agent.py** — Sync a Claude Code session transcript into a kestrel agent's memory.
   - `class OneSidedTranscriptError`; `def extract_messages(jsonl_path)`; `def require_both_sides(messages)`; `def content_hash(text)`; `def sync_to_agent(messages, db_path, agent_id)`; `def main()`
 - **scripts/test_runpod_e2e_companion.py** — E2E Test: RunPod LoRA Training Workflow
@@ -4163,6 +4156,8 @@ Repo entry points and standard project files.
   - `class GilHold`; `def hold_gil(seconds)`; `class SlowCollection`; `def collect_slowly(seconds)`
 - **tests/shared/stall_sampler.py** — Opt-in test-session diagnostic: was this process scheduled, and was it collecting.
   - `class StallSampler`; `def summary_line(label, summary)`; `class StallDiagnosticPlugin`; `def register(config)`
+- **tests/shared/suite_settings.py** — The one file of settings the test suite loads into ``os.environ`` (#4826).
+  - `def suite_settings_file(checkout, environ)`; `def load_suite_settings(checkout)`
 - **tests/shared/task_wait.py** — Wait for the event an assertion is about, or for the task under test to end.
   - `async def unless_task_ends(awaitable, task)`; `async def until_tasks_end(tasks)`; `def task_outcome(task)`
 - **tests/shared/virtual_loop_clock.py** — Move the running event loop's clock forward without waiting (#4368).
@@ -4666,7 +4661,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_check_policy_guard.py** — Reflection test for the LLMService._check_policy() guard.
   - `class TestPolicyGuardCoverage`; `class TestCheckPolicyBehavior`
 - **tests/unit/test_check_task_status_surfaces_request.py** — Native inbox regressions for #1433, #1946 and #1525 on real storage.
-  - `async def admit(inbox, text)`; `async def test_check_task_status_returns_request_content_for_submitted_task(inbox)`; `async def test_check_task_status_returns_both_request_and_reply_for_completed_task(inbox)`; `async def test_list_my_tasks_includes_request_content_per_row(inbox)`; `async def test_list_my_tasks_status_filter_queries_full_table_not_pending(inbox)`; `async def test_list_my_tasks_invalid_status_rejected(inbox)`; `async def test_list_my_tasks_type_filter_overfetches_then_truncates(inbox)`; `async def test_get_task_result_includes_request_content_for_completed_task(inbox)`; `…`
+  - `async def admit(inbox, text)`; `async def test_check_task_status_returns_request_content_for_submitted_task(inbox)`; `async def test_check_task_status_returns_both_request_and_reply_for_completed_task(inbox)`; `async def test_list_my_tasks_includes_request_content_per_row(inbox)`; `async def test_list_my_tasks_status_filter_queries_full_table_not_pending(inbox)`; `async def test_task_limit_breaks_time_ties_by_id(inbox)`; `async def test_list_my_tasks_invalid_status_rejected(inbox)`; `async def test_list_my_tasks_type_filter_overfetches_then_truncates(inbox)`; `…`
 - **tests/unit/test_child_pytest.py** — A child pytest takes nothing from the session that starts it (#3669).
   - `def test_the_child_inherits_no_pytest_variable_of_the_session(monkeypatch)`; `def test_the_child_does_not_run_as_ci(tmp_path, monkeypatch)`; `def test_the_child_imports_from_the_package_root_only(monkeypatch)`; `def test_a_timeout_leaves_no_grandchild_of_the_child_running(tmp_path)`; `def test_a_child_that_exits_leaves_no_grandchild_running(tmp_path)`; `def test_a_signal_to_the_parent_ends_the_childs_group(tmp_path, number, handler, returncode, …)`; `def test_the_signal_handlers_are_put_back()`; `def test_off_the_main_thread_the_child_still_runs(tmp_path)`; `…`
 - **tests/unit/test_ci_cloud_extra_coverage.py** — The unit gates must install and retain the providers used by regressions.
@@ -4955,8 +4950,6 @@ Repo entry points and standard project files.
   - `class StatedFact`; `class Sources`; `async def state_fact(shell, session_id, fact)`; `def inversions(times)`; `def describe_item()`; `def memory_items(block, sources)`; `def search_items(results, sources)`; `def tally(item_lists)`; `…`
 - **tests/unit/test_continuity_verifier.py** — Unit tests for the Continuity Verifier module.
   - `class TestIdentityChallenge`; `class TestChallengeResult`; `class TestContinuityScore`; `class TestMigrationCertificate`; `class TestChallengeGenerator`; `class TestContinuityVerifier`; `class TestAuditTrail`; `class TestVerifyMigration`
-- **tests/unit/test_contributing_canonicality.py** — Guard the contributor guide's public-repository mirror.
-  - `def test_public_contributing_copy_matches_canonical_guide()`; `def test_public_contributing_copy_has_public_provenance()`
 - **tests/unit/test_conversation_decryption_offloop.py** — Native encrypted reads keep cryptography off the shared event loop.
   - `async def encrypted_conversations(tmp_path, monkeypatch)`; `async def native_reader(encrypted_conversations, request)`; `async def test_native_readers_decrypt_in_owned_workers(native_reader, monkeypatch)`; `async def test_native_decryption_error_survives_worker_ownership(encrypted_conversations, column, caplog)`; `async def test_cancelled_read_joins_its_real_decrypt_worker(native_reader, monkeypatch)`
 - **tests/unit/test_conversation_embedding_drops.py** — A conversation write that drops its embedding is reported, not silent (#2913).
@@ -5523,6 +5516,8 @@ Repo entry points and standard project files.
   - `async def test_snapshot_is_deterministic_and_carries_auditable_lineage()`; `async def test_snapshot_applies_policy_matrix_and_never_includes_unvalidated_data()`; `async def test_initial_snapshot_rejects_capability_pins_and_excludes_ontology_mismatch()`; `async def test_derived_assertion_fails_closed_on_restricted_transitive_premise()`; `async def test_snapshot_fails_closed_for_stale_maintenance_budgets_and_unpersisted_prior()`; `async def test_incremental_read_returns_additions_and_first_class_tombstones()`; `async def test_incremental_read_never_advertises_an_undelivered_head_event()`; `async def test_no_change_delta_is_wall_time_bounded_around_host_awaits()`; `…`
 - **tests/unit/test_governed_native_actions.py** — Native Task actions retain the original tool's actual dispatch boundary.
   - `def context_for(binding)`; `class ActionTool`; `class UpdateTool`; `async def test_invalid_action_batch_leaves_original_registry_and_binding(host)`; `async def test_foreign_action_identity_is_refused_before_any_dispatch(host, changed)`; `async def test_mount_captures_membership_and_schema_without_aliasing_feature(host)`; `async def test_cancel_runs_only_captured_action_through_hooks_and_actual_sql(host)`; `async def test_native_action_deny_and_pending_approval_never_execute(host, output)`; `…`
+- **tests/unit/test_governed_result_read_through.py** — A governed continuation must reach the actual tool message in either loop.
+  - `async def test_todo_read_through(tmp_path, streaming, monkeypatch)`
 - **tests/unit/test_governed_tool_bindings.py** — External tool bindings use the real dispatcher, hooks, and durable audit.
   - `async def host(tmp_path, native_tool_effect_agent)`; `async def test_app_only_tool_has_governed_registration_without_model_projection(host)`; `async def test_bound_call_does_not_bypass_deny_or_pending_approval(host, output)`; `async def test_same_tool_object_cannot_revive_an_unregistered_binding(host)`; `async def test_replacement_during_approval_cannot_execute_either_registration(host)`; `async def test_failed_structured_audit_is_unknown_and_never_reexecutes(host)`; `async def test_replacement_while_admission_is_awaited_cannot_redirect_the_call(host)`; `async def test_hook_modified_arguments_are_validated_before_execution(host)`; `…`
 - **tests/unit/test_gpt5_overlay.py** — Unit tests for the GPT-5 system-prompt overlay (#807 / #806).
@@ -6249,8 +6244,8 @@ Repo entry points and standard project files.
   - `async def test_anthropic_streaming_emits_thinking_delta()`; `async def test_anthropic_streaming_splits_think_tags()`; `async def test_ollama_streaming_splits_think_tags(monkeypatch)`; `async def test_ollama_streaming_emits_native_thinking_field(monkeypatch)`; `async def test_ollama_streaming_emits_native_thinking_via_sdk_objects(monkeypatch)`; `async def test_ollama_with_tools_suppresses_thinking_under_structured_output(monkeypatch)`; `async def test_ollama_with_tools_emits_native_thinking_on_no_tool_fallthrough(monkeypatch)`; `async def test_ollama_with_tools_preserves_untagged_prose_as_visible(monkeypatch)`; `…`
 - **tests/unit/test_public_async_ownership.py** — Public aliases retain canonical task ownership, not execution authority.
   - `def test_public_owned_tail_api_is_exact_canonical_identity_and_signature()`; `async def test_public_operation_retains_original_outcome_and_cleanup(control)`; `async def test_public_blocking_tail_joins_body_and_finalizer_before_withdrawal()`; `async def test_public_cleanup_joins_original_tail_after_work_revocation()`; `async def test_public_admission_keeps_exact_native_task_across_publication_failure(failure)`; `async def test_public_expired_deadline_retains_error_and_pending_original_debt(failure)`; `async def test_public_bounded_wait_retains_repeated_observer_cancellation_without_cancelling_owner()`
-- **tests/unit/test_public_policy_offers_no_payment.py** — The public policy files offer no payment for security work.
-  - `def test_no_public_policy_file_offers_payment(path)`; `def test_the_public_mirror_matches_its_root_copy(name)`; `def test_the_security_policy_says_no_payment_and_disowns_old_copies()`; `def test_the_security_policy_names_no_amount_of_money()`
+- **tests/unit/test_public_policy_offers_no_payment.py** — The public policy files offer no payment for security work, and exist once.
+  - `def test_each_policy_file_exists_once_at_the_root()`; `def test_no_public_policy_file_offers_payment(path)`; `def test_the_security_policy_says_no_payment_and_disowns_old_copies()`; `def test_the_security_policy_names_no_amount_of_money()`
 - **tests/unit/test_publish_workflow_version_contract.py** — Release publishing must bind the package version to an explicit semver tag.
   - `def test_publish_version_check_accepts_matching_tag_for_push_and_dispatch()`; `def test_publish_version_check_rejects_non_release_refs(release_ref)`; `def test_publish_version_check_rejects_mismatched_tag()`; `def test_manual_publish_input_is_described_as_a_release_tag()`; `def test_version_check_runs_for_tag_pushes_and_manual_dispatches()`; `def test_build_checks_out_the_same_release_ref_that_is_verified()`; `def test_publish_requires_the_installed_wheel_release_check()`
 - **tests/unit/test_push_cursor_original_control.py** — Malformed cursor refusal cannot erase actual original native control.
@@ -6807,6 +6802,8 @@ Repo entry points and standard project files.
   - `def legacy_predecessor()`; `def hybrid_successor()`; `def slh_keypair_with_vm()`; `def base_statement(legacy_predecessor, hybrid_successor)`; `def test_signable_payload_is_deterministic(base_statement)`; `def test_signable_payload_excludes_signature_fields(base_statement, legacy_predecessor)`; `def test_signable_payload_excludes_statement_id_and_created_at(base_statement)`; `def test_signable_payload_changes_when_signed_field_changes(base_statement)`; `…`
 - **tests/unit/test_succession_chain.py** — Succession-chain walker tests — Wave 3 sub-PR 3 (#918).
   - `def legacy_root()`; `def successor_v1()`; `def successor_v2()`; `def first_succession(legacy_root, successor_v1)`; `def second_succession(successor_v1, successor_v2)`; `def test_build_chain_empty_is_valid()`; `def test_build_chain_single_statement_valid(first_succession)`; `def test_build_chain_two_links_valid(first_succession, second_succession)`; `…`
+- **tests/unit/test_suite_settings.py** — The test suite loads settings only from a test-only file (#4826).
+  - `def checkout_and_worktree(tmp_path)`; `def test_a_checkouts_env_is_loaded_neither_there_nor_from_its_worktree(checkout_and_worktree, monkeypatch)`; `def test_a_worktree_reads_its_own_settings_file_not_the_main_checkouts(checkout_and_worktree, monkeypatch)`; `def test_a_value_already_in_the_environment_wins(tmp_path, monkeypatch)`; `def test_the_named_file_replaces_the_checkouts_and_must_exist(tmp_path)`; `def test_a_relative_named_file_is_passed_on_as_an_absolute_path(tmp_path, monkeypatch)`; `def test_loading_turns_every_other_dotenv_load_off(tmp_path, monkeypatch)`; `def test_the_settings_file_loads_when_dotenv_loads_are_already_off(tmp_path, monkeypatch)`; `…`
 - **tests/unit/test_summarize_section_mode_validation.py** — Regression (#1946, surfaced by #1925 dogfooding): summarize_section.mode
   - `async def test_invalid_mode_returns_error_not_no_messages_found()`; `async def test_invalid_mode_echoes_request_in_data()`; `async def test_valid_mode_is_normalized_and_runs()`
 - **tests/unit/test_sync_owed_snapshot.py** — The sync service's owed snapshot and its passes in flight (#4028).

@@ -8,8 +8,8 @@ hooks are called in priority order with proper timeout handling.
 import asyncio
 import logging
 from contextlib import nullcontext
-from copy import deepcopy
-from dataclasses import dataclass, fields, replace
+from copy import copy, deepcopy
+from dataclasses import dataclass, fields
 from typing import Any, Dict, List, Optional
 
 from kestrel_sdk.hooks.base import (
@@ -46,79 +46,347 @@ class FailedHookDenial(HookOutput):
 DECIDING_HOOK_ATTRIBUTE = "deciding_hook"
 
 
-class _NativePostHookInput(HookInput):
-    """Separate identity/params while preserving the shared post-result slot.
+#: The ``HookInput`` fields a call's hooks share by reference with the caller:
+#: the arguments and the result, so the changes hooks make to them reach the
+#: caller, as they always have. Every other field, including any the SDK adds
+#: later, is fixed: each hook gets its own copy, built from the manager's
+#: record of the call, and a hook that changes its copy is denied (#4847).
+SHARED_HOOK_INPUT_FIELDS = frozenset({"tool_input", "tool_response"})
 
-    Result replacement is the existing parallel post-hook contract. Sharing
-    that slot also prevents a later no-op observer from restoring an older
-    payload after another observer withheld it.
+_ABSENT = object()
+
+
+def _fixed_hook_input_fields() -> tuple:
+    """Every ``HookInput`` field a hook may not change, but the native action.
+
+    The native action context is fixed too; :class:`_CallRecord` keeps and
+    compares it as it always has.
+    """
+    return tuple(item.name for item in fields(HookInput)
+                 if item.init and item.name not in SHARED_HOOK_INPUT_FIELDS
+                 and item.name != "native_action")
+
+
+def _same(value: Any, recorded: Any) -> bool:
+    """Exact types and equal values, all the way through lists and dicts.
+
+    By exact type as well as value, as a native action's context fields are
+    compared: a ``str`` subclass can claim to equal anything. A view's values
+    are copies of the record, so an unchanged view always matches, in order.
+    A copy of an immutable value is the record's own object, so the same
+    object matches even when it never equals itself, as ``NaN`` in a tool's
+    JSON arguments does not.
+    """
+    if type(value) is not type(recorded):
+        return False
+    if type(recorded) is dict:
+        return len(value) == len(recorded) and all(
+            _same(key, recorded_key) and _same(item, recorded_item)
+            for (key, item), (recorded_key, recorded_item)
+            in zip(value.items(), recorded.items()))
+    if type(recorded) in (list, tuple):
+        return len(value) == len(recorded) and all(map(_same, value, recorded))
+    return value is recorded or value == recorded
+
+
+def _view_slot(name: str) -> property:
+    """A view's ``name``: its owner's when the view shares it, else its own."""
+    own = f"_own_{name}"
+
+    def read(view):
+        state = view.__dict__
+        if name in state.get("_shared", ()):
+            return getattr(state["_owner"], name)
+        return state.get(own)
+
+    def write(view, value):
+        state = view.__dict__
+        if name in state.get("_shared", ()):
+            setattr(state["_owner"], name, value)
+        else:
+            state[own] = value
+
+    return property(read, write)
+
+
+class _HookView(HookInput):
+    """One hook's own view of a call (#4847).
+
+    Built from the manager's record of the call, never from the caller's input
+    or another hook's view. Its fixed fields are its own copies: a hook that
+    changes one changes only this view, and is denied. Its shared slots read
+    and write through an owner: for an ordinary call, the run's
+    :class:`_SharedSlots`; for a native action's post-result slot, the
+    caller's input, as before (#4848 item 4). Sharing the result slot is the
+    parallel post-hook contract, and it stops a later no-op observer from
+    restoring an older payload after another observer withheld it.
+
+    ``dataclasses.replace`` on a view gives a detached copy whose slots are
+    its own, which is the SDK's dataclass copy contract.
     """
 
+    tool_input = _view_slot("tool_input")
+    tool_response = _view_slot("tool_response")
+
     @classmethod
-    def from_input(cls, original):
-        values = {item.name: getattr(original, item.name)
-                  for item in fields(HookInput) if item.init}
-        values['tool_input'] = deepcopy(original.tool_input)
+    def build(cls, values, *, owner=None, shared=frozenset()):
         view = cls(**values)
-        view._response_owner = original
-        view.__dict__.pop('_detached_response', None)
+        state = view.__dict__
+        state["_owner"], state["_shared"] = owner, frozenset(shared)
+        for name in shared:
+            state.pop(f"_own_{name}", None)
         return view
 
-    @property
-    def tool_response(self):
-        owner = self.__dict__.get('_response_owner')
-        return owner.tool_response if owner is not None else self.__dict__.get('_detached_response')
 
-    @tool_response.setter
-    def tool_response(self, value):
-        owner = self.__dict__.get('_response_owner')
-        if owner is None:
-            self._detached_response = value
-        else:
-            owner.tool_response = value
+#: Where a check that is not about one hook's run found a difference.
+BEFORE_A_VIEW = "before a view was issued"
+AS_THE_RUN_ENDS = "as the manager finished the run"
 
 
-class _NativeHookIdentity:
-    """Pin content-free action identity independently of mutable hook input."""
+class _HookRun:
+    """One hook's run, as the view-class guard counts it.
+
+    ``name`` is the hook's name as it was when the run started. A finding
+    names the hook by it, and never reads the hook again: the hook's own code
+    may change its name, or make reading it raise, once it has run.
+    """
+
+    __slots__ = ("name", "running_before", "started")
+
+    def __init__(self, name: str, running_before: int, started: int):
+        self.name = name
+        self.running_before = running_before
+        self.started = started
+
+
+class _ViewClassGuard:
+    """Every class a hook's view is made of, as it was at import, and a latch.
+
+    A view's own fields are compared after each hook, but its class is shared
+    by every view in the process: one assignment on ``type(view)`` changes
+    what every later hook reads, on every call (rv-4849-3). So the guard
+    records, for each class in the view's MRO but ``object``, its bases and
+    every entry of its ``vars()``, whatever the entry is. A later check finds
+    a difference when an entry was added, removed or replaced by another
+    object, or the bases were replaced. Nothing is listed by name.
+
+    The first difference latches. Every later check reports it, for every
+    manager in the process, until the process restarts. Putting the class
+    back does not clear it, or a hook could change the class, act, and
+    restore it.
+
+    The finding names a hook only when that hook ran alone: no other hook was
+    running when it started or started while it ran, in any call on any
+    manager. Otherwise any of them could have made the change, so the finding
+    says how many ran alongside it and names none as deciding. The count is
+    of hooks, not of code: code an earlier hook left to run later, such as a
+    callback it scheduled with ``loop.call_soon`` or a task it started, is
+    not counted. A change that code makes while a later hook runs alone is
+    found after that later hook, which is then named, though it did not make
+    the change.
+
+    Python adds some entries to a class the first time they are used: the
+    annotations of a class without its own, Python 3.14's annotation function
+    and cache (``__annotate__`` on a class whose annotations are stored
+    directly, as ``from __future__ import annotations`` makes them), and
+    ``copyreg``'s ``__slotnames__`` on the first copy or pickle of an
+    instance. The guard uses all of them before it records, so a hook that
+    copies its view, or code that reads annotations, is not a difference.
+    """
+
+    def __init__(self, view_class: type):
+        classes = tuple(cls for cls in view_class.__mro__ if cls is not object)
+        for cls in classes:
+            _ = cls.__annotations__
+            getattr(cls, "__annotate__", None)
+            copy(cls.__new__(cls))
+        self._recorded = tuple((cls, cls.__bases__, dict(vars(cls))) for cls in classes)
+        self._finding: Optional[str] = None
+        self._attributed: Optional[_HookRun] = None
+        self._running = 0
+        self._started = 0
+
+    def start(self, hook: Hook) -> _HookRun:
+        """Count ``hook`` as running from now until :meth:`stop`, under the
+        name it has now."""
+        name = hook.name
+        self._started += 1
+        run = _HookRun(name, self._running, self._started)
+        self._running += 1
+        return run
+
+    def stop(self) -> None:
+        """A run :meth:`start` counted has ended."""
+        self._running -= 1
+
+    def _alongside(self, run: _HookRun) -> int:
+        """How many other hooks were running at some point while ``run`` ran.
+        Code a hook left to run later is not a hook, and is not counted."""
+        return run.running_before + self._started - run.started
+
+    def _difference(self) -> Optional[str]:
+        for cls, bases, entries in self._recorded:
+            name = cls.__qualname__
+            if len(cls.__bases__) != len(bases) or any(
+                    now is not then for now, then in zip(cls.__bases__, bases)):
+                return f"the bases of {name} were replaced"
+            current = vars(cls)
+            if len(current) != len(entries):
+                return f"{name} gained or lost an attribute"
+            for key, value in entries.items():
+                if current.get(key, _ABSENT) is not value:
+                    return f"{name}.{key} was replaced or removed"
+        return None
+
+    def finding(self, run: Optional[_HookRun] = None, *,
+                at: str = BEFORE_A_VIEW) -> Optional[str]:
+        """``None`` while every class is as recorded; after any difference,
+        the first one found, and where. ``run`` is the hook whose run just
+        ended, or ``None`` for a check ``at`` another point."""
+        if self._finding is None:
+            difference = self._difference()
+            if difference is None:
+                return None
+            if run is None:
+                self._finding = (f"{difference}, found {at}, so it cannot be "
+                                 f"attributed to a hook")
+            elif (alongside := self._alongside(run)) == 0:
+                self._finding = f"{difference}, found after hook '{run.name}' ran"
+                self._attributed = run
+            else:
+                others = f"{alongside} other hook{'s' if alongside != 1 else ''}"
+                self._finding = (f"{difference}, found at the check after hook "
+                                 f"'{run.name}', which ran alongside {others}, "
+                                 f"so it cannot be attributed to one hook")
+            logger.critical(
+                "A hook view's class changed: %s. Every governed call in this process "
+                "is denied until it restarts.", self._finding,
+            )
+        return self._finding
+
+    def attributed_to(self, run: Optional[_HookRun]) -> bool:
+        """Whether the first difference was found after ``run``, run alone."""
+        return run is not None and self._attributed is run
+
+
+#: The process's guard, recorded when this module is imported. Every manager
+#: shares it, so a difference one manager finds denies every manager's calls.
+_VIEW_CLASS_GUARD = _ViewClassGuard(_HookView)
+
+
+class _SharedSlots:
+    """The argument and result slots an ordinary call's hooks share (#4847).
+
+    Each hook's view reads and writes them here rather than on the caller's
+    input, which no hook is handed. The caller's input gets them back when
+    governance ends, on every way out.
+    """
+
+    __slots__ = tuple(sorted(SHARED_HOOK_INPUT_FIELDS))
+
+    def __init__(self, input):
+        for name in self.__slots__:
+            setattr(self, name, getattr(input, name))
+
+    def deliver(self, input):
+        for name in self.__slots__:
+            setattr(input, name, getattr(self, name))
+
+
+class _CallRecord:
+    """The manager's record of a call while its governance hooks run (#4847).
+
+    Recorded from the caller's input before the first hook, by value. It is
+    the only source of the call's fixed fields: every hook's view is built
+    from it and compared with it after the hook, and the caller's input is
+    never handed to a hook. Permission lookups, approvals and audit rows are
+    keyed on these fields while the call that runs is the one its caller
+    dispatched, so no hook may change what another hook, the manager or a
+    later reader sees in them.
+
+    For a native action it also holds the content-free action context, pinned
+    afresh on each view, and the action's parameters stay detached per hook
+    and are accepted back after it, as before.
+    """
 
     def __init__(self, input):
         self.context = (NativeActionContext(**input.native_action.to_dict())
                         if input.native_action is not None else None)
-        self.tool, self.feature = input.tool_name, input.feature_name
-        self.pinned = None
+        self.values = {name: deepcopy(getattr(input, name))
+                       for name in _fixed_hook_input_fields()}
+        self.slots = _SharedSlots(input) if self.context is None else None
 
-    def pin(self, input):
+    def issue(self, input, *, share_response=False):
+        """A new view for one hook, and the native context pinned on it."""
+        values = deepcopy(self.values)
         if self.context is None:
-            input.native_action = None
-        else:
-            self.pinned = NativeActionContext(**self.context.to_dict())
-            input.native_action = self.pinned
-            input.tool_name, input.feature_name = self.tool, self.feature
+            values.update(native_action=None, tool_input=None, tool_response=None)
+            view = _HookView.build(values, owner=self.slots,
+                                   shared=SHARED_HOOK_INPUT_FIELDS)
+            return view, None
+        pinned = NativeActionContext(**self.context.to_dict())
+        values.update(native_action=pinned, tool_input=deepcopy(input.tool_input),
+                      tool_response=input.tool_response)
+        if share_response:
+            return _HookView.build(values, owner=input, shared={"tool_response"}), pinned
+        return _HookView.build(values), pinned
 
-    def prepare(self, input, *, share_response=False):
-        if self.context is not None and share_response:
-            return _NativePostHookInput.from_input(input)
-        return (replace(input, tool_input=deepcopy(input.tool_input))
-                if self.context is not None else input)
-
-    def accept_parameters(self, input, hook_input):
+    def accept_parameters(self, input, view):
         if self.context is not None:
-            input.tool_input = deepcopy(hook_input.tool_input)
+            input.tool_input = deepcopy(view.tool_input)
 
-    def changed(self, input):
+    def rewrite(self, event, input, updated_input):
+        """Apply a hook's MODIFY: the caller's input and later hooks see it.
+
+        A POST_RESPONSE hook rewrites the response text rather than tool
+        arguments, so the record takes the rewritten text too, and a later
+        hook in the chain audits it (#2033). This is the only way a fixed
+        field changes, and only the manager makes it. On any other event
+        ``response_text`` in the new arguments is just an argument.
+        """
+        input.tool_input = updated_input
+        if self.slots is not None:
+            self.slots.tool_input = updated_input
+        if event is HookEvent.POST_RESPONSE and "response_text" in updated_input:
+            input.response_text = updated_input["response_text"]
+            self.values["response_text"] = deepcopy(updated_input["response_text"])
+
+    def deliver(self, input):
+        """Give the caller's input the shared slots' final values."""
+        if self.slots is not None:
+            self.slots.deliver(input)
+
+    def changed(self, view, pinned):
+        """Whether the hook that held ``view`` changed a fixed field on it."""
+        if type(view) is not _HookView or type(view.__dict__) is not dict:
+            return True
+        state = view.__dict__
+        if not all(_same(state.get(name, _ABSENT), recorded)
+                   for name, recorded in self.values.items()):
+            return True
+        native = state.get("native_action")
         if self.context is None:
-            return input.native_action is not None
-        return (input.native_action is not self.pinned
-                or input.tool_name != self.tool or input.feature_name != self.feature
-                or any(type(getattr(self.pinned, key)) is not type(value)
-                       or getattr(self.pinned, key) != value
+            return native is not None
+        return (native is not pinned or type(native) is not type(self.context)
+                or any(type(getattr(pinned, key)) is not type(value)
+                       or getattr(pinned, key) != value
                        for key, value in self.context.to_dict().items()))
 
-    def deny(self, input, hook):
-        self.pin(input)
-        output = HookOutput.deny('Native action identity changed during governance')
+    def deny(self, view, hook):
+        injected = (type(view) is _HookView and type(view.__dict__) is dict
+                    and view.__dict__.get("native_action") is not None)
+        output = HookOutput.deny(
+            'Native action identity changed during governance'
+            if self.context is not None or injected
+            else 'Call identity changed during governance'
+        )
         setattr(output, DECIDING_HOOK_ATTRIBUTE, hook.name)
         return output
+
+
+def _denies(output: Any) -> bool:
+    """Whether ``output`` is a DENY: a run that ends with one needs no other."""
+    return isinstance(output, HookOutput) and output.permission_decision is PermissionDecision.DENY
 
 
 def deciding_hook(output: Any) -> Optional[str]:
@@ -213,10 +481,42 @@ class HooksManager:
             logger.warning(f"Blocked: {result.stop_reason}")
     """
 
-    def __init__(self):
-        """Initialize the hooks manager with empty hook registry."""
+    def __init__(self, *, view_class_guard: Optional[_ViewClassGuard] = None):
+        """Initialize the hooks manager with empty hook registry.
+
+        ``view_class_guard`` is the process's guard unless given, so every
+        manager shares its latch (rv-4849-3). Tests give each case its own.
+        """
         self._hooks: Dict[HookEvent, List[Hook]] = {e: [] for e in HookEvent}
         self._lock = asyncio.Lock()
+        self._view_class_guard = (
+            _VIEW_CLASS_GUARD if view_class_guard is None else view_class_guard
+        )
+
+    def _view_class_denial(self, run: Optional[_HookRun] = None, *,
+                           at: str = BEFORE_A_VIEW) -> Optional[HookOutput]:
+        """A denial once any class a view is made of has differed from its
+        record, in this process; ``None`` until then (rv-4849-3).
+
+        ``run`` is the hook whose run just ended, or ``None`` for a check
+        ``at`` another point. The denial names the deciding hook only when the
+        difference was first found after that hook, run alone.
+        """
+        finding = self._view_class_guard.finding(run, at=at)
+        if finding is None:
+            return None
+        logger.error(
+            "Denying a governed call %s: %s",
+            f"after hook '{run.name}' ran" if run is not None else at,
+            finding,
+        )
+        output = HookOutput.deny(
+            f"A hook view's class changed; every governed call is denied until "
+            f"the process restarts ({finding})"
+        )
+        if self._view_class_guard.attributed_to(run):
+            setattr(output, DECIDING_HOOK_ATTRIBUTE, run.name)
+        return output
 
     def register(self, hook: Hook) -> None:
         """
@@ -347,7 +647,12 @@ class HooksManager:
             - MODIFY updates the input for subsequent hooks
             - Timeout causes the hook to be skipped with a warning
             - Exceptions cause the hook to be skipped with an error log
+            - Once a view's class has differed from its record, a denial,
+              before the caller's input is read (rv-4849-3)
         """
+        denial = self._view_class_denial()
+        if denial is not None:
+            return denial
         # Snapshot matching hooks under lock to avoid race with register/unregister
         async with self._lock:
             matching_hooks = self._get_matching_hooks(event, input.tool_name)
@@ -392,7 +697,13 @@ class HooksManager:
         hook whose ``fail_closed`` / ``awaits_user_input`` flips AFTER the capture
         cannot make a buffered turn's failure silently resolve to ALLOW. Omitted
         (``None``) for live callers, which read the current flag as before.
+
+        Once a view's class has differed from its record, a denial, before the
+        caller's input is read (rv-4849-3).
         """
+        denial = self._view_class_denial()
+        if denial is not None:
+            return denial
         matching = [
             h for h in sorted(hooks, key=lambda h: h.priority)
             if not input.tool_name or h.matches(input.tool_name)
@@ -433,7 +744,13 @@ class HooksManager:
         never accounted for. Priority order and tool-name matching are honored;
         the set is caller-pinned (no live-registry read), matching
         :meth:`execute_hooks_snapshot`.
+
+        Once a view's class has differed from its record, a denial, before the
+        caller's input is read (rv-4849-3).
         """
+        denial = self._view_class_denial()
+        if denial is not None:
+            return denial
         matching = [
             h for h in sorted(hooks, key=lambda h: h.priority)
             if not input.tool_name or h.matches(input.tool_name)
@@ -476,7 +793,49 @@ class HooksManager:
         watchdog-bypass still reads the live ``awaits_user_input`` (whether the
         hook actually blocks on a human is a runtime property, and a captured-
         enforcing hook that crashes/times out still denies via the override).
+
+        Each hook gets its own view of the call, built from the manager's
+        record of it (#4847). The shared slots reach the caller's input on
+        every way out, including cancellation and execution-control errors.
+
+        Every caller checks the view's classes before it reads the caller's
+        input (rv-4849-3). They are checked again when the run ends, before the
+        shared slots reach the caller's input: once they have differed, the
+        slots are not written through the changed class, and a run that would
+        not otherwise be denied is denied. That includes a run no hook
+        matched: choosing the hooks runs their own code (``enabled``,
+        ``priority``, ``matches``) after the caller's check.
         """
+        if not matching_hooks:
+            denial = self._view_class_denial(at=AS_THE_RUN_ENDS)
+            return denial if denial is not None else HookOutput.allow()
+
+        record = _CallRecord(input)
+        try:
+            result = await self._run_recorded_chain(
+                event, matching_hooks, input, record,
+                freeze_response_text=freeze_response_text,
+                enforcement_overrides=enforcement_overrides,
+            )
+        finally:
+            unchanged = self._view_class_guard.finding(at=AS_THE_RUN_ENDS) is None
+            if unchanged:
+                record.deliver(input)
+        if not unchanged and not _denies(result):
+            return self._view_class_denial(at=AS_THE_RUN_ENDS)
+        return result
+
+    async def _run_recorded_chain(
+        self,
+        event: HookEvent,
+        matching_hooks: List[Hook],
+        input: HookInput,
+        record: _CallRecord,
+        *,
+        freeze_response_text: bool,
+        enforcement_overrides: Optional[Dict[int, bool]],
+    ) -> HookOutput:
+        """The chain :meth:`_run_hook_chain` runs, with its record of the call."""
         def _resolve_enforcing(hook) -> bool:
             """Authoritative fail-closed verdict for THIS run. Prefers the
             caller-captured override (turn-start value) over a live read so a
@@ -487,9 +846,6 @@ class HooksManager:
                 if override is not None:
                     return override
             return _hook_is_enforcing(hook)
-
-        if not matching_hooks:
-            return HookOutput.allow()
 
         logger.debug(
             f"Executing {len(matching_hooks)} hooks for {event.value}"
@@ -507,17 +863,21 @@ class HooksManager:
 
         from .decision_gate import evaluate_blocking_decision
 
-        native_identity = _NativeHookIdentity(input)
-
         for hook in matching_hooks:
-            hook_input = native_identity.prepare(input)
-            native_identity.pin(hook_input)
+            denial = self._view_class_denial()
+            if denial is not None:
+                return denial
+            hook_input, pinned = record.issue(input)
+            run = self._view_class_guard.start(hook)
             try:
                 output = await _execute_hook(event, hook, hook_input)
 
-                native_identity.accept_parameters(input, hook_input)
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(input, hook)
+                denial = self._view_class_denial(run)
+                if denial is not None:
+                    return denial
+                record.accept_parameters(input, hook_input)
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
 
                 logger.debug(
                     f"Hook '{hook.name}' returned: "
@@ -570,13 +930,8 @@ class HooksManager:
                             k: v for k, v in updated_input.items()
                             if k != "response_text"
                         }
-                    input.tool_input = updated_input
+                    record.rewrite(event, input, updated_input)
                     accumulated_updated_input = updated_input
-                    # POST_RESPONSE hooks rewrite the response text rather
-                    # than tool args; keep ``input.response_text`` in sync so
-                    # a subsequent hook in the chain audits the rewritten text.
-                    if "response_text" in updated_input:
-                        input.response_text = updated_input["response_text"]
 
             except asyncio.TimeoutError as error:
                 from kestrel_sovereign.execution_custody import (
@@ -584,9 +939,12 @@ class HooksManager:
                 )
                 if is_execution_control_error(error):
                     raise
-                native_identity.accept_parameters(input, hook_input)
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(input, hook)
+                denial = self._view_class_denial(run)
+                if denial is not None:
+                    return denial
+                record.accept_parameters(input, hook_input)
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
                 # FAIL CLOSED for enforcing hooks: a deny-capable hook that times
                 # out must not silently become "allowed" — that turns a block
                 # into a pass (#1723). Enforcement is the CAPTURED turn-start
@@ -612,9 +970,12 @@ class HooksManager:
                 )
                 if is_execution_control_error(e):
                     raise
-                native_identity.accept_parameters(input, hook_input)
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(input, hook)
+                denial = self._view_class_denial(run)
+                if denial is not None:
+                    return denial
+                record.accept_parameters(input, hook_input)
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
                 # FAIL CLOSED for enforcing hooks: a crashed deny-capable hook
                 # (e.g. an approval hook whose queue backend raised) must deny,
                 # not allow (#1723). Enforcement is the CAPTURED turn-start
@@ -632,8 +993,16 @@ class HooksManager:
                 logger.error(f"Hook '{hook.name}' failed with error: {e}", exc_info=True)
                 continue
 
+            finally:
+                # On every way the hook's turn ends, including cancellation and
+                # execution-control errors, which the checks above re-raise past.
+                # The count comes first, so nothing the check raises can leave
+                # the hook counted as running for good.
+                self._view_class_guard.stop()
+                self._view_class_guard.finding(run)
+
         result = HookOutput.allow()
-        if native_identity.context is not None:
+        if record.context is not None:
             result.updated_input = deepcopy(input.tool_input)
         elif accumulated_updated_input is not None:
             result.updated_input = accumulated_updated_input
@@ -663,25 +1032,45 @@ class HooksManager:
                 failures deny the dependent publication instead of disappearing.
 
         Returns:
-            List of HookOutput from all executed hooks
+            List of HookOutput from all executed hooks. Once a view's class
+            has differed from its record, a single denial before the caller's
+            input is read, whether or not any hook matches (rv-4849-3). When
+            the difference is found as the run ends, the shared slots are not
+            written to the caller's input through the changed class, and a
+            denial is added unless an output already denies. A run no hook
+            matched is checked as it ends too, and is then a single denial:
+            choosing the hooks runs their own code (``enabled``, ``matches``)
+            after the check at entry.
         """
+        denial = self._view_class_denial()
+        if denial is not None:
+            return [denial]
         # Snapshot matching hooks under lock
         async with self._lock:
             matching_hooks = self._get_matching_hooks(event, input.tool_name)
 
         if not matching_hooks:
-            return []
+            denial = self._view_class_denial(at=AS_THE_RUN_ENDS)
+            return [denial] if denial is not None else []
+
+        # Each observer gets its own view, built from one record of the call
+        # taken before the first observer runs. It cannot change another
+        # observer's view or the record while the group is awaiting (#4847).
+        record = _CallRecord(input)
 
         async def execute_with_timeout(hook: Hook) -> Optional[HookOutput]:
-            # A physical observer gets its own identity slot. It cannot replace
-            # another observer's context while the parallel group is awaiting.
-            native_identity = _NativeHookIdentity(input)
-            hook_input = native_identity.prepare(input, share_response=True)
-            native_identity.pin(hook_input)
+            denial = self._view_class_denial()
+            if denial is not None:
+                return denial
+            hook_input, pinned = record.issue(input, share_response=True)
+            run = self._view_class_guard.start(hook)
             try:
                 output = await _execute_hook(event, hook, hook_input)
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(hook_input, hook)
+                denial = self._view_class_denial(run)
+                if denial is not None:
+                    return denial
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
                 if require_complete and not isinstance(output, HookOutput):
                     raise TypeError("Required hook returned no valid output")
                 return output
@@ -691,8 +1080,11 @@ class HooksManager:
                 )
                 if is_execution_control_error(error):
                     raise
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(hook_input, hook)
+                denial = self._view_class_denial(run)
+                if denial is not None:
+                    return denial
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
                 logger.warning(f"Hook '{hook.name}' timed out (parallel)")
                 if require_complete or _hook_is_enforcing(hook):
                     return _deny_for_failed_hook(hook, "timed out", [], None)
@@ -703,16 +1095,36 @@ class HooksManager:
                 )
                 if is_execution_control_error(e):
                     raise
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(hook_input, hook)
+                denial = self._view_class_denial(run)
+                if denial is not None:
+                    return denial
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
                 logger.error(f"Hook '{hook.name}' failed (parallel): {e}")
                 if require_complete or _hook_is_enforcing(hook):
                     return _deny_for_failed_hook(hook, "raised " + type(e).__name__, [], None)
                 return None
+            finally:
+                # On every way the hook's turn ends, including cancellation and
+                # execution-control errors, which the checks above re-raise past.
+                # The count comes first, so nothing the check raises can leave
+                # the hook counted as running for good.
+                self._view_class_guard.stop()
+                self._view_class_guard.finding(run)
 
         from kestrel_sovereign._async_ownership import gather_owned
-        results = await gather_owned(execute_with_timeout(hook) for hook in matching_hooks)
-        return [r for r in results if r is not None]
+        try:
+            results = await gather_owned(execute_with_timeout(hook) for hook in matching_hooks)
+        finally:
+            # On every way out, including cancellation (#4847), but never
+            # through a class that has differed from its record (rv-4849-3).
+            unchanged = self._view_class_guard.finding(at=AS_THE_RUN_ENDS) is None
+            if unchanged:
+                record.deliver(input)
+        outputs = [r for r in results if r is not None]
+        if not unchanged and not any(_denies(output) for output in outputs):
+            outputs.append(self._view_class_denial(at=AS_THE_RUN_ENDS))
+        return outputs
 
     def _get_matching_hooks(
         self,
