@@ -30,7 +30,9 @@ from kestrel_sovereign.agent.context_stages import (
     ClippedQuestion, HistoryPlanSignal, ReplayedMessage, history_plan_signal,
 )
 from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE, ElasticTokenBudget, create_budget
-from kestrel_sovereign.agent.token_counter import _discovered_context_limits, get_token_counter
+from kestrel_sovereign.agent.token_counter import (
+    _MODEL_FOR_BUDGET, _discovered_context_limits, get_token_counter,
+)
 from kestrel_sovereign.kestrel_agent import KestrelAgent
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.prompt_templates import user_prompt_template
@@ -45,7 +47,8 @@ INCOMING = "What did we decide about the synthetic depot?"
 def plan_signal(**overrides) -> HistoryPlanSignal:
     figures = dict(dropped_rows=0, history_tokens=3_000, history_allocation=40_000,
                    pinned_summary_from_history=0, message_count=20,
-                   mandatory_system_tokens=1_000, tools_tokens=500)
+                   mandatory_system_tokens=1_000, tools_tokens=500,
+                   budget_model="gpt-5.5")
     figures.update(overrides)
     return HistoryPlanSignal(**figures)
 
@@ -581,14 +584,14 @@ def sent(row: dict, *, whole: bool = True, cls=ReplayedMessage) -> ReplayedMessa
 
 
 BUDGET_FIGURES = dict(pinned_summary_from_history=30, message_count=6,
-                      mandatory_system_tokens=40, tools_tokens=20)
+                      mandatory_system_tokens=40, tools_tokens=20, budget_model="gpt-5.5")
 
 
 def test_a_plan_that_sends_every_row_whole_keeps_them_all():
     loaded = [stored(n) for n in range(1, 7)]
     signal = history_plan_signal(loaded, [sent(r) for r in loaded], omitted_at_load=0,
                                  history_tokens=60, history_allocation=100, **BUDGET_FIGURES)
-    assert signal == HistoryPlanSignal(0, 60, 100, 30, 6, 40, 20)
+    assert signal == HistoryPlanSignal(0, 60, 100, 30, 6, 40, 20, "gpt-5.5")
     assert signal.kept_every_row and signal.allocation_before_pin == 130
 
 
@@ -870,14 +873,49 @@ async def test_a_window_the_planner_does_not_know_gives_no_signal_and_no_estimat
         assert chat.built.history_plan is None
         with pytest.raises(SeedEstimateUnavailable, match="context window of auto is unknown"):
             await chat.manager.estimate_fresh_seed(
-                history, session_id=SESSION, query=FOLLOW_UP, plan=FITTING_PLAN)
+                history, session_id=SESSION, query=FOLLOW_UP,
+                plan=plan_signal(budget_model=chat.manager.model))
         planner_window(monkeypatch, chat, SMALL_BUDGET)
         await chat.plan(FOLLOW_UP)
         assert chat.built.history_plan is not None, "control: a known window"
         with pytest.raises(SeedEstimateUnavailable, match="this turn's history allocation"):
             await chat.manager.estimate_fresh_seed(
                 history, session_id=SESSION, query=FOLLOW_UP,
-                plan=plan_signal(tools_tokens=SMALL_BUDGET + 1))
+                plan=plan_signal(tools_tokens=SMALL_BUDGET + 1,
+                                 budget_model=chat.built.history_plan.budget_model))
+
+
+#: The active selection when a pin names a vendor and no route, for the same
+#: model as SYNTHETIC_MODEL, with a window of its own.
+BARE_MODEL = "synthetic/reseed"
+
+
+@pytest.mark.parametrize("selection_window", [None, 400_000])
+async def test_the_estimate_is_sized_for_the_model_the_plan_was_sized_for(
+    tmp_path, monkeypatch, selection_window,
+):
+    """The turn plans under its attempt's route model, not the active selection (Opus review)."""
+    async with booted(tmp_path / "kestrel.db", SESSION) as chat:
+        monkeypatch.setitem(
+            _discovered_context_limits, SYNTHETIC_MODEL, SMALL_BUDGET + RESPONSE_RESERVE)
+        if selection_window is not None:
+            monkeypatch.setitem(_discovered_context_limits, BARE_MODEL, selection_window)
+        chat.manager.model = BARE_MODEL
+        await store_rows(chat, 4, 200)
+        token = _MODEL_FOR_BUDGET.set(SYNTHETIC_MODEL)  # as build_context sets it per attempt
+        try:
+            await chat.plan(FOLLOW_UP)
+        finally:
+            _MODEL_FOR_BUDGET.reset(token)
+        plan = chat.built.history_plan
+        history = await load_context_history(
+            chat.privacy_agent.get_conversation_history, session_id=SESSION)
+        seed = await chat.manager.estimate_fresh_seed(
+            history, session_id=SESSION, query=FOLLOW_UP, plan=plan)
+    planned = create_budget(SYNTHETIC_MODEL, seed.rows, elastic=True)
+    assert plan.budget_model == SYNTHETIC_MODEL
+    assert seed.history_allocation_now == plan.allocation_before_pin
+    assert seed.retrieval_tokens == planned.memories + planned.rag
 
 
 SYNTHETIC_TOOLS = [{"type": "function", "function": {

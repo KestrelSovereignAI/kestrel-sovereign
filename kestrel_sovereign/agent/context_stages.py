@@ -556,10 +556,10 @@ class HistoryPlanSignal:
     against what allocation. ``history_allocation`` is the ceiling the lumpy
     anchor applied (``budget.history``), after the pinned summary took
     ``pinned_summary_from_history`` of it. ``message_count`` is the row count
-    the budget was sized for, and ``mandatory_system_tokens`` and
-    ``tools_tokens`` the floor and tool reserve it was built with, so a later
-    check can size another count's allocation with the same budget
-    (rv-4800-4).
+    the budget was sized for, ``budget_model`` the model it was sized for, and
+    ``mandatory_system_tokens`` and ``tools_tokens`` the floor and tool
+    reserve it was built with, so a later check can size another count's
+    allocation with the same budget (rv-4800-4).
     """
 
     dropped_rows: int
@@ -569,6 +569,7 @@ class HistoryPlanSignal:
     message_count: int
     mandatory_system_tokens: int
     tools_tokens: int
+    budget_model: str
 
     @property
     def kept_every_row(self) -> bool:
@@ -620,6 +621,7 @@ def history_plan_signal(
     message_count: int,
     mandatory_system_tokens: int,
     tools_tokens: int,
+    budget_model: str,
 ) -> HistoryPlanSignal:
     """The signal for a plan that fitted ``loaded`` into ``formatted``."""
     return HistoryPlanSignal(
@@ -630,6 +632,7 @@ def history_plan_signal(
         message_count=message_count,
         mandatory_system_tokens=mandatory_system_tokens,
         tools_tokens=tools_tokens,
+        budget_model=budget_model,
     )
 
 

@@ -8,6 +8,7 @@ load, so a reset without compaction (#4800) never applies: see
 ``test_codex_reseed_without_compaction`` for that.
 """
 import functools
+import logging
 import os
 from types import SimpleNamespace
 
@@ -42,7 +43,7 @@ class _FakeContextManager:
         self.estimate_calls += 1
         return FreshSeedEstimate(
             rows=len(history), load_cut=True, history_tokens=1, pinned_summary_tokens=0,
-            incoming_tokens=1, retrieval_tokens=1, rows_since_plan_tokens=None,
+            incoming_tokens=1, retrieval_tokens=1, history_allocation_now=None,
             shortened_rows=0)
 
     async def compact_session(self, llm_service, *a, **k):
@@ -77,20 +78,31 @@ def _fake_agent(*, primary_adapter, compact_result):
 def _codex_with_occupancy(pct):
     a = CodexAdapter()
     a._session_threads["s"] = ("t1", "fp")
+    # As a fresh thread records it when it starts (#4800).
+    a._seeds.thread_started("s", "t1", instructions_tools_tokens=100, first_input_tokens=10)
     # window 1000; used = pct% of it
     a._record_thread_occupancy("s", {
         "last": {"inputTokens": int(pct * 10)}, "modelContextWindow": 1000})
     return a
 
 
+def _decided_on_the_cut(caplog) -> None:
+    """The estimate was decided on, not abandoned: compaction is for the cut load."""
+    messages = [record.getMessage() for record in caplog.records]
+    assert not [m for m in messages if "could not be computed" in m], messages
+    assert [m for m in messages if m.endswith("history cut: row limit")], messages
+
+
 @pytest.mark.asyncio
-async def test_compacts_and_resets_when_over_threshold():
+async def test_compacts_and_resets_when_over_threshold(caplog):
+    caplog.set_level(logging.INFO)
     codex = _codex_with_occupancy(85)  # 85% >= 70 default
     agent = _fake_agent(
         primary_adapter=codex,
         compact_result={"success": True, "tokens_saved": 9000, "messages_compacted": 20},
     )
     await KestrelAgent._maybe_compact_codex_thread(agent, "s", NEXT_MESSAGE)
+    _decided_on_the_cut(caplog)
     assert agent.context_manager.compact_calls == 1
     # reset_thread evicted the cached thread → next turn reseeds fresh.
     assert "s" not in codex._session_threads
@@ -106,13 +118,15 @@ async def test_no_compaction_below_threshold():
 
 
 @pytest.mark.asyncio
-async def test_thread_not_reset_when_compaction_not_applied():
+async def test_thread_not_reset_when_compaction_not_applied(caplog):
+    caplog.set_level(logging.INFO)
     codex = _codex_with_occupancy(90)
     agent = _fake_agent(
         primary_adapter=codex,
         compact_result={"success": False, "reason": "Not enough messages to compact"},
     )
     await KestrelAgent._maybe_compact_codex_thread(agent, "s", NEXT_MESSAGE)
+    _decided_on_the_cut(caplog)
     assert agent.context_manager.compact_calls == 1
     # Compaction was a no-op → don't throw away the live thread.
     assert "s" in codex._session_threads
@@ -137,11 +151,13 @@ async def test_noop_when_session_has_no_codex_occupancy():
 
 
 @pytest.mark.asyncio
-async def test_threshold_env_override(monkeypatch):
+async def test_threshold_env_override(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
     monkeypatch.setenv("KESTREL_OPENAI_PLAN_COMPACT_THRESHOLD_PCT", "50")
     codex = _codex_with_occupancy(60)  # 60 >= 50 (override) but < 70 (default)
     agent = _fake_agent(primary_adapter=codex, compact_result={"success": True})
     await KestrelAgent._maybe_compact_codex_thread(agent, "s", NEXT_MESSAGE)
+    _decided_on_the_cut(caplog)
     assert agent.context_manager.compact_calls == 1
 
 

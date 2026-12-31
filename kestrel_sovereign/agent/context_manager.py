@@ -1281,6 +1281,7 @@ class ContextManager:
             message_count=message_count,
             mandatory_system_tokens=budget.mandatory_system_tokens,
             tools_tokens=tools_tokens,
+            budget_model=self.model,
         )
 
         pruned_span = compute_pruned_span(
@@ -3033,8 +3034,26 @@ class ContextManager:
         carries both. ``plan`` is the planner's last recorded signal. With
         one, the history allocation the reseed turn will plan with is sized
         too, by the planner's own budget at this load's row count, with the
-        plan's system floor and tool reserve (rv-4800-4). Reads only.
+        plan's system floor and tool reserve (rv-4800-4). Everything is sized
+        for the model that plan was sized for, which is the turn's route model
+        and need not be the active selection. Reads only.
         """
+        token = _MODEL_FOR_BUDGET.set(plan.budget_model) if plan is not None else None
+        try:
+            return await self._estimate_fresh_seed(
+                history, session_id=session_id, query=query, plan=plan)
+        finally:
+            if token is not None:
+                _MODEL_FOR_BUDGET.reset(token)
+
+    async def _estimate_fresh_seed(
+        self,
+        history: List[Dict],
+        *,
+        session_id: Optional[str],
+        query: Optional[str],
+        plan: Optional[HistoryPlanSignal],
+    ) -> FreshSeedEstimate:
         from kestrel_sovereign.agent.operator_signals import strip_replayed_governance_notices
 
         load_cut = isinstance(history, ContextHistory) and history.load_cut
