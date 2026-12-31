@@ -19,6 +19,7 @@ apart again: chat, subagent, and scheduler dispatch all route through
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -27,10 +28,16 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from kestrel_sdk.hooks.base import PermissionDecision
 
-from kestrel_sovereign.hooks.manager import FailedHookDenial, deciding_hook
+from kestrel_sovereign.hooks.manager import (
+    FailedHookDenial,
+    deciding_hook,
+    governed_call_id,
+)
 
 if TYPE_CHECKING:
     from kestrel_sovereign.constitution.grants import GrantResolution
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ApprovalAuditEvidence", "BlockedDecision", "CallCheck", "DispatchApproval",
@@ -109,24 +116,35 @@ def pinned_call_identity(call: Any) -> tuple[str, str] | None:
     return feature_name, tool_name
 
 
-def same_arguments(left: Any, right: Any) -> bool:
-    """Equal at every level, and of the same type at every level.
+#: The leaf types a tool call's arguments have as JSON carries them (#4821).
+_JSON_LEAVES = frozenset({str, int, float, bool, type(None)})
 
-    ``==`` treats ``1``, ``1.0`` and ``True`` as one value, in a dict key as
-    well as in a value, so two calls a tool can tell apart compare equal.
-    Here they differ.
+
+def same_arguments(left: Any, right: Any) -> bool:
+    """Equal at every level, as JSON values of exactly the same types.
+
+    Only JSON's own types compare: a ``dict`` with ``str`` keys, a ``list``,
+    and ``str``, ``int``, ``float``, ``bool`` and ``None`` leaves, each of
+    exactly that type, never a subclass, and compared by that built-in
+    type's own equality, so no code the compared values supply runs. ``1``,
+    ``1.0`` and ``True`` differ. Anything else, such as a tuple, a set or an
+    object of another type, counts as changed even when compared with
+    itself, so the person is asked again.
     """
     if type(left) is not type(right):
         return False
-    if isinstance(left, dict):
-        typed = {(type(key), key): value for key, value in right.items()}
-        return len(left) == len(right) and all(
-            (type(key), key) in typed and same_arguments(value, typed[(type(key), key)])
-            for key, value in left.items()
+    kind = type(left)
+    if kind is dict:
+        return (
+            len(left) == len(right)
+            and all(type(key) is str for key in left)
+            and all(type(key) is str for key in right)
+            and all(key in right and same_arguments(value, right[key])
+                    for key, value in left.items())
         )
-    if isinstance(left, (list, tuple)):
+    if kind is list:
         return len(left) == len(right) and all(map(same_arguments, left, right))
-    return left == right
+    return kind in _JSON_LEAVES and left == right
 
 
 @dataclass
@@ -202,33 +220,48 @@ async def feature_dispatch_scope():
 class CallCheck:
     """One call site's PRE_TOOL_USE pass, from before its chain to its check (#4821).
 
-    A dispatch approval the chain's security pass takes is held here, so that
-    the site's own check of the arguments it will execute finds it
-    (:func:`dispatch_approval_refusal`), and no other check does. A call that
-    another hook in the chain makes runs under its own site's ``CallCheck``,
-    so it can neither be refused by the dispatch's approval nor use up its
-    check.
+    Opened for one ``HookInput``, the site's own, and only the chain the
+    hooks manager runs for that input sees it (:func:`governed_call_id`). A
+    dispatch approval that chain's security pass takes is held here, so the
+    site's own check of the call it will run finds it
+    (:func:`dispatch_approval_refusal`), and no other check does. A call
+    another hook makes in the same task, through a site of its own or through
+    a site that opens no check, runs a chain for another input: it can
+    neither take the approval for this check nor use it up. The check keeps
+    the approval it holds and nothing else; it names the call by the
+    approval's pinned identity only.
     """
 
-    #: The approval this pass's chain took, if it took one.
+    #: ``id`` of the ``HookInput`` the site opened this check for. Only the
+    #: ``id`` is kept: no hook may reach the caller's input (#4847).
+    call_id: int
+    #: The approval this pass's chain took, if it took one, until the site's
+    #: check of the call reads it.
     taken: DispatchApproval | None = None
+    #: Whether the site's scope is still open. It closes on every way out of
+    #: the scope, an exception and a cancellation included; a closed check
+    #: takes nothing, and refuses an approval it still holds.
+    open: bool = True
 
 
 _call_check: ContextVar[CallCheck | None] = ContextVar("dispatch_call_check", default=None)
 
 
 @contextmanager
-def call_check_scope():
-    """Open a call site's :class:`CallCheck` around its PRE_TOOL_USE chain.
+def call_check_scope(call: Any):
+    """Open a call site's :class:`CallCheck` for ``call``, its own ``HookInput``.
 
-    The site passes the check it gets to :func:`dispatch_approval_refusal`
-    once the chain has allowed the call, before the call runs.
+    The site runs its PRE_TOOL_USE chain for ``call`` inside the scope, and
+    passes the check to :func:`dispatch_approval_refusal` inside the scope
+    too, once the chain has allowed the call, before the call runs. The check
+    ends with the scope.
     """
-    check = CallCheck()
+    check = CallCheck(call_id=id(call))
     token = _call_check.set(check)
     try:
         yield check
     finally:
+        check.open = False
         _call_check.reset(token)
 
 
@@ -262,9 +295,9 @@ def take_dispatch_approval(queue: Any, call: Any) -> DispatchApproval | None:
     It answers only the call it was given for: the same pinned identity, the
     same arguments (rewritten between the two passes, even only in type, they
     do not match) and the same queue. A pass whose call has no pinned
-    identity, or that runs outside a site's :func:`call_check_scope`, which
-    would leave no check of the arguments that execute, does not take it
-    either. The person is then asked again.
+    identity does not take it either, nor does a pass whose chain is not the
+    one an open :func:`call_check_scope` was opened for, which would leave no
+    check of the arguments that execute. The person is then asked again.
     """
     trace = _dispatch_approval.get()
     if trace is None or not trace.active or trace.granted is None:
@@ -273,7 +306,9 @@ def take_dispatch_approval(queue: Any, call: Any) -> DispatchApproval | None:
         return None
     granted, trace.granted = trace.granted, None
     identity, check = pinned_call_identity(call), _call_check.get()
-    if identity is None or check is None or not granted.answers(queue, *identity, call.tool_input):
+    if (identity is None or check is None or not check.open
+            or check.call_id != governed_call_id()
+            or not granted.answers(queue, *identity, call.tool_input)):
         return None
     check.taken = granted
     return granted
@@ -282,37 +317,42 @@ def take_dispatch_approval(queue: Any, call: Any) -> DispatchApproval | None:
 def dispatch_approval_refusal(check: CallCheck, hook_input: Any, hook_output: Any) -> BlockedDecision | None:
     """Refuse a dispatch that is not the call a person approved at its dispatch gate.
 
-    Call once the site's PRE_TOOL_USE chain, run under ``check``
-    (:func:`call_check_scope`), has allowed the call, before it runs.
-    ``None`` when that chain took no approval: the call was decided without
-    one. When it took one, the call must be the call the person approved:
+    Call inside the site's :func:`call_check_scope`, once its PRE_TOOL_USE
+    chain for ``hook_input`` has allowed the call, before it runs. It uses
+    the check up: the approval it held is gone afterwards, whatever the
+    answer. ``None`` when the chain took no approval: the call was decided
+    without one. When it took one, the call must be the call the person
+    approved, or it is refused and the refusal is logged:
 
+    - checked by the site that took it, while its scope is open, for the
+      input the scope was opened for;
     - the same identity, read from ``hook_input``, the site's own input,
       whose fixed fields the hooks manager pinned and no hook was handed
       (:func:`pinned_call_identity`). A missing or different identity cannot
       happen while the manager pins it, and is refused if it does: the
-      approval was given for another call, and no person approved this one;
+      approval was given for another call, nobody approved this one, and
+      nobody can be asked here;
     - the same arguments: the ones the chain decided on, which are the ones
       that execute (:func:`decided_tool_input`). A hook after the security
       hook may have rewritten them.
     """
-    taken = check.taken
+    taken, check.taken = check.taken, None
     if taken is None:
         return None
-    identity = pinned_call_identity(hook_input)
-    if identity != (taken.feature_name, taken.tool_name):
-        return BlockedDecision(
-            PermissionDecision.DENY,
-            f"{taken.feature_name}.{taken.tool_name} was approved at its dispatch gate, "
-            "but the call here is not that call, and was not run",
-        )
-    if same_arguments(taken.tool_input, decided_tool_input(hook_input, hook_output) or {}):
+    approved = f"{taken.feature_name}.{taken.tool_name}"
+    if not check.open or check.call_id != id(hook_input):
+        reason = (f"{approved} was approved at its dispatch gate, but was checked outside "
+                  "the call site that took the approval, and was not run")
+    elif pinned_call_identity(hook_input) != (taken.feature_name, taken.tool_name):
+        reason = (f"{approved} was approved at its dispatch gate, but the call here is not "
+                  "that call, and was not run")
+    elif same_arguments(taken.tool_input, decided_tool_input(hook_input, hook_output) or {}):
         return None
-    return BlockedDecision(
-        PermissionDecision.DENY,
-        f"{taken.feature_name}.{taken.tool_name} was not run: its arguments changed after "
-        "a person approved it at its dispatch gate",
-    )
+    else:
+        reason = (f"{approved} was not run: its arguments changed after a person approved "
+                  "it at its dispatch gate")
+    logger.warning("Dispatch approval refused at its call site: %s", reason)
+    return BlockedDecision(PermissionDecision.DENY, reason)
 
 
 @dataclass(frozen=True)

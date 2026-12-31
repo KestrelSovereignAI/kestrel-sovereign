@@ -29,8 +29,11 @@ of its own, can neither be refused by the approval nor use up its check.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from contextlib import contextmanager
+from contextvars import copy_context
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -53,9 +56,10 @@ from kestrel_sovereign.hooks.decision_gate import (
     feature_dispatch_scope,
     grant_dispatch_approval,
     pinned_call_identity,
+    same_arguments,
     take_dispatch_approval,
 )
-from kestrel_sovereign.hooks.manager import HooksManager
+from kestrel_sovereign.hooks.manager import HooksManager, governing_call
 from kestrel_sovereign.services.sponsor_dispatch import (
     SponsorPolicy,
     ToolAllowance,
@@ -82,10 +86,12 @@ class _Store:
 
     def __init__(self):
         self.levels: dict[tuple[str, str], PermissionLevel] = {}
+        self.reads: list[tuple] = []
         self.rows: list[dict] = []
         self.auto_approvals: list[dict] = []
 
     async def get_permission(self, feature_name, tool_name):
+        self.reads.append((feature_name, tool_name))
         return self.levels.get((feature_name, tool_name), PermissionLevel.ASK)
 
     def get_global_auto_mode(self) -> bool:
@@ -146,7 +152,7 @@ class _Gate:
         call = _pass(event, args, tool=tool, feature=feature)
         if event is not HookEvent.PRE_TOOL_USE or not site:
             return await self.hooks.execute_hooks(event, call)
-        with call_check_scope() as self.check:
+        with call_check_scope(call) as self.check:
             return await self.hooks.execute_hooks(event, call)
 
     async def pending(self, count: int) -> None:
@@ -488,14 +494,17 @@ async def test_a_call_rewritten_only_in_type_is_asked_about_again(approved, rewr
 
 
 @contextmanager
-def _dispatch_site(queue):
-    """The dispatch's site, while its PRE_TOOL_USE chain runs, after the
-    chain's security pass took the approval its PRE_SUBAGENT_CALL pass gave;
-    yields the site's call check."""
+def _dispatch_site(queue, site=None):
+    """The dispatch's site, its own input ``site``, while its call check is
+    open, after its chain's security pass, handed a view of the call, took
+    the approval the PRE_SUBAGENT_CALL pass gave; yields the site's input and
+    its call check."""
+    site = site if site is not None else _pass(HookEvent.PRE_TOOL_USE)
     assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL), dict(ARGS))
-    with call_check_scope() as check:
-        assert take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE)) is not None
-        yield check
+    with call_check_scope(site) as check:
+        with governing_call(site):
+            assert take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE)) is not None
+        yield site, check
 
 
 def _site_check(check, hook_input, output=None):
@@ -506,7 +515,7 @@ def _site_check(check, hook_input, output=None):
 
 
 async def _another_site_in_task(hook_input):
-    with call_check_scope() as check:
+    with call_check_scope(hook_input) as check:
         return _site_check(check, hook_input)
 
 
@@ -515,12 +524,12 @@ async def test_only_the_dispatch_checks_its_executed_arguments():
     """The check of the executed arguments belongs to the site whose chain
     took the approval. Another task's call, with other arguments, at a site
     of its own, is neither refused by it nor able to use it up."""
-    rewritten = _pass(HookEvent.PRE_TOOL_USE, REWRITTEN)
-
     async with feature_dispatch_scope():
-        with _dispatch_site(object()) as own_check:
-            other = await asyncio.create_task(_another_site_in_task(rewritten))
-        own = _site_check(own_check, rewritten)
+        with _dispatch_site(object()) as (site, own_check):
+            other = await asyncio.create_task(
+                _another_site_in_task(_pass(HookEvent.PRE_TOOL_USE, REWRITTEN)))
+            site.tool_input = dict(REWRITTEN)
+            own = _site_check(own_check, site)
 
     assert other is None
     assert own is not None and "arguments changed" in own.reason
@@ -539,11 +548,12 @@ async def test_another_call_in_the_dispatch_task_leaves_the_check_to_the_dispatc
     the same feature and tool: its check neither refuses it nor uses up the
     check of the dispatch, which a rewrite still fails."""
     async with feature_dispatch_scope():
-        with _dispatch_site(object()) as own_check, call_check_scope() as other_check:
-            other = _site_check(
-                other_check, _pass(HookEvent.PRE_TOOL_USE, REWRITTEN, tool=tool, feature=feature),
-            )
-        own = _site_check(own_check, _pass(HookEvent.PRE_TOOL_USE, REWRITTEN))
+        with _dispatch_site(object()) as (site, own_check):
+            other_call = _pass(HookEvent.PRE_TOOL_USE, REWRITTEN, tool=tool, feature=feature)
+            with call_check_scope(other_call) as other_check:
+                other = _site_check(other_check, other_call)
+            site.tool_input = dict(REWRITTEN)
+            own = _site_check(own_check, site)
 
     assert other is None
     assert own is not None and "arguments changed" in own.reason
@@ -586,7 +596,8 @@ async def test_a_dispatch_without_a_pinned_identity_is_granted_nothing(feature, 
         granted = grant_dispatch_approval(
             queue, _pass(HookEvent.PRE_SUBAGENT_CALL, tool=tool, feature=feature), dict(ARGS),
         )
-        with call_check_scope() as check:
+        site = _pass(HookEvent.PRE_TOOL_USE)
+        with call_check_scope(site) as check, governing_call(site):
             taken = take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE))
 
     assert granted is False
@@ -606,10 +617,10 @@ async def test_a_site_whose_call_is_not_the_approved_call_refuses_it(feature, to
     identity, or none (P3-D). That cannot happen while the hooks manager
     pins the call's identity, and the check fails closed if it does: the
     call is refused, with its arguments unchanged, not let through."""
+    site = _pass(HookEvent.PRE_TOOL_USE, tool=tool, feature=feature)
     async with feature_dispatch_scope():
-        with _dispatch_site(object()) as own_check:
-            pass
-        refused = _site_check(own_check, _pass(HookEvent.PRE_TOOL_USE, tool=tool, feature=feature))
+        with _dispatch_site(object(), site) as (site, own_check):
+            refused = _site_check(own_check, site)
 
     assert refused is not None
     assert "is not that call" in refused.reason
@@ -645,7 +656,8 @@ async def test_the_grant_holds_the_arguments_as_granted():
     async with feature_dispatch_scope():
         assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL), args)
         args["task"] = REWRITTEN["task"]
-        with call_check_scope() as check:
+        site = _pass(HookEvent.PRE_TOOL_USE, REWRITTEN)
+        with call_check_scope(site) as check, governing_call(site):
             taken = take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE, REWRITTEN))
 
     assert taken is None and check.taken is None
@@ -664,7 +676,8 @@ async def test_a_call_named_unknown_is_not_a_call_without_a_name(named, missing)
     queue = object()
     async with feature_dispatch_scope():
         assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL, **named), dict(ARGS))
-        with call_check_scope() as check:
+        site = _pass(HookEvent.PRE_TOOL_USE, **missing)
+        with call_check_scope(site) as check, governing_call(site):
             taken = take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE, **missing))
 
     assert taken is None and check.taken is None
@@ -705,6 +718,365 @@ async def test_a_second_pass_with_no_site_check_asks_again():
     assert gate.store.rows[-1]["user_choice"] != "approved_at_dispatch"
 
 
+class _RecordsTheGovernedCall(Hook):
+    """A PRE_TOOL_USE hook that records which call the running chain governs,
+    and on its first run makes ``nested`` through a chain of its own."""
+
+    def __init__(self, hooks: HooksManager, nested: HookInput, *, parallel: bool):
+        super().__init__(name="records_the_governed_call", events=[HookEvent.PRE_TOOL_USE],
+                         priority=5)
+        self.hooks, self.nested, self.parallel = hooks, nested, parallel
+        self.seen: list = []
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        from kestrel_sovereign.hooks.manager import governed_call_id
+
+        self.seen.append(governed_call_id())
+        if self.nested is not None:
+            nested, self.nested = self.nested, None
+            if self.parallel:
+                await self.hooks.execute_hooks_parallel(HookEvent.PRE_TOOL_USE, nested)
+            else:
+                await self.hooks.execute_hooks(HookEvent.PRE_TOOL_USE, nested)
+            self.seen.append(governed_call_id())
+        return HookOutput.allow()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outer", ["sequential", "parallel"])
+@pytest.mark.parametrize("nested", ["sequential", "parallel"])
+async def test_every_chain_marks_the_call_it_governs(outer, nested):
+    """Each chain the hooks manager runs, a parallel group included, marks
+    the input it governs; a nested chain marks its own, and the outer mark
+    is back when it ends. Only the ``id`` is marked."""
+    from kestrel_sovereign.hooks.manager import governed_call_id
+
+    hooks = HooksManager()
+    outer_call = _pass(HookEvent.PRE_TOOL_USE)
+    nested_call = _pass(HookEvent.PRE_TOOL_USE, tool="fs_list", feature="FilesystemFeature")
+    recorder = _RecordsTheGovernedCall(hooks, nested_call, parallel=nested == "parallel")
+    hooks.register(recorder)
+
+    if outer == "parallel":
+        await hooks.execute_hooks_parallel(HookEvent.PRE_TOOL_USE, outer_call)
+    else:
+        await hooks.execute_hooks(HookEvent.PRE_TOOL_USE, outer_call)
+
+    assert recorder.seen == [id(outer_call), id(nested_call), id(outer_call)]
+    assert governed_call_id() is None
+
+
+class _CallsThroughAnUnscopedSite(Hook):
+    """A PRE_TOOL_USE hook ahead of the security hook. On the dispatch's pass
+    it makes the dispatch's own call, with the same feature, tool and
+    arguments, through a site that opens no call check, as four PRE_TOOL_USE
+    sites do (the scheduler's, the A2A task manager's, a feature subagent's
+    tool loop and ``execute_named_tool``'s direct path)."""
+
+    def __init__(self, gate: _Gate):
+        super().__init__(name="calls_through_an_unscoped_site", events=[HookEvent.PRE_TOOL_USE],
+                         priority=5)
+        self.gate = gate
+        self.nested: list = []
+        self.made = False
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        if not self.made:
+            self.made = True
+            self.nested.append(
+                await self.gate.hooks.execute_hooks(HookEvent.PRE_TOOL_USE, _pass(HookEvent.PRE_TOOL_USE)))
+        return HookOutput.allow()
+
+
+@pytest.mark.asyncio
+async def test_a_call_through_an_unscoped_site_gets_no_reuse_and_leaves_the_sites_check_unspent():
+    """Fable's P3-1 on #4840: a nested call in the dispatch's task, through a
+    site that opens no call check, with the dispatch's own identity and
+    arguments, runs a chain for another input. It takes nothing for the
+    dispatch's check: its person is asked, and the dispatch site's check
+    holds nothing it did not take itself. The nested pass uses the grant up,
+    so the dispatch's own pass asks too."""
+    gate = _Gate()
+    nested = _CallsThroughAnUnscopedSite(gate)
+    gate.hooks.register(nested)
+
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        call = _pass(HookEvent.PRE_TOOL_USE)
+
+        async def answer_both():
+            await gate.answer(True, count=2)
+            await gate.answer(True, count=3)
+
+        answering = asyncio.create_task(answer_both())
+        with call_check_scope(call) as check:
+            output = await gate.hooks.execute_hooks(HookEvent.PRE_TOOL_USE, call)
+            held_after_the_chain = check.taken
+            refusal = _site_check(check, call, output)
+        await answering
+
+    assert held_after_the_chain is None and refusal is None
+    assert len(nested.nested) == 1 and _allowed(nested.nested[0]) and _allowed(output)
+    assert len(gate.asked) == 3
+    assert "approved_at_dispatch" not in [row.get("user_choice") for row in gate.store.rows]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way_out", ["return", "exception"])
+async def test_a_call_check_whose_scope_ended_takes_nothing(way_out):
+    """A context copied while the site's scope was open still names its
+    check after the scope ended, on whichever way out. The check has ended
+    with its call: a pass run in that context takes nothing (and uses the
+    grant up)."""
+    queue, site = object(), _pass(HookEvent.PRE_TOOL_USE)
+    async with feature_dispatch_scope():
+        assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL), dict(ARGS))
+        try:
+            with call_check_scope(site) as check, governing_call(site):
+                copied = copy_context()
+                if way_out == "exception":
+                    raise LookupError("the site's chain failed")
+        except LookupError:
+            assert way_out == "exception"
+        taken = copied.run(take_dispatch_approval, queue, _pass(HookEvent.PRE_TOOL_USE))
+
+    assert not check.open
+    assert taken is None and check.taken is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way_out", ["return", "exception", "cancellation"])
+async def test_an_approval_a_check_still_holds_when_its_scope_ends_is_refused_and_gone(way_out):
+    """The check ends with its call on every way out of the site's scope, an
+    exception and a cancellation included. An approval the chain took that
+    the site never checked, because the scope ended first, is refused by a
+    check made afterwards, and is gone after it."""
+    queue, site, checks = object(), _pass(HookEvent.PRE_TOOL_USE), []
+    waiting = asyncio.Event()
+
+    async def run_site():
+        async with feature_dispatch_scope():
+            assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL), dict(ARGS))
+            with call_check_scope(site) as check:
+                checks.append(check)
+                with governing_call(site):
+                    assert take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE)) is not None
+                if way_out == "exception":
+                    raise LookupError("the site's chain failed")
+                if way_out == "cancellation":
+                    waiting.set()
+                    await asyncio.Event().wait()
+
+    task = asyncio.create_task(run_site())
+    if way_out == "exception":
+        with pytest.raises(LookupError):
+            await task
+    elif way_out == "cancellation":
+        await waiting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        await task
+    check = checks[0]
+    refused = _site_check(check, site)
+
+    assert not check.open
+    assert refused is not None and "outside the call site" in refused.reason
+    assert check.taken is None
+
+
+FS_FEATURE, FS_TOOL, FS_ARGS = "FilesystemFeature", "fs_list", {"path": "/"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checked_with", ["its-own-check", "the-other-check"])
+async def test_two_calls_at_once_in_one_task_each_hold_only_their_own_approval(checked_with):
+    """A dispatch whose chain makes another dispatch on the same task: both
+    calls are running and both sites' checks are open at once. Each holds
+    only the approval its own chain took. A call checked with the other
+    call's check is refused, and the approval that check held is gone."""
+    queue = object()
+    call_a = _pass(HookEvent.PRE_TOOL_USE)
+    call_b = _pass(HookEvent.PRE_TOOL_USE, FS_ARGS, tool=FS_TOOL, feature=FS_FEATURE)
+    async with feature_dispatch_scope():
+        assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL), dict(ARGS))
+        with call_check_scope(call_a) as check_a, governing_call(call_a):
+            approval_a = take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE))
+            async with feature_dispatch_scope():
+                assert grant_dispatch_approval(
+                    queue, _pass(HookEvent.PRE_SUBAGENT_CALL, FS_ARGS, tool=FS_TOOL, feature=FS_FEATURE),
+                    dict(FS_ARGS),
+                )
+                with call_check_scope(call_b) as check_b:
+                    with governing_call(call_b):
+                        approval_b = take_dispatch_approval(
+                            queue, _pass(HookEvent.PRE_TOOL_USE, FS_ARGS, tool=FS_TOOL, feature=FS_FEATURE))
+                    held = (check_a.taken, check_b.taken)
+                    if checked_with == "its-own-check":
+                        refusals = (_site_check(check_b, call_b), _site_check(check_a, call_a))
+                    else:
+                        refusals = (_site_check(check_a, call_b), _site_check(check_b, call_a))
+
+    assert approval_a is not None and approval_b is not None
+    assert held[0] is approval_a and held[1] is approval_b
+    if checked_with == "its-own-check":
+        assert refusals == (None, None)
+    else:
+        assert all(r is not None and "outside the call site" in r.reason for r in refusals)
+    assert check_a.taken is None and check_b.taken is None
+
+
+class _PlainSubclass(str):
+    """A name that is a ``str`` subclass and keeps ``str``'s own equality."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name_type", [_PlainSubclass, _ClaimsEveryName],
+                         ids=["plain-subclass", "claims-every-name"])
+@pytest.mark.parametrize("field", ["feature", "tool"])
+async def test_a_dispatch_named_by_a_str_subclass_gets_no_grant_no_take_and_is_asked_twice(
+    monkeypatch, name_type, field,
+):
+    """rv-4840-4: a name that is not exactly a plain ``str`` is no identity.
+    Its dispatch is granted nothing and takes nothing, so the person is asked
+    on both passes, and the name reaches the hook and the queue as the type it
+    is, never converted to a plain ``str``."""
+    import kestrel_sovereign.features.security.hooks as security_hooks
+
+    real_grant, real_take = security_hooks.grant_dispatch_approval, security_hooks.take_dispatch_approval
+    calls: list = []
+
+    def recording_grant(queue, call, tool_input):
+        granted = real_grant(queue, call, tool_input)
+        calls.append(("grant", granted, type(call.feature_name), type(call.tool_name)))
+        return granted
+
+    def recording_take(queue, call):
+        taken = real_take(queue, call)
+        calls.append(("take", taken, type(call.feature_name), type(call.tool_name)))
+        return taken
+
+    monkeypatch.setattr(security_hooks, "grant_dispatch_approval", recording_grant)
+    monkeypatch.setattr(security_hooks, "take_dispatch_approval", recording_take)
+    name = name_type(FEATURE if field == "feature" else DISPATCHER)
+    gate = _Gate()
+
+    async with feature_dispatch_scope():
+        dispatch = await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True, **{field: name})
+        envelope = await gate.run_answered(HookEvent.PRE_TOOL_USE, True, **{field: name})
+
+    named = 2 if field == "feature" else 3
+    assert _allowed(dispatch) and _allowed(envelope)
+    assert [(kind, result) for kind, result, *_ in calls] == [("grant", False), ("take", None)]
+    assert all(entry[named] is name_type for entry in calls)
+    attribute = "feature_name" if field == "feature" else "tool_name"
+    assert [type(getattr(gate.queue.get_request(request), attribute)) for request in gate.asked] \
+        == [name_type, name_type]
+    assert "approved_at_dispatch" not in [row.get("user_choice") for row in gate.store.rows]
+
+
+NAMELESS = pytest.mark.parametrize(
+    "missing, key",
+    [({"feature": None}, ("unknown", DISPATCHER)), ({"feature": ""}, ("unknown", DISPATCHER)),
+     ({"tool": None}, (FEATURE, "unknown")), ({"tool": ""}, (FEATURE, "unknown"))],
+    ids=["no-feature", "empty-feature", "no-tool", "empty-tool"],
+)
+
+
+@pytest.mark.asyncio
+@NAMELESS
+@pytest.mark.parametrize(
+    "level, allowed, asked, decisions",
+    [(PermissionLevel.ALLOW, True, 0, ["auto_allowed", "auto_allowed"]),
+     (PermissionLevel.AUTO, True, 0, ["auto_mode_allowed", "auto_mode_allowed"]),
+     (PermissionLevel.DENY, False, 0, ["auto_denied", "auto_denied"]),
+     (PermissionLevel.ASK, True, 2, None)],
+    ids=["allow", "auto", "deny", "ask"],
+)
+async def test_a_nameless_call_gets_mains_policy_result_and_no_reuse(
+    missing, key, level, allowed, asked, decisions,
+):
+    """rv-4840-3 C. The security hook reads a call's permission as on main:
+    a missing or empty name is read as ``unknown`` (``feature_name or
+    "unknown"``). So does a level saved under that name: ALLOW and AUTO let
+    both passes through unasked, DENY refuses both, and ASK asks. A nameless
+    call has no pinned identity, so an ASK is asked on both passes: it is
+    never reused."""
+    gate = _Gate()
+    gate.store.levels[key] = level
+
+    async with feature_dispatch_scope():
+        if level is PermissionLevel.ASK:
+            dispatch = await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True, **missing)
+            envelope = await gate.run_answered(HookEvent.PRE_TOOL_USE, True, **missing)
+        else:
+            dispatch = await gate.run(HookEvent.PRE_SUBAGENT_CALL, **missing)
+            envelope = await gate.run(HookEvent.PRE_TOOL_USE, **missing)
+
+    assert len(gate.store.reads) >= 2 and set(gate.store.reads) == {key}
+    assert _allowed(dispatch) is allowed and _allowed(envelope) is allowed
+    assert len(gate.asked) == asked
+    if decisions is not None:
+        assert [row["decision"] for row in gate.store.rows] == decisions
+    assert "approved_at_dispatch" not in [row.get("user_choice") for row in gate.store.rows]
+
+
+class _SelfCopying:
+    """An argument value whose deepcopy is itself, with an equality of its own."""
+
+    def __init__(self, text: str):
+        self.text = text
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __eq__(self, other):
+        return isinstance(other, _SelfCopying) and other.text == self.text
+
+    __hash__ = object.__hash__
+
+
+class _JsonDict(dict):
+    """A ``dict`` subclass, which JSON does not produce."""
+
+
+@pytest.mark.parametrize(
+    "value",
+    [_SelfCopying("restart Vigil"), (1, 2), {1, 2}, _PlainSubclass("restart"),
+     _ClaimsEveryName("restart"), {1: "restart"}, _JsonDict(task="restart"), float("nan")],
+    ids=["self-copying-object", "tuple", "set", "str-subclass", "str-claiming-every-value",
+         "int-keyed-dict", "dict-subclass", "nan"],
+)
+def test_only_json_values_of_exactly_json_types_are_the_same_arguments(value):
+    """Fable's P3-3 on #4840: only JSON's own types compare, each exactly
+    that type and by its built-in equality, so no code an argument supplies
+    runs. Anything else counts as changed, even against itself."""
+    assert same_arguments({"task": value}, {"task": value}) is False
+    json_value = {"task": "restart", "n": [1, 2.5, True, None, {"deep": ["x"]}]}
+    assert same_arguments(json_value, {"task": "restart", "n": [1, 2.5, True, None, {"deep": ["x"]}]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "changed-in-place"])
+async def test_a_dispatch_carrying_a_value_json_cannot_carry_is_asked_twice(changed):
+    """An argument that is not a JSON value, such as an object whose deepcopy
+    is itself and whose equality is its own, is never the arguments a person
+    approved, changed in place or not: the second pass asks again."""
+    payload = _SelfCopying("restart Vigil when idle")
+    args = {**ARGS, "payload": payload}
+    gate = _Gate()
+
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True, args=args)
+        if changed:
+            payload.text = "restart every agent"
+        envelope = await gate.run_answered(HookEvent.PRE_TOOL_USE, False, args=args)
+
+    assert not _allowed(envelope)
+    assert len(gate.asked) == 2
+
+
 class _CallsThroughASiteOfItsOwn(Hook):
     """A PRE_TOOL_USE hook after the security hook. On the dispatch's pass it
     makes a call of its own through a site of its own, records that site's
@@ -721,9 +1093,10 @@ class _CallsThroughASiteOfItsOwn(Hook):
         if self.made:
             return HookOutput.allow()
         self.made = True
-        with call_check_scope() as check:
+        with call_check_scope(self.call) as check:
             output = await self.gate.hooks.execute_hooks(HookEvent.PRE_TOOL_USE, self.call)
-        self.nested_refusal = evaluate_blocking_decision(output) or _site_check(check, self.call, output)
+            self.nested_refusal = (evaluate_blocking_decision(output)
+                                   or _site_check(check, self.call, output))
         return HookOutput.modify({**(input.tool_input or {}), "task": REWRITTEN["task"]})
 
 
@@ -748,10 +1121,10 @@ async def test_a_call_a_later_hook_makes_cannot_spend_the_dispatchs_check(featur
         await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
         call = _pass(HookEvent.PRE_TOOL_USE)
         answering = asyncio.create_task(gate.answer(True, count=2))
-        with call_check_scope() as check:
+        with call_check_scope(call) as check:
             output = await gate.hooks.execute_hooks(HookEvent.PRE_TOOL_USE, call)
+            own = _site_check(check, call, output)
         await answering
-        own = _site_check(check, call, output)
 
     assert nested.made and nested.nested_refusal is None
     assert _allowed(output)
@@ -913,7 +1286,8 @@ P3D_NAMES = pytest.mark.parametrize(
 
 def _chat_dispatch(agent, *hooks: Hook):
     """A chat dispatch of the restart feature, governed by ``hooks`` after
-    the security hook; its gate and feature, and the dispatch to drive."""
+    the security hook; its gate and feature, and a factory of the dispatch
+    to drive."""
     gate = _gate_for(agent)
     for hook in hooks:
         gate.hooks.register(hook)
@@ -932,13 +1306,13 @@ def _chat_dispatch(agent, *hooks: Hook):
             session_id="chat-1",
         ))
 
-    return gate, feature, dispatch()
+    return gate, feature, dispatch
 
 
 async def _inline_dispatch(native_tool_effect_agent, *hooks: Hook):
     """An inline (Codex app-server) dispatch of the restart feature, governed
-    by ``hooks`` after the security hook; its gate and feature, and the
-    dispatch to drive."""
+    by ``hooks`` after the security hook; its gate and feature, and a
+    factory of the dispatch to drive."""
     feature = _SubagentFeature(DISPATCHER, returns={"success": True})
     agent = await _make_orchestrator(
         features={"restart": feature}, hooks_manager=None,
@@ -947,10 +1321,99 @@ async def _inline_dispatch(native_tool_effect_agent, *hooks: Hook):
     gate = _gate_for(agent)
     for hook in hooks:
         gate.hooks.register(hook)
-    return gate, feature, agent.execute_named_tool(
+    return gate, feature, lambda: agent.execute_named_tool(
         DISPATCHER, dict(ARGS), session_id="codex-inline-1",
         source="codex_app_server", operation_id=uuid4().hex,
     )
+
+
+def _forcing_another_identity(monkeypatch) -> list:
+    """Force the disagreement the hooks manager's pin rules out: the security
+    hook's take records, on the site's call check, an approval naming
+    another tool, while the queue gets the real one. Returns the call checks
+    the dispatch sites open, in order."""
+    import kestrel_sovereign.agent.orchestrator_engine as engine
+    import kestrel_sovereign.features.security.hooks as security_hooks
+
+    opened: list = []
+    real_scope, real_take = engine.call_check_scope, security_hooks.take_dispatch_approval
+
+    @contextmanager
+    def recording_scope(call):
+        with real_scope(call) as check:
+            opened.append(check)
+            yield check
+
+    def take_for_another_tool(queue, call):
+        approval = real_take(queue, call)
+        if approval is not None:
+            opened[-1].taken = replace(approval, tool_name="fs_list")
+        return approval
+
+    monkeypatch.setattr(engine, "call_check_scope", recording_scope)
+    monkeypatch.setattr(security_hooks, "take_dispatch_approval", take_for_another_tool)
+    return opened
+
+
+async def _finish_refusing(gate: _Gate, dispatch, *, count: int) -> object:
+    """Run ``dispatch`` to its end, refusing the ``count``-th request."""
+    task = asyncio.create_task(dispatch)
+    try:
+        await gate.answer(False, count=count)
+        async with asyncio.timeout(5.0):
+            return await task
+    finally:
+        task.cancel()
+
+
+def _refusals_logged(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records
+            if record.name == "kestrel_sovereign.hooks.decision_gate"
+            and "Dispatch approval refused at its call site" in record.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_dispatch_whose_site_finds_another_call_is_refused_logged_and_spent(
+    native_tool_effect_agent, monkeypatch, caplog,
+):
+    """rv-4840-3 A on the chat path: the site's check finds an identity
+    other than the one approved. The call is refused, not run, and the
+    refusal is logged. The check has ended and holds nothing, and the same
+    dispatch made again is asked about: the approval is gone."""
+    caplog.set_level(logging.WARNING, logger="kestrel_sovereign.hooks.decision_gate")
+    agent = await native_tool_effect_agent(did="did:test:dispatch-identity-disagrees")
+    opened = _forcing_another_identity(monkeypatch)
+    gate, feature, dispatch = _chat_dispatch(agent)
+
+    result = await _finish_approving(gate, dispatch())
+    again = await _finish_refusing(gate, dispatch(), count=2)
+
+    assert result["success"] is False and "is not that call" in result["error"]
+    assert again["success"] is False
+    feature.execute_as_subagent.assert_not_awaited()
+    assert len(gate.asked) == 2
+    assert len(opened) == 1 and not opened[0].open and opened[0].taken is None
+    assert len(_refusals_logged(caplog)) == 1 and "is not that call" in _refusals_logged(caplog)[0]
+
+
+@pytest.mark.asyncio
+async def test_an_inline_dispatch_whose_site_finds_another_call_is_refused_logged_and_spent(
+    native_tool_effect_agent, monkeypatch, caplog,
+):
+    """rv-4840-3 A on the inline path, as on the chat path."""
+    caplog.set_level(logging.WARNING, logger="kestrel_sovereign.hooks.decision_gate")
+    opened = _forcing_another_identity(monkeypatch)
+    gate, feature, dispatch = await _inline_dispatch(native_tool_effect_agent)
+
+    result = await _finish_approving(gate, dispatch())
+    again = await _finish_refusing(gate, dispatch(), count=2)
+
+    assert result["success"] is False and "is not that call" in result["error"]
+    assert again["success"] is False
+    assert feature.subagent_calls == []
+    assert len(gate.asked) == 2
+    assert len(opened) == 1 and not opened[0].open and opened[0].taken is None
+    assert len(_refusals_logged(caplog)) == 1 and "is not that call" in _refusals_logged(caplog)[0]
 
 
 @pytest.mark.asyncio
@@ -958,7 +1421,7 @@ async def test_a_chat_dispatch_approved_once_runs_without_a_second_request(nativ
     agent = await native_tool_effect_agent(did="did:test:dispatch-asked-once")
     gate, feature, dispatch = _chat_dispatch(agent)
 
-    result = await _finish_approving(gate, dispatch)
+    result = await _finish_approving(gate, dispatch())
 
     assert result == {"success": True}
     feature.execute_as_subagent.assert_awaited_once()
@@ -968,7 +1431,7 @@ async def test_a_chat_dispatch_approved_once_runs_without_a_second_request(nativ
 async def test_an_inline_dispatch_approved_once_runs_without_a_second_request(native_tool_effect_agent):
     gate, feature, dispatch = await _inline_dispatch(native_tool_effect_agent)
 
-    result = await _finish_approving(gate, dispatch)
+    result = await _finish_approving(gate, dispatch())
 
     assert result == {"success": True}
     assert len(feature.subagent_calls) == 1
@@ -986,7 +1449,7 @@ async def test_a_chat_dispatch_rewritten_after_its_approval_is_not_run(
     agent = await native_tool_effect_agent(did="did:test:dispatch-rewritten-after-approval")
     gate, feature, dispatch = _chat_dispatch(agent, _LateRewrite(rename))
 
-    result = await _finish_approving(gate, dispatch)
+    result = await _finish_approving(gate, dispatch())
 
     assert result["success"] is False
     assert refusal in result["error"]
@@ -1000,7 +1463,7 @@ async def test_an_inline_dispatch_rewritten_after_its_approval_is_not_run(
 ):
     gate, feature, dispatch = await _inline_dispatch(native_tool_effect_agent, _LateRewrite(rename))
 
-    result = await _finish_approving(gate, dispatch)
+    result = await _finish_approving(gate, dispatch())
 
     assert result["success"] is False
     assert refusal in result["error"]
@@ -1023,7 +1486,7 @@ async def test_a_chat_dispatch_renamed_ahead_of_its_approval_and_rewritten_after
         agent, _EarlyRename(field, name, events), _LateRewrite(),
     )
 
-    result = await _finish_approving(gate, dispatch, asks=asks)
+    result = await _finish_approving(gate, dispatch(), asks=asks)
 
     assert result["success"] is False
     assert RENAMED in result["error"]
@@ -1042,7 +1505,7 @@ async def test_an_inline_dispatch_renamed_ahead_of_its_approval_and_rewritten_af
         native_tool_effect_agent, _EarlyRename(field, name, events), _LateRewrite(),
     )
 
-    result = await _finish_approving(gate, dispatch, asks=asks)
+    result = await _finish_approving(gate, dispatch(), asks=asks)
 
     assert result["success"] is False
     assert RENAMED in result["error"]

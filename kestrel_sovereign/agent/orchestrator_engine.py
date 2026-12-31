@@ -1633,24 +1633,24 @@ class OrchestratorEngineMixin:
         )
 
         # A dispatch approval this chain takes is this call's to check, and
-        # no other call's (#4821).
-        with call_check_scope() as approval_check:
+        # no other call's, and the check ends with the scope (#4821).
+        with call_check_scope(hook_input) as approval_check:
             hook_output = await self.hooks_manager.execute_hooks(
                 HookEvent.PRE_TOOL_USE,
                 hook_input,
             )
 
-        # DENY and ASK are BOTH blocking (F038): an ASK routes the call
-        # to the approval queue and the tool MUST NOT run until approval
-        # lands. The shared gate keeps this contract identical to
-        # ``execute_named_tool`` and the subagent/scheduler paths. A dispatch
-        # a person's approval answered runs only as the call they approved,
-        # with the arguments they approved, whatever a later hook rewrote
-        # (#4821).
-        blocked = (
-            evaluate_blocking_decision(hook_output)
-            or dispatch_approval_refusal(approval_check, hook_input, hook_output)
-        )
+            # DENY and ASK are BOTH blocking (F038): an ASK routes the call
+            # to the approval queue and the tool MUST NOT run until approval
+            # lands. The shared gate keeps this contract identical to
+            # ``execute_named_tool`` and the subagent/scheduler paths. A
+            # dispatch a person's approval answered runs only as the call
+            # they approved, with the arguments they approved, whatever a
+            # later hook rewrote (#4821).
+            blocked = (
+                evaluate_blocking_decision(hook_output)
+                or dispatch_approval_refusal(approval_check, hook_input, hook_output)
+            )
         if blocked is not None:
             logging.info(
                 "[HOOKS] Tool blocked (%s): %s.%s - reason %s",
@@ -2755,19 +2755,20 @@ class OrchestratorEngineMixin:
             tool_input=effective_args,
             feature_name=feature_name,
         )
-        with call_check_scope() as approval_check:
+        with call_check_scope(inner_pre) as approval_check:
             inner_pre_output = await self.hooks_manager.execute_hooks(
                 HookEvent.PRE_TOOL_USE, inner_pre,
             )
-        # PRE_TOOL_USE can also DENY/ASK (e.g. SecurityHook enforcing
-        # a deny-list per-tool); honor that even though the outer
-        # PRE_SUBAGENT_CALL already passed. A dispatch a person's approval
-        # answered runs only as the call they approved, with the arguments
-        # they approved (#4821).
-        inner_blocked = (
-            evaluate_blocking_decision(inner_pre_output)
-            or dispatch_approval_refusal(approval_check, inner_pre, inner_pre_output)
-        )
+            # PRE_TOOL_USE can also DENY/ASK (e.g. SecurityHook enforcing
+            # a deny-list per-tool); honor that even though the outer
+            # PRE_SUBAGENT_CALL already passed. A dispatch a person's
+            # approval answered runs only as the call they approved, with
+            # the arguments they approved; the check ends with the scope
+            # (#4821).
+            inner_blocked = (
+                evaluate_blocking_decision(inner_pre_output)
+                or dispatch_approval_refusal(approval_check, inner_pre, inner_pre_output)
+            )
         if inner_blocked is not None:
             # The breadcrumb and the completion hook both report what this
             # chain refused, not what the outer PRE_SUBAGENT_CALL chain

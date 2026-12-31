@@ -7,7 +7,8 @@ hooks are called in priority order with proper timeout handling.
 
 import asyncio
 import logging
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass, fields
 from typing import Any, Dict, List, Optional
@@ -54,6 +55,33 @@ DECIDING_HOOK_ATTRIBUTE = "deciding_hook"
 SHARED_HOOK_INPUT_FIELDS = frozenset({"tool_input", "tool_response"})
 
 _ABSENT = object()
+
+#: ``id`` of the caller's input the innermost running chain governs (#4821).
+_governed_call: ContextVar[int | None] = ContextVar("governed_call", default=None)
+
+
+@contextmanager
+def governing_call(input):
+    """Mark ``input`` as the call the running chain governs, while it runs.
+
+    Every chain the manager runs is marked, nested chains included, and the
+    outer mark is back when an inner chain ends. Only the input's ``id`` is
+    kept, never the input: no hook is handed the caller's input (#4847). A
+    call site that holds state for its own call's chain, such as a dispatch
+    approval's call check (#4821), compares this with the ``id`` of the input
+    it opened that state for, so a chain run for another call in the same
+    task, through any site, does not see that state.
+    """
+    token = _governed_call.set(id(input))
+    try:
+        yield
+    finally:
+        _governed_call.reset(token)
+
+
+def governed_call_id() -> int | None:
+    """The ``id`` of the caller's input the running chain governs, if any."""
+    return _governed_call.get()
 
 
 def _fixed_hook_input_fields() -> tuple:
@@ -812,11 +840,12 @@ class HooksManager:
 
         record = _CallRecord(input)
         try:
-            result = await self._run_recorded_chain(
-                event, matching_hooks, input, record,
-                freeze_response_text=freeze_response_text,
-                enforcement_overrides=enforcement_overrides,
-            )
+            with governing_call(input):
+                result = await self._run_recorded_chain(
+                    event, matching_hooks, input, record,
+                    freeze_response_text=freeze_response_text,
+                    enforcement_overrides=enforcement_overrides,
+                )
         finally:
             unchanged = self._view_class_guard.finding(at=AS_THE_RUN_ENDS) is None
             if unchanged:
@@ -1114,7 +1143,8 @@ class HooksManager:
 
         from kestrel_sovereign._async_ownership import gather_owned
         try:
-            results = await gather_owned(execute_with_timeout(hook) for hook in matching_hooks)
+            with governing_call(input):
+                results = await gather_owned(execute_with_timeout(hook) for hook in matching_hooks)
         finally:
             # On every way out, including cancellation (#4847), but never
             # through a class that has differed from its record (rv-4849-3).
