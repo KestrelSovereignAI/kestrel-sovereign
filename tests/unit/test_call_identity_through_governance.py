@@ -4,8 +4,11 @@ The security decision, approval reuse and the audit rows are keyed on a
 call's fields as the hooks see them, while the call that runs is the one its
 caller dispatched. So for every call, on every event, each hook gets its own
 view of the call, built from the manager's record of it, and never the
-caller's input or another hook's view. Every field but the arguments and the
-result is fixed: a hook that changes its copy changes nothing anyone else
+caller's input or another hook's view, with one exception: a native action's
+parallel post-hook observers still reach the caller's input through the
+result slot their views share with it. That is #4848 item 4, traced on #4848
+(comment 8249732851), and the reach test below covers ordinary calls only.
+Every field but the arguments and the result is fixed: a hook that changes its copy changes nothing anyone else
 reads, and is denied, wherever it sits in the hook order and whenever it
 makes the change. The arguments and the result are shared, so the changes
 hooks make to them reach later hooks and the caller, as they always have.
@@ -692,6 +695,8 @@ def _reachable(start, depth=6) -> list:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parallel", [False, True])
 async def test_no_hook_can_reach_the_callers_input_or_another_hooks_view(parallel):
+    """Ordinary calls only: a native action's post observers still reach the
+    caller's input through the shared result slot (#4848 item 4)."""
     views = []
 
     async def keep(input):
@@ -847,7 +852,8 @@ async def test_the_person_is_asked_about_the_call_as_dispatched_whatever_a_kept_
     assert output.permission_decision is PermissionDecision.ALLOW
     assert (request.feature_name, request.tool_name) == (FEATURE, TOOL)
     assert later.seen == [before]
-    assert {(row["feature_name"], row["tool_name"]) for row in store.rows} <= {(FEATURE, TOOL)}
+    assert store.rows
+    assert {(row["feature_name"], row["tool_name"]) for row in store.rows} == {(FEATURE, TOOL)}
 
 
 # --- The arguments and the result are shared ----------------------------------

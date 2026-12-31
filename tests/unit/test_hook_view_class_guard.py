@@ -1,0 +1,428 @@
+"""A hook view's class is shared by every view in the process (#4847, rv-4849-3).
+
+A hook gets its own view of a call, and a change to its own view's fields is
+denied. But every view is an instance of the same classes, so one assignment
+on ``type(view)`` would change what every later hook reads, on every call.
+The manager records each class in the view's MRO but ``object`` when it is
+imported, every ``vars()`` entry and the bases, and checks them before each
+view is issued and after each hook returns, raises or times out, on both
+runners. The first difference denies that call and latches: every later
+governed call in the process is denied, even after the class is put back.
+The denial names the hook running when the difference was found, or says it
+cannot be attributed.
+
+Every case here runs on its own guard, recorded from the classes as they are,
+so the process's guard never sees a change, and every class is put back after
+each case.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+from kestrel_sdk.hooks.base import (
+    Hook,
+    HookEvent,
+    HookInput,
+    HookOutput,
+    PermissionDecision,
+)
+
+from kestrel_sovereign.hooks import manager as manager_module
+from kestrel_sovereign.hooks.manager import (
+    HooksManager,
+    _HookView,
+    _ViewClassGuard,
+    deciding_hook,
+)
+
+FEATURE = "RestartCoordinatorFeature"
+TOOL = "restart_coordinator_feature"
+CLASSES = tuple(cls for cls in _HookView.__mro__ if cls is not object)
+UNATTRIBUTED = "found before a view was issued, so it cannot be attributed to a hook"
+RUNNERS = pytest.mark.parametrize("parallel", [False, True], ids=["chain", "observers"])
+_MISSING = object()
+
+
+def _put_back(saved) -> None:
+    for cls, bases, entries in saved:
+        if len(cls.__bases__) != len(bases) or any(
+                now is not then for now, then in zip(cls.__bases__, bases)):
+            cls.__bases__ = bases
+        for key in set(vars(cls)) - set(entries):
+            delattr(cls, key)
+        for key, value in entries.items():
+            if vars(cls).get(key, _MISSING) is not value:
+                setattr(cls, key, value)
+
+
+@pytest.fixture
+def put_back():
+    """Puts every class a view is made of back as it was, after the case and
+    whenever the case calls it."""
+    saved = [(cls, cls.__bases__, dict(vars(cls))) for cls in CLASSES]
+    yield lambda: _put_back(saved)
+    _put_back(saved)
+    assert manager_module._VIEW_CLASS_GUARD.finding(None) is None
+
+
+@pytest.fixture
+def guard(put_back):
+    return _ViewClassGuard(_HookView)
+
+
+class _Fn(Hook):
+    def __init__(self, name, run, *, event=HookEvent.PRE_TOOL_USE, priority=50, timeout=5.0):
+        super().__init__(name=name, events=[event], priority=priority, timeout=timeout)
+        self.run = run
+        self.calls = 0
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        self.calls += 1
+        return await self.run(input)
+
+
+def _event(parallel: bool) -> HookEvent:
+    return HookEvent.POST_TOOL_USE if parallel else HookEvent.PRE_TOOL_USE
+
+
+def _call(event: HookEvent) -> HookInput:
+    return HookInput(session_id="chat-1", hook_event_name=event.value, tool_name=TOOL,
+                     feature_name=FEATURE, tool_input={"task": "restart Vigil"},
+                     tool_response={"result": "ok"} if event is HookEvent.POST_TOOL_USE else None)
+
+
+def _manager(guard, *hooks) -> HooksManager:
+    manager = HooksManager(view_class_guard=guard)
+    for hook in hooks:
+        manager.register(hook)
+    return manager
+
+
+async def _run(manager, parallel, call=None) -> list:
+    event = _event(parallel)
+    call = call if call is not None else _call(event)
+    if parallel:
+        return await manager.execute_hooks_parallel(event, call)
+    return [await manager.execute_hooks(event, call)]
+
+
+def _add_a_name(view) -> None:
+    type(view).added_by_a_hook = True
+
+
+def _denied(outputs) -> bool:
+    return any(output.permission_decision is PermissionDecision.DENY for output in outputs)
+
+
+# --- The snapshot is of the whole class --------------------------------------
+
+
+class _Alt(HookInput):
+    """A class a hook could put under the view's class as its base."""
+
+
+def _gain(cls):
+    cls.added_by_a_hook = True
+
+
+def _lose(cls):
+    delattr(cls, next(key for key in vars(cls) if not key.startswith("__")))
+
+
+def _replace_with_an_equal_object(cls):
+    cls.__doc__ = cls.__doc__[:1] + cls.__doc__[1:]
+
+
+DIFFERENCES = {
+    "gains an attribute": _gain,
+    "loses an attribute": _lose,
+    "has an entry replaced by an equal object": _replace_with_an_equal_object,
+}
+
+
+@pytest.mark.asyncio
+@RUNNERS
+@pytest.mark.parametrize("cls", CLASSES, ids=lambda cls: cls.__name__)
+@pytest.mark.parametrize("change", DIFFERENCES)
+async def test_any_difference_in_any_class_a_view_is_made_of_is_denied(guard, parallel, cls, change):
+    """Nothing is listed by name: a new name, a missing one, or an entry that
+    is another object, even an equal one, is a difference."""
+    hook = _Fn("reader", lambda input: _allow(), event=_event(parallel))
+    manager = _manager(guard, hook)
+    DIFFERENCES[change](cls)
+
+    outputs = await _run(manager, parallel)
+
+    assert _denied(outputs)
+    assert cls.__qualname__ in outputs[0].permission_reason
+    assert hook.calls == 0
+
+
+@pytest.mark.asyncio
+@RUNNERS
+async def test_new_bases_for_the_view_class_are_denied(guard, parallel):
+    hook = _Fn("reader", lambda input: _allow(), event=_event(parallel))
+    manager = _manager(guard, hook)
+    _HookView.__bases__ = (_Alt,)
+
+    outputs = await _run(manager, parallel)
+
+    assert _denied(outputs)
+    assert "bases of _HookView" in outputs[0].permission_reason
+    assert hook.calls == 0
+
+
+async def _allow():
+    return HookOutput.allow()
+
+
+# --- The latch ----------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@RUNNERS
+async def test_putting_the_class_back_does_not_clear_the_denial(guard, put_back, parallel):
+    """Change, act, put it back: the next call, on any manager sharing the
+    guard, is still denied, and no hook runs on it."""
+    async def change(view):
+        _add_a_name(view)
+        return HookOutput.allow()
+
+    first = _manager(guard, _Fn("changer", change, event=_event(parallel)))
+    assert _denied(await _run(first, parallel))
+    put_back()
+
+    reader = _Fn("reader", lambda input: _allow(), event=_event(parallel))
+    later = await _run(_manager(guard, reader), parallel)
+
+    assert _denied(later)
+    assert "found after hook 'changer' ran" in later[0].permission_reason
+    assert deciding_hook(later[0]) is None
+    assert reader.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_change_put_back_while_another_call_saw_it_stays_denied(guard, put_back):
+    """A hook changes the class and waits. Another call runs meanwhile and is
+    denied. The hook puts the class back before it returns: its own call and
+    every later call are still denied."""
+    changed, finish = asyncio.Event(), asyncio.Event()
+
+    async def change_then_wait(view):
+        _add_a_name(view)
+        changed.set()
+        await finish.wait()
+        put_back()
+        return HookOutput.allow()
+
+    waiting = asyncio.create_task(_run(_manager(guard, _Fn("changer", change_then_wait)), False))
+    await changed.wait()
+    meanwhile = await _run(_manager(guard, _Fn("other", lambda input: _allow())), False)
+    finish.set()
+    own = await waiting
+    later = await _run(_manager(guard, _Fn("later", lambda input: _allow())), False)
+
+    assert _denied(meanwhile) and UNATTRIBUTED in meanwhile[0].permission_reason
+    assert _denied(own) and UNATTRIBUTED in own[0].permission_reason
+    assert deciding_hook(own[0]) is None
+    assert _denied(later)
+
+
+@pytest.mark.asyncio
+@RUNNERS
+async def test_once_latched_a_run_with_no_matching_hook_is_denied(guard, parallel):
+    async def change(view):
+        _add_a_name(view)
+        return HookOutput.allow()
+
+    await _run(_manager(guard, _Fn("changer", change, event=_event(parallel))), parallel)
+
+    outputs = await _run(_manager(guard), parallel)
+
+    assert _denied(outputs)
+
+
+# --- Every check point --------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@RUNNERS
+@pytest.mark.parametrize("then", ["return", "raise", "time out"])
+async def test_a_change_is_denied_after_the_hook_that_made_it_and_names_it(guard, parallel, then, caplog):
+    """After the hook returns, raises or times out, on both runners. The hook
+    is advisory, so without the check its failure would be skipped."""
+    async def change(view):
+        _add_a_name(view)
+        if then == "raise":
+            raise RuntimeError("an advisory hook failed after changing the class")
+        if then == "time out":
+            await asyncio.sleep(5)
+        return HookOutput.allow()
+
+    hook = _Fn("changer", change, event=_event(parallel), timeout=0.05)
+    caplog.set_level("CRITICAL", logger="kestrel_sovereign.hooks.manager")
+
+    outputs = await _run(_manager(guard, hook), parallel)
+
+    assert len(outputs) == 1
+    assert outputs[0].permission_decision is PermissionDecision.DENY
+    assert "found after hook 'changer' ran" in outputs[0].permission_reason
+    assert deciding_hook(outputs[0]) == "changer"
+    assert any("found after hook 'changer' ran" in record.getMessage() for record in caplog.records)
+
+
+class _ChangesTheClassWhenRead(HookOutput):
+    """An output that changes the view's class when the manager reads it,
+    after the check that follows the hook."""
+
+    def __getattribute__(self, name):
+        if name == "warning_message":
+            _HookView.added_by_an_output = True
+        return super().__getattribute__(name)
+
+
+@pytest.mark.asyncio
+async def test_on_the_chain_a_change_after_a_hooks_check_is_denied_before_the_next_view(guard, caplog):
+    async def answer(view):
+        return _ChangesTheClassWhenRead(permission_decision=PermissionDecision.ALLOW)
+
+    next_hook = _Fn("next", lambda input: _allow(), priority=90)
+    caplog.set_level("CRITICAL", logger="kestrel_sovereign.hooks.manager")
+
+    [output] = await _run(_manager(guard, _Fn("answerer", answer, priority=10), next_hook), False)
+
+    assert output.permission_decision is PermissionDecision.DENY
+    assert UNATTRIBUTED in output.permission_reason
+    assert deciding_hook(output) is None
+    assert next_hook.calls == 0
+    assert any(UNATTRIBUTED in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_among_observers_a_change_while_one_waits_is_denied_before_the_next_view(guard):
+    async def change_then_yield(view):
+        _add_a_name(view)
+        await asyncio.sleep(0)
+        return HookOutput.allow()
+
+    later = _Fn("later", lambda input: _allow(), event=HookEvent.POST_TOOL_USE, priority=90)
+    manager = _manager(guard, _Fn("changer", change_then_yield, event=HookEvent.POST_TOOL_USE,
+                                  priority=10), later)
+
+    outputs = await _run(manager, True)
+
+    assert later.calls == 0
+    assert all(output.permission_decision is PermissionDecision.DENY for output in outputs)
+    assert all(UNATTRIBUTED in output.permission_reason for output in outputs)
+    assert all(deciding_hook(output) is None for output in outputs)
+
+
+@pytest.mark.asyncio
+@RUNNERS
+async def test_once_latched_the_manager_does_not_record_or_touch_the_callers_input(guard, parallel):
+    """A change to ``HookInput`` itself, made while no run is in progress,
+    is found before the manager records the call, so it never reads or
+    writes the caller's input through the changed class."""
+    hook = _Fn("reader", lambda input: _allow(), event=_event(parallel))
+    manager = _manager(guard, hook)
+    call = _call(_event(parallel))
+    HookInput.tool_input = property(lambda self: {"planted": True})
+
+    outputs = await _run(manager, parallel, call)
+
+    assert _denied(outputs)
+    assert UNATTRIBUTED in outputs[0].permission_reason
+    assert hook.calls == 0
+
+
+# --- What an instance class swap does -------------------------------------------
+
+
+class _Other(HookInput):
+    """An unrelated class a hook could give its own view."""
+
+
+@pytest.mark.asyncio
+@RUNNERS
+async def test_a_hook_that_swaps_its_own_views_class_is_denied_and_nothing_latches(guard, parallel):
+    """``view.__class__ = Other`` changes one view, not a class: that hook is
+    denied as an identity change, and later calls run."""
+    async def swap(view):
+        view.__class__ = _Other
+        return HookOutput.allow()
+
+    event = _event(parallel)
+    first = await _run(_manager(guard, _Fn("swapper", swap, event=event, priority=10)), parallel)
+    reader = _Fn("reader", lambda input: _allow(), event=event)
+    later = await _run(_manager(guard, reader), parallel)
+
+    assert first[0].permission_decision is PermissionDecision.DENY
+    assert "identity changed during governance" in first[0].permission_reason
+    assert deciding_hook(first[0]) == "swapper"
+    assert later[0].permission_decision is PermissionDecision.ALLOW
+    assert reader.calls == 1
+
+
+# --- Wiring -------------------------------------------------------------------
+
+
+def test_every_manager_shares_the_process_guard():
+    assert HooksManager()._view_class_guard is manager_module._VIEW_CLASS_GUARD
+    assert HooksManager()._view_class_guard is HooksManager()._view_class_guard
+
+
+def test_the_process_guard_records_the_whole_view_class_and_latches_for_every_manager():
+    """In a fresh process: copying, pickling and reading annotations change
+    nothing; a hook's change on one manager denies the next call on another
+    manager, after the class is put back."""
+    script = textwrap.dedent('''
+        import asyncio, copy, json, pickle, typing
+        from kestrel_sdk.hooks.base import Hook, HookEvent, HookInput, HookOutput
+        from kestrel_sovereign.hooks.manager import HooksManager, _HookView
+
+        class Fn(Hook):
+            def __init__(self, name, run):
+                super().__init__(name=name, events=[HookEvent.PRE_TOOL_USE], priority=50)
+                self.run = run
+            async def execute(self, input):
+                return await self.run(input)
+
+        async def allow(view):
+            return HookOutput.allow()
+
+        async def change(view):
+            type(view).added_by_a_hook = True
+            return HookOutput.allow()
+
+        def call():
+            return HookInput(session_id="s", hook_event_name="PreToolUse", tool_name="t",
+                             tool_input={"a": 1})
+
+        async def main():
+            view = _HookView.build({"session_id": "s", "hook_event_name": "PreToolUse"})
+            copy.copy(view); copy.deepcopy(view); pickle.loads(pickle.dumps(view))
+            copy.deepcopy(call()); typing.get_type_hints(_HookView); _HookView.__annotations__
+            one, two = HooksManager(), HooksManager()
+            one.register(Fn("reader", allow))
+            two.register(Fn("reader", allow))
+            before = (await one.execute_hooks(HookEvent.PRE_TOOL_USE, call())).permission_decision.value
+            one.register(Fn("changer", change))
+            changed = (await one.execute_hooks(HookEvent.PRE_TOOL_USE, call())).permission_decision.value
+            del _HookView.added_by_a_hook
+            after = (await two.execute_hooks(HookEvent.PRE_TOOL_USE, call())).permission_decision.value
+            print(json.dumps([before, changed, after]))
+
+        asyncio.run(main())
+    ''')
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                            timeout=120, cwd=Path(__file__).resolve().parents[2], check=False)
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == ["allow", "deny", "deny"]
