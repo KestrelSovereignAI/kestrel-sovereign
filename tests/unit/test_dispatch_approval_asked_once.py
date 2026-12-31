@@ -745,14 +745,19 @@ async def test_only_a_json_object_of_arguments_can_be_approved(value):
 
 
 @NOT_OBJECTS
-def test_a_call_whose_hooks_decided_on_no_json_object_is_refused(value):
+def test_a_call_whose_hooks_decided_on_no_json_object_is_refused_and_logged(value, caplog):
     """A site runs and records the arguments its hooks decided on, and
     nothing else, so a decision that is not a JSON object is refused: fail
-    closed, with no earlier view of the call run in its place."""
+    closed, with no earlier view of the call run in its place, and logged."""
+    caplog.set_level(logging.WARNING, logger="kestrel_sovereign.hooks.decision_gate")
+
     refusal = arguments_refusal(value)
 
     assert refusal is not None and refusal.decision is PermissionDecision.DENY
     assert "not a JSON object" in refusal.reason
+    assert [record.getMessage() for record in caplog.records
+            if record.name == "kestrel_sovereign.hooks.decision_gate"] == [
+        f"Call refused at its call site: {refusal.reason}"]
 
 
 @pytest.mark.parametrize("value", [{}, dict(ARGS), {"nested": {"list": [1, None]}}],
