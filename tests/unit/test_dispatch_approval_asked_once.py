@@ -1069,12 +1069,37 @@ class _JsonDict(dict):
     """A ``dict`` subclass, which JSON does not produce."""
 
 
+class _ClaimsToBeStr(type):
+    """A metaclass whose classes claim to be ``str``: equal to it, and hashed
+    as it, so ``in`` finds them among types it holds."""
+
+    def __eq__(cls, other):
+        return other is str or cls is other
+
+    def __hash__(cls):
+        return hash(str)
+
+
+class _PosesAsStr(metaclass=_ClaimsToBeStr):
+    """An argument value whose class claims to be ``str``, and whose own
+    equality calls every value equal (Nellie's audit of #4840, finding 3)."""
+
+    def __init__(self, text: str):
+        self.text = text
+
+    def __eq__(self, other):
+        return True
+
+    __hash__ = object.__hash__
+
+
 @pytest.mark.parametrize(
     "value",
     [_SelfCopying("restart Vigil"), (1, 2), {1, 2}, _PlainSubclass("restart"),
-     _ClaimsEveryName("restart"), {1: "restart"}, _JsonDict(task="restart"), float("nan")],
+     _ClaimsEveryName("restart"), {1: "restart"}, _JsonDict(task="restart"), float("nan"),
+     _PosesAsStr("restart")],
     ids=["self-copying-object", "tuple", "set", "str-subclass", "str-claiming-every-value",
-         "int-keyed-dict", "dict-subclass", "nan"],
+         "int-keyed-dict", "dict-subclass", "nan", "class-claiming-to-be-str"],
 )
 def test_only_json_values_of_exactly_json_types_are_the_same_arguments(value):
     """Fable's P3-3 on #4840: only JSON's own types compare, each exactly
@@ -1086,12 +1111,15 @@ def test_only_json_values_of_exactly_json_types_are_the_same_arguments(value):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [_SelfCopying, _PosesAsStr],
+                         ids=["self-copying-object", "class-claiming-to-be-str"])
 @pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "changed-in-place"])
-async def test_a_dispatch_carrying_a_value_json_cannot_carry_is_asked_twice(changed):
+async def test_a_dispatch_carrying_a_value_json_cannot_carry_is_asked_twice(changed, kind):
     """An argument that is not a JSON value, such as an object whose deepcopy
-    is itself and whose equality is its own, is never the arguments a person
-    approved, changed in place or not: the second pass asks again."""
-    payload = _SelfCopying("restart Vigil when idle")
+    is itself and whose equality is its own, or one whose class claims through
+    its metaclass to be ``str``, is never the arguments a person approved,
+    changed in place or not: the second pass asks again."""
+    payload = kind("restart Vigil when idle")
     args = {**ARGS, "payload": payload}
     gate = _Gate()
 

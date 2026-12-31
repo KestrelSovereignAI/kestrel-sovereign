@@ -117,7 +117,10 @@ def pinned_call_identity(call: Any) -> tuple[str, str] | None:
 
 
 #: The leaf types a tool call's arguments have as JSON carries them (#4821).
-_JSON_LEAVES = frozenset({str, int, float, bool, type(None)})
+#: A value's type is matched against them by identity only: a class can claim
+#: to equal any of them, and share its hash, through its metaclass, so
+#: membership by ``in``, which compares with ``==``, would admit it.
+_JSON_LEAVES = (str, int, float, bool, type(None))
 
 
 def same_arguments(left: Any, right: Any) -> bool:
@@ -126,10 +129,12 @@ def same_arguments(left: Any, right: Any) -> bool:
     Only JSON's own types compare: a ``dict`` with ``str`` keys, a ``list``,
     and ``str``, ``int``, ``float``, ``bool`` and ``None`` leaves, each of
     exactly that type, never a subclass, and compared by that built-in
-    type's own equality, so no code the compared values supply runs. ``1``,
-    ``1.0`` and ``True`` differ. Anything else, such as a tuple, a set or an
-    object of another type, counts as changed even when compared with
-    itself, so the person is asked again.
+    type's own equality, so no code the compared values supply runs. Every
+    type is matched by identity (``is``), never by ``==`` or a hash, which
+    a class can define for itself through its metaclass. ``1``, ``1.0`` and
+    ``True`` differ. Anything else, such as a tuple, a set or an object of
+    another type, counts as changed even when compared with itself, so the
+    person is asked again.
     """
     if type(left) is not type(right):
         return False
@@ -144,7 +149,7 @@ def same_arguments(left: Any, right: Any) -> bool:
         )
     if kind is list:
         return len(left) == len(right) and all(map(same_arguments, left, right))
-    return kind in _JSON_LEAVES and left == right
+    return any(kind is leaf for leaf in _JSON_LEAVES) and left == right
 
 
 @dataclass
