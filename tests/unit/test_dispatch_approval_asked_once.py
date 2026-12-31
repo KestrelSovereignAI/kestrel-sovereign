@@ -1578,6 +1578,110 @@ async def test_an_inline_dispatch_whose_site_finds_another_call_is_refused_logge
     assert len(_refusals_logged(caplog)) == 1 and "is not that call" in _refusals_logged(caplog)[0]
 
 
+class _StopsTheTurn(Hook):
+    """A PRE_TOOL_USE hook after the security hook that stops the turn, as a
+    person pressing Stop while the dispatch's second pass runs."""
+
+    def __init__(self, stop: dict):
+        super().__init__(name="stops_the_turn", events=[HookEvent.PRE_TOOL_USE], priority=50)
+        self.stop = stop
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        self.stop["requested"] = True
+        return HookOutput.allow()
+
+
+async def _custom_dispatcher_at(site: str, native_tool_effect_agent, monkeypatch, *, stops=False):
+    """A dispatch at ``site`` ("chat" or "inline") of a feature whose own
+    ``execute_as_subagent`` does not check Stop, under a turn whose Stop the
+    test sets, or, with ``stops``, a hook on the second pass sets: the gate,
+    a callable telling whether the dispatcher started, the dispatch factory,
+    and the Stop flag."""
+    stop = {"requested": False}
+    hooks = [_StopsTheTurn(stop)] if stops else []
+    if site == "chat":
+        agent = await native_tool_effect_agent(did="did:test:custom-dispatcher-stop")
+        gate, feature, dispatch = _chat_dispatch(agent, *hooks)
+        started = lambda: feature.execute_as_subagent.await_count > 0  # noqa: E731
+    else:
+        gate, feature, dispatch = await _inline_dispatch(native_tool_effect_agent, *hooks)
+        agent = feature.agent
+        started = lambda: bool(feature.subagent_calls)  # noqa: E731
+    monkeypatch.setattr(agent, "is_request_cancelled", lambda request_id=None: stop["requested"])
+    return gate, started, dispatch, stop
+
+
+SITES = pytest.mark.parametrize("site", ["chat", "inline"])
+
+
+@pytest.mark.asyncio
+@SITES
+async def test_a_custom_dispatcher_whose_turn_stops_during_the_carried_approvals_audit_never_starts(
+    site, native_tool_effect_agent, monkeypatch,
+):
+    """Nellie's audit of #4840, finding 2. The second pass's queue checks Stop
+    and then writes the carried approval's audit row; Stop lands during that
+    write. The feature's own ``execute_as_subagent`` does not check Stop, so
+    the host checks at the last moment before it starts: it never starts,
+    and the dispatch returns a Stopped failure."""
+    gate, started, dispatch, stop = await _custom_dispatcher_at(
+        site, native_tool_effect_agent, monkeypatch)
+    parked, released = asyncio.Event(), asyncio.Event()
+    write = gate.store.log_decision
+
+    async def parked_write(**row):
+        if row.get("user_choice") == "approved_at_dispatch":
+            parked.set()
+            await released.wait()
+        return await write(**row)
+
+    gate.store.log_decision = parked_write
+    task = asyncio.create_task(dispatch())
+    try:
+        await gate.answer(True, count=1)
+        async with asyncio.timeout(5.0):
+            await parked.wait()
+        stop["requested"] = True
+        released.set()
+        async with asyncio.timeout(5.0):
+            result = await task
+    finally:
+        task.cancel()
+
+    assert not started()
+    assert result["success"] is False and "Stopped" in str(result["error"])
+    assert len(gate.asked) == 1
+    assert [row["user_choice"] for row in gate.store.rows][-1:] == ["approved_at_dispatch"]
+
+
+@pytest.mark.asyncio
+@SITES
+async def test_a_custom_dispatcher_whose_turn_was_stopped_sends_nothing_without_an_approval_too(
+    site, native_tool_effect_agent, monkeypatch,
+):
+    """The same check at the same boundary for a dispatch nobody was asked
+    about: its permission is ALLOW, and Stop lands during its second pass. A
+    dispatch whose turn was stopped before its dispatcher starts sends
+    nothing, whichever dispatcher it has, as the canonical subagent loop
+    already did."""
+    gate, started, dispatch, stop = await _custom_dispatcher_at(
+        site, native_tool_effect_agent, monkeypatch, stops=True)
+
+    async def allowed(feature_name, tool_name):
+        return PermissionLevel.ALLOW
+
+    gate.store.get_permission = allowed
+
+    async with asyncio.timeout(5.0):
+        result = await dispatch()
+
+    assert stop["requested"]
+
+    assert not started()
+    assert result["success"] is False and "Stopped" in str(result["error"])
+    assert gate.asked == []
+
+
 @pytest.mark.asyncio
 async def test_a_chat_dispatch_approved_once_runs_without_a_second_request(native_tool_effect_agent):
     agent = await native_tool_effect_agent(did="did:test:dispatch-asked-once")

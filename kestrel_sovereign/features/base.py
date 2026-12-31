@@ -617,6 +617,25 @@ def _subagent_turn_identity(session_id: Optional[str]):
     return LLMInvocationContext(session_id=session_id)
 
 
+def stopped_before_dispatch(feature: Any, host: Any) -> dict[str, Any] | None:
+    """The result of a feature dispatch whose turn was stopped before its dispatcher started.
+
+    ``None`` when the turn was not stopped. A tool batch runs its calls after
+    a Stop (it is joined, not cancelled), so a dispatch can start after its
+    turn was stopped, and it sends nothing then, whichever dispatcher it has
+    (#4821). The canonical subagent loop asks before its first request; for
+    a feature's own ``execute_as_subagent``, which need not check Stop, the
+    host asks at the last moment before it starts, after every await on the
+    way there, such as an approval's audit write. The result is a failure:
+    nothing ran, and a dispatch that worked mounts its feature's tools.
+    """
+    from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
+
+    stop_requested = current_turn_cancel_token(host)
+    if stop_requested is None or not stop_requested():
+        return None
+    require_execution_work(host)
+    return {"success": False, "error": Feature._subagent_stopped_result(feature, ())}
 
 
 class Feature(_SdkFeature):
@@ -2077,17 +2096,10 @@ class Feature(_SdkFeature):
                 )
                 if feature_tools else None
             )
-            # A tool batch runs its calls after a Stop (it is joined, not
-            # cancelled), so a dispatch can start after its turn was stopped.
-            # It sends nothing then (#4821).
-            from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
-
-            stop_requested = current_turn_cancel_token(host)
-            if stop_requested is not None and stop_requested():
-                # A failure: nothing ran, so the dispatch must not count as one
-                # that worked (its tools are mounted only after a success).
-                require_execution_work(host)
-                return {"success": False, "error": self._subagent_stopped_result(())}
+            # A dispatch that starts after its turn was stopped sends nothing.
+            stopped = stopped_before_dispatch(self, host)
+            if stopped is not None:
+                return stopped
             # The first request is gated like every later one (#4068): its
             # system prompt travels beside the user prompt, and the only model
             # known before a response is ``model_override``.

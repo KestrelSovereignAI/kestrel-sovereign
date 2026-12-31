@@ -1160,7 +1160,7 @@ async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
     Only the actual canonical bound implementation qualifies for leaf ownership.
     """
     from types import MethodType
-    from kestrel_sovereign.features.base import Feature
+    from kestrel_sovereign.features.base import Feature, stopped_before_dispatch
     from kestrel_sovereign.tools.effect_journal import execute_tool_effect
 
     native_loop = (type(dispatch) is MethodType
@@ -1179,6 +1179,12 @@ async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
             raise ResourceConflict("Original feature dispatcher registration changed")
 
     async def execute():
+        # The custom dispatcher need not check Stop, and the turn may have
+        # been stopped during any await on the way here, an approval's audit
+        # write included. It starts only if it was not (#4821).
+        stopped = stopped_before_dispatch(feature, host)
+        if stopped is not None:
+            return stopped
         execution.started = True
         result = await dispatch(**arguments)
         execution.returned = True
