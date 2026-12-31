@@ -13,7 +13,6 @@ from kestrel_sdk.hooks.base import Hook, HookEvent, HookInput, HookOutput
 from kestrel_sovereign.hooks.decision_gate import (
     begin_host_approval,
     grant_dispatch_approval,
-    security_call_names,
     take_dispatch_approval,
 )
 from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
@@ -137,7 +136,8 @@ class SecurityHook(Hook):
         Returns:
             HookOutput with permission decision
         """
-        feature_name, tool_name = security_call_names(input.feature_name, input.tool_name)
+        feature_name = input.feature_name or "unknown"
+        tool_name = input.tool_name or "unknown"
 
         logger.debug(f"Security check: {feature_name}.{tool_name}")
 
@@ -160,9 +160,12 @@ class SecurityHook(Hook):
 
         # A dispatch's PRE_TOOL_USE pass repeats the question its
         # PRE_SUBAGENT_CALL pass asked. Taken by this pass whatever the level,
-        # so a grant never outlives the pass it was made for (#4821).
+        # so a grant never outlives the pass it was made for, and matched on
+        # the identity the hooks manager pinned on this view, never on the
+        # names above: a call with no feature or tool name is asked about
+        # again (#4821).
         approved_at_dispatch = (
-            take_dispatch_approval(self.approval_queue, feature_name, tool_name, input.tool_input)
+            take_dispatch_approval(self.approval_queue, input)
             if input.hook_event_name == HookEvent.PRE_TOOL_USE.value
             else None
         )
@@ -340,7 +343,7 @@ class SecurityHook(Hook):
             # with its own audit row; "session" and "always" were saved as
             # ALLOW before the answer was released (#4821).
             if input.hook_event_name == HookEvent.PRE_SUBAGENT_CALL.value and scope == "once":
-                grant_dispatch_approval(self.approval_queue, feature_name, tool_name, asked_args)
+                grant_dispatch_approval(self.approval_queue, input, asked_args)
             return HookOutput.allow(f"User approved: {scope}")
 
         # Fallback: allow

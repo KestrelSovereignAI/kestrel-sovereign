@@ -19,7 +19,7 @@ apart again: chat, subagent, and scheduler dispatch all route through
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -33,10 +33,11 @@ if TYPE_CHECKING:
     from kestrel_sovereign.constitution.grants import GrantResolution
 
 __all__ = [
-    "ApprovalAuditEvidence", "BlockedDecision", "DispatchApproval", "begin_host_approval",
-    "decided_tool_input", "dispatch_approval_refusal", "evaluate_blocking_decision",
-    "feature_dispatch_scope", "grant_dispatch_approval", "host_approval_scope",
-    "same_arguments", "security_call_names", "take_dispatch_approval", "take_host_approval",
+    "ApprovalAuditEvidence", "BlockedDecision", "CallCheck", "DispatchApproval",
+    "begin_host_approval", "call_check_scope", "decided_tool_input", "dispatch_approval_refusal",
+    "evaluate_blocking_decision", "feature_dispatch_scope", "grant_dispatch_approval",
+    "host_approval_scope", "pinned_call_identity", "same_arguments", "take_dispatch_approval",
+    "take_host_approval",
 ]
 
 
@@ -88,14 +89,24 @@ def take_host_approval(queue, tool_name: str) -> ApprovalAuditEvidence | None:
     return decision
 
 
-def security_call_names(feature_name: str | None, tool_name: str | None) -> tuple[str, str]:
-    """The feature and tool of a call, as the security hook names them.
+def pinned_call_identity(call: Any) -> tuple[str, str] | None:
+    """The feature and tool a call is, as the hooks manager pins them; ``None``
+    when either is missing (#4821).
 
-    The security hook keys its permission read, its approval request and a
-    dispatch approval on these names, so anything that matches a call
-    against that approval must name the call the same way (#4821).
+    ``feature_name`` and ``tool_name`` are fixed fields: the manager records
+    them from the caller's input before the first hook, builds every hook's
+    view from that record, denies a hook that changes its view's, and never
+    writes them to the caller's input (#4849). So a hook's view and the
+    caller's input after the chain carry the same identity, and nothing else
+    names the call. A dispatch approval is given, taken and checked against
+    this identity only. A call without one is not matched to any approval:
+    its person is asked.
     """
-    return feature_name or "unknown", tool_name or "unknown"
+    feature_name, tool_name = call.feature_name, call.tool_name
+    if not (isinstance(feature_name, str) and feature_name
+            and isinstance(tool_name, str) and tool_name):
+        return None
+    return feature_name, tool_name
 
 
 def same_arguments(left: Any, right: Any) -> bool:
@@ -153,9 +164,6 @@ class _DispatchApproval:
     #: The approval a person gave at this dispatch's PRE_SUBAGENT_CALL,
     #: until its PRE_TOOL_USE pass takes it.
     granted: DispatchApproval | None = None
-    #: The approval that pass took, until the dispatch checks the arguments
-    #: it is about to execute against it.
-    taken: DispatchApproval | None = None
 
 
 _dispatch_approval: ContextVar[_DispatchApproval | None] = ContextVar(
@@ -190,31 +198,73 @@ async def feature_dispatch_scope():
         _dispatch_approval.reset(token)
 
 
-def grant_dispatch_approval(queue: Any, feature_name: str, tool_name: str, tool_input: Any) -> bool:
-    """Record a person's ``once`` approval of this dispatch's PRE_SUBAGENT_CALL ask on ``queue``."""
+@dataclass
+class CallCheck:
+    """One call site's PRE_TOOL_USE pass, from before its chain to its check (#4821).
+
+    A dispatch approval the chain's security pass takes is held here, so that
+    the site's own check of the arguments it will execute finds it
+    (:func:`dispatch_approval_refusal`), and no other check does. A call that
+    another hook in the chain makes runs under its own site's ``CallCheck``,
+    so it can neither be refused by the dispatch's approval nor use up its
+    check.
+    """
+
+    #: The approval this pass's chain took, if it took one.
+    taken: DispatchApproval | None = None
+
+
+_call_check: ContextVar[CallCheck | None] = ContextVar("dispatch_call_check", default=None)
+
+
+@contextmanager
+def call_check_scope():
+    """Open a call site's :class:`CallCheck` around its PRE_TOOL_USE chain.
+
+    The site passes the check it gets to :func:`dispatch_approval_refusal`
+    once the chain has allowed the call, before the call runs.
+    """
+    check = CallCheck()
+    token = _call_check.set(check)
+    try:
+        yield check
+    finally:
+        _call_check.reset(token)
+
+
+def grant_dispatch_approval(queue: Any, call: Any, tool_input: Any) -> bool:
+    """Record a person's ``once`` approval of this dispatch's PRE_SUBAGENT_CALL ask on ``queue``.
+
+    ``call`` is the hook's view of the call, whose identity the hooks manager
+    pinned (:func:`pinned_call_identity`). A call without one grants nothing.
+    """
     trace = _dispatch_approval.get()
-    if trace is None or not trace.active:
+    identity = pinned_call_identity(call)
+    if trace is None or not trace.active or identity is None:
         return False
     trace.granted = DispatchApproval(
-        queue, feature_name, tool_name, deepcopy(tool_input or {}),
-        task=asyncio.current_task(),
+        queue, *identity, deepcopy(tool_input or {}), task=asyncio.current_task(),
     )
     return True
 
 
-def take_dispatch_approval(
-    queue: Any, feature_name: str, tool_name: str, tool_input: Any,
-) -> DispatchApproval | None:
+def take_dispatch_approval(queue: Any, call: Any) -> DispatchApproval | None:
     """The approval a person already gave this PRE_TOOL_USE pass's call, if any.
 
-    Only the dispatch's own task can take it. A task started inside the
-    scope inherits the scope's context, and with it the grant, but not the
-    task: its call asks on its own and leaves the grant alone. In the
-    dispatch's task the grant is single use, and taken by the first
-    PRE_TOOL_USE pass after it, match or not: the dispatch's own pass comes
-    before its subagent runs, so no later call can find the grant. Arguments
-    rewritten between the two passes, even only in type, do not match, nor
-    does a pass asking another queue, and the call is asked about again.
+    ``call`` is the hook's view of the call. Only the dispatch's own task can
+    take it. A task started inside the scope inherits the scope's context,
+    and with it the grant, but not the task: its call asks on its own and
+    leaves the grant alone. In the dispatch's task the grant is single use,
+    and taken by the first PRE_TOOL_USE pass after it, match or not: the
+    dispatch's own pass comes before its subagent runs, so no later call can
+    find the grant.
+
+    It answers only the call it was given for: the same pinned identity, the
+    same arguments (rewritten between the two passes, even only in type, they
+    do not match) and the same queue. A pass whose call has no pinned
+    identity, or that runs outside a site's :func:`call_check_scope`, which
+    would leave no check of the arguments that execute, does not take it
+    either. The person is then asked again.
     """
     trace = _dispatch_approval.get()
     if trace is None or not trace.active or trace.granted is None:
@@ -222,39 +272,40 @@ def take_dispatch_approval(
     if trace.granted.task is not asyncio.current_task():
         return None
     granted, trace.granted = trace.granted, None
-    if not granted.answers(queue, feature_name, tool_name, tool_input):
+    identity, check = pinned_call_identity(call), _call_check.get()
+    if identity is None or check is None or not granted.answers(queue, *identity, call.tool_input):
         return None
-    trace.taken = granted
+    check.taken = granted
     return granted
 
 
-def dispatch_approval_refusal(
-    hook_input: Any, hook_output: Any, *, feature_name: str | None, tool_name: str | None,
-) -> BlockedDecision | None:
-    """Refuse a dispatch whose arguments changed after its pass took the person's approval.
+def dispatch_approval_refusal(check: CallCheck, hook_input: Any, hook_output: Any) -> BlockedDecision | None:
+    """Refuse a dispatch that is not the call a person approved at its dispatch gate.
 
-    Call once the dispatch's PRE_TOOL_USE chain has allowed it, before it
-    runs. When that pass took the approval, the arguments the chain decided
-    on, which are the ones that execute (:func:`decided_tool_input`), must be
-    the arguments the person approved: a hook after the security hook may
-    have rewritten them. ``None`` when they match, or when the pass took no
-    approval.
+    Call once the site's PRE_TOOL_USE chain, run under ``check``
+    (:func:`call_check_scope`), has allowed the call, before it runs.
+    ``None`` when that chain took no approval: the call was decided without
+    one. When it took one, the call must be the call the person approved:
 
-    Only the dispatch's own call is checked. A call of another feature or
-    tool that reaches this check first in the dispatch's task, such as one a
-    later hook in the dispatch's chain runs, is not the call the person
-    approved: it gets ``None`` and leaves the approval for the dispatch's own
-    check. ``feature_name`` and ``tool_name`` name the call that will run,
-    and come from the caller, never from ``hook_input``: a hook is handed the
-    caller's ``HookInput`` and may rename it, which must not move the call
-    out of this check.
+    - the same identity, read from ``hook_input``, the site's own input,
+      whose fixed fields the hooks manager pinned and no hook was handed
+      (:func:`pinned_call_identity`). A missing or different identity cannot
+      happen while the manager pins it, and is refused if it does: the
+      approval was given for another call, and no person approved this one;
+    - the same arguments: the ones the chain decided on, which are the ones
+      that execute (:func:`decided_tool_input`). A hook after the security
+      hook may have rewritten them.
     """
-    trace = _dispatch_approval.get()
-    if trace is None or trace.taken is None or trace.taken.task is not asyncio.current_task():
+    taken = check.taken
+    if taken is None:
         return None
-    if (trace.taken.feature_name, trace.taken.tool_name) != security_call_names(feature_name, tool_name):
-        return None
-    taken, trace.taken = trace.taken, None
+    identity = pinned_call_identity(hook_input)
+    if identity != (taken.feature_name, taken.tool_name):
+        return BlockedDecision(
+            PermissionDecision.DENY,
+            f"{taken.feature_name}.{taken.tool_name} was approved at its dispatch gate, "
+            "but the call here is not that call, and was not run",
+        )
     if same_arguments(taken.tool_input, decided_tool_input(hook_input, hook_output) or {}):
         return None
     return BlockedDecision(

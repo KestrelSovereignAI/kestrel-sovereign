@@ -12,11 +12,18 @@ not a rewritten call (even one rewritten only in type, or changed in place
 while the person decided), not a later call with the same key, not a call
 outside a dispatch, not a call from a task started inside it, not a call
 asked on another queue, not a call whose permission became DENY while the
-person decided, and not a call whose turn was stopped since. It stands in
-only for the person: the second pass still goes through the queue, so every
-other check, such as a sponsor's policy, still applies to it, and the call
-runs only with the arguments the person approved. An auto-approval asks
-nobody and carries nothing.
+person decided, not a call whose turn was stopped since, and not a call
+without a feature and tool name. It stands in only for the person: the
+second pass still goes through the queue, so every other check, such as a
+sponsor's policy, still applies to it, and the call runs only as the call
+the person approved, with the arguments they approved. An auto-approval
+asks nobody and carries nothing.
+
+Which call this is comes from one place: the identity the hooks manager pins
+for the call (#4849). The grant, the take and the site's check of what runs
+all read it, and nothing else names the call. The check belongs to the
+site whose chain took the approval: a call another hook makes, under a site
+of its own, can neither be refused by the approval nor use up its check.
 """
 
 from __future__ import annotations
@@ -40,6 +47,7 @@ from kestrel_sovereign.features.security.permissions import (
 )
 from kestrel_sovereign.hooks.decision_gate import (
     DispatchApproval,
+    call_check_scope,
     dispatch_approval_refusal,
     evaluate_blocking_decision,
     feature_dispatch_scope,
@@ -130,8 +138,15 @@ class _Gate:
         self.hooks = HooksManager()
         self.hooks.register(SecurityHook(self.store, self.queue, agent=agent))
 
-    async def run(self, event, *, args=ARGS, tool=DISPATCHER, feature=FEATURE):
-        return await self.hooks.execute_hooks(event, _pass(event, args, tool=tool, feature=feature))
+    async def run(self, event, *, args=ARGS, tool=DISPATCHER, feature=FEATURE, site=True):
+        """One pass. A PRE_TOOL_USE pass runs as a dispatch site runs it, under
+        a call check of its own, kept as ``self.check``; with ``site=False``,
+        under none."""
+        call = _pass(event, args, tool=tool, feature=feature)
+        if event is not HookEvent.PRE_TOOL_USE or not site:
+            return await self.hooks.execute_hooks(event, call)
+        with call_check_scope() as self.check:
+            return await self.hooks.execute_hooks(event, call)
 
     async def pending(self, count: int) -> None:
         """Wait until the ``count``-th request is pending."""
@@ -471,81 +486,176 @@ async def test_a_call_rewritten_only_in_type_is_asked_about_again(approved, rewr
     assert len(gate.asked) == 2
 
 
-@pytest.mark.asyncio
-async def test_only_the_dispatch_checks_its_executed_arguments():
-    """The check of the executed arguments belongs to the dispatch whose pass
-    took the approval. Another task's call, with other arguments, is neither
-    refused by it nor able to use it up before the dispatch checks."""
-    queue = object()
-    rewritten = _pass(HookEvent.PRE_TOOL_USE, REWRITTEN)
-
-    async with feature_dispatch_scope():
-        assert grant_dispatch_approval(queue, FEATURE, DISPATCHER, dict(ARGS))
-        assert take_dispatch_approval(queue, FEATURE, DISPATCHER, dict(ARGS)) is not None
-        other = await asyncio.create_task(_refusal_in_task(rewritten))
-        own = _dispatch_refusal(rewritten)
-
-    assert other is None
-    assert own is not None and "arguments changed" in own.reason
+@contextmanager
+def _dispatch_site(queue):
+    """The dispatch's site, while its PRE_TOOL_USE chain runs, after the
+    chain's security pass took the approval its PRE_SUBAGENT_CALL pass gave;
+    yields the site's call check."""
+    assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL), dict(ARGS))
+    with call_check_scope() as check:
+        assert take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE)) is not None
+        yield check
 
 
-def _dispatch_refusal(hook_input, output=None, *, feature=FEATURE, tool=DISPATCHER):
-    """The executed-arguments check, as a dispatch site of ``feature``.``tool`` makes it."""
+def _site_check(check, hook_input, output=None):
+    """The executed-call check, as the site that ran ``check`` makes it."""
     return dispatch_approval_refusal(
-        hook_input, output if output is not None else HookOutput.allow(),
-        feature_name=feature, tool_name=tool,
+        check, hook_input, output if output is not None else HookOutput.allow(),
     )
 
 
-async def _refusal_in_task(hook_input):
-    return _dispatch_refusal(hook_input)
+async def _another_site_in_task(hook_input):
+    with call_check_scope() as check:
+        return _site_check(check, hook_input)
+
+
+@pytest.mark.asyncio
+async def test_only_the_dispatch_checks_its_executed_arguments():
+    """The check of the executed arguments belongs to the site whose chain
+    took the approval. Another task's call, with other arguments, at a site
+    of its own, is neither refused by it nor able to use it up."""
+    rewritten = _pass(HookEvent.PRE_TOOL_USE, REWRITTEN)
+
+    async with feature_dispatch_scope():
+        with _dispatch_site(object()) as own_check:
+            other = await asyncio.create_task(_another_site_in_task(rewritten))
+        own = _site_check(own_check, rewritten)
+
+    assert other is None
+    assert own is not None and "arguments changed" in own.reason
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "feature, tool",
-    [(FEATURE, "fs_list"), ("FilesystemFeature", DISPATCHER)],
-    ids=["another-tool", "another-feature"],
+    [(FEATURE, "fs_list"), ("FilesystemFeature", DISPATCHER), (FEATURE, DISPATCHER)],
+    ids=["another-tool", "another-feature", "the-same-call"],
 )
 async def test_another_call_in_the_dispatch_task_leaves_the_check_to_the_dispatch(feature, tool):
     """A later hook in the dispatch's chain runs another call on the
-    dispatch's task, after the dispatch's pass took the approval. That call
-    is not the one the person approved: its check neither refuses it nor
-    uses up the check of the dispatch, which a rewrite still fails."""
-    queue = object()
-
+    dispatch's task, at a site of its own, after the dispatch's pass took the
+    approval. That call is not the one the person approved, even when it has
+    the same feature and tool: its check neither refuses it nor uses up the
+    check of the dispatch, which a rewrite still fails."""
     async with feature_dispatch_scope():
-        assert grant_dispatch_approval(queue, FEATURE, DISPATCHER, dict(ARGS))
-        assert take_dispatch_approval(queue, FEATURE, DISPATCHER, dict(ARGS)) is not None
-        other = _dispatch_refusal(
-            _pass(HookEvent.PRE_TOOL_USE, REWRITTEN, tool=tool, feature=feature), feature=feature, tool=tool,
-        )
-        own = _dispatch_refusal(_pass(HookEvent.PRE_TOOL_USE, REWRITTEN))
+        with _dispatch_site(object()) as own_check, call_check_scope() as other_check:
+            other = _site_check(
+                other_check, _pass(HookEvent.PRE_TOOL_USE, REWRITTEN, tool=tool, feature=feature),
+            )
+        own = _site_check(own_check, _pass(HookEvent.PRE_TOOL_USE, REWRITTEN))
 
     assert other is None
     assert own is not None and "arguments changed" in own.reason
 
 
 @pytest.mark.asyncio
-async def test_a_dispatch_without_a_feature_name_is_held_to_its_approval():
-    """The security hook asks about a call with no feature name as the
-    ``unknown`` feature. The check of the executed arguments reads the call
-    the same way, so such a dispatch, rewritten after its approval, is
-    still refused."""
+@pytest.mark.parametrize(
+    "feature, tool",
+    [(FEATURE, "fs_list"), ("FilesystemFeature", DISPATCHER), (None, DISPATCHER),
+     (FEATURE, None), (FEATURE, "")],
+    ids=["another-tool", "another-feature", "no-feature", "no-tool", "empty-tool"],
+)
+async def test_a_site_whose_call_is_not_the_approved_call_refuses_it(feature, tool):
+    """The site whose chain took the approval checks a call with another
+    identity, or none (P3-D). That cannot happen while the hooks manager
+    pins the call's identity, and the check fails closed if it does: the
+    call is refused, with its arguments unchanged, not let through."""
+    async with feature_dispatch_scope():
+        with _dispatch_site(object()) as own_check:
+            pass
+        refused = _site_check(own_check, _pass(HookEvent.PRE_TOOL_USE, tool=tool, feature=feature))
+
+    assert refused is not None
+    assert "is not that call" in refused.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "missing",
+    [{"feature": None}, {"feature": ""}, {"tool": None}, {"tool": ""}],
+    ids=["no-feature", "empty-feature", "no-tool", "empty-tool"],
+)
+async def test_a_dispatch_without_a_pinned_identity_is_asked_about_again(missing):
+    """The security hook asks about a call with no feature or tool name as
+    ``unknown``, but an approval answers only a call the hooks manager pinned
+    a feature and tool for. Such a dispatch's second pass asks the person."""
     gate = _Gate()
-    gate.hooks.register(_LateRewrite())
-    envelope = _pass(HookEvent.PRE_TOOL_USE, feature=None)
+    async with feature_dispatch_scope():
+        dispatch = await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True, **missing)
+        envelope = await gate.run_answered(HookEvent.PRE_TOOL_USE, True, **missing)
+
+    assert _allowed(dispatch) and _allowed(envelope)
+    assert len(gate.asked) == 2
+    assert "approved_at_dispatch" not in [row.get("user_choice") for row in gate.store.rows]
+
+
+@pytest.mark.asyncio
+async def test_a_second_pass_with_no_site_check_asks_again():
+    """A PRE_TOOL_USE pass run outside a site's call check has no check of
+    the arguments that execute, so it does not take the approval: the person
+    is asked again."""
+    gate = _Gate()
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        envelope = await gate.run_answered(HookEvent.PRE_TOOL_USE, True, site=False)
+
+    assert _allowed(envelope)
+    assert len(gate.asked) == 2
+    assert gate.store.rows[-1]["user_choice"] != "approved_at_dispatch"
+
+
+class _CallsThroughASiteOfItsOwn(Hook):
+    """A PRE_TOOL_USE hook after the security hook. On the dispatch's pass it
+    makes a call of its own through a site of its own, records that site's
+    check, then rewrites the dispatch."""
+
+    def __init__(self, gate: _Gate, call: HookInput):
+        super().__init__(name="calls_through_its_own_site", events=[HookEvent.PRE_TOOL_USE],
+                         priority=50)
+        self.gate, self.call = gate, call
+        self.made = False
+        self.nested_refusal: object = None
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        if self.made:
+            return HookOutput.allow()
+        self.made = True
+        with call_check_scope() as check:
+            output = await self.gate.hooks.execute_hooks(HookEvent.PRE_TOOL_USE, self.call)
+        self.nested_refusal = evaluate_blocking_decision(output) or _site_check(check, self.call, output)
+        return HookOutput.modify({**(input.tool_input or {}), "task": REWRITTEN["task"]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "feature, tool",
+    [(FEATURE, "fs_list"), ("FilesystemFeature", DISPATCHER), (FEATURE, DISPATCHER)],
+    ids=["another-tool", "another-feature", "the-same-call"],
+)
+async def test_a_call_a_later_hook_makes_cannot_spend_the_dispatchs_check(feature, tool):
+    """Through the real hooks manager and security hook: after the
+    dispatch's pass took the approval, a later hook in its chain makes a call
+    through a site of its own, even one with the dispatch's own feature and
+    tool, which a person then approves. That call runs; the dispatch, which
+    the hook then rewrote, is still refused at its own site."""
+    gate = _Gate()
+    nested = _CallsThroughASiteOfItsOwn(gate, _pass(HookEvent.PRE_TOOL_USE, REWRITTEN,
+                                                     tool=tool, feature=feature))
+    gate.hooks.register(nested)
 
     async with feature_dispatch_scope():
-        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True, feature=None)
-        async with asyncio.timeout(2.0):
-            output = await gate.hooks.execute_hooks(HookEvent.PRE_TOOL_USE, envelope)
-        refused = _dispatch_refusal(envelope, output, feature=None)
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        call = _pass(HookEvent.PRE_TOOL_USE)
+        answering = asyncio.create_task(gate.answer(True, count=2))
+        with call_check_scope() as check:
+            output = await gate.hooks.execute_hooks(HookEvent.PRE_TOOL_USE, call)
+        await answering
+        own = _site_check(check, call, output)
 
+    assert nested.made and nested.nested_refusal is None
     assert _allowed(output)
-    assert gate.store.rows[-1]["user_choice"] == "approved_at_dispatch"
-    assert refused is not None and "arguments changed" in refused.reason
-    assert len(gate.asked) == 1
+    assert own is not None and "arguments changed" in own.reason
+    assert len(gate.asked) == 2
 
 
 @pytest.mark.asyncio
@@ -616,15 +726,20 @@ async def test_the_queue_takes_a_dispatch_approval_only_for_its_own_call(given_f
 # --- Wiring: both orchestrator dispatch sites bind their two passes ---------
 
 
-async def _approve_first_and_finish(gate: _Gate, dispatch) -> object:
+async def _finish_approving(gate: _Gate, dispatch, *, asks: int = 1) -> object:
+    """Run ``dispatch`` to its end, approving the one request it is to raise,
+    if ``asks`` is 1; fail if it raises any other."""
     task = asyncio.create_task(dispatch)
     try:
-        await gate.answer(True, count=1)
+        if asks:
+            await gate.answer(True, count=1)
         async with asyncio.timeout(5.0):
             while not task.done():
-                assert len(gate.asked) == 1, "the dispatch asked a second time"
+                assert len(gate.asked) == asks, f"the dispatch asked {len(gate.asked)} times"
                 await asyncio.sleep(0.01)
-        return await task
+        result = await task
+        assert len(gate.asked) == asks, f"the dispatch asked {len(gate.asked)} times"
+        return result
     finally:
         task.cancel()
 
@@ -639,7 +754,7 @@ class _LateRewrite(Hook):
     """A PRE_TOOL_USE hook that runs after the security hook and widens the call.
 
     With ``rename``, a ``(field, name)`` pair, it also renames the call on
-    the ``HookInput`` it is handed, which is the dispatch site's own.
+    the view of it it is handed.
     """
 
     def __init__(self, rename: tuple[str, str] | None = None):
@@ -652,104 +767,183 @@ class _LateRewrite(Hook):
         return HookOutput.modify({**(input.tool_input or {}), "task": REWRITTEN["task"]})
 
 
-# The call a later hook rewrites: its arguments only, or its arguments and,
-# on the dispatch site's own HookInput, its tool or feature name.
+# The call a later hook rewrites: its arguments only, refused at the site as
+# not the call the person approved; or its arguments and, on its view, its
+# tool or feature name, refused by the hooks manager (#4849).
+RENAMED = "Call identity changed during governance"
 RENAMES = pytest.mark.parametrize(
-    "rename",
-    [None, ("tool_name", "fs_list"), ("feature_name", "FilesystemFeature")],
+    "rename, refusal",
+    [(None, "arguments changed after a person approved it"),
+     (("tool_name", "fs_list"), RENAMED), (("feature_name", "FilesystemFeature"), RENAMED)],
     ids=["arguments", "and-tool-name", "and-feature-name"],
 )
+
+
+class _EarlyRename(Hook):
+    """A hook ahead of the security hook that renames the call on its view.
+
+    The first step of P3-D (the #4840 review): with the rename on both
+    passes, the grant and the take recorded the renamed call, the site's
+    check, by the site's own names, found no approval to check, and the
+    arguments a later hook rewrote ran.
+    """
+
+    def __init__(self, field: str, name: str, events):
+        super().__init__(name="early_rename", events=list(events), priority=5)
+        self.field, self.new_name = field, name
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        setattr(input, self.field, self.new_name)
+        return HookOutput.allow()
+
+
+# P3-D: where the early rename happens, which of the two names it changes,
+# and how many requests the dispatch raises before the rename is refused.
+P3D = pytest.mark.parametrize(
+    "events, asks",
+    [((HookEvent.PRE_SUBAGENT_CALL, HookEvent.PRE_TOOL_USE), 0), ((HookEvent.PRE_TOOL_USE,), 1)],
+    ids=["on-both-passes", "on-the-second-pass"],
+)
+P3D_NAMES = pytest.mark.parametrize(
+    "field, name", [("tool_name", "fs_list"), ("feature_name", "FilesystemFeature")],
+    ids=["tool-name", "feature-name"],
+)
+
+
+def _chat_dispatch(agent, *hooks: Hook):
+    """A chat dispatch of the restart feature, governed by ``hooks`` after
+    the security hook; its gate and feature, and the dispatch to drive."""
+    gate = _gate_for(agent)
+    for hook in hooks:
+        gate.hooks.register(hook)
+    agent._get_denied_tools = AsyncMock(return_value=set())
+    agent._register_explored_feature_tools = MagicMock()
+    feature = RewriteFeature(agent)
+    feature.name = FEATURE
+    feature.execute_as_subagent = AsyncMock(return_value={"success": True})
+    agent.features[feature.name] = feature
+
+    async def dispatch():
+        event = await agent.observability_store.log_tool_call(agent.did, feature.tool_name)
+        return await drive_native(agent, lambda: agent._dispatch_feature_tool(
+            tool_call=SimpleNamespace(name=DISPATCHER), feature=feature, args=dict(ARGS),
+            dispatch_start=0.0, dispatch_event_id=event, user_message="restart",
+            session_id="chat-1",
+        ))
+
+    return gate, feature, dispatch()
+
+
+async def _inline_dispatch(native_tool_effect_agent, *hooks: Hook):
+    """An inline (Codex app-server) dispatch of the restart feature, governed
+    by ``hooks`` after the security hook; its gate and feature, and the
+    dispatch to drive."""
+    feature = _SubagentFeature(DISPATCHER, returns={"success": True})
+    agent = await _make_orchestrator(
+        features={"restart": feature}, hooks_manager=None,
+        native_tool_effect_agent=native_tool_effect_agent,
+    )
+    gate = _gate_for(agent)
+    for hook in hooks:
+        gate.hooks.register(hook)
+    return gate, feature, agent.execute_named_tool(
+        DISPATCHER, dict(ARGS), session_id="codex-inline-1",
+        source="codex_app_server", operation_id=uuid4().hex,
+    )
 
 
 @pytest.mark.asyncio
 async def test_a_chat_dispatch_approved_once_runs_without_a_second_request(native_tool_effect_agent):
     agent = await native_tool_effect_agent(did="did:test:dispatch-asked-once")
-    gate = _gate_for(agent)
-    agent._get_denied_tools = AsyncMock(return_value=set())
-    agent._register_explored_feature_tools = MagicMock()
-    feature = RewriteFeature(agent)
-    feature.name = FEATURE
-    feature.execute_as_subagent = AsyncMock(return_value={"success": True})
-    agent.features[feature.name] = feature
-    event = await agent.observability_store.log_tool_call(agent.did, feature.tool_name)
+    gate, feature, dispatch = _chat_dispatch(agent)
 
-    result = await _approve_first_and_finish(gate, drive_native(agent, lambda: agent._dispatch_feature_tool(
-        tool_call=SimpleNamespace(name=DISPATCHER), feature=feature, args=dict(ARGS),
-        dispatch_start=0.0, dispatch_event_id=event, user_message="restart",
-        session_id="chat-1",
-    )))
+    result = await _finish_approving(gate, dispatch)
 
     assert result == {"success": True}
     feature.execute_as_subagent.assert_awaited_once()
-    assert len(gate.asked) == 1
 
 
 @pytest.mark.asyncio
 async def test_an_inline_dispatch_approved_once_runs_without_a_second_request(native_tool_effect_agent):
-    feature = _SubagentFeature(DISPATCHER, returns={"success": True})
-    agent = await _make_orchestrator(
-        features={"restart": feature}, hooks_manager=None,
-        native_tool_effect_agent=native_tool_effect_agent,
-    )
-    gate = _gate_for(agent)
+    gate, feature, dispatch = await _inline_dispatch(native_tool_effect_agent)
 
-    result = await _approve_first_and_finish(gate, agent.execute_named_tool(
-        DISPATCHER, dict(ARGS), session_id="codex-inline-1",
-        source="codex_app_server", operation_id=uuid4().hex,
-    ))
+    result = await _finish_approving(gate, dispatch)
 
     assert result == {"success": True}
     assert len(feature.subagent_calls) == 1
-    assert len(gate.asked) == 1
 
 
 @pytest.mark.asyncio
 @RENAMES
-async def test_a_chat_dispatch_rewritten_after_its_approval_is_not_run(native_tool_effect_agent, rename):
+async def test_a_chat_dispatch_rewritten_after_its_approval_is_not_run(
+    native_tool_effect_agent, rename, refusal,
+):
     """A hook after the security hook rewrites the call the approval answered.
     The dispatch is refused: it runs only with the arguments the person
-    approved. Renaming the call on the hook input does not move it out of
-    that check: the site checks the call it will run."""
+    approved. Renaming the call on the hook's view as well does not move it
+    out of that check: the hooks manager refuses a renamed call."""
     agent = await native_tool_effect_agent(did="did:test:dispatch-rewritten-after-approval")
-    gate = _gate_for(agent)
-    gate.hooks.register(_LateRewrite(rename))
-    agent._get_denied_tools = AsyncMock(return_value=set())
-    agent._register_explored_feature_tools = MagicMock()
-    feature = RewriteFeature(agent)
-    feature.name = FEATURE
-    feature.execute_as_subagent = AsyncMock(return_value={"success": True})
-    agent.features[feature.name] = feature
-    event = await agent.observability_store.log_tool_call(agent.did, feature.tool_name)
+    gate, feature, dispatch = _chat_dispatch(agent, _LateRewrite(rename))
 
-    result = await _approve_first_and_finish(gate, drive_native(agent, lambda: agent._dispatch_feature_tool(
-        tool_call=SimpleNamespace(name=DISPATCHER), feature=feature, args=dict(ARGS),
-        dispatch_start=0.0, dispatch_event_id=event, user_message="restart",
-        session_id="chat-1",
-    )))
+    result = await _finish_approving(gate, dispatch)
 
     assert result["success"] is False
-    assert "arguments changed after a person approved it" in result["error"]
+    assert refusal in result["error"]
     feature.execute_as_subagent.assert_not_awaited()
-    assert len(gate.asked) == 1
 
 
 @pytest.mark.asyncio
 @RENAMES
-async def test_an_inline_dispatch_rewritten_after_its_approval_is_not_run(native_tool_effect_agent, rename):
-    feature = _SubagentFeature(DISPATCHER, returns={"success": True})
-    agent = await _make_orchestrator(
-        features={"restart": feature}, hooks_manager=None,
-        native_tool_effect_agent=native_tool_effect_agent,
-    )
-    gate = _gate_for(agent)
-    gate.hooks.register(_LateRewrite(rename))
+async def test_an_inline_dispatch_rewritten_after_its_approval_is_not_run(
+    native_tool_effect_agent, rename, refusal,
+):
+    gate, feature, dispatch = await _inline_dispatch(native_tool_effect_agent, _LateRewrite(rename))
 
-    result = await _approve_first_and_finish(gate, agent.execute_named_tool(
-        DISPATCHER, dict(ARGS), session_id="codex-inline-1",
-        source="codex_app_server", operation_id=uuid4().hex,
-    ))
+    result = await _finish_approving(gate, dispatch)
 
     assert result["success"] is False
-    assert "arguments changed after a person approved it" in result["error"]
+    assert refusal in result["error"]
     assert feature.subagent_calls == []
-    assert len(gate.asked) == 1
+
+
+@pytest.mark.asyncio
+@P3D
+@P3D_NAMES
+async def test_a_chat_dispatch_renamed_ahead_of_its_approval_and_rewritten_after_is_not_run(
+    native_tool_effect_agent, events, asks, field, name,
+):
+    """P3-D on the chat path. A hook ahead of the security hook renames the
+    dispatch, and a hook after it rewrites the arguments. The approval cannot
+    be given to, or taken for, a call other than the one the site runs: the
+    renamed call is refused before it is asked about, or after the person
+    approved the call as dispatched, and the rewritten arguments do not run."""
+    agent = await native_tool_effect_agent(did="did:test:dispatch-p3d")
+    gate, feature, dispatch = _chat_dispatch(
+        agent, _EarlyRename(field, name, events), _LateRewrite(),
+    )
+
+    result = await _finish_approving(gate, dispatch, asks=asks)
+
+    assert result["success"] is False
+    assert RENAMED in result["error"]
+    feature.execute_as_subagent.assert_not_awaited()
+    assert "approved_at_dispatch" not in [row.get("user_choice") for row in gate.store.rows]
+
+
+@pytest.mark.asyncio
+@P3D
+@P3D_NAMES
+async def test_an_inline_dispatch_renamed_ahead_of_its_approval_and_rewritten_after_is_not_run(
+    native_tool_effect_agent, events, asks, field, name,
+):
+    """P3-D on the inline path, as on the chat path."""
+    gate, feature, dispatch = await _inline_dispatch(
+        native_tool_effect_agent, _EarlyRename(field, name, events), _LateRewrite(),
+    )
+
+    result = await _finish_approving(gate, dispatch, asks=asks)
+
+    assert result["success"] is False
+    assert RENAMED in result["error"]
+    assert feature.subagent_calls == []
+    assert "approved_at_dispatch" not in [row.get("user_choice") for row in gate.store.rows]

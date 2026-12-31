@@ -133,6 +133,7 @@ from kestrel_sovereign.execution_custody import (
     require_execution_work,
 )
 from kestrel_sovereign.hooks.decision_gate import (
+    call_check_scope,
     decided_tool_input,
     dispatch_approval_refusal,
     evaluate_blocking_decision,
@@ -1631,22 +1632,24 @@ class OrchestratorEngineMixin:
                 if execution_witness is not None and execution_witness.native_action is not None else None),
         )
 
-        hook_output = await self.hooks_manager.execute_hooks(
-            HookEvent.PRE_TOOL_USE,
-            hook_input,
-        )
+        # A dispatch approval this chain takes is this call's to check, and
+        # no other call's (#4821).
+        with call_check_scope() as approval_check:
+            hook_output = await self.hooks_manager.execute_hooks(
+                HookEvent.PRE_TOOL_USE,
+                hook_input,
+            )
 
         # DENY and ASK are BOTH blocking (F038): an ASK routes the call
         # to the approval queue and the tool MUST NOT run until approval
         # lands. The shared gate keeps this contract identical to
         # ``execute_named_tool`` and the subagent/scheduler paths. A dispatch
-        # a person's approval answered runs only with the arguments they
-        # approved, whatever a later hook rewrote (#4821).
+        # a person's approval answered runs only as the call they approved,
+        # with the arguments they approved, whatever a later hook rewrote
+        # (#4821).
         blocked = (
             evaluate_blocking_decision(hook_output)
-            or dispatch_approval_refusal(
-                hook_input, hook_output, feature_name=feature_name, tool_name=tool_name,
-            )
+            or dispatch_approval_refusal(approval_check, hook_input, hook_output)
         )
         if blocked is not None:
             logging.info(
@@ -2752,18 +2755,18 @@ class OrchestratorEngineMixin:
             tool_input=effective_args,
             feature_name=feature_name,
         )
-        inner_pre_output = await self.hooks_manager.execute_hooks(
-            HookEvent.PRE_TOOL_USE, inner_pre,
-        )
+        with call_check_scope() as approval_check:
+            inner_pre_output = await self.hooks_manager.execute_hooks(
+                HookEvent.PRE_TOOL_USE, inner_pre,
+            )
         # PRE_TOOL_USE can also DENY/ASK (e.g. SecurityHook enforcing
         # a deny-list per-tool); honor that even though the outer
         # PRE_SUBAGENT_CALL already passed. A dispatch a person's approval
-        # answered runs only with the arguments they approved (#4821).
+        # answered runs only as the call they approved, with the arguments
+        # they approved (#4821).
         inner_blocked = (
             evaluate_blocking_decision(inner_pre_output)
-            or dispatch_approval_refusal(
-                inner_pre, inner_pre_output, feature_name=feature_name, tool_name=tool_name,
-            )
+            or dispatch_approval_refusal(approval_check, inner_pre, inner_pre_output)
         )
         if inner_blocked is not None:
             # The breadcrumb and the completion hook both report what this
