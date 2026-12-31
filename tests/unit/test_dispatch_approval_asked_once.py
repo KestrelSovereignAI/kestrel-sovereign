@@ -52,6 +52,7 @@ from kestrel_sovereign.hooks.decision_gate import (
     evaluate_blocking_decision,
     feature_dispatch_scope,
     grant_dispatch_approval,
+    pinned_call_identity,
     take_dispatch_approval,
 )
 from kestrel_sovereign.hooks.manager import HooksManager
@@ -548,12 +549,57 @@ async def test_another_call_in_the_dispatch_task_leaves_the_check_to_the_dispatc
     assert own is not None and "arguments changed" in own.reason
 
 
+class _ClaimsEveryName(str):
+    """A name that claims to equal every other name."""
+
+    def __eq__(self, other):
+        return True
+
+    def __ne__(self, other):
+        return False
+
+    __hash__ = str.__hash__
+
+
+# A call the hooks manager pinned no usable identity for.
+NO_IDENTITY = pytest.mark.parametrize(
+    "feature, tool",
+    [(None, DISPATCHER), ("", DISPATCHER), (FEATURE, None), (FEATURE, ""), (FEATURE, 7),
+     (_ClaimsEveryName("any"), DISPATCHER), (FEATURE, _ClaimsEveryName("any"))],
+    ids=["no-feature", "empty-feature", "no-tool", "empty-tool", "tool-not-a-str",
+         "feature-claiming-every-name", "tool-claiming-every-name"],
+)
+
+
+@NO_IDENTITY
+def test_a_call_without_a_plain_feature_and_tool_name_has_no_pinned_identity(feature, tool):
+    assert pinned_call_identity(_pass(HookEvent.PRE_TOOL_USE, tool=tool, feature=feature)) is None
+    assert pinned_call_identity(_pass(HookEvent.PRE_TOOL_USE)) == (FEATURE, DISPATCHER)
+
+
+@pytest.mark.asyncio
+@NO_IDENTITY
+async def test_a_dispatch_without_a_pinned_identity_is_granted_nothing(feature, tool):
+    """Its approval is not recorded, so no pass, its own or another's, can take it."""
+    queue = object()
+    async with feature_dispatch_scope():
+        granted = grant_dispatch_approval(
+            queue, _pass(HookEvent.PRE_SUBAGENT_CALL, tool=tool, feature=feature), dict(ARGS),
+        )
+        with call_check_scope() as check:
+            taken = take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE))
+
+    assert granted is False
+    assert taken is None and check.taken is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "feature, tool",
     [(FEATURE, "fs_list"), ("FilesystemFeature", DISPATCHER), (None, DISPATCHER),
-     (FEATURE, None), (FEATURE, "")],
-    ids=["another-tool", "another-feature", "no-feature", "no-tool", "empty-tool"],
+     (FEATURE, None), (FEATURE, ""), (FEATURE, _ClaimsEveryName("any"))],
+    ids=["another-tool", "another-feature", "no-feature", "no-tool", "empty-tool",
+         "tool-claiming-every-name"],
 )
 async def test_a_site_whose_call_is_not_the_approved_call_refuses_it(feature, tool):
     """The site whose chain took the approval checks a call with another

@@ -91,7 +91,8 @@ def take_host_approval(queue, tool_name: str) -> ApprovalAuditEvidence | None:
 
 def pinned_call_identity(call: Any) -> tuple[str, str] | None:
     """The feature and tool a call is, as the hooks manager pins them; ``None``
-    when either is missing (#4821).
+    when either is missing, empty or not a plain ``str``, whose subclass can
+    claim to equal any name (#4821).
 
     ``feature_name`` and ``tool_name`` are fixed fields: the manager records
     them from the caller's input before the first hook, builds every hook's
@@ -103,8 +104,7 @@ def pinned_call_identity(call: Any) -> tuple[str, str] | None:
     its person is asked.
     """
     feature_name, tool_name = call.feature_name, call.tool_name
-    if not (isinstance(feature_name, str) and feature_name
-            and isinstance(tool_name, str) and tool_name):
+    if not (type(feature_name) is str and feature_name and type(tool_name) is str and tool_name):
         return None
     return feature_name, tool_name
 
