@@ -18,6 +18,7 @@ import asyncio
 
 import pytest
 import pytest_asyncio
+from kestrel_sdk.tools import ToolResult
 
 from kestrel_sovereign._async_ownership import raise_owned_outcome
 from kestrel_sovereign.agent.invocation import InvocationCancelledError
@@ -485,9 +486,20 @@ async def test_calls_a_continuation_ran_inline_are_counted(subagent):
         ({"success": False}, "fs_write: returned a failure (no reason given)"),
         ({"success": False, "error": "  disk full\nTraceback ..."}, "fs_write: returned a failure (disk full)"),
         ({"success": False, "error": "e" * 400}, f"fs_write: returned a failure ({'e' * 160})"),
-        ({"output": "no success flag"}, "fs_write: returned"),
-        ("plain text", "fs_write: returned"),
-        (None, "fs_write: returned"),
+        ({"output": "no success flag"}, "fs_write: returned success"),
+        ("plain text", "fs_write: returned success"),
+        (None, "fs_write: returned no result"),
+        ({"status": "error"}, "fs_write: returned a failure (no reason given)"),
+        # Review round 5, P2: the tool wrapper's PARTIAL envelope says
+        # success beside its error; the dispatch record calls it an error.
+        (
+            {"status": "partial", "confirmation": "ran", "error": "exit code 1", "success": True},
+            "fs_write: returned a partial result (exit code 1)",
+        ),
+        (ToolResult.partial("ran", "killed at its timeout"), "fs_write: returned a partial result (killed at its timeout)"),
+        (ToolResult.failed("no such file"), "fs_write: returned a failure (no such file)"),
+        (ToolResult.ok("written"), "fs_write: returned success"),
+        ({"success": False, "error": "Permission denied: fs_write"}, "fs_write: returned a failure (Permission denied: fs_write)"),
     ],
 )
 def test_a_stopped_result_gives_each_call_what_it_returned_and_no_verdict(result, line):
@@ -511,7 +523,7 @@ def test_an_inline_call_without_a_record_is_still_listed():
     assert _inline_call_outcomes(response) == [
         "fs_list: returned success",
         "an inline call: returned success",
-        "an inline call: returned",
+        "an inline call: returned no result",
     ]
     assert _inline_call_outcomes(_Resp(content="")) == []
 

@@ -650,6 +650,51 @@ async def test_stop_ends_an_approval_held_by_a_private_channel_prompt(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_a_prompt_queued_behind_another_is_not_sent_after_stop(monkeypatch):
+    """Review round 5, P2: prompts in one turn are sent one at a time. When
+    Stop releases the first, the next must not be sent: its buttons would do
+    nothing, and the owner is billed for it after pressing Stop."""
+    from kestrel_sovereign.services.channel_approval import (
+        ApprovalPolicy,
+        ApprovalPrompt,
+        approval_listener,
+    )
+
+    async def active(_prompt):
+        return None
+
+    monkeypatch.setattr(ApprovalPrompt, "_check", active)
+    store, turns, added, sent = _Store(), _Turns(), [], []
+    queue = _queue(store, turns, added=added)
+    work = _ChannelWork()
+    policy = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=300), 0.05)
+
+    async def send(prompt):
+        sent.append(prompt.request.tool_name)
+
+    def ask(tool):
+        return asyncio.create_task(queue.request_approval(
+            feature_name="FilesFeature", tool_name=tool, tool_args={}, timeout=300.0,
+        ))
+
+    with invocation_scope("turn-channel-two"), queue.channel_approvals(
+        approval_listener(queue, work, send, policy)
+    ):
+        first = ask("write_a")
+        await _until(lambda: sent)
+        second = ask("write_b")
+        await _until(lambda: len(added) == 2)
+        await asyncio.sleep(0.1)
+        assert sent == ["write_a"], "the second prompt must wait for the first"
+        turns.stopped.add("turn-channel-two")
+        async with asyncio.timeout(2):
+            assert await asyncio.gather(first, second) == [(False, "stopped"), (False, "stopped")]
+
+    assert sent == ["write_a"], "a prompt was sent after the Stop"
+    assert queue.pending_requests == []
+
+
+@pytest.mark.asyncio
 async def test_a_channel_prompt_for_a_stopped_turn_reads_no_decision():
     from kestrel_sovereign.features.security.approval_queue import ApprovalRequest
     from kestrel_sovereign.services.channel_approval import (

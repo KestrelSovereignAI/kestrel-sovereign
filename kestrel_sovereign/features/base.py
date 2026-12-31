@@ -324,14 +324,28 @@ def _call_outcome(name: Any, result: Any) -> str:
     returned a failure may have acted first, and a gate can refuse after the
     tool's body began. So the line gives the tool's own reason and no verdict
     such as "completed" or "not run" (#4821).
+
+    Classified by ``infer_tool_result_status``, as the dispatch record of the
+    same call is, so the two never disagree. A PARTIAL result carries
+    ``success: True`` beside its error and is named as partial.
     """
-    if isinstance(result, dict) and isinstance(result.get("success"), bool):
-        if result["success"]:
-            return f"{name}: returned success"
-        lines = str(result.get("error") or "").strip().splitlines()
-        reason = lines[0][:_STOPPED_REASON_CHARS] if lines else "no reason given"
-        return f"{name}: returned a failure ({reason})"
-    return f"{name}: returned"
+    from kestrel_sovereign.a2a.stores.unified.observability_store import (
+        infer_tool_result_status,
+    )
+
+    def field_of(key: str) -> Any:
+        value = result.get(key) if isinstance(result, dict) else getattr(result, key, None)
+        return getattr(value, "value", value)
+
+    status = infer_tool_result_status(result)
+    if status == "empty":
+        return f"{name}: returned no result"
+    if status == "success":
+        return f"{name}: returned success"
+    lines = str(field_of("error") or "").strip().splitlines()
+    reason = lines[0][:_STOPPED_REASON_CHARS] if lines else "no reason given"
+    kind = "a partial result" if str(field_of("status")).lower() == "partial" else "a failure"
+    return f"{name}: returned {kind} ({reason})"
 
 
 def _inline_call_outcomes(response: Any) -> list[str]:

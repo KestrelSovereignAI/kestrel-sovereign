@@ -228,7 +228,9 @@ def approval_listener(
             return
         try:
             async with serial:
-                if request.resume_event.is_set():
+                # A prompt queued behind another can get the lock after its
+                # turn was stopped; it is never sent then (#4821).
+                if request.resume_event.is_set() or request.turn_stopped():
                     return
                 prompt = ApprovalPrompt(work, policy, request, description)
                 try:
