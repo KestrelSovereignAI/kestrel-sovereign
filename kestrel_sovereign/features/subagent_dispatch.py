@@ -71,6 +71,7 @@ _DISPATCH_METHODS: tuple[str, ...] = (
     "_extract_response_reasoning_content",
     "_signals_unfinished_tool_work",
     "_append_missing_tool_call_repair",
+    "_subagent_stopped_result",
 )
 
 
