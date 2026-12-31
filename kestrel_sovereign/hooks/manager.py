@@ -144,12 +144,17 @@ AS_THE_RUN_ENDS = "as the manager finished the run"
 
 
 class _HookRun:
-    """One hook's run, as the view-class guard counts it."""
+    """One hook's run, as the view-class guard counts it.
 
-    __slots__ = ("hook", "running_before", "started")
+    ``name`` is the hook's name as it was when the run started. A finding
+    names the hook by it, and never reads the hook again: the hook's own code
+    may change its name, or make reading it raise, once it has run.
+    """
 
-    def __init__(self, hook: Hook, running_before: int, started: int):
-        self.hook = hook
+    __slots__ = ("name", "running_before", "started")
+
+    def __init__(self, name: str, running_before: int, started: int):
+        self.name = name
         self.running_before = running_before
         self.started = started
 
@@ -173,7 +178,12 @@ class _ViewClassGuard:
     The finding names a hook only when that hook ran alone: no other hook was
     running when it started or started while it ran, in any call on any
     manager. Otherwise any of them could have made the change, so the finding
-    says how many ran alongside it and names none as deciding.
+    says how many ran alongside it and names none as deciding. The count is
+    of hooks, not of code: code an earlier hook left to run later, such as a
+    callback it scheduled with ``loop.call_soon`` or a task it started, is
+    not counted. A change that code makes while a later hook runs alone is
+    found after that later hook, which is then named, though it did not make
+    the change.
 
     Python adds some entries to a class the first time they are used: the
     annotations of a class without its own, Python 3.14's annotation function
@@ -197,9 +207,11 @@ class _ViewClassGuard:
         self._started = 0
 
     def start(self, hook: Hook) -> _HookRun:
-        """Count ``hook`` as running from now until :meth:`stop`."""
+        """Count ``hook`` as running from now until :meth:`stop`, under the
+        name it has now."""
+        name = hook.name
         self._started += 1
-        run = _HookRun(hook, self._running, self._started)
+        run = _HookRun(name, self._running, self._started)
         self._running += 1
         return run
 
@@ -208,7 +220,8 @@ class _ViewClassGuard:
         self._running -= 1
 
     def _alongside(self, run: _HookRun) -> int:
-        """How many other hooks were running at some point while ``run`` ran."""
+        """How many other hooks were running at some point while ``run`` ran.
+        Code a hook left to run later is not a hook, and is not counted."""
         return run.running_before + self._started - run.started
 
     def _difference(self) -> Optional[str]:
@@ -238,12 +251,12 @@ class _ViewClassGuard:
                 self._finding = (f"{difference}, found {at}, so it cannot be "
                                  f"attributed to a hook")
             elif (alongside := self._alongside(run)) == 0:
-                self._finding = f"{difference}, found after hook '{run.hook.name}' ran"
+                self._finding = f"{difference}, found after hook '{run.name}' ran"
                 self._attributed = run
             else:
                 others = f"{alongside} other hook{'s' if alongside != 1 else ''}"
                 self._finding = (f"{difference}, found at the check after hook "
-                                 f"'{run.hook.name}', which ran alongside {others}, "
+                                 f"'{run.name}', which ran alongside {others}, "
                                  f"so it cannot be attributed to one hook")
             logger.critical(
                 "A hook view's class changed: %s. Every governed call in this process "
@@ -494,7 +507,7 @@ class HooksManager:
             return None
         logger.error(
             "Denying a governed call %s: %s",
-            f"after hook '{run.hook.name}' ran" if run is not None else at,
+            f"after hook '{run.name}' ran" if run is not None else at,
             finding,
         )
         output = HookOutput.deny(
@@ -502,7 +515,7 @@ class HooksManager:
             f"the process restarts ({finding})"
         )
         if self._view_class_guard.attributed_to(run):
-            setattr(output, DECIDING_HOOK_ATTRIBUTE, run.hook.name)
+            setattr(output, DECIDING_HOOK_ATTRIBUTE, run.name)
         return output
 
     def register(self, hook: Hook) -> None:
@@ -789,10 +802,13 @@ class HooksManager:
         input (rv-4849-3). They are checked again when the run ends, before the
         shared slots reach the caller's input: once they have differed, the
         slots are not written through the changed class, and a run that would
-        not otherwise be denied is denied.
+        not otherwise be denied is denied. That includes a run no hook
+        matched: choosing the hooks runs their own code (``enabled``,
+        ``priority``, ``matches``) after the caller's check.
         """
         if not matching_hooks:
-            return HookOutput.allow()
+            denial = self._view_class_denial(at=AS_THE_RUN_ENDS)
+            return denial if denial is not None else HookOutput.allow()
 
         record = _CallRecord(input)
         try:
@@ -980,8 +996,10 @@ class HooksManager:
             finally:
                 # On every way the hook's turn ends, including cancellation and
                 # execution-control errors, which the checks above re-raise past.
-                self._view_class_guard.finding(run)
+                # The count comes first, so nothing the check raises can leave
+                # the hook counted as running for good.
                 self._view_class_guard.stop()
+                self._view_class_guard.finding(run)
 
         result = HookOutput.allow()
         if record.context is not None:
@@ -1019,7 +1037,10 @@ class HooksManager:
             input is read, whether or not any hook matches (rv-4849-3). When
             the difference is found as the run ends, the shared slots are not
             written to the caller's input through the changed class, and a
-            denial is added unless an output already denies.
+            denial is added unless an output already denies. A run no hook
+            matched is checked as it ends too, and is then a single denial:
+            choosing the hooks runs their own code (``enabled``, ``matches``)
+            after the check at entry.
         """
         denial = self._view_class_denial()
         if denial is not None:
@@ -1029,7 +1050,8 @@ class HooksManager:
             matching_hooks = self._get_matching_hooks(event, input.tool_name)
 
         if not matching_hooks:
-            return []
+            denial = self._view_class_denial(at=AS_THE_RUN_ENDS)
+            return [denial] if denial is not None else []
 
         # Each observer gets its own view, built from one record of the call
         # taken before the first observer runs. It cannot change another
@@ -1085,8 +1107,10 @@ class HooksManager:
             finally:
                 # On every way the hook's turn ends, including cancellation and
                 # execution-control errors, which the checks above re-raise past.
-                self._view_class_guard.finding(run)
+                # The count comes first, so nothing the check raises can leave
+                # the hook counted as running for good.
                 self._view_class_guard.stop()
+                self._view_class_guard.finding(run)
 
         from kestrel_sovereign._async_ownership import gather_owned
         try:

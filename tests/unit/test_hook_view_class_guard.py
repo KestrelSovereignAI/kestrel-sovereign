@@ -9,9 +9,10 @@ view is issued and after each hook returns, raises or times out, on both
 runners. The first difference denies that call and latches: every later
 governed call in the process is denied, even after the class is put back.
 The denial names the hook after which the difference was found only when
-that hook ran alone; otherwise it says the difference cannot be attributed.
-The view's classes are checked again when a run ends, before the shared slots
-reach the caller's input.
+that hook ran alone, counting hooks, not code they left to run later;
+otherwise it says the difference cannot be attributed. The view's classes are
+checked again when a run ends, including a run no hook matched, before the
+shared slots reach the caller's input.
 
 Every case here runs on its own guard, recorded from the classes as they are,
 so the process's guard never sees a change, and every class is put back after
@@ -24,6 +25,7 @@ import asyncio
 import dataclasses
 import inspect
 import json
+import logging
 import subprocess
 import sys
 import textwrap
@@ -392,6 +394,15 @@ ENTRIES = ["execute_hooks", "execute_hooks_snapshot", "execute_post_response_obs
            "execute_hooks_parallel"]
 
 
+async def _enter(manager, entry, hook, call) -> list:
+    """Run one public entry point. The two that take a caller-pinned hook
+    list are given ``[hook]``."""
+    parallel = entry == "execute_hooks_parallel"
+    if entry in ("execute_hooks", "execute_hooks_parallel"):
+        return await _run(manager, parallel, call)
+    return [await getattr(manager, entry)(_event(parallel), call, [hook])]
+
+
 def _refuse(self):
     raise RuntimeError("read through the changed class")
 
@@ -410,13 +421,36 @@ async def test_once_latched_the_manager_does_not_record_or_touch_the_callers_inp
     HookInput.tool_input = property(lambda self: {"planted": True})
     HookInput.tool_name = property(_refuse)
 
-    if entry in ("execute_hooks", "execute_hooks_parallel"):
-        outputs = await _run(manager, parallel, call)
-    else:
-        outputs = [await getattr(manager, entry)(_event(parallel), call, [hook])]
+    outputs = await _enter(manager, entry, hook, call)
 
     assert _denied(outputs)
     assert UNATTRIBUTED in outputs[0].permission_reason
+    assert hook.calls == 0
+
+
+class _ChangesTheClassWhenMatched(_Fn):
+    """A hook whose ``matches`` changes the view's class, and matches nothing."""
+
+    def matches(self, tool_name):
+        _HookView.added_by_matches = True
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ENTRIES)
+async def test_a_change_made_while_the_hooks_are_chosen_denies_a_run_no_hook_matched(guard, entry):
+    """Choosing the hooks runs their own code after the check at entry. A
+    ``matches`` that changes the class and matches nothing leaves no hook to
+    run, and no view to issue: the run is denied as it ends."""
+    parallel = entry == "execute_hooks_parallel"
+    hook = _ChangesTheClassWhenMatched("chooser", lambda input: _allow(), event=_event(parallel))
+
+    outputs = await _enter(_manager(guard, hook), entry, hook, _call(_event(parallel)))
+
+    assert "added_by_matches" in vars(_HookView)
+    assert [output.permission_decision for output in outputs] == [PermissionDecision.DENY]
+    assert AT_THE_END in outputs[0].permission_reason
+    assert deciding_hook(outputs[0]) is None
     assert hook.calls == 0
 
 
@@ -446,6 +480,29 @@ async def test_on_a_run_hooks_that_finished_do_not_count_as_running(guard, paral
     denials = [output for output in outputs if output.permission_decision is PermissionDecision.DENY]
     assert [deciding_hook(output) for output in denials] == ["changer"]
     assert "found after hook 'changer' ran" in denials[0].permission_reason
+
+
+@pytest.mark.asyncio
+async def test_on_the_chain_code_an_earlier_hook_left_behind_is_not_counted(guard):
+    """The count is of hooks, not code. A leaves a callback that changes the
+    class, and returns before it runs. B runs alone and waits, and the
+    callback runs then: the change is found after B, and B is named and
+    deciding, though B did not make it. This pins the limit the guard's
+    docstring states."""
+    async def leave_a_change_behind(view):
+        asyncio.get_running_loop().call_soon(_add_a_name, view)
+        return HookOutput.allow()
+
+    async def wait_once(view):
+        await asyncio.sleep(0)
+        return HookOutput.allow()
+
+    [output] = await _run(_manager(guard, _Fn("A", leave_a_change_behind, priority=10),
+                                   _Fn("B", wait_once, priority=20)), False)
+
+    assert output.permission_decision is PermissionDecision.DENY
+    assert "found after hook 'B' ran" in output.permission_reason
+    assert deciding_hook(output) == "B"
 
 
 @pytest.mark.asyncio
@@ -549,6 +606,91 @@ async def test_a_hook_waiting_when_another_call_changes_the_class_and_ends_is_no
     assert output.permission_decision is PermissionDecision.DENY
     assert _alongside("W", "1 other hook") in output.permission_reason
     assert deciding_hook(output) is None
+
+
+class _NameRaisesOnceChanged(_Fn):
+    """A hook whose name raises once the view's class has changed."""
+
+    @property
+    def name(self):
+        if "added_by_a_hook" in vars(_HookView):
+            raise LookupError("the hook's name, read after the change")
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        self._name = value
+
+
+@pytest.mark.asyncio
+@RUNNERS
+@pytest.mark.parametrize("how", ["returned", "cancelled", "execution control"])
+async def test_a_hook_whose_name_raises_after_its_change_is_counted_out_and_named(guard, parallel, how):
+    """A finding names a hook by the name it had when it started. So a name
+    that raises once the class has changed does not replace how the run
+    ends, a denial or the exception that ended it, CancelledError included,
+    and does not leave the hook counted as running."""
+    changed, hold = asyncio.Event(), asyncio.Event()
+    event = _event(parallel)
+
+    async def change(view):
+        if how == "returned":
+            _add_a_name(view)
+            return HookOutput.allow()
+        return await _change_then_end(view, how, changed, hold)
+
+    task = asyncio.create_task(_run(_manager(guard, _NameRaisesOnceChanged("N", change, event=event)),
+                                    parallel))
+    if how == "returned":
+        outputs = await task
+        assert [output.permission_decision for output in outputs] == [PermissionDecision.DENY]
+        assert "found after hook 'N' ran" in outputs[0].permission_reason
+        assert deciding_hook(outputs[0]) == "N"
+    else:
+        await changed.wait()
+        if how == "cancelled":
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if how == "cancelled" else ExecutionAuthorityError):
+            await task
+
+    assert guard._running == 0
+    later = await _run(_manager(guard, _Fn("reader", lambda input: _allow(), event=event)), parallel)
+    assert "found after hook 'N' ran" in later[0].permission_reason
+
+
+class _HandlerFailed(Exception):
+    pass
+
+
+class _FailingHandler(logging.Handler):
+    """A log handler that raises on a critical record, as a broken one can."""
+
+    def emit(self, record):
+        if record.levelno >= logging.CRITICAL:
+            raise _HandlerFailed(record.getMessage())
+
+
+@pytest.mark.asyncio
+@RUNNERS
+async def test_whatever_the_check_as_a_hook_ends_raises_the_hook_is_counted_out(guard, parallel):
+    """The check as a hook's turn ends logs the first finding, and a log
+    handler can raise there. The hook is counted out before that check, so
+    the count still returns to zero."""
+    changed, hold = asyncio.Event(), asyncio.Event()
+    event = _event(parallel)
+    writer = _Fn("W", lambda view: _change_then_end(view, "cancelled", changed, hold), event=event)
+    handler, log = _FailingHandler(), logging.getLogger("kestrel_sovereign.hooks.manager")
+    log.addHandler(handler)
+    try:
+        task = asyncio.create_task(_run(_manager(guard, writer), parallel))
+        await changed.wait()
+        task.cancel()
+        with pytest.raises((_HandlerFailed, asyncio.CancelledError)):
+            await task
+    finally:
+        log.removeHandler(handler)
+
+    assert guard._running == 0
 
 
 # --- What an instance class swap does -------------------------------------------
