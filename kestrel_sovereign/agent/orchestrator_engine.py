@@ -133,6 +133,7 @@ from kestrel_sovereign.execution_custody import (
     require_execution_work,
 )
 from kestrel_sovereign.hooks.decision_gate import (
+    arguments_refusal,
     call_check_scope,
     decided_tool_input,
     dispatch_approval_refusal,
@@ -1179,12 +1180,6 @@ async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
             raise ResourceConflict("Original feature dispatcher registration changed")
 
     async def execute():
-        # The custom dispatcher need not check Stop, and the turn may have
-        # been stopped during any await on the way here, an approval's audit
-        # write included. It starts only if it was not (#4821).
-        stopped = stopped_before_dispatch(feature, host)
-        if stopped is not None:
-            return stopped
         execution.started = True
         result = await dispatch(**arguments)
         execution.returned = True
@@ -1197,10 +1192,15 @@ async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
                 _dispatch_execution=execution, _dispatch_host=host)
             validate()
             return result
+        # A custom dispatcher need not check Stop, and the turn may have been
+        # stopped during any await on the way here, an approval's audit write
+        # included. The journal asks at the last moment before the dispatcher
+        # starts; a refusal starts nothing and settles NOT_EXECUTED (#4821).
         return await execute_tool_effect(host,
             registration=["feature_subagent", feature.name, feature.tool_name],
             arguments=audit_args, execute=execute,
-            expected_generation=selected_generation, validate_registration=validate)
+            expected_generation=selected_generation, validate_registration=validate,
+            refusal_before_start=lambda: stopped_before_dispatch(feature, host))
 
     async def failed(error, unknown):
         raise error
@@ -1653,11 +1653,13 @@ class OrchestratorEngineMixin:
             # dispatch a person's approval answered runs only as the call
             # they approved, with the arguments they approved, whatever a
             # later hook rewrote (#4821). One snapshot of the decided
-            # arguments is checked, run and recorded.
+            # arguments is checked, run and recorded, and only a JSON object
+            # runs: nothing earlier stands in for it.
             decided = decided_tool_input(hook_input, hook_output)
             blocked = (
                 evaluate_blocking_decision(hook_output)
                 or dispatch_approval_refusal(approval_check, hook_input, decided)
+                or arguments_refusal(decided)
             )
         if blocked is not None:
             logging.info(
@@ -2722,7 +2724,10 @@ class OrchestratorEngineMixin:
         if _capture is not None:
             _capture["effective_args"] = post_hook_args
 
-        blocked = evaluate_blocking_decision(pre_output)
+        # The call carries on with exactly what this chain decided, and only
+        # a JSON object: the call as it stood before the chain does not stand
+        # in for anything else (#4821).
+        blocked = evaluate_blocking_decision(pre_output) or arguments_refusal(post_hook_args)
         if blocked is not None:
             logging.info(
                 "[GOVERNED-DISPATCH] subagent blocked (%s) source=%s feature=%s reason %s",
@@ -2737,7 +2742,7 @@ class OrchestratorEngineMixin:
                 error_message=blocked.reason,
             )
 
-        effective_args = post_hook_args if isinstance(post_hook_args, dict) else args
+        effective_args = post_hook_args
         denied_tools = await self._get_denied_tools(feature_name)
         if denied_tools:
             logging.info(
@@ -2771,11 +2776,12 @@ class OrchestratorEngineMixin:
             # approval answered runs only as the call they approved, with
             # the arguments they approved; the check ends with the scope
             # (#4821). One snapshot of the decided arguments is checked, run
-            # and recorded.
+            # and recorded, and only a JSON object runs.
             inner_decided = decided_tool_input(inner_pre, inner_pre_output)
             inner_blocked = (
                 evaluate_blocking_decision(inner_pre_output)
                 or dispatch_approval_refusal(approval_check, inner_pre, inner_decided)
+                or arguments_refusal(inner_decided)
             )
         if inner_blocked is not None:
             # The breadcrumb and the completion hook both report what this
@@ -2800,16 +2806,15 @@ class OrchestratorEngineMixin:
         # Honor inner-MODIFY rewrites for the same reason the outer
         # hook does — a PRE_TOOL_USE redactor on subagent args must
         # apply to the call that actually runs. The call runs with the
-        # snapshot the check above read, and only with it: an argument a
-        # hook removed from it is not restored from an earlier view of the
-        # call, so it does not run and is not recorded (#4821).
-        if isinstance(inner_decided, dict):
-            # The completion hooks, the envelope's row and the inline caller
-            # all report the binding that ran, not one a redactor rewrote
-            # before it ran (#3778).
-            effective_args = inner_decided
-            if _capture is not None:
-                _capture["effective_args"] = effective_args
+        # snapshot the check above read, a JSON object, and only with it:
+        # neither the call nor an argument a hook removed from it is restored
+        # from an earlier view of the call, so it does not run and is not
+        # recorded (#4821). The completion hooks, the envelope's row and the
+        # inline caller all report the binding that ran, not one a redactor
+        # rewrote before it ran (#3778).
+        effective_args = inner_decided
+        if _capture is not None:
+            _capture["effective_args"] = effective_args
         task = effective_args.get("task", "")
         context = effective_args.get("context")
 

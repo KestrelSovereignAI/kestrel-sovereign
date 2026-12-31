@@ -539,6 +539,7 @@ async def execute_tool_effect(
     execution_lifetime: Callable[[], AbstractAsyncContextManager] | None = None,
     witness: object | None = None,
     effect_boundary: ToolEffectBoundary | None = None,
+    refusal_before_start: Callable[[], Any] | None = None,
 ) -> Any:
     """Claim durably and revalidate the selected registration before execution.
 
@@ -551,6 +552,14 @@ async def execute_tool_effect(
     and fences nothing, as a known conflict does; after the mark, or with no
     declared boundary, it settles ``UNCONFIRMED``. A journaled effect started
     inside the handler marks the handler's boundary too.
+
+    ``refusal_before_start`` is asked at the last moment before the call
+    starts: after every await on the way and the registration checks, with
+    nothing awaited between it and ``execute``. A result other than ``None``
+    is returned in place of the call's and ``execute`` is never called; that,
+    or an exception it raises, settles ``NOT_EXECUTED``. The call did not
+    start, so it fences nothing, and an otherwise eligible durable delivery
+    can still be readmitted (#4821).
     """
     turn = current_tool_effect_turn(owner)
     if turn is None:
@@ -623,22 +632,26 @@ async def execute_tool_effect(
                             if inspect.iscoroutine(validation):
                                 validation.close()
                             raise TypeError('Tool registration validation must complete synchronously')
-                    frame = (_ToolEffectExecution(owner, turn, claim, witness,
-                        arguments_json, asyncio.current_task()) if witness is not None else None)
-                    execution_token = _current_execution.set(frame)
-                    enclosing = _current_boundary.get()
-                    if enclosing is not None:
-                        # This effect is the enclosing handler's effect too.
-                        enclosing.marked = True
-                    boundary_token = _current_boundary.set(effect_boundary)
-                    try:
-                        started = True
-                        result = await execute()
-                    finally:
-                        _current_boundary.reset(boundary_token)
-                        if frame is not None:
-                            frame.live = False
-                        _current_execution.reset(execution_token)
+                    refusal = refusal_before_start() if refusal_before_start is not None else None
+                    if refusal is not None:
+                        result = refusal
+                    else:
+                        frame = (_ToolEffectExecution(owner, turn, claim, witness,
+                            arguments_json, asyncio.current_task()) if witness is not None else None)
+                        execution_token = _current_execution.set(frame)
+                        enclosing = _current_boundary.get()
+                        if enclosing is not None:
+                            # This effect is the enclosing handler's effect too.
+                            enclosing.marked = True
+                        boundary_token = _current_boundary.set(effect_boundary)
+                        try:
+                            started = True
+                            result = await execute()
+                        finally:
+                            _current_boundary.reset(boundary_token)
+                            if frame is not None:
+                                frame.live = False
+                            _current_execution.reset(execution_token)
                     returned = True
                     returned_error = (
                         isinstance(result, ToolResult) and result.status == ToolResultStatus.ERROR

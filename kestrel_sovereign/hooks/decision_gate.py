@@ -41,10 +41,10 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "ApprovalAuditEvidence", "BlockedDecision", "CallCheck", "DispatchApproval",
-    "begin_host_approval", "call_check_scope", "decided_tool_input", "dispatch_approval_refusal",
-    "evaluate_blocking_decision", "feature_dispatch_scope", "grant_dispatch_approval",
-    "host_approval_scope", "pinned_call_identity", "same_arguments", "take_dispatch_approval",
-    "take_host_approval",
+    "arguments_refusal", "begin_host_approval", "call_check_scope", "decided_tool_input",
+    "dispatch_approval_refusal", "evaluate_blocking_decision", "feature_dispatch_scope",
+    "grant_dispatch_approval", "host_approval_scope", "is_json_object", "pinned_call_identity",
+    "same_arguments", "take_dispatch_approval", "take_host_approval",
 ]
 
 
@@ -123,6 +123,16 @@ def pinned_call_identity(call: Any) -> tuple[str, str] | None:
 _JSON_LEAVES = (str, int, float, bool, type(None))
 
 
+def is_json_object(value: Any) -> bool:
+    """Whether ``value`` is a JSON object: exactly a ``dict``, never a
+    subclass, whose keys are all exactly ``str`` (#4821).
+
+    A call takes keyword arguments, so the arguments a dispatch site runs and
+    records, and a person approves, are one, or the call does not run.
+    """
+    return type(value) is dict and all(type(key) is str for key in value)
+
+
 def same_arguments(left: Any, right: Any) -> bool:
     """Equal at every level, as JSON values of exactly the same types.
 
@@ -142,8 +152,8 @@ def same_arguments(left: Any, right: Any) -> bool:
     if kind is dict:
         return (
             len(left) == len(right)
-            and all(type(key) is str for key in left)
-            and all(type(key) is str for key in right)
+            and is_json_object(left)
+            and is_json_object(right)
             and all(key in right and same_arguments(value, right[key])
                     for key, value in left.items())
         )
@@ -275,13 +285,17 @@ def grant_dispatch_approval(queue: Any, call: Any, tool_input: Any) -> bool:
 
     ``call`` is the hook's view of the call, whose identity the hooks manager
     pinned (:func:`pinned_call_identity`). A call without one grants nothing.
+    The approval holds a copy of exactly the arguments the person was asked
+    about, and only a JSON object (:func:`is_json_object`) can be approved:
+    a call asked about with anything else, none included, grants nothing,
+    and its person is asked again (#4821).
     """
     trace = _dispatch_approval.get()
     identity = pinned_call_identity(call)
-    if trace is None or not trace.active or identity is None:
+    if trace is None or not trace.active or identity is None or not is_json_object(tool_input):
         return False
     trace.granted = DispatchApproval(
-        queue, *identity, deepcopy(tool_input or {}), task=asyncio.current_task(),
+        queue, *identity, deepcopy(tool_input), task=asyncio.current_task(),
     )
     return True
 
@@ -317,6 +331,24 @@ def take_dispatch_approval(queue: Any, call: Any) -> DispatchApproval | None:
         return None
     check.taken = granted
     return granted
+
+
+def arguments_refusal(decided: Any) -> BlockedDecision | None:
+    """Refuse a call whose hooks decided on arguments that are not a JSON object.
+
+    ``decided`` is a dispatch site's one snapshot of the arguments its hooks
+    decided on (:func:`decided_tool_input`). The site runs the call with that
+    snapshot and records it, and with nothing else (#4821). A call takes
+    keyword arguments, so a snapshot that is not a JSON object
+    (:func:`is_json_object`) cannot run, and no earlier view of the call runs
+    in its place: the call is refused (DENY) and the refusal is logged.
+    ``None`` when ``decided`` is a JSON object.
+    """
+    if is_json_object(decided):
+        return None
+    reason = "The call was not run: the arguments its hooks decided on are not a JSON object"
+    logger.warning("Call refused at its call site: %s", reason)
+    return BlockedDecision(PermissionDecision.DENY, reason)
 
 
 def dispatch_approval_refusal(check: CallCheck, hook_input: Any, decided: Any) -> BlockedDecision | None:

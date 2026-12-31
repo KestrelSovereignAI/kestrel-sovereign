@@ -33,14 +33,17 @@ import logging
 import os
 from contextlib import contextmanager
 from contextvars import copy_context
+from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from kestrel_sdk.hooks.base import Hook, HookEvent, HookInput, HookOutput
+from kestrel_sdk.hooks.base import Hook, HookEvent, HookInput, HookOutput, PermissionDecision
 from kestrel_sdk.spending import InferenceTariff
+
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 
 from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
 from kestrel_sovereign.features.security.hooks import SecurityHook
@@ -50,6 +53,7 @@ from kestrel_sovereign.features.security.permissions import (
 )
 from kestrel_sovereign.hooks.decision_gate import (
     DispatchApproval,
+    arguments_refusal,
     call_check_scope,
     decided_tool_input,
     dispatch_approval_refusal,
@@ -708,6 +712,53 @@ async def test_the_grant_holds_the_arguments_as_granted():
             taken = take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE, REWRITTEN))
 
     assert taken is None and check.taken is None
+
+
+class _DictSubclass(dict):
+    """A mapping that is not exactly ``dict``, so not a JSON object."""
+
+
+# Values a hook can decide a call's arguments are that are not a JSON object.
+NOT_OBJECTS = pytest.mark.parametrize(
+    "value",
+    [None, [], ["restart", "Vigil"], "restart Vigil", _DictSubclass(ARGS), {1: "restart"}],
+    ids=["none", "empty-list", "list", "str", "dict-subclass", "non-str-key"],
+)
+
+
+@pytest.mark.asyncio
+@NOT_OBJECTS
+async def test_only_a_json_object_of_arguments_can_be_approved(value):
+    """Nellie's re-audit of #4840 at 3190810ab, finding 1. An approved call
+    runs with, and records, exactly the object a person approved, so only a
+    JSON object can be approved: a dispatch asked about anything else, none
+    included, grants nothing, and no later pass can take an approval. (On
+    3190810ab ``None`` was granted as ``{}``, and any other value as itself.)"""
+    queue = object()
+    async with feature_dispatch_scope():
+        assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL), value) is False
+        site = _pass(HookEvent.PRE_TOOL_USE)
+        with call_check_scope(site) as check, governing_call(site):
+            taken = take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE))
+
+    assert taken is None and check.taken is None
+
+
+@NOT_OBJECTS
+def test_a_call_whose_hooks_decided_on_no_json_object_is_refused(value):
+    """A site runs and records the arguments its hooks decided on, and
+    nothing else, so a decision that is not a JSON object is refused: fail
+    closed, with no earlier view of the call run in its place."""
+    refusal = arguments_refusal(value)
+
+    assert refusal is not None and refusal.decision is PermissionDecision.DENY
+    assert "not a JSON object" in refusal.reason
+
+
+@pytest.mark.parametrize("value", [{}, dict(ARGS), {"nested": {"list": [1, None]}}],
+                         ids=["empty", "arguments", "nested"])
+def test_a_call_whose_hooks_decided_on_a_json_object_is_not_refused(value):
+    assert arguments_refusal(value) is None
 
 
 @pytest.mark.asyncio
@@ -1431,7 +1482,7 @@ class _RecordsTheCompletion(Hook):
         self.reported: list = []
 
     async def execute(self, input: HookInput) -> HookOutput:
-        self.reported.append(dict(input.tool_input or {}))
+        self.reported.append(deepcopy(input.tool_input))
         return HookOutput.allow()
 
 
@@ -1627,6 +1678,16 @@ async def test_an_inline_dispatch_whose_site_finds_another_call_is_refused_logge
     assert len(_refusals_logged(caplog)) == 1 and "is not that call" in _refusals_logged(caplog)[0]
 
 
+async def _permitted(feature_name, tool_name):
+    """A permission store's answer that lets every call through unasked."""
+    return PermissionLevel.ALLOW
+
+
+async def _claim_states(agent) -> list:
+    """The settled state of every tool-effect claim the agent's journal holds."""
+    return await agent.tool_effect_store.database.fetchall("SELECT state FROM tool_effect_claims")
+
+
 class _StopsTheTurn(Hook):
     """A PRE_TOOL_USE hook after the security hook that stops the turn, as a
     person pressing Stop while the dispatch's second pass runs."""
@@ -1640,14 +1701,15 @@ class _StopsTheTurn(Hook):
         return HookOutput.allow()
 
 
-async def _custom_dispatcher_at(site: str, native_tool_effect_agent, monkeypatch, *, stops=False):
+async def _custom_dispatcher_at(site: str, native_tool_effect_agent, monkeypatch, *extra: Hook,
+                                stops=False):
     """A dispatch at ``site`` ("chat" or "inline") of a feature whose own
     ``execute_as_subagent`` does not check Stop, under a turn whose Stop the
     test sets, or, with ``stops``, a hook on the second pass sets: the gate,
     a callable telling whether the dispatcher started, the dispatch factory,
     the Stop flag and the agent."""
     stop = {"requested": False}
-    hooks = [_StopsTheTurn(stop)] if stops else []
+    hooks = [*extra, *([_StopsTheTurn(stop)] if stops else [])]
     if site == "chat":
         agent = await native_tool_effect_agent(did="did:test:custom-dispatcher-stop")
         gate, feature, dispatch = _chat_dispatch(agent, *hooks)
@@ -1718,6 +1780,7 @@ async def test_a_custom_dispatcher_whose_turn_stops_after_its_carried_approval_n
     assert result["success"] is False and "Stopped" in str(result["error"])
     assert len(gate.asked) == 1
     assert [row["user_choice"] for row in gate.store.rows][-1:] == ["approved_at_dispatch"]
+    assert await _claim_states(agent) == [("NOT_EXECUTED",)]
 
 
 @pytest.mark.asyncio
@@ -1730,13 +1793,9 @@ async def test_a_custom_dispatcher_whose_turn_was_stopped_sends_nothing_without_
     dispatch whose turn was stopped before its dispatcher starts sends
     nothing, whichever dispatcher it has, as the canonical subagent loop
     already did."""
-    gate, started, dispatch, stop, _ = await _custom_dispatcher_at(
+    gate, started, dispatch, stop, agent = await _custom_dispatcher_at(
         site, native_tool_effect_agent, monkeypatch, stops=True)
-
-    async def allowed(feature_name, tool_name):
-        return PermissionLevel.ALLOW
-
-    gate.store.get_permission = allowed
+    gate.store.get_permission = _permitted
 
     async with asyncio.timeout(5.0):
         result = await dispatch()
@@ -1746,6 +1805,115 @@ async def test_a_custom_dispatcher_whose_turn_was_stopped_sends_nothing_without_
     assert not started()
     assert result["success"] is False and "Stopped" in str(result["error"])
     assert gate.asked == []
+    # Nellie's re-audit at 3190810ab: the dispatcher never started, so its
+    # claim fences nothing (on 3190810ab it settled RETURNED_ERROR, which
+    # rules out a claim-free readmission of a durable delivery).
+    assert await _claim_states(agent) == [("NOT_EXECUTED",)]
+
+
+@pytest.mark.asyncio
+@SITES
+async def test_a_custom_dispatcher_its_turns_custody_refuses_at_the_stop_check_is_not_an_uncertain_effect(
+    site, native_tool_effect_agent, monkeypatch,
+):
+    """Fable's delta review of 3190810ab, P3. The turn is stopped, and at the
+    Stop check its custody allows only cleanup, so the check raises the
+    custody refusal. The dispatcher never started, so its claim settles
+    NOT_EXECUTED, as the journal's own work check a few lines earlier does,
+    and not UNCONFIRMED, an effect whose outcome is unknown (on 3190810ab).
+    Nothing is awaited between the journal's own check and this one, so the
+    turn's custody cannot change there by itself: the refusal is injected at
+    the check."""
+    from kestrel_sovereign.features import base
+
+    gate, started, dispatch, stop, agent = await _custom_dispatcher_at(
+        site, native_tool_effect_agent, monkeypatch, stops=True)
+    gate.store.get_permission = _permitted
+
+    def cleanup_only(owner=None):
+        raise ExecutionAuthorityError("execution is cleanup-only; ordinary work is denied")
+
+    monkeypatch.setattr(base, "require_execution_work", cleanup_only)
+    with pytest.raises(ExecutionAuthorityError, match="cleanup-only"):
+        async with asyncio.timeout(5.0):
+            await dispatch()
+
+    assert stop["requested"] and not started()
+    assert await _claim_states(agent) == [("NOT_EXECUTED",)]
+
+
+class _SetsTheArguments(Hook):
+    """Sets a call's whole arguments to ``value`` on one event, at
+    ``priority`` (the security hook's is 10)."""
+
+    def __init__(self, event: HookEvent, priority: int, value):
+        super().__init__(name=f"sets_the_arguments_{priority}_{event.value}", events=[event],
+                         priority=priority)
+        self.value = value
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        return HookOutput.modify(deepcopy(self.value))
+
+
+@pytest.mark.asyncio
+@SITES
+@pytest.mark.parametrize("value", [["restart", "Vigil"], "restart Vigil", _DictSubclass(ARGS)],
+                         ids=["list", "str", "dict-subclass"])
+async def test_a_dispatch_whose_hooks_decide_on_no_json_object_is_refused_not_run(
+    site, value, native_tool_effect_agent, monkeypatch,
+):
+    """Nellie's re-audit of #4840 at 3190810ab, finding 1, at both sites and
+    with no approval: the dispatch is allowed, and a hook after the security
+    hook decides on arguments that are not a JSON object. The site refuses
+    the call, fail closed, and nothing runs. On 3190810ab the inline site ran
+    the call as it stood before that chain, and the chat site ran a dict
+    subclass and failed in the dispatch body on anything else."""
+    gate, started, dispatch, _stop, _agent = await _custom_dispatcher_at(
+        site, native_tool_effect_agent, monkeypatch,
+        _SetsTheArguments(HookEvent.PRE_TOOL_USE, 50, value))
+    gate.store.get_permission = _permitted
+
+    async with asyncio.timeout(5.0):
+        result = await dispatch()
+
+    assert not started()
+    assert result["success"] is False and "not a JSON object" in str(result["error"])
+    assert gate.asked == []
+
+
+@pytest.mark.asyncio
+@SITES
+async def test_a_dispatch_asked_about_no_json_object_never_runs_on_the_answer(
+    site, native_tool_effect_agent, monkeypatch,
+):
+    """Nellie's re-audit of #4840 at 3190810ab, finding 1, the scenario she
+    names. A hook ahead of the security hook makes the call's arguments a
+    value that is not a JSON object, on both passes, and the person approves
+    what they are shown. That grants nothing, and the call does not run. The
+    inline site refuses its dispatch gate's own decision, after one question.
+    The chat site does not carry that decision forward; its second pass asks
+    again, and the site refuses that pass's decision. On 3190810ab the inline
+    site ran the call as it stood before those hooks, on one answer about the
+    other value, and the chat site failed in the dispatch body."""
+    gate, started, dispatch, _stop, _agent = await _custom_dispatcher_at(
+        site, native_tool_effect_agent, monkeypatch,
+        _SetsTheArguments(HookEvent.PRE_SUBAGENT_CALL, 5, ["restart", "Vigil"]),
+        _SetsTheArguments(HookEvent.PRE_TOOL_USE, 5, ["restart", "Vigil"]))
+    asks = 2 if site == "chat" else 1
+
+    task = asyncio.create_task(dispatch())
+    try:
+        await gate.answer(True, count=1)
+        if asks == 2:
+            await gate.answer(True, count=2)
+        async with asyncio.timeout(5.0):
+            result = await task
+    finally:
+        task.cancel()
+
+    assert len(gate.asked) == asks
+    assert not started()
+    assert result["success"] is False and "not a JSON object" in str(result["error"])
 
 
 @pytest.mark.asyncio
