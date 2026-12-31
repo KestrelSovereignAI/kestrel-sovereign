@@ -441,6 +441,30 @@ async def test_a_fresh_threads_first_request_measures_the_fixed_cost():
     assert state.instructions_tools_tokens == whole - first
 
 
+async def test_a_first_request_after_a_tool_ran_is_not_a_measurement():
+    """The reported request may hold the tool's output."""
+    codex = _adapter_with([])
+    app = codex._client
+
+    async def events(*_args, **_kwargs):
+        handle = app.registered_handlers["item/tool/call", "thr-1"]
+        await handle({"threadId": "thr-1", "callId": "c1", "tool": "lookup", "arguments": {}})
+        for event in usage_turn(20_000):
+            yield event
+
+    async def executor(_name, _args):
+        return {"success": True, "result": "synthetic"}
+
+    app.iter_turn_events = events
+    tools = [{"type": "function", "function": {
+        "name": "lookup", "description": "Synthetic lookup",
+        "parameters": {"type": "object", "properties": {}}}}]
+    await send(codex, tools=tools, tool_executor=executor)
+    state = codex.thread_seed_state(SESSION)
+    assert state.instructions_tools_tokens is not None
+    assert state.measured_fixed_tokens is None
+
+
 async def test_a_reused_thread_does_not_measure_again():
     codex = _adapter_with(usage_turn(20_000))
     await send(codex)
@@ -616,6 +640,23 @@ async def test_the_estimate_counts_the_history_and_the_slot_as_the_plan_does(tmp
     assert seed.incoming_tokens == chat.manager.counter.count_messages(
         [{"role": "user", "content": live}])
     assert seed.retrieval_tokens > 0
+
+
+async def test_the_rows_stored_after_a_plan_are_counted_apart(tmp_path):
+    async with booted(tmp_path / "kestrel.db", str(uuid.uuid4())) as chat:
+        for query in ("Synthetic depot one.", "Synthetic depot two."):
+            await chat.turn(query)
+        await chat.plan(FOLLOW_UP)
+        signal = chat.built.history_plan
+        await chat.turn(FOLLOW_UP)
+        history = await load_context_history(
+            chat.privacy_agent.get_conversation_history, session_id=chat.session_id)
+        seed = await chat.manager.estimate_fresh_seed(
+            history, session_id=chat.session_id, query=FOLLOW_UP, plan=signal)
+        newer = [row for row in history if row["id"] > signal.last_row_id]
+        expected = chat.manager.counter.count_messages(
+            chat.manager.context_builder.format_conversation_history(history=newer))
+    assert len(newer) == 2 and seed.rows_since_plan_tokens == expected > 0
 
 
 def tool_session(steps: int = 8) -> list:
