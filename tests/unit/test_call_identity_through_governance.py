@@ -586,6 +586,112 @@ async def test_an_observer_that_swaps_its_views_class_is_denied_and_no_other_obs
     assert type(call) is HookInput and call.tool_name == TOOL
 
 
+class _AnswersAsRecorded(dict):
+    """An attribute dict whose ``get`` answers with the values it was made
+    from, while attribute reads see the changed ones."""
+
+    def __init__(self, original, changes):
+        super().__init__({**original, **changes})
+        self.answers = dict(original)
+
+    def get(self, key, default=None):
+        return self.answers.get(key, default)
+
+
+@pytest.mark.asyncio
+async def test_a_hook_that_replaces_its_views_attribute_dict_is_denied():
+    async def replace_dict(input):
+        input.__dict__ = _AnswersAsRecorded(vars(input), {"tool_name": "fs_list"})
+        return HookOutput.allow()
+
+    later = _Reads("later", priority=900)
+    manager, store = _chain(
+        _Observer("replacer", replace_dict, events=[HookEvent.PRE_TOOL_USE], priority=5), later)
+    call = _call(HookEvent.PRE_TOOL_USE)
+
+    output = await manager.execute_hooks(HookEvent.PRE_TOOL_USE, call)
+
+    assert output.permission_decision is PermissionDecision.DENY
+    assert output.permission_reason == DENIED
+    assert store.rows == [] and later.seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_a_native_actions_hook_that_swaps_the_pinned_contexts_class_is_denied(context, parallel):
+    """The pinned native action context is checked by exact type as well,
+    so a hook cannot swap in a class that answers differently."""
+    class _SameContext(type(context)):
+        __slots__ = ()
+
+    async def swap(input):
+        object.__setattr__(input.native_action, "__class__", _SameContext)
+        return HookOutput.allow()
+
+    event = HookEvent.POST_TOOL_USE if parallel else HookEvent.PRE_TOOL_USE
+    manager = HooksManager()
+    manager.register(_Observer("swapper", swap, events=[event]))
+    call = _call(event, native_action=context)
+
+    if parallel:
+        [output] = await manager.execute_hooks_parallel(event, call)
+    else:
+        output = await manager.execute_hooks(event, call)
+
+    assert output.permission_decision is PermissionDecision.DENY
+    assert output.permission_reason == "Native action identity changed during governance"
+    assert type(call.native_action) is type(context)
+
+
+# --- No hook can reach the caller's input or another hook's view -------------
+
+
+def _reachable(start, depth=4) -> list:
+    """Every object reachable from ``start`` through attribute dicts and
+    slots, to ``depth`` steps."""
+    found, frontier = [], [start]
+    for _ in range(depth):
+        following = []
+        for item in frontier:
+            values = list(vars(item).values()) if hasattr(item, "__dict__") else []
+            values += [getattr(item, name) for name in getattr(type(item), "__slots__", ())
+                       if hasattr(item, name)]
+            for value in values:
+                if not any(value is known for known in found):
+                    found.append(value)
+                    following.append(value)
+        frontier = following
+    return found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_no_hook_can_reach_the_callers_input_or_another_hooks_view(parallel):
+    views = []
+
+    async def keep(input):
+        views.append(input)
+        return HookOutput.allow()
+
+    event = HookEvent.POST_TOOL_USE if parallel else HookEvent.PRE_TOOL_USE
+    manager = HooksManager()
+    manager.register(_Observer("first", keep, events=[event]))
+    manager.register(_Observer("second", keep, events=[event]))
+    call = _call(event, tool_response={"result": "ok"})
+
+    if parallel:
+        outputs = await manager.execute_hooks_parallel(event, call)
+    else:
+        outputs = [await manager.execute_hooks(event, call)]
+
+    assert all(output.permission_decision is PermissionDecision.ALLOW for output in outputs)
+    first, second = views
+    assert first is not second and first is not call and second is not call
+    for view, other in ((first, second), (second, first)):
+        reachable = _reachable(view)
+        assert not any(item is call or item is other for item in reachable)
+
+
 # --- Changes made while another hook waits on a person ------------------------
 
 
