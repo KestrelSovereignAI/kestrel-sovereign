@@ -9,28 +9,43 @@ identical request was queued 22 ms later.
 
 The approval now answers both passes of that one dispatch, and nothing else:
 not a rewritten call, not a later call with the same key, not a call outside
-a dispatch, and not a call whose permission became DENY while the person
-decided.
+a dispatch, not a call asked on another queue, and not a call whose
+permission became DENY while the person decided. It stands in only for the
+person: the second pass still goes through the queue, so every other check,
+such as a sponsor's policy, still applies to it. An auto-approval asks nobody
+and carries nothing.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 from kestrel_sdk.hooks.base import HookEvent, HookInput
+from kestrel_sdk.spending import InferenceTariff
 
 from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
 from kestrel_sovereign.features.security.hooks import SecurityHook
-from kestrel_sovereign.features.security.permissions import PermissionLevel
+from kestrel_sovereign.features.security.permissions import (
+    SUBAGENT_DISPATCH_ACTION,
+    PermissionLevel,
+)
 from kestrel_sovereign.hooks.decision_gate import (
+    DispatchApproval,
     evaluate_blocking_decision,
     feature_dispatch_scope,
 )
 from kestrel_sovereign.hooks.manager import HooksManager
+from kestrel_sovereign.services.sponsor_dispatch import (
+    SponsorPolicy,
+    ToolAllowance,
+    sponsored_dispatch,
+)
 from kestrel_sovereign.testing.fixtures import (
     native_tool_effect_agent as native_tool_effect_agent,
 )
@@ -50,6 +65,7 @@ class _Store:
     def __init__(self):
         self.levels: dict[tuple[str, str], PermissionLevel] = {}
         self.rows: list[dict] = []
+        self.auto_approvals: list[dict] = []
 
     async def get_permission(self, feature_name, tool_name):
         return self.levels.get((feature_name, tool_name), PermissionLevel.ASK)
@@ -61,11 +77,29 @@ class _Store:
         self.rows.append(row)
         return len(self.rows)
 
+    async def log_auto_approve(self, **row):
+        self.auto_approvals.append(row)
+        return len(self.auto_approvals)
+
+
+class _AllowlistMatch:
+    """A scoped auto-approve allowlist that matches every call it is asked about."""
+
+    def __init__(self):
+        self.asked: list[dict] = []
+
+    async def evaluate(self, **call):
+        self.asked.append(call)
+        return SimpleNamespace(
+            command="restart",
+            rule=SimpleNamespace(pattern="restart*", repo_scope=None, source="test-rule"),
+        )
+
 
 class _Gate:
     """The security hook in a real hooks manager, over a real approval queue."""
 
-    def __init__(self, agent=None):
+    def __init__(self, agent=None, *, auto_approve_policy=None):
         self.store = _Store()
         self.asked: list[str] = []
 
@@ -74,6 +108,7 @@ class _Gate:
 
         self.queue = ApprovalQueue(
             on_request_added=on_added, permission_store=self.store, agent=agent,
+            auto_approve_policy=auto_approve_policy,
         )
         self.hooks = HooksManager()
         self.hooks.register(SecurityHook(self.store, self.queue, agent=agent))
@@ -103,12 +138,30 @@ def _allowed(output) -> bool:
     return evaluate_blocking_decision(output) is None
 
 
+def _sponsor_policy(*allowed: tuple[str, str]) -> SponsorPolicy:
+    """A sponsor's verified policy that allows only the ``allowed`` tools."""
+    return SponsorPolicy(
+        model="provider/model", provider_slug="provider", credential=os.urandom(32).hex(),
+        provider_context_tokens=2, tariff=InferenceTariff(2, 1, 1, 1, 0),
+        tools=tuple(ToolAllowance(feature=f, tool=t, micros=1) for f, t in allowed),
+    )
+
+
+@contextmanager
+def _sponsored(policy: SponsorPolicy):
+    """A sponsored turn. The approval queue reads only the dispatch's policy;
+    no debit is made on this path, so no debit authority is needed."""
+    with sponsored_dispatch(SimpleNamespace(), policy):
+        yield
+
+
 @pytest.mark.asyncio
 async def test_a_dispatch_approved_once_is_not_asked_about_again():
     gate = _Gate()
     async with feature_dispatch_scope():
         dispatch = await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
-        envelope = await gate.run(HookEvent.PRE_TOOL_USE)
+        async with asyncio.timeout(2.0):
+            envelope = await gate.run(HookEvent.PRE_TOOL_USE)
 
     assert _allowed(dispatch) and _allowed(envelope)
     assert len(gate.asked) == 1
@@ -237,6 +290,91 @@ async def test_a_refused_dispatch_grants_nothing():
 
     assert not _allowed(dispatch) and not _allowed(envelope)
     assert len(gate.asked) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_sponsored_dispatch_the_sponsor_never_allowed_is_refused_at_its_second_pass():
+    """A sponsor's policy is applied at the dispatch's PRE_TOOL_USE pass, not at
+    PRE_SUBAGENT_CALL. A person's approval of the dispatch stands in only for
+    the person: that pass still goes through the queue, which refuses a tool
+    the sponsor never allowed, as it does without the approval."""
+    gate = _Gate()
+    with _sponsored(_sponsor_policy()):
+        async with feature_dispatch_scope():
+            dispatch = await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+            async with asyncio.timeout(2.0):
+                envelope = await gate.run(HookEvent.PRE_TOOL_USE)
+
+    assert _allowed(dispatch)
+    assert not _allowed(envelope)
+    assert gate.store.rows[-1]["decision"] == "auto_denied"
+    assert gate.store.rows[-1]["args_summary"] == "Sponsor policy has no approved tool allowance"
+    assert len(gate.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_sponsored_dispatch_the_sponsor_allowed_is_asked_about_once():
+    """Control: with the sponsor's allowance the approval answers the second pass."""
+    gate = _Gate()
+    with _sponsored(_sponsor_policy((FEATURE, DISPATCHER))):
+        async with feature_dispatch_scope():
+            await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+            async with asyncio.timeout(2.0):
+                envelope = await gate.run(HookEvent.PRE_TOOL_USE)
+
+    assert _allowed(envelope)
+    assert gate.store.rows[-1]["user_choice"] == "approved_at_dispatch"
+    assert len(gate.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_auto_approved_dispatch_grants_nothing():
+    """An auto-approval asks nobody, so it carries nothing to the second pass.
+    That pass is resolved again, with its own auto-approve audit row, and is
+    never recorded as a person's approval."""
+    allowlist = _AllowlistMatch()
+    gate = _Gate(auto_approve_policy=allowlist)
+    async with feature_dispatch_scope():
+        async with asyncio.timeout(2.0):
+            dispatch = await gate.run(HookEvent.PRE_SUBAGENT_CALL)
+            envelope = await gate.run(HookEvent.PRE_TOOL_USE)
+
+    assert _allowed(dispatch) and _allowed(envelope)
+    assert gate.asked == []
+    assert len(allowlist.asked) == 2
+    assert len(gate.store.auto_approvals) == 2
+    assert [row["decision"] for row in gate.store.rows] == ["auto_approved", "auto_approved"]
+
+
+@pytest.mark.asyncio
+async def test_an_approval_given_on_one_queue_answers_no_other():
+    """Two agents' security hooks in one dispatch scope: the approval one
+    agent's queue took is not an answer to the other's question."""
+    first, second = _Gate(), _Gate()
+    async with feature_dispatch_scope():
+        await first.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+        envelope = await second.run_answered(HookEvent.PRE_TOOL_USE, False)
+
+    assert not _allowed(envelope)
+    assert len(second.asked) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given_for", ["another queue", "another call", "a dispatch gate"])
+async def test_the_queue_takes_a_dispatch_approval_only_for_its_own_call(given_for):
+    gate = _Gate()
+    approval = DispatchApproval(gate.queue, FEATURE, DISPATCHER, dict(ARGS))
+    request = {"feature_name": FEATURE, "tool_name": DISPATCHER, "tool_args": dict(ARGS)}
+    if given_for == "another queue":
+        approval = DispatchApproval(_Gate().queue, FEATURE, DISPATCHER, dict(ARGS))
+    elif given_for == "another call":
+        request["tool_args"] = {**ARGS, "task": "restart every agent"}
+    else:
+        request["audit_action"] = SUBAGENT_DISPATCH_ACTION
+
+    with pytest.raises(ValueError, match="approved_at_dispatch"):
+        await gate.queue.request_approval(**request, approved_at_dispatch=approval)
+    assert gate.asked == [] and gate.store.rows == []
 
 
 # --- Wiring: both orchestrator dispatch sites bind their two passes ---------

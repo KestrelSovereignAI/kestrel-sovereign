@@ -158,11 +158,12 @@ class SecurityHook(Hook):
         )
 
         # A dispatch's PRE_TOOL_USE pass repeats the question its
-        # PRE_SUBAGENT_CALL pass asked. Taken here, before the level is read,
+        # PRE_SUBAGENT_CALL pass asked. Taken by this pass whatever the level,
         # so a grant never outlives the pass it was made for (#4821).
         approved_at_dispatch = (
-            input.hook_event_name == HookEvent.PRE_TOOL_USE.value
-            and take_dispatch_approval(feature_name, tool_name, input.tool_input)
+            take_dispatch_approval(self.approval_queue, feature_name, tool_name, input.tool_input)
+            if input.hook_event_name == HookEvent.PRE_TOOL_USE.value
+            else None
         )
 
         audit_evidence = None
@@ -232,29 +233,6 @@ class SecurityHook(Hook):
             # caller (code_edit, compute, keys, reflection.*) was missing
             # it, so the responsibility moved into the queue where every
             # caller benefits.
-            if approved_at_dispatch:
-                # The person approved this very call at the dispatch gate a
-                # moment ago (#4821); asking again put an identical second
-                # request in front of them. A DENY set while they decided
-                # still denies above: only an ask is answered here.
-                row_id = await self.permission_store.log_decision(
-                    feature_name=feature_name,
-                    tool_name=tool_name,
-                    action=audit_action,
-                    decision="user_approved",
-                    user_choice="approved_at_dispatch",
-                    args_summary=args_summary,
-                )
-                if audit_evidence is not None:
-                    audit_evidence.row_id = row_id
-                logger.info(
-                    "Approved at dispatch: %s.%s was approved at its "
-                    "PRE_SUBAGENT_CALL gate; not asking again",
-                    feature_name,
-                    tool_name,
-                )
-                return HookOutput.allow(f"User approved at dispatch: {feature_name}.{tool_name}")
-
             logger.info(f"Requesting approval: {feature_name}.{tool_name}")
 
             # A non-interactive caller (e.g. a scheduler tick) has no human to
@@ -284,6 +262,10 @@ class SecurityHook(Hook):
                 # added for (#3107 review round 2 fixed one door, not both).
                 audit_action=audit_action,
                 **({'native_action': input.native_action} if input.native_action is not None else {}),
+                # A person approved this very call at its dispatch gate a
+                # moment ago (#4821). The queue still applies every check it
+                # applies to any request, and skips only asking them again.
+                **({"approved_at_dispatch": approved_at_dispatch} if approved_at_dispatch is not None else {}),
             )
 
             if not approved:
@@ -343,8 +325,12 @@ class SecurityHook(Hook):
                 return HookOutput.deny(denial.refusal(f"{feature_name}.{tool_name}"))
 
             logger.info(f"User approved ({scope}): {feature_name}.{tool_name}")
-            if input.hook_event_name == HookEvent.PRE_SUBAGENT_CALL.value:
-                grant_dispatch_approval(feature_name, tool_name, input.tool_input)
+            # Only a person's ``once`` answers the dispatch's second pass. An
+            # auto-approval asks nobody, and the second pass resolves it again
+            # with its own audit row; "session" and "always" were saved as
+            # ALLOW before the answer was released (#4821).
+            if input.hook_event_name == HookEvent.PRE_SUBAGENT_CALL.value and scope == "once":
+                grant_dispatch_approval(self.approval_queue, feature_name, tool_name, input.tool_input)
             return HookOutput.allow(f"User approved: {scope}")
 
         # Fallback: allow

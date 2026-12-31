@@ -625,11 +625,12 @@ class ComputeFeature(Feature):
                     )
 
                     denial = classify_denial(scope)
-                    # REJECTED is final. Only a refusal somebody decided
-                    # earns it: a request nobody answered, one withdrawn
-                    # because its turn was stopped, or one cancelled leaves
-                    # the script PENDING_REVIEW, to be asked about again
-                    # (#4821).
+                    # Only a refusal somebody decided records REJECTED: a
+                    # request nobody answered, one withdrawn because its
+                    # turn was stopped, or one cancelled leaves the script
+                    # PENDING_REVIEW, to be asked about again (#4821).
+                    # REJECTED is not final on the hook path today:
+                    # ComputeSecurityHook resets it on the next run (#4845).
                     if not denial.undecided:
                         script.state = ScriptState.REJECTED
                     if denial.is_user_denial:

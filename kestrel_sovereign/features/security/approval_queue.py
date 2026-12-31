@@ -18,7 +18,7 @@ from uuid import uuid4
 from copy import deepcopy
 from kestrel_sdk.tools import NativeActionContext
 from kestrel_sovereign.turn_scope import turn_scoped
-from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence
+from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence, DispatchApproval
 from kestrel_sovereign.tools.native_action import snapshot_action_context
 
 from kestrel_sovereign.execution_custody import (
@@ -524,6 +524,7 @@ class ApprovalQueue:
         audit_evidence: ApprovalAuditEvidence | None = None,
         sovereign_once: bool = False,
         on_behalf_of: tuple[object, str] | None = None,
+        approved_at_dispatch: DispatchApproval | None = None,
     ) -> tuple[bool, str]:
         """
         Queue a request and wait for user decision.
@@ -566,6 +567,16 @@ class ApprovalQueue:
                 row naming that row. A declaration that does not bind grants
                 nothing and asks. Combining it with ``sovereign_once`` or a
                 ``native_action`` raises ``ValueError``.
+            approved_at_dispatch: the ``once`` approval a person gave this
+                very call at its feature dispatch's PRE_SUBAGENT_CALL gate
+                (#4821). Every check below runs as for any request: the
+                Sovereign check, the sponsor policy, an explicit DENY, the
+                auto paths and the no-approver guard. Only raising a second
+                request and waiting on a person is skipped; the call is then
+                approved ``once``, after a ``user_approved`` audit row whose
+                choice is ``approved_at_dispatch``. It answers only an
+                ordinary ``tool_execution`` request for its own call on this
+                queue; anything else raises ``ValueError``.
 
         Returns:
             Tuple of (approved: bool, scope: str)
@@ -588,6 +599,17 @@ class ApprovalQueue:
             raise ValueError(
                 "on_behalf_of cannot be combined with sovereign_once or native_action: "
                 "a tool's grant never resolves a Sovereign decision or a native action"
+            )
+        if approved_at_dispatch is not None and (
+            sovereign_once
+            or on_behalf_of is not None
+            or native_action is not None
+            or audit_action != "tool_execution"
+            or not approved_at_dispatch.answers(self, feature_name, tool_name, tool_args)
+        ):
+            raise ValueError(
+                "approved_at_dispatch answers only the ordinary tool_execution "
+                "request for the call it was given for, on the queue that asked"
             )
 
         # Only a turn its caller wrote may put a decision before the
@@ -866,6 +888,31 @@ class ApprovalQueue:
                 "auto-approve ASK-level tools",
             )
             return (False, "no_approver")
+
+        if approved_at_dispatch is not None:
+            # A person approved this very call at its dispatch gate a moment
+            # ago (#4821). Every check above ran as for any request; only a
+            # second request, and the wait on that person, are skipped. The
+            # row is written before returning, so the call never runs
+            # unaudited. A turn stopped since then sends nothing: the
+            # dispatched subagent checks Stop before its first request.
+            if self._permission_store is not None:
+                row_id = await self._permission_store.log_decision(
+                    feature_name=feature_name,
+                    tool_name=tool_name,
+                    action=audit_action,
+                    decision="user_approved",
+                    user_choice="approved_at_dispatch",
+                    args_summary=summarize_args(tool_args, audit_action=audit_action),
+                )
+                if audit_evidence is not None:
+                    audit_evidence.row_id = row_id
+            logger.info(
+                "ApprovalQueue: %s.%s was approved at its dispatch gate; not asking again",
+                feature_name,
+                tool_name,
+            )
+            return (True, "once")
 
         from kestrel_sovereign.agent.invocation import (
             approval_answered_since,

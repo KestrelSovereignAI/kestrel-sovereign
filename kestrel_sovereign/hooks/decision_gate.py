@@ -32,9 +32,10 @@ if TYPE_CHECKING:
     from kestrel_sovereign.constitution.grants import GrantResolution
 
 __all__ = [
-    "ApprovalAuditEvidence", "BlockedDecision", "begin_host_approval", "decided_tool_input",
-    "evaluate_blocking_decision", "feature_dispatch_scope", "grant_dispatch_approval",
-    "host_approval_scope", "take_dispatch_approval", "take_host_approval",
+    "ApprovalAuditEvidence", "BlockedDecision", "DispatchApproval", "begin_host_approval",
+    "decided_tool_input", "evaluate_blocking_decision", "feature_dispatch_scope",
+    "grant_dispatch_approval", "host_approval_scope", "take_dispatch_approval",
+    "take_host_approval",
 ]
 
 
@@ -86,12 +87,33 @@ def take_host_approval(queue, tool_name: str) -> ApprovalAuditEvidence | None:
     return decision
 
 
+@dataclass(frozen=True)
+class DispatchApproval:
+    """A person's ``once`` approval of one dispatch at its PRE_SUBAGENT_CALL (#4821).
+
+    Bound to the approval queue that asked and to the exact call. The
+    dispatch's PRE_TOOL_USE pass hands it to that queue, which runs every
+    check it runs for any request and skips only the second human wait.
+    """
+
+    queue: Any
+    feature_name: str
+    tool_name: str
+    tool_input: Any
+
+    def answers(self, queue: Any, feature_name: str, tool_name: str, tool_input: Any) -> bool:
+        """Whether this approval is for this call, asked on this queue."""
+        return self.queue is queue and (
+            self.feature_name, self.tool_name, self.tool_input,
+        ) == (feature_name, tool_name, tool_input or {})
+
+
 @dataclass
 class _DispatchApproval:
     active: bool = True
-    #: ``(feature, tool, arguments)`` a person approved at this dispatch's
-    #: PRE_SUBAGENT_CALL, until its PRE_TOOL_USE pass takes it.
-    granted: tuple[str, str, Any] | None = None
+    #: The approval a person gave at this dispatch's PRE_SUBAGENT_CALL,
+    #: until its PRE_TOOL_USE pass takes it.
+    granted: DispatchApproval | None = None
 
 
 _dispatch_approval: ContextVar[_DispatchApproval | None] = ContextVar(
@@ -112,7 +134,10 @@ async def feature_dispatch_scope():
 
     The scope carries a person's approval from the first pass to the second
     pass of this dispatch only. Every other dispatch, and every call the
-    dispatched subagent makes, asks on its own.
+    dispatched subagent makes, asks on its own. The second pass still goes
+    through the approval queue, so every check other than the person's
+    answer runs on it, as on any request: a sponsor policy, for one, is
+    applied only to that pass.
     """
     trace = _DispatchApproval()
     token = _dispatch_approval.set(trace)
@@ -123,28 +148,31 @@ async def feature_dispatch_scope():
         _dispatch_approval.reset(token)
 
 
-def grant_dispatch_approval(feature_name: str, tool_name: str, tool_input: Any) -> bool:
-    """Record a person's approval of this dispatch's PRE_SUBAGENT_CALL ask."""
+def grant_dispatch_approval(queue: Any, feature_name: str, tool_name: str, tool_input: Any) -> bool:
+    """Record a person's ``once`` approval of this dispatch's PRE_SUBAGENT_CALL ask on ``queue``."""
     trace = _dispatch_approval.get()
     if trace is None or not trace.active:
         return False
-    trace.granted = (feature_name, tool_name, deepcopy(tool_input))
+    trace.granted = DispatchApproval(queue, feature_name, tool_name, deepcopy(tool_input or {}))
     return True
 
 
-def take_dispatch_approval(feature_name: str, tool_name: str, tool_input: Any) -> bool:
-    """Whether this PRE_TOOL_USE pass is the one a person already approved.
+def take_dispatch_approval(
+    queue: Any, feature_name: str, tool_name: str, tool_input: Any,
+) -> DispatchApproval | None:
+    """The approval a person already gave this PRE_TOOL_USE pass's call, if any.
 
     Single use, and taken by the first PRE_TOOL_USE pass after the grant,
     match or not: the dispatch's own pass comes before its subagent runs,
     so no later call can find the grant. Arguments rewritten between the two
-    passes do not match, and the call is asked about again.
+    passes do not match, nor does a pass asking another queue, and the call
+    is asked about again.
     """
     trace = _dispatch_approval.get()
     if trace is None or not trace.active or trace.granted is None:
-        return False
+        return None
     granted, trace.granted = trace.granted, None
-    return granted == (feature_name, tool_name, tool_input)
+    return granted if granted.answers(queue, feature_name, tool_name, tool_input) else None
 
 
 @dataclass(frozen=True)
