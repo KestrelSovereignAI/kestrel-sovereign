@@ -35,8 +35,8 @@ if TYPE_CHECKING:
 __all__ = [
     "ApprovalAuditEvidence", "BlockedDecision", "DispatchApproval", "begin_host_approval",
     "decided_tool_input", "dispatch_approval_refusal", "evaluate_blocking_decision",
-    "feature_dispatch_scope", "grant_dispatch_approval", "hook_call_names",
-    "host_approval_scope", "same_arguments", "take_dispatch_approval", "take_host_approval",
+    "feature_dispatch_scope", "grant_dispatch_approval", "host_approval_scope",
+    "same_arguments", "security_call_names", "take_dispatch_approval", "take_host_approval",
 ]
 
 
@@ -88,14 +88,14 @@ def take_host_approval(queue, tool_name: str) -> ApprovalAuditEvidence | None:
     return decision
 
 
-def hook_call_names(hook_input: Any) -> tuple[str, str]:
-    """The feature and tool a hook pass is deciding about, as the security hook names them.
+def security_call_names(feature_name: str | None, tool_name: str | None) -> tuple[str, str]:
+    """The feature and tool of a call, as the security hook names them.
 
     The security hook keys its permission read, its approval request and a
     dispatch approval on these names, so anything that matches a call
-    against that approval must read the call the same way (#4821).
+    against that approval must name the call the same way (#4821).
     """
-    return hook_input.feature_name or "unknown", hook_input.tool_name or "unknown"
+    return feature_name or "unknown", tool_name or "unknown"
 
 
 def same_arguments(left: Any, right: Any) -> bool:
@@ -228,7 +228,9 @@ def take_dispatch_approval(
     return granted
 
 
-def dispatch_approval_refusal(hook_input: Any, hook_output: Any) -> BlockedDecision | None:
+def dispatch_approval_refusal(
+    hook_input: Any, hook_output: Any, *, feature_name: str | None, tool_name: str | None,
+) -> BlockedDecision | None:
     """Refuse a dispatch whose arguments changed after its pass took the person's approval.
 
     Call once the dispatch's PRE_TOOL_USE chain has allowed it, before it
@@ -242,12 +244,15 @@ def dispatch_approval_refusal(hook_input: Any, hook_output: Any) -> BlockedDecis
     tool that reaches this check first in the dispatch's task, such as one a
     later hook in the dispatch's chain runs, is not the call the person
     approved: it gets ``None`` and leaves the approval for the dispatch's own
-    check.
+    check. ``feature_name`` and ``tool_name`` name the call that will run,
+    and come from the caller, never from ``hook_input``: a hook is handed the
+    caller's ``HookInput`` and may rename it, which must not move the call
+    out of this check.
     """
     trace = _dispatch_approval.get()
     if trace is None or trace.taken is None or trace.taken.task is not asyncio.current_task():
         return None
-    if (trace.taken.feature_name, trace.taken.tool_name) != hook_call_names(hook_input):
+    if (trace.taken.feature_name, trace.taken.tool_name) != security_call_names(feature_name, tool_name):
         return None
     taken, trace.taken = trace.taken, None
     if same_arguments(taken.tool_input, decided_tool_input(hook_input, hook_output) or {}):

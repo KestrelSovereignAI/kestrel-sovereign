@@ -1644,7 +1644,9 @@ class OrchestratorEngineMixin:
         # approved, whatever a later hook rewrote (#4821).
         blocked = (
             evaluate_blocking_decision(hook_output)
-            or dispatch_approval_refusal(hook_input, hook_output)
+            or dispatch_approval_refusal(
+                hook_input, hook_output, feature_name=feature_name, tool_name=tool_name,
+            )
         )
         if blocked is not None:
             logging.info(
@@ -2759,7 +2761,9 @@ class OrchestratorEngineMixin:
         # answered runs only with the arguments they approved (#4821).
         inner_blocked = (
             evaluate_blocking_decision(inner_pre_output)
-            or dispatch_approval_refusal(inner_pre, inner_pre_output)
+            or dispatch_approval_refusal(
+                inner_pre, inner_pre_output, feature_name=feature_name, tool_name=tool_name,
+            )
         )
         if inner_blocked is not None:
             # The breadcrumb and the completion hook both report what this

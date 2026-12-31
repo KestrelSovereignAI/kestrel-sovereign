@@ -13,7 +13,7 @@ from kestrel_sdk.hooks.base import Hook, HookEvent, HookInput, HookOutput
 from kestrel_sovereign.hooks.decision_gate import (
     begin_host_approval,
     grant_dispatch_approval,
-    hook_call_names,
+    security_call_names,
     take_dispatch_approval,
 )
 from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
@@ -137,7 +137,7 @@ class SecurityHook(Hook):
         Returns:
             HookOutput with permission decision
         """
-        feature_name, tool_name = hook_call_names(input)
+        feature_name, tool_name = security_call_names(input.feature_name, input.tool_name)
 
         logger.debug(f"Security check: {feature_name}.{tool_name}")
 
