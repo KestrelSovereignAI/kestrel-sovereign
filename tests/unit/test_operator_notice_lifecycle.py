@@ -21,7 +21,7 @@ entry points against a real ``OperatorSignalProducer`` and a real SQLite
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -214,6 +214,7 @@ def _turn_agent(
         _privacy_mode=SimpleNamespace(value="NORMAL"),
         _session_briefed=False,
         _maybe_compact_codex_thread=AsyncMock(),
+        _note_codex_history_plan=MagicMock(),
         _get_governing_constitution=AsyncMock(return_value="constitution"),
         _assemble_post_build_system_prompt=(
             lambda system_prompt, _context, *, user_prompt: system_prompt

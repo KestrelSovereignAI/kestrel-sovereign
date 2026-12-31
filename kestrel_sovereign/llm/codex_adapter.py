@@ -112,6 +112,7 @@ from .codex_reasoning import (
     read_codex_model_list,
     reasoning_capability_from_models,
 )
+from .codex_thread_seed import CodexSeedLedger, CodexSeedState
 from .continuation_store import ContinuationStore, InMemoryContinuationStore
 from .gpt5_overlay import prepend_gpt5_overlay
 from .generation_gate import UnfinishedAfterInlineToolsError
@@ -1128,6 +1129,9 @@ class CodexAdapter(LLMAdapter):
         # ``/context-status`` via ``get_thread_occupancy`` so a low per-turn
         # reading can't masquerade as a low context.
         self._last_thread_usage: Dict[str, Dict[str, Optional[int]]] = {}
+        # #4800: how each session's thread was seeded, for the pre-turn
+        # check that may reset a thread by reseeding alone.
+        self._seeds = CodexSeedLedger()
         # Per-session lock for ``_ensure_thread`` lookup-or-create — two
         # concurrent first calls on the same session_id would otherwise
         # both call thread/start and race to overwrite the cache,
@@ -1776,7 +1780,7 @@ class CodexAdapter(LLMAdapter):
                     session_id, cached_fp, fingerprint,
                 )
                 # Cached thread no longer matches; drop it.
-                self.reset_thread(session_id)
+                self._drop_session_thread(session_id)
             # cwd is already resolved (and locked into the fingerprint)
             # at the top of _ensure_thread — reuse it so the value sent
             # to thread/start matches the value in the fingerprint
@@ -2023,7 +2027,7 @@ class CodexAdapter(LLMAdapter):
         self,
         session_id: Optional[str],
         token_usage: Optional[Dict[str, Any]],
-    ) -> None:
+    ) -> Optional[int]:
         """Record codex's TRUE server-side thread occupancy for a session.
 
         On openai:plan, Kestrel sends only the incremental turn while codex
@@ -2038,10 +2042,11 @@ class CodexAdapter(LLMAdapter):
         session so ``/context-status`` can report the real number.
 
         Best-effort: missing/unparseable fields leave the prior snapshot
-        intact and never raise into the turn pipeline.
+        intact and never raise into the turn pipeline. Returns the input
+        tokens recorded, or None when nothing was.
         """
         if not session_id or not isinstance(token_usage, dict):
-            return
+            return None
         # Codex's wire format isn't stable across versions/spellings; accept
         # camelCase and snake_case for the ``last`` block and its fields,
         # mirroring the defensive probing the discovered-cap path uses.
@@ -2052,7 +2057,7 @@ class CodexAdapter(LLMAdapter):
             or {}
         )
         if not isinstance(last, dict):
-            return
+            return None
 
         def _pos_int(value: Any) -> Optional[int]:
             # ``bool`` is an int subclass — reject so a stray flag isn't
@@ -2074,7 +2079,7 @@ class CodexAdapter(LLMAdapter):
             last, "inputTokens", "input_tokens", "totalTokens", "total_tokens"
         )
         if used is None:
-            return
+            return None
         window = _first_field(
             token_usage, "modelContextWindow", "model_context_window"
         )
@@ -2082,6 +2087,7 @@ class CodexAdapter(LLMAdapter):
             "used_tokens": used,
             "window_tokens": window,
         }
+        return used
 
     def _thread_usage_map(self) -> Dict[str, Dict[str, Optional[int]]]:
         """Lazy-safe accessor for the per-session occupancy cache.
@@ -2111,7 +2117,27 @@ class CodexAdapter(LLMAdapter):
         if session_id:
             self._thread_usage_map().pop(session_id, None)
 
-    def reset_thread(self, session_id: Optional[str]) -> bool:
+    def _drop_session_thread(self, session_id: Optional[str]) -> bool:
+        """Drop a session's cached codex thread and its occupancy.
+
+        The adapter drops a thread for its own reasons (a changed thread
+        configuration, a poisoned or unsubmitted turn). That is not a
+        compaction: the next thread is seeded from the same history, so the
+        session's seed record keeps its reseed marker, forced compaction and
+        recorded plan (#4800). Returns True if a thread was cached.
+        """
+        if not session_id:
+            return False
+        thread = self._session_threads.pop(session_id, None)
+        if thread is not None:
+            self._thread_models.pop(thread[0], None)
+        self._forget_thread_usage(session_id)
+        self._seeds.thread_dropped(session_id)
+        return thread is not None
+
+    def reset_thread(
+        self, session_id: Optional[str], *, reseeded_estimate: Optional[int] = None,
+    ) -> bool:
         """Drop the cached codex thread (and its occupancy) for a session so
         the NEXT turn starts a fresh ``thread/start``.
 
@@ -2125,15 +2151,15 @@ class CodexAdapter(LLMAdapter):
         2): Kestrel decides WHEN to compact and WHAT survives, rather than
         codex auto-compacting opaquely server-side.
 
-        Returns True if a thread was actually cached for the session.
+        ``reseeded_estimate`` marks a reset without compaction (#4800): the
+        pre-turn check estimated the fresh seed at that many tokens and reset
+        the thread alone. Without it the reset follows a compaction, which
+        clears the session's seed record. Returns True if a thread was
+        actually cached for the session.
         """
-        if not session_id:
-            return False
-        thread = self._session_threads.pop(session_id, None)
-        if thread is not None:
-            self._thread_models.pop(thread[0], None)
-        self._forget_thread_usage(session_id)
-        return thread is not None
+        dropped = self._drop_session_thread(session_id)
+        self._seeds.reset(session_id, reseeded_estimate=reseeded_estimate)
+        return dropped
 
     def get_thread_occupancy(
         self, session_id: Optional[str],
@@ -2155,6 +2181,55 @@ class CodexAdapter(LLMAdapter):
             "used_tokens": used,
             "window_tokens": window,
             "occupancy_percent": pct,
+        }
+
+    def note_history_plan(
+        self, session_id: Optional[str], plan: Any, *, served: bool = False,
+    ) -> None:
+        """Hold the history plan of the turn about to be sent (#4800).
+
+        ``plan`` is the turn's ``ContextResult.history_plan`` (None when the
+        planner recorded none). Once Codex accepts the turn it is recorded
+        with the thread the turn reached, for the next pre-turn check. With
+        ``served`` it is that plan as the attempt being prepared renders it,
+        and replaces the turn's plan until Codex accepts the turn.
+        """
+        self._seeds.note_plan(session_id, plan, served=served)
+
+    def thread_seed_state(self, session_id: str) -> CodexSeedState:
+        """How the session's current thread was seeded (#4800)."""
+        cached = self._session_threads.get(session_id)
+        return self._seeds.state(session_id, cached[0] if cached else None)
+
+    def _fresh_thread_counts(
+        self, selected_model: Optional[str], instructions: Optional[str],
+        dynamic_tools: Optional[List[Dict[str, Any]]], turn_input: Any,
+        developer: Optional[str],
+    ) -> Dict[str, Optional[int]]:
+        """Kestrel's counts of a fresh thread's first request (#4800).
+
+        ``first_input_tokens`` is the turn text, which the measured fixed cost
+        subtracts from the request's input tokens; ``instructions_tools_tokens``
+        is the rest of the counted request, the thread's instructions and tool
+        schemas, which the default fixed cost adds to the Codex base. They
+        split one count of the request, so the measured and the default fixed
+        cost cover the same parts of it (rv-4800-3 item 3). Both are None when
+        no live model names the counter.
+        """
+        if not selected_model:
+            return {"instructions_tools_tokens": None, "first_input_tokens": None}
+        from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
+        from kestrel_sovereign.agent.token_counter import get_token_counter
+
+        counter = get_token_counter(f"openai:plan/{selected_model}")
+        request = counter.count_rendered_messages(
+            self._turn_budget_messages(instructions, turn_input, developer))
+        first_input = counter.count_rendered_messages(
+            self._turn_budget_messages(None, turn_input, developer))
+        return {
+            "instructions_tools_tokens": (
+                request - first_input + _count_tool_schema_tokens(counter, dynamic_tools)),
+            "first_input_tokens": first_input,
         }
 
     # Notification methods (codex sends these on the wire after a turn
@@ -3050,7 +3125,7 @@ class CodexAdapter(LLMAdapter):
         """
         cached = self._session_threads.get(session_id) if session_id else None
         if fresh and cached and cached[0] == thread_id:
-            self.reset_thread(session_id)
+            self._drop_session_thread(session_id)
 
     async def _run_turn(
         self, model: str, messages: List[Dict[str, Any]],
@@ -3196,6 +3271,14 @@ class CodexAdapter(LLMAdapter):
             turn_input = _build_turn_input(input_messages, fresh_thread=fresh)
             lock = self._thread_locks.setdefault(thread_id, asyncio.Lock())
             await _acquire_thread_turn_lock(lock, cancel_token)
+
+        if fresh and session_id:
+            self._seeds.thread_started(
+                session_id, thread_id, **self._fresh_thread_counts(
+                    turn_settings.selected_model or self._thread_models.get(thread_id),
+                    instructions, dyn, turn_input, turn_developer_instructions,
+                ),
+            )
 
         # Per-turn record of every inline-executed tool call. Surfaced
         # on the final LLMResponse so the orchestrator can render
@@ -3350,6 +3433,7 @@ class CodexAdapter(LLMAdapter):
                 refusal = codex_turn_items_refusal(turn_start_response.get("turn"))
                 if refusal is not None:
                     raise refusal
+            self._seeds.turn_submitted(session_id, thread_id)
 
             text_parts: List[str] = []
             final_text: Optional[str] = None
@@ -3423,9 +3507,13 @@ class CodexAdapter(LLMAdapter):
                         # accepted-method set + both wire spellings, so a host
                         # emitting ``thread/token_usage/updated`` isn't silently
                         # left with ``codex_thread: null`` in /context-status.
-                        self._record_thread_occupancy(
+                        used = self._record_thread_occupancy(
                             session_id,
                             p.get("tokenUsage") or p.get("token_usage") or {},
+                        )
+                        self._seeds.usage_observed(
+                            session_id, thread_id, used,
+                            inline_tools_ran=bool(executed_log),
                         )
                     if method == "item/agentMessage/delta":
                         delta = p.get("delta") or ""
@@ -3682,7 +3770,7 @@ class CodexAdapter(LLMAdapter):
             # empty-string session_ids never write to ``_session_threads``,
             # so resetting them is a no-op but also signals intent.
             if session_id and poisoned_turn:
-                self.reset_thread(session_id)
+                self._drop_session_thread(session_id)
             raise
         except BaseException as error:
             # The caller abandoned the turn before the app-server ended it:
@@ -3698,7 +3786,7 @@ class CodexAdapter(LLMAdapter):
             if session_id and not turn_ended and (
                     isinstance(error, (asyncio.CancelledError, GeneratorExit, CodexProtocolRefusal))
                     or is_host_control_error(error)):
-                self.reset_thread(session_id)
+                self._drop_session_thread(session_id)
             raise
         finally:
             unwind_error = sys.exception()
@@ -3751,7 +3839,7 @@ class CodexAdapter(LLMAdapter):
                     and not is_tool_execution_terminal_error(unwind_error)
                 )
                 if session_id and not turn_ended and (refusal is not None or failed_start_after_tool):
-                    self.reset_thread(session_id)
+                    self._drop_session_thread(session_id)
                 if refusal is not None:
                     if isinstance(refusal, CodexNativeItemRefusal):
                         try:
@@ -3958,7 +4046,7 @@ class CodexAdapter(LLMAdapter):
                 # empty-string id (treated as sessionless upstream)
                 # doesn't trigger a spurious pop attempt.
                 if session_id:
-                    self.reset_thread(session_id)
+                    self._drop_session_thread(session_id)
                 wait_s = _codex_retry_wait_seconds()
                 logger.warning(
                     "codex idle-timeout under cap with zero events; "

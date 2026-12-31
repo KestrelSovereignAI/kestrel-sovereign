@@ -29,6 +29,7 @@ from kestrel_sovereign.prompt_templates import user_prompt_template
 from kestrel_sovereign.security.input_guardrails import append_security_addendum, wrap_user_input
 from kestrel_sovereign.storage.db.interface import DatabaseError
 
+from .codex_reseed import FreshSeedEstimate, SeedEstimateUnavailable
 from .context_builder import ContextBuilder, _count_tool_schema_tokens
 from .context_stages import (
     ClippedQuestion,
@@ -37,6 +38,7 @@ from .context_stages import (
     ContextBuildPlan,
     ContextSectionPlan,
     EPHEMERAL_NOTICE,
+    HistoryPlanSignal,
     PinnedSummary,
     SectionDestination,
     SectionResult,
@@ -50,12 +52,14 @@ from .context_stages import (
     emit_content_for_msg,
     finalize_section,
     fit_latest_reply,
+    history_plan_signal,
     latest_exchange,
     loaded_without_user,
     microcompact_tool_results,
     opens_exchange,
     partial_tool_exchange,
     prune_around_pinned_summary,
+    rows_not_sent_whole,
     settle_opening,
     warn_history_without_user_dropped,
 )
@@ -278,6 +282,9 @@ class ContextResult:
     budget_model: Optional[str] = None
     budgeted_plan_model: Optional[str] = None
     prompt_preamble: Optional[PromptPreamble] = None
+    # What the plan did with the loaded history. The turn hands it to a Codex
+    # thread's record, where the next pre-turn check reads it (#4800).
+    history_plan: Optional[HistoryPlanSignal] = None
 
 
 class ContextManager:
@@ -589,6 +596,41 @@ class ContextManager:
         result.budgeted_plan_model = budgeted_plan_model
         return result
 
+    def _planning_budget(
+        self,
+        message_count: int,
+        *,
+        mandatory_system_tokens: int,
+        tools_tokens: int,
+        window_is_estimated: bool = False,
+    ) -> TokenBudget:
+        """The budget a plan for ``message_count`` loaded rows is sized with.
+
+        The planner's own, and the one the Codex reseed check sizes the next
+        plan's history allocation with (#4800, rv-4800-4).
+        """
+        candidate = create_budget(
+            self.model,
+            message_count,
+            elastic=True,
+            mandatory_system_tokens=mandatory_system_tokens,
+            estimated_payload_floor=(
+                mandatory_system_tokens + tools_tokens if window_is_estimated else 0),
+        )
+        if mandatory_system_tokens + tools_tokens > candidate.total_budget:
+            raise DegradedModeError(
+                mandatory_system_tokens,
+                candidate.total_budget,
+                self.model,
+                detail=(
+                    "mandatory governance floor and tool schemas do not fit "
+                    f"the model payload budget ({mandatory_system_tokens} + "
+                    f"{tools_tokens} > {candidate.total_budget} tokens)"
+                ),
+            )
+        candidate.reserve_external(tools_tokens)
+        return candidate
+
     async def build_context_plan(
         self,
         query: str,
@@ -736,26 +778,12 @@ class ContextManager:
         legacy_system_render = None
 
         def tool_aware_budget(mandatory_floor: int):
-            candidate = create_budget(
-                self.model,
+            return self._planning_budget(
                 message_count,
-                elastic=True,
                 mandatory_system_tokens=mandatory_floor,
-                estimated_payload_floor=mandatory_floor + tools_tokens if window_is_estimated else 0,
+                tools_tokens=tools_tokens,
+                window_is_estimated=window_is_estimated,
             )
-            if mandatory_floor + tools_tokens > candidate.total_budget:
-                raise DegradedModeError(
-                    mandatory_floor,
-                    candidate.total_budget,
-                    self.model,
-                    detail=(
-                        "mandatory governance floor and tool schemas do not fit "
-                        f"the model payload budget ({mandatory_floor} + "
-                        f"{tools_tokens} > {candidate.total_budget} tokens)"
-                    ),
-                )
-            candidate.reserve_external(tools_tokens)
-            return candidate
 
         mandatory_system_tokens = self._measure_mandatory_system_tokens(
             constitution,
@@ -1240,6 +1268,22 @@ class ContextManager:
             },
         )
 
+        # On a window it could only estimate (whose history budget may also be
+        # left to the serving attempt), this plan cannot say whether a fresh
+        # thread gets it all.
+        window_known = not window_is_estimated and self.counter.resolved_context_limit() is not None
+        history_plan = None if not window_known else history_plan_signal(
+            history, assembly.formatted_history, omitted_at_load=omitted_at_load,
+            history_tokens=history_tokens, history_allocation=budget.history,
+            pinned_summary_from_history=(
+                assembly.pinned_summary.from_history
+                if assembly.pinned_summary is not None else 0),
+            message_count=message_count,
+            mandatory_system_tokens=budget.mandatory_system_tokens,
+            tools_tokens=tools_tokens,
+            budget_model=self.model,
+        )
+
         pruned_span = compute_pruned_span(
             history, assembly.formatted_history, self.counter.count)
         salvage_requirement = None
@@ -1353,6 +1397,7 @@ class ContextManager:
                 for section in sections.values()
             ),
             microcompacted_tool_results=microcompact_savings,
+            history_plan=history_plan,
         )
 
     async def _commit_and_render_plan(
@@ -1484,6 +1529,7 @@ class ContextManager:
             semantic_recall_dependencies=ContextManager._semantic_recall_dependencies(
                 plan
             ),
+            history_plan=plan.history_plan,
         )
 
     @staticmethod
@@ -2967,6 +3013,93 @@ class ContextManager:
         return await self.conversation_manager.compact_session(
             llm_service, self.counter, preserve_recent, force, session_id=session_id,
             attribution_session_id=attribution_session_id,
+        )
+
+    async def estimate_fresh_seed(
+        self,
+        history: List[Dict],
+        *,
+        session_id: Optional[str],
+        query: Optional[str],
+        plan: Optional[HistoryPlanSignal],
+    ) -> FreshSeedEstimate:
+        """What a fresh Codex thread seeded from ``history`` would carry (#4800).
+
+        ``history`` is the turn's own load (``load_context_history``). Its rows
+        are formatted and counted as the planner sends them, stale tool
+        results cleared and without the context they were first sent with
+        (#4795), and the pinned summary is read as the planner reads it
+        (#4797). The incoming message and the
+        ceiling of the turn's retrieval budget count too: the fresh thread
+        carries both. ``plan`` is the planner's last recorded signal. With
+        one, the history allocation the reseed turn will plan with is sized
+        too, by the planner's own budget at this load's row count, with the
+        plan's system floor and tool reserve (rv-4800-4). Everything is sized
+        for the model that plan was sized for, which is the turn's route model
+        and need not be the active selection. Reads only.
+        """
+        token = _MODEL_FOR_BUDGET.set(plan.budget_model) if plan is not None else None
+        try:
+            return await self._estimate_fresh_seed(
+                history, session_id=session_id, query=query, plan=plan)
+        finally:
+            if token is not None:
+                _MODEL_FOR_BUDGET.reset(token)
+
+    async def _estimate_fresh_seed(
+        self,
+        history: List[Dict],
+        *,
+        session_id: Optional[str],
+        query: Optional[str],
+        plan: Optional[HistoryPlanSignal],
+    ) -> FreshSeedEstimate:
+        from kestrel_sovereign.agent.operator_signals import strip_replayed_governance_notices
+
+        load_cut = isinstance(history, ContextHistory) and history.load_cut
+        # As the planner does: its own copy, stale tool results cleared.
+        rows = strip_replayed_governance_notices(deepcopy(history))
+        self._microcompact_tool_results(rows)
+        budget = create_budget(self.model, len(rows), elastic=True)
+        retrieval_tokens = budget.memories + budget.rag
+        assembly = ContextAssembly()
+        _, recorded = await self._recorded_pin(session_id, assembly, include_memories=True)
+        await self._load_pinned_summary(recorded, assembly, budget, rows, {})
+        unavailable = [w for w in assembly.warnings if w.startswith("Pinned summary unavailable")]
+        if unavailable:
+            raise SeedEstimateUnavailable("; ".join(unavailable))
+        if self.PINNED_SUMMARY_LEFT_OUT in assembly.warnings:
+            # Counting it as nothing would pass a seed that lacks it.
+            raise SeedEstimateUnavailable("the pinned summary could not be counted")
+        pinned = assembly.pinned_summary
+        allocation_now: Optional[int] = None
+        if plan is not None:
+            if self.counter.resolved_context_limit() is None:
+                raise SeedEstimateUnavailable(f"the context window of {self.model} is unknown")
+            try:
+                allocation_now = self._planning_budget(
+                    len(rows),
+                    mandatory_system_tokens=plan.mandatory_system_tokens,
+                    tools_tokens=plan.tools_tokens,
+                ).history
+            except DegradedModeError as e:
+                raise SeedEstimateUnavailable(f"this turn's history allocation: {e}") from e
+        incoming = (
+            [{"role": "user", "content": user_prompt_template().format(
+                context="", query=wrap_user_input(query))}]
+            if query else []
+        )
+
+        replayed = self.context_builder.format_conversation_history(history=rows)
+        return FreshSeedEstimate(
+            rows=len(rows),
+            load_cut=load_cut,
+            history_tokens=self.counter.count_messages(replayed),
+            pinned_summary_tokens=self.counter.count_messages([pinned]) if pinned is not None else 0,
+            incoming_tokens=self.counter.count_messages(incoming) if incoming else 0,
+            retrieval_tokens=retrieval_tokens,
+            history_allocation_now=allocation_now,
+            shortened_rows=rows_not_sent_whole(rows, replayed),
         )
 
     async def check_compaction_needed(self, utilization_threshold: float = 70.0) -> Dict[str, Any]:

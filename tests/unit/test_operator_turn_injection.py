@@ -1,7 +1,7 @@
 """Shared transport contract for operator-notice turn injection (#2531)."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -133,6 +133,7 @@ def _turn_agent(*, role, fail_operator_persistence):
         _privacy_mode=SimpleNamespace(value="NORMAL"),
         _session_briefed=False,
         _maybe_compact_codex_thread=AsyncMock(),
+        _note_codex_history_plan=MagicMock(),
         _get_governing_constitution=AsyncMock(return_value="constitution"),
         _assemble_post_build_system_prompt=(
             lambda system_prompt, _context, *, user_prompt: system_prompt
