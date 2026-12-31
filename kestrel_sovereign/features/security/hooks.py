@@ -6,12 +6,14 @@ and enforces permission policies.
 """
 
 import logging
+from copy import deepcopy
 from typing import Optional
 
 from kestrel_sdk.hooks.base import Hook, HookEvent, HookInput, HookOutput
 from kestrel_sovereign.hooks.decision_gate import (
     begin_host_approval,
     grant_dispatch_approval,
+    hook_call_names,
     take_dispatch_approval,
 )
 from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
@@ -135,8 +137,7 @@ class SecurityHook(Hook):
         Returns:
             HookOutput with permission decision
         """
-        feature_name = input.feature_name or "unknown"
-        tool_name = input.tool_name or "unknown"
+        feature_name, tool_name = hook_call_names(input)
 
         logger.debug(f"Security check: {feature_name}.{tool_name}")
 
@@ -248,10 +249,19 @@ class SecurityHook(Hook):
                     self.approval_queue, input.session_id
                 ))
             )
+            # What a dispatch gate's person is shown, and what their ``once``
+            # then approves, is the call as it stood when they were asked: a
+            # change made to the arguments in place while they decide is not
+            # approved by their answer (#4821).
+            asked_args = (
+                deepcopy(input.tool_input or {})
+                if input.hook_event_name == HookEvent.PRE_SUBAGENT_CALL.value
+                else input.tool_input or {}
+            )
             approved, scope = await self.approval_queue.request_approval(
                 feature_name=feature_name,
                 tool_name=tool_name,
-                tool_args=input.tool_input or {},
+                tool_args=asked_args,
                 allow_blocking=allow_blocking,
                 **({"audit_evidence": audit_evidence} if audit_evidence is not None else {}),
                 # The queue writes audit rows on paths this hook never
@@ -330,7 +340,7 @@ class SecurityHook(Hook):
             # with its own audit row; "session" and "always" were saved as
             # ALLOW before the answer was released (#4821).
             if input.hook_event_name == HookEvent.PRE_SUBAGENT_CALL.value and scope == "once":
-                grant_dispatch_approval(self.approval_queue, feature_name, tool_name, input.tool_input)
+                grant_dispatch_approval(self.approval_queue, feature_name, tool_name, asked_args)
             return HookOutput.allow(f"User approved: {scope}")
 
         # Fallback: allow

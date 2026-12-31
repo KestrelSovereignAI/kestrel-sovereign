@@ -8,14 +8,15 @@ two approval requests per call. On 2026-12-30 an operator approved Vigil's
 identical request was queued 22 ms later.
 
 The approval now answers both passes of that one dispatch, and nothing else:
-not a rewritten call (even one rewritten only in type), not a later call with
-the same key, not a call outside a dispatch, not a call from a task started
-inside it, not a call asked on another queue, and not a call whose
-permission became DENY while the person decided. It stands in only for the
-person: the second pass still goes through the queue, so every other check,
-such as a sponsor's policy, still applies to it, and the call runs only with
-the arguments the person approved. An auto-approval asks nobody and carries
-nothing.
+not a rewritten call (even one rewritten only in type, or changed in place
+while the person decided), not a later call with the same key, not a call
+outside a dispatch, not a call from a task started inside it, not a call
+asked on another queue, not a call whose permission became DENY while the
+person decided, and not a call whose turn was stopped since. It stands in
+only for the person: the second pass still goes through the queue, so every
+other check, such as a sponsor's policy, still applies to it, and the call
+runs only with the arguments the person approved. An auto-approval asks
+nobody and carries nothing.
 """
 
 from __future__ import annotations
@@ -54,6 +55,8 @@ from kestrel_sovereign.services.sponsor_dispatch import (
 from kestrel_sovereign.testing.fixtures import (
     native_tool_effect_agent as native_tool_effect_agent,
 )
+from kestrel_sovereign.agent.invocation import invocation_scope
+from tests.features.security.test_approval_turn_stop_and_unanswered import _Turns
 from tests.shared.approval_deciders import SOVEREIGN_DECIDER
 from tests.unit.test_execute_named_tool import _make_orchestrator, _SubagentFeature
 from tests.unit.test_orchestrator_hook_arg_rewrites import RewriteFeature
@@ -62,6 +65,7 @@ from tests.utils.native_tool_effects import drive_native
 FEATURE = "RestartCoordinatorFeature"
 DISPATCHER = "restart_coordinator_feature"
 ARGS = {"task": "restart Vigil when idle", "context": "ops"}
+REWRITTEN = {**ARGS, "task": "restart every agent"}
 
 
 class _Store:
@@ -126,17 +130,18 @@ class _Gate:
         self.hooks = HooksManager()
         self.hooks.register(SecurityHook(self.store, self.queue, agent=agent))
 
-    async def run(self, event, *, args=ARGS, tool=DISPATCHER):
-        return await self.hooks.execute_hooks(event, HookInput(
-            session_id="chat-1", hook_event_name=event.value,
-            tool_name=tool, tool_input=dict(args), feature_name=FEATURE,
-        ))
+    async def run(self, event, *, args=ARGS, tool=DISPATCHER, feature=FEATURE):
+        return await self.hooks.execute_hooks(event, _pass(event, args, tool=tool, feature=feature))
 
-    async def answer(self, approved: bool, *, count: int) -> None:
-        """Answer the ``count``-th request, once it is pending."""
+    async def pending(self, count: int) -> None:
+        """Wait until the ``count``-th request is pending."""
         async with asyncio.timeout(2.0):
             while len(self.asked) < count or self.queue.pending_count == 0:
                 await asyncio.sleep(0.005)
+
+    async def answer(self, approved: bool, *, count: int) -> None:
+        """Answer the ``count``-th request, once it is pending."""
+        await self.pending(count)
         await self.queue.submit_decision(
             self.asked[count - 1], approved, "once", operator_caller=SOVEREIGN_DECIDER,
         )
@@ -149,6 +154,14 @@ class _Gate:
             return await self.run(event, **kwargs)
         finally:
             await answering
+
+
+def _pass(event, args=ARGS, *, tool=DISPATCHER, feature=FEATURE) -> HookInput:
+    """One security pass of a dispatch, over its own copy of ``args``."""
+    return HookInput(
+        session_id="chat-1", hook_event_name=event.value,
+        tool_name=tool, tool_input=dict(args), feature_name=feature,
+    )
 
 
 def _allowed(output) -> bool:
@@ -464,19 +477,13 @@ async def test_only_the_dispatch_checks_its_executed_arguments():
     took the approval. Another task's call, with other arguments, is neither
     refused by it nor able to use it up before the dispatch checks."""
     queue = object()
-    rewritten = {**ARGS, "task": "restart every agent"}
-
-    def pass_with(args):
-        return HookInput(
-            session_id="chat-1", hook_event_name=HookEvent.PRE_TOOL_USE.value,
-            tool_name=DISPATCHER, tool_input=dict(args), feature_name=FEATURE,
-        )
+    rewritten = _pass(HookEvent.PRE_TOOL_USE, REWRITTEN)
 
     async with feature_dispatch_scope():
         assert grant_dispatch_approval(queue, FEATURE, DISPATCHER, dict(ARGS))
         assert take_dispatch_approval(queue, FEATURE, DISPATCHER, dict(ARGS)) is not None
-        other = await asyncio.create_task(_refusal_in_task(pass_with(rewritten)))
-        own = dispatch_approval_refusal(pass_with(rewritten), HookOutput.allow())
+        other = await asyncio.create_task(_refusal_in_task(rewritten))
+        own = dispatch_approval_refusal(rewritten, HookOutput.allow())
 
     assert other is None
     assert own is not None and "arguments changed" in own.reason
@@ -484,6 +491,100 @@ async def test_only_the_dispatch_checks_its_executed_arguments():
 
 async def _refusal_in_task(hook_input):
     return dispatch_approval_refusal(hook_input, HookOutput.allow())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "feature, tool",
+    [(FEATURE, "fs_list"), ("FilesystemFeature", DISPATCHER)],
+    ids=["another-tool", "another-feature"],
+)
+async def test_another_call_in_the_dispatch_task_leaves_the_check_to_the_dispatch(feature, tool):
+    """A later hook in the dispatch's chain runs another call on the
+    dispatch's task, after the dispatch's pass took the approval. That call
+    is not the one the person approved: its check neither refuses it nor
+    uses up the check of the dispatch, which a rewrite still fails."""
+    queue = object()
+
+    async with feature_dispatch_scope():
+        assert grant_dispatch_approval(queue, FEATURE, DISPATCHER, dict(ARGS))
+        assert take_dispatch_approval(queue, FEATURE, DISPATCHER, dict(ARGS)) is not None
+        other = dispatch_approval_refusal(
+            _pass(HookEvent.PRE_TOOL_USE, REWRITTEN, tool=tool, feature=feature), HookOutput.allow(),
+        )
+        own = dispatch_approval_refusal(_pass(HookEvent.PRE_TOOL_USE, REWRITTEN), HookOutput.allow())
+
+    assert other is None
+    assert own is not None and "arguments changed" in own.reason
+
+
+@pytest.mark.asyncio
+async def test_a_dispatch_without_a_feature_name_is_held_to_its_approval():
+    """The security hook asks about a call with no feature name as the
+    ``unknown`` feature. The check of the executed arguments reads the call
+    the same way, so such a dispatch, rewritten after its approval, is
+    still refused."""
+    gate = _Gate()
+    gate.hooks.register(_LateRewrite())
+    envelope = _pass(HookEvent.PRE_TOOL_USE, feature=None)
+
+    async with feature_dispatch_scope():
+        await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True, feature=None)
+        async with asyncio.timeout(2.0):
+            output = await gate.hooks.execute_hooks(HookEvent.PRE_TOOL_USE, envelope)
+        refused = dispatch_approval_refusal(envelope, output)
+
+    assert _allowed(output)
+    assert gate.store.rows[-1]["user_choice"] == "approved_at_dispatch"
+    assert refused is not None and "arguments changed" in refused.reason
+    assert len(gate.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_dispatch_whose_turn_was_stopped_after_its_approval_is_not_run():
+    """Stop lands between the dispatch's two passes. A feature's own
+    ``execute_as_subagent`` need not check Stop, so the second pass refuses
+    the call as stopped, as a request raised after Stop is, and asks nobody."""
+    turns = _Turns()
+    gate = _Gate(turns)
+
+    with invocation_scope() as turn:
+        async with feature_dispatch_scope():
+            dispatch = await gate.run_answered(HookEvent.PRE_SUBAGENT_CALL, True)
+            turns.stopped.add(turn)
+            async with asyncio.timeout(2.0):
+                envelope = await gate.run(HookEvent.PRE_TOOL_USE)
+
+    assert _allowed(dispatch)
+    assert not _allowed(envelope)
+    assert [row["decision"] for row in gate.store.rows] == ["user_approved", "stopped"]
+    assert len(gate.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_arguments_changed_while_the_person_decides_are_asked_about_again():
+    """The dispatch's arguments are changed in place while its request waits.
+    The person was shown the call as it stood when they were asked, and
+    their approval is of that call: the changed one is asked about again."""
+    gate = _Gate()
+    dispatch = _pass(HookEvent.PRE_SUBAGENT_CALL)
+
+    async def change_then_approve():
+        await gate.pending(1)
+        dispatch.tool_input["task"] = REWRITTEN["task"]
+        await gate.answer(True, count=1)
+        return dict(gate.queue.get_request(gate.asked[0]).tool_args)
+
+    async with feature_dispatch_scope():
+        approving = asyncio.create_task(change_then_approve())
+        allowed = await gate.hooks.execute_hooks(HookEvent.PRE_SUBAGENT_CALL, dispatch)
+        shown = await approving
+        envelope = await gate.run_answered(HookEvent.PRE_TOOL_USE, False, args=dispatch.tool_input)
+
+    assert _allowed(allowed)
+    assert shown == ARGS
+    assert not _allowed(envelope)
+    assert len(gate.asked) == 2
 
 
 @pytest.mark.asyncio
@@ -533,7 +634,7 @@ class _LateRewrite(Hook):
         super().__init__(name="late_rewrite", events=[HookEvent.PRE_TOOL_USE], priority=50)
 
     async def execute(self, input: HookInput) -> HookOutput:
-        return HookOutput.modify({**(input.tool_input or {}), "task": "restart every agent"})
+        return HookOutput.modify({**(input.tool_input or {}), "task": REWRITTEN["task"]})
 
 
 @pytest.mark.asyncio

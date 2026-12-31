@@ -890,13 +890,34 @@ class ApprovalQueue:
             )
             return (False, "no_approver")
 
+        from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
+
         if approved_at_dispatch is not None:
             # A person approved this very call at its dispatch gate a moment
             # ago (#4821). Every check above ran as for any request; only a
-            # second request, and the wait on that person, are skipped. The
-            # row is written before returning, so the call never runs
-            # unaudited. A turn stopped since then sends nothing: the
-            # dispatched subagent checks Stop before its first request.
+            # second request, and the wait on that person, are skipped, and
+            # so is the ``unanswered`` refusal below: the person just
+            # answered. A turn stopped since then is refused as a request
+            # raised after Stop is: not every feature's own
+            # ``execute_as_subagent`` checks Stop before it acts. The row is
+            # written before returning, so the call never runs unaudited.
+            stop_requested = current_turn_cancel_token(self._agent)
+            if stop_requested is not None and stop_requested():
+                logger.info(
+                    "ApprovalQueue: %s.%s was approved at its dispatch gate, but its "
+                    "turn was stopped since; not running it",
+                    feature_name,
+                    tool_name,
+                )
+                await self._persist_decision(
+                    feature_name=feature_name,
+                    tool_name=tool_name,
+                    tool_args=tool_args,
+                    approved=False,
+                    scope="stopped",
+                    audit_action=audit_action,
+                )
+                return (False, "stopped")
             if self._permission_store is not None:
                 row_id = await self._permission_store.log_decision(
                     feature_name=feature_name,
@@ -922,7 +943,6 @@ class ApprovalQueue:
             record_approval_answered,
             record_unanswered_approval,
         )
-        from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
         from kestrel_sovereign.llm.cancellation import wait_event_or_cancelled
 
         once_only = kite_prepared or sovereign_once

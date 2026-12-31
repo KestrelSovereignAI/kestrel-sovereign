@@ -35,8 +35,8 @@ if TYPE_CHECKING:
 __all__ = [
     "ApprovalAuditEvidence", "BlockedDecision", "DispatchApproval", "begin_host_approval",
     "decided_tool_input", "dispatch_approval_refusal", "evaluate_blocking_decision",
-    "feature_dispatch_scope", "grant_dispatch_approval", "host_approval_scope",
-    "same_arguments", "take_dispatch_approval", "take_host_approval",
+    "feature_dispatch_scope", "grant_dispatch_approval", "hook_call_names",
+    "host_approval_scope", "same_arguments", "take_dispatch_approval", "take_host_approval",
 ]
 
 
@@ -86,6 +86,16 @@ def take_host_approval(queue, tool_name: str) -> ApprovalAuditEvidence | None:
         return None
     decision, trace.decision = trace.decision, None
     return decision
+
+
+def hook_call_names(hook_input: Any) -> tuple[str, str]:
+    """The feature and tool a hook pass is deciding about, as the security hook names them.
+
+    The security hook keys its permission read, its approval request and a
+    dispatch approval on these names, so anything that matches a call
+    against that approval must read the call the same way (#4821).
+    """
+    return hook_input.feature_name or "unknown", hook_input.tool_name or "unknown"
 
 
 def same_arguments(left: Any, right: Any) -> bool:
@@ -227,9 +237,17 @@ def dispatch_approval_refusal(hook_input: Any, hook_output: Any) -> BlockedDecis
     the arguments the person approved: a hook after the security hook may
     have rewritten them. ``None`` when they match, or when the pass took no
     approval.
+
+    Only the dispatch's own call is checked. A call of another feature or
+    tool that reaches this check first in the dispatch's task, such as one a
+    later hook in the dispatch's chain runs, is not the call the person
+    approved: it gets ``None`` and leaves the approval for the dispatch's own
+    check.
     """
     trace = _dispatch_approval.get()
     if trace is None or trace.taken is None or trace.taken.task is not asyncio.current_task():
+        return None
+    if (trace.taken.feature_name, trace.taken.tool_name) != hook_call_names(hook_input):
         return None
     taken, trace.taken = trace.taken, None
     if same_arguments(taken.tool_input, decided_tool_input(hook_input, hook_output) or {}):
