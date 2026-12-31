@@ -1602,11 +1602,11 @@ async def _custom_dispatcher_at(site: str, native_tool_effect_agent, monkeypatch
     if site == "chat":
         agent = await native_tool_effect_agent(did="did:test:custom-dispatcher-stop")
         gate, feature, dispatch = _chat_dispatch(agent, *hooks)
-        started = lambda: feature.execute_as_subagent.await_count > 0  # noqa: E731
+        started = lambda: feature.execute_as_subagent.await_count > 0
     else:
         gate, feature, dispatch = await _inline_dispatch(native_tool_effect_agent, *hooks)
         agent = feature.agent
-        started = lambda: bool(feature.subagent_calls)  # noqa: E731
+        started = lambda: bool(feature.subagent_calls)
     monkeypatch.setattr(agent, "is_request_cancelled", lambda request_id=None: stop["requested"])
     return gate, started, dispatch, stop, agent
 
