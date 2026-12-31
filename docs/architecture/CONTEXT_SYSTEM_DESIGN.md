@@ -512,7 +512,9 @@ summary and the incoming message fit the smaller of that plan's history
 allocation and the one the reseed turn will plan with. The second is sized by
 the planner's own budget at the current row count, because the history share
 steps down at 10 and 30 rows; a check that fails only against it is logged as
-"allocation moved".
+"allocation moved". With a recorded plan the whole estimate is sized for the
+model that plan's budget was sized for (the turn's route model), not the
+active model selection.
 Otherwise, or when the estimate cannot be computed, Kestrel makes a
 best-effort attempt to compact durable session history and resets the Codex
 thread only after that compaction reports success. Too-short history and any
