@@ -51,6 +51,7 @@ from kestrel_sovereign.features.security.permissions import (
 from kestrel_sovereign.hooks.decision_gate import (
     DispatchApproval,
     call_check_scope,
+    decided_tool_input,
     dispatch_approval_refusal,
     evaluate_blocking_decision,
     feature_dispatch_scope,
@@ -536,15 +537,33 @@ def _dispatch_site(queue, site=None):
 
 
 def _site_check(check, hook_input, output=None):
-    """The executed-call check, as the site that ran ``check`` makes it."""
-    return dispatch_approval_refusal(
-        check, hook_input, output if output is not None else HookOutput.allow(),
-    )
+    """The executed-call check, as the site that ran ``check`` makes it: of
+    its one snapshot of the arguments its chain decided on."""
+    output = output if output is not None else HookOutput.allow()
+    return dispatch_approval_refusal(check, hook_input, decided_tool_input(hook_input, output))
 
 
 async def _another_site_in_task(hook_input):
     with call_check_scope(hook_input) as check:
         return _site_check(check, hook_input)
+
+
+@pytest.mark.asyncio
+async def test_a_site_whose_chain_decided_no_arguments_refuses_an_approval_of_none():
+    """A dispatch approved with no arguments was approved as an empty object.
+    A chain that decided no arguments at all (``None``) did not decide that
+    call, and the site runs and records only what its chain decided: the
+    check refuses it, and does not read ``None`` as an empty object."""
+    queue = object()
+    async with feature_dispatch_scope():
+        assert grant_dispatch_approval(queue, _pass(HookEvent.PRE_SUBAGENT_CALL, {}), {})
+        site = _pass(HookEvent.PRE_TOOL_USE, {})
+        with call_check_scope(site) as check:
+            with governing_call(site):
+                assert take_dispatch_approval(queue, _pass(HookEvent.PRE_TOOL_USE, {})) is not None
+            refusal = dispatch_approval_refusal(check, site, None)
+
+    assert refusal is not None and "arguments changed" in refusal.reason
 
 
 @pytest.mark.asyncio
@@ -1365,10 +1384,10 @@ def _chat_dispatch(agent, *hooks: Hook):
     return gate, feature, dispatch
 
 
-async def _inline_dispatch(native_tool_effect_agent, *hooks: Hook):
-    """An inline (Codex app-server) dispatch of the restart feature, governed
-    by ``hooks`` after the security hook; its gate and feature, and a
-    factory of the dispatch to drive."""
+async def _inline_dispatch(native_tool_effect_agent, *hooks: Hook, args=ARGS):
+    """An inline (Codex app-server) dispatch of the restart feature with
+    ``args``, governed by ``hooks`` after the security hook; its gate and
+    feature, and a factory of the dispatch to drive."""
     feature = _SubagentFeature(DISPATCHER, returns={"success": True})
     agent = await _make_orchestrator(
         features={"restart": feature}, hooks_manager=None,
@@ -1378,9 +1397,96 @@ async def _inline_dispatch(native_tool_effect_agent, *hooks: Hook):
     for hook in hooks:
         gate.hooks.register(hook)
     return gate, feature, lambda: agent.execute_named_tool(
-        DISPATCHER, dict(ARGS), session_id="codex-inline-1",
+        DISPATCHER, dict(args), session_id="codex-inline-1",
         source="codex_app_server", operation_id=uuid4().hex,
     )
+
+
+class _SetsContext(Hook):
+    """Sets a dispatch's optional ``context`` to ``value`` on one event, at
+    ``priority`` (the security hook's is 10), or removes it if ``value`` is
+    ``None``."""
+
+    def __init__(self, event: HookEvent, priority: int, value: str | None):
+        super().__init__(name=f"sets_context_{priority}_{event.value}", events=[event],
+                         priority=priority)
+        self.value = value
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        args = {key: value for key, value in (input.tool_input or {}).items() if key != "context"}
+        if self.value is not None:
+            args["context"] = self.value
+        return HookOutput.modify(args)
+
+
+class _RecordsTheCompletion(Hook):
+    """Records the arguments a dispatch's completion hook reports it ran with."""
+
+    def __init__(self):
+        super().__init__(name="records_the_completion", events=[HookEvent.POST_SUBAGENT_CALL])
+        self.reported: list = []
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        self.reported.append(dict(input.tool_input or {}))
+        return HookOutput.allow()
+
+
+@pytest.mark.asyncio
+async def test_an_inline_dispatch_runs_with_only_the_arguments_its_check_read(native_tool_effect_agent):
+    """Nellie's audit of #4840, finding 1. A hook after the security hook adds
+    an optional ``context`` at the dispatch gate, and a hook ahead of it
+    removes it again on the second pass: the person approved the call
+    without it, and the site's check reads the call without it. The call
+    runs on that approval only as checked, without the context an earlier
+    view of the call had, and its completion reports the same arguments."""
+    approved = {"task": ARGS["task"]}
+    completion = _RecordsTheCompletion()
+    gate, feature, dispatch = await _inline_dispatch(
+        native_tool_effect_agent,
+        _SetsContext(HookEvent.PRE_SUBAGENT_CALL, 50, "added after the person was asked"),
+        _SetsContext(HookEvent.PRE_TOOL_USE, 5, None),
+        completion,
+        args=approved,
+    )
+
+    result = await _finish_approving(gate, dispatch())
+
+    assert result == {"success": True}
+    assert feature.subagent_calls == [{"task": ARGS["task"], "context": None, "denied_tools": []}]
+    assert completion.reported == [approved]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args, hook, asks, refusal",
+    [(ARGS, _SetsContext(HookEvent.PRE_TOOL_USE, 5, None), 2, "User denied"),
+     (ARGS, _SetsContext(HookEvent.PRE_TOOL_USE, 50, None), 1, "arguments changed"),
+     ({"task": ARGS["task"]}, _SetsContext(HookEvent.PRE_TOOL_USE, 50, "added after the check"),
+      1, "arguments changed")],
+    ids=["removed-before-the-check", "removed-after-the-check", "added-after-the-check"],
+)
+async def test_an_inline_dispatch_whose_optional_argument_changes_is_asked_or_refused(
+    native_tool_effect_agent, args, hook, asks, refusal,
+):
+    """An optional argument removed from, or added to, an approved inline
+    dispatch on its second pass: removed before the security hook, the call
+    is not the one approved and its person is asked again (here they refuse);
+    changed after it, the site's check refuses it. It never runs on the
+    approval."""
+    gate, feature, dispatch = await _inline_dispatch(native_tool_effect_agent, hook, args=args)
+    task = asyncio.create_task(dispatch())
+    try:
+        await gate.answer(True, count=1)
+        if asks == 2:
+            await gate.answer(False, count=2)
+        async with asyncio.timeout(5.0):
+            result = await task
+    finally:
+        task.cancel()
+
+    assert result["success"] is False and refusal in result["error"]
+    assert len(gate.asked) == asks
+    assert feature.subagent_calls == []
 
 
 def _forcing_another_identity(monkeypatch) -> list:

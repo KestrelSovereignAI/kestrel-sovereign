@@ -319,15 +319,19 @@ def take_dispatch_approval(queue: Any, call: Any) -> DispatchApproval | None:
     return granted
 
 
-def dispatch_approval_refusal(check: CallCheck, hook_input: Any, hook_output: Any) -> BlockedDecision | None:
+def dispatch_approval_refusal(check: CallCheck, hook_input: Any, decided: Any) -> BlockedDecision | None:
     """Refuse a dispatch that is not the call a person approved at its dispatch gate.
 
     Call inside the site's :func:`call_check_scope`, once its PRE_TOOL_USE
-    chain for ``hook_input`` has allowed the call, before it runs. It uses
-    the check up: the approval it held is gone afterwards, whatever the
-    answer. ``None`` when the chain took no approval: the call was decided
-    without one. When it took one, the call must be the call the person
-    approved, or it is refused and the refusal is logged:
+    chain for ``hook_input`` has allowed the call, before it runs.
+    ``decided`` is the site's one snapshot of the arguments that chain
+    decided on (:func:`decided_tool_input`): the site runs the call with that
+    snapshot and records it, and with nothing else, so the arguments checked
+    here are the arguments that run. It uses the check up: the approval it
+    held is gone afterwards, whatever the answer. ``None`` when the chain
+    took no approval: the call was decided without one. When it took one,
+    the call must be the call the person approved, or it is refused and the
+    refusal is logged:
 
     - checked by the site that took it, while its scope is open, for the
       input the scope was opened for;
@@ -337,9 +341,10 @@ def dispatch_approval_refusal(check: CallCheck, hook_input: Any, hook_output: An
       happen while the manager pins it, and is refused if it does: the
       approval was given for another call, nobody approved this one, and
       nobody can be asked here;
-    - the same arguments: the ones the chain decided on, which are the ones
-      that execute (:func:`decided_tool_input`). A hook after the security
-      hook may have rewritten them.
+    - the same arguments: ``decided``, exactly, as JSON values
+      (:func:`same_arguments`). A hook after the security hook may have
+      rewritten them. Arguments that are not an object, even none at all,
+      are not the arguments a person approved.
     """
     taken, check.taken = check.taken, None
     if taken is None:
@@ -351,7 +356,7 @@ def dispatch_approval_refusal(check: CallCheck, hook_input: Any, hook_output: An
     elif pinned_call_identity(hook_input) != (taken.feature_name, taken.tool_name):
         reason = (f"{approved} was approved at its dispatch gate, but the call here is not "
                   "that call, and was not run")
-    elif same_arguments(taken.tool_input, decided_tool_input(hook_input, hook_output) or {}):
+    elif same_arguments(taken.tool_input, decided):
         return None
     else:
         reason = (f"{approved} was not run: its arguments changed after a person approved "

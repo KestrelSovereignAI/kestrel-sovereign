@@ -1646,10 +1646,12 @@ class OrchestratorEngineMixin:
             # ``execute_named_tool`` and the subagent/scheduler paths. A
             # dispatch a person's approval answered runs only as the call
             # they approved, with the arguments they approved, whatever a
-            # later hook rewrote (#4821).
+            # later hook rewrote (#4821). One snapshot of the decided
+            # arguments is checked, run and recorded.
+            decided = decided_tool_input(hook_input, hook_output)
             blocked = (
                 evaluate_blocking_decision(hook_output)
-                or dispatch_approval_refusal(approval_check, hook_input, hook_output)
+                or dispatch_approval_refusal(approval_check, hook_input, decided)
             )
         if blocked is not None:
             logging.info(
@@ -1658,10 +1660,10 @@ class OrchestratorEngineMixin:
                 content_log_summary(str(blocked.reason)),
             )
             if on_refused is not None:
-                on_refused(decided_tool_input(hook_input, hook_output))
+                on_refused(decided)
             return blocked.envelope
 
-        args = decided_tool_input(hook_input, hook_output)
+        args = decided
         if prepare_args is not None:
             args = prepare_args(args)
 
@@ -2730,8 +2732,6 @@ class OrchestratorEngineMixin:
             )
 
         effective_args = post_hook_args if isinstance(post_hook_args, dict) else args
-        task = effective_args.get("task", "")
-        context = effective_args.get("context")
         denied_tools = await self._get_denied_tools(feature_name)
         if denied_tools:
             logging.info(
@@ -2764,16 +2764,18 @@ class OrchestratorEngineMixin:
             # PRE_SUBAGENT_CALL already passed. A dispatch a person's
             # approval answered runs only as the call they approved, with
             # the arguments they approved; the check ends with the scope
-            # (#4821).
+            # (#4821). One snapshot of the decided arguments is checked, run
+            # and recorded.
+            inner_decided = decided_tool_input(inner_pre, inner_pre_output)
             inner_blocked = (
                 evaluate_blocking_decision(inner_pre_output)
-                or dispatch_approval_refusal(approval_check, inner_pre, inner_pre_output)
+                or dispatch_approval_refusal(approval_check, inner_pre, inner_decided)
             )
         if inner_blocked is not None:
             # The breadcrumb and the completion hook both report what this
             # chain refused, not what the outer PRE_SUBAGENT_CALL chain
             # allowed: a redaction made before the refusal stays made (#3953).
-            refused_args = decided_tool_input(inner_pre, inner_pre_output)
+            refused_args = inner_decided
             if _capture is not None:
                 _capture["effective_args"] = refused_args
             await self._fire_post_subagent_hook(
@@ -2791,17 +2793,19 @@ class OrchestratorEngineMixin:
             )
         # Honor inner-MODIFY rewrites for the same reason the outer
         # hook does — a PRE_TOOL_USE redactor on subagent args must
-        # apply to the call that actually runs.
-        inner_effective = decided_tool_input(inner_pre, inner_pre_output)
-        if isinstance(inner_effective, dict):
-            task = inner_effective.get("task", task)
-            context = inner_effective.get("context", context)
+        # apply to the call that actually runs. The call runs with the
+        # snapshot the check above read, and only with it: an argument a
+        # hook removed from it is not restored from an earlier view of the
+        # call, so it does not run and is not recorded (#4821).
+        if isinstance(inner_decided, dict):
             # The completion hooks, the envelope's row and the inline caller
             # all report the binding that ran, not one a redactor rewrote
             # before it ran (#3778).
-            effective_args = inner_effective
+            effective_args = inner_decided
             if _capture is not None:
                 _capture["effective_args"] = effective_args
+        task = effective_args.get("task", "")
+        context = effective_args.get("context")
 
         exec_start = time.time()
         # Codex P2 on PR #1385: chat-path ``_dispatch_feature_tool``
