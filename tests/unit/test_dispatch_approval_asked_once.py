@@ -1596,7 +1596,7 @@ async def _custom_dispatcher_at(site: str, native_tool_effect_agent, monkeypatch
     ``execute_as_subagent`` does not check Stop, under a turn whose Stop the
     test sets, or, with ``stops``, a hook on the second pass sets: the gate,
     a callable telling whether the dispatcher started, the dispatch factory,
-    and the Stop flag."""
+    the Stop flag and the agent."""
     stop = {"requested": False}
     hooks = [_StopsTheTurn(stop)] if stops else []
     if site == "chat":
@@ -1608,7 +1608,7 @@ async def _custom_dispatcher_at(site: str, native_tool_effect_agent, monkeypatch
         agent = feature.agent
         started = lambda: bool(feature.subagent_calls)  # noqa: E731
     monkeypatch.setattr(agent, "is_request_cancelled", lambda request_id=None: stop["requested"])
-    return gate, started, dispatch, stop
+    return gate, started, dispatch, stop, agent
 
 
 SITES = pytest.mark.parametrize("site", ["chat", "inline"])
@@ -1616,26 +1616,42 @@ SITES = pytest.mark.parametrize("site", ["chat", "inline"])
 
 @pytest.mark.asyncio
 @SITES
-async def test_a_custom_dispatcher_whose_turn_stops_during_the_carried_approvals_audit_never_starts(
-    site, native_tool_effect_agent, monkeypatch,
+@pytest.mark.parametrize("during", ["the-carried-approvals-audit-write", "the-effect-journals-claim"])
+async def test_a_custom_dispatcher_whose_turn_stops_after_its_carried_approval_never_starts(
+    site, during, native_tool_effect_agent, monkeypatch,
 ):
     """Nellie's audit of #4840, finding 2. The second pass's queue checks Stop
-    and then writes the carried approval's audit row; Stop lands during that
-    write. The feature's own ``execute_as_subagent`` does not check Stop, so
-    the host checks at the last moment before it starts: it never starts,
-    and the dispatch returns a Stopped failure."""
-    gate, started, dispatch, stop = await _custom_dispatcher_at(
+    and then writes the carried approval's audit row. Stop lands during that
+    write, or later, during the effect journal's claim on the way to the
+    call. The feature's own ``execute_as_subagent`` does not check Stop, so
+    the host checks at the last moment before it starts, after every await
+    on the way: it never starts, and the dispatch returns a Stopped failure."""
+    gate, started, dispatch, stop, agent = await _custom_dispatcher_at(
         site, native_tool_effect_agent, monkeypatch)
     parked, released = asyncio.Event(), asyncio.Event()
-    write = gate.store.log_decision
 
-    async def parked_write(**row):
-        if row.get("user_choice") == "approved_at_dispatch":
-            parked.set()
-            await released.wait()
-        return await write(**row)
+    async def park():
+        parked.set()
+        await released.wait()
 
-    gate.store.log_decision = parked_write
+    if during == "the-carried-approvals-audit-write":
+        write = gate.store.log_decision
+
+        async def parked_write(**row):
+            if row.get("user_choice") == "approved_at_dispatch":
+                await park()
+            return await write(**row)
+
+        gate.store.log_decision = parked_write
+    else:
+        claim = agent.tool_effect_store.claim
+
+        async def parked_claim(*args, **kwargs):
+            if not parked.is_set():
+                await park()
+            return await claim(*args, **kwargs)
+
+        monkeypatch.setattr(agent.tool_effect_store, "claim", parked_claim)
     task = asyncio.create_task(dispatch())
     try:
         await gate.answer(True, count=1)
@@ -1648,6 +1664,7 @@ async def test_a_custom_dispatcher_whose_turn_stops_during_the_carried_approvals
     finally:
         task.cancel()
 
+    assert parked.is_set()
     assert not started()
     assert result["success"] is False and "Stopped" in str(result["error"])
     assert len(gate.asked) == 1
@@ -1664,7 +1681,7 @@ async def test_a_custom_dispatcher_whose_turn_was_stopped_sends_nothing_without_
     dispatch whose turn was stopped before its dispatcher starts sends
     nothing, whichever dispatcher it has, as the canonical subagent loop
     already did."""
-    gate, started, dispatch, stop = await _custom_dispatcher_at(
+    gate, started, dispatch, stop, _ = await _custom_dispatcher_at(
         site, native_tool_effect_agent, monkeypatch, stops=True)
 
     async def allowed(feature_name, tool_name):
