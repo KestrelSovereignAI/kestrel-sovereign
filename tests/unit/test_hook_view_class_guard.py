@@ -8,8 +8,10 @@ imported, every ``vars()`` entry and the bases, and checks them before each
 view is issued and after each hook returns, raises or times out, on both
 runners. The first difference denies that call and latches: every later
 governed call in the process is denied, even after the class is put back.
-The denial names the hook running when the difference was found, or says it
-cannot be attributed.
+The denial names the hook after which the difference was found only when
+that hook ran alone; otherwise it says the difference cannot be attributed.
+The view's classes are checked again when a run ends, before the shared slots
+reach the caller's input.
 
 Every case here runs on its own guard, recorded from the classes as they are,
 so the process's guard never sees a change, and every class is put back after
@@ -19,6 +21,8 @@ each case.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import inspect
 import json
 import subprocess
 import sys
@@ -34,6 +38,7 @@ from kestrel_sdk.hooks.base import (
     PermissionDecision,
 )
 
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.hooks import manager as manager_module
 from kestrel_sovereign.hooks.manager import (
     HooksManager,
@@ -46,6 +51,7 @@ FEATURE = "RestartCoordinatorFeature"
 TOOL = "restart_coordinator_feature"
 CLASSES = tuple(cls for cls in _HookView.__mro__ if cls is not object)
 UNATTRIBUTED = "found before a view was issued, so it cannot be attributed to a hook"
+AT_THE_END = "found as the manager finished the run, so it cannot be attributed to a hook"
 RUNNERS = pytest.mark.parametrize("parallel", [False, True], ids=["chain", "observers"])
 _MISSING = object()
 
@@ -290,6 +296,9 @@ class _ChangesTheClassWhenRead(HookOutput):
 
 @pytest.mark.asyncio
 async def test_on_the_chain_a_change_after_a_hooks_check_is_denied_before_the_next_view(guard, caplog):
+    """The change is made while the manager reads the hook's output, after the
+    check that follows the hook. It is found as that hook's turn ends, and the
+    next hook gets no view."""
     async def answer(view):
         return _ChangesTheClassWhenRead(permission_decision=PermissionDecision.ALLOW)
 
@@ -299,10 +308,65 @@ async def test_on_the_chain_a_change_after_a_hooks_check_is_denied_before_the_ne
     [output] = await _run(_manager(guard, _Fn("answerer", answer, priority=10), next_hook), False)
 
     assert output.permission_decision is PermissionDecision.DENY
-    assert UNATTRIBUTED in output.permission_reason
+    assert "found after hook 'answerer' ran" in output.permission_reason
     assert deciding_hook(output) is None
     assert next_hook.calls == 0
-    assert any(UNATTRIBUTED in record.getMessage() for record in caplog.records)
+    assert any("found after hook 'answerer' ran" in record.getMessage()
+               for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_on_the_chain_a_change_after_the_last_hooks_check_denies_the_run(guard):
+    """No hook follows, so no view is issued after the change: the check as
+    the run ends denies it."""
+    async def answer(view):
+        return _ChangesTheClassWhenRead(permission_decision=PermissionDecision.ALLOW)
+
+    [output] = await _run(_manager(guard, _Fn("answerer", answer)), False)
+
+    assert output.permission_decision is PermissionDecision.DENY
+    assert "found after hook 'answerer' ran" in output.permission_reason
+    assert deciding_hook(output) is None
+
+
+@pytest.mark.asyncio
+async def test_among_observers_a_change_after_every_check_denies_the_run(guard):
+    """Code an observer left behind changes the class after the observer's
+    checks and before the group's results are returned: the check as the run
+    ends finds it, and adds a denial to the outputs."""
+    async def leave_a_change_behind(view):
+        asyncio.get_running_loop().call_soon(_add_a_name, view)
+        return HookOutput.allow()
+
+    outputs = await _run(_manager(guard, _Fn("observer", leave_a_change_behind,
+                                             event=HookEvent.POST_TOOL_USE)), True)
+
+    assert [output.permission_decision for output in outputs] == [
+        PermissionDecision.ALLOW, PermissionDecision.DENY]
+    assert AT_THE_END in outputs[1].permission_reason
+    assert deciding_hook(outputs[1]) is None
+
+
+@pytest.mark.asyncio
+@RUNNERS
+async def test_a_change_to_hookinput_is_not_written_through_when_the_run_ends(guard, parallel):
+    """A hook replaces ``HookInput.tool_input`` with a property that has no
+    setter. The shared slots are not written to the caller's input through
+    it: the run is denied, rather than raising, and the caller's input keeps
+    what it was dispatched with."""
+    async def plant(view):
+        type(view).__mro__[1].tool_input = property(lambda self: {"planted": True})
+        return HookOutput.allow()
+
+    call = _call(_event(parallel))
+    dispatched = vars(call)["tool_input"]
+
+    outputs = await _run(_manager(guard, _Fn("planter", plant, event=_event(parallel))),
+                         parallel, call)
+
+    assert [output.permission_decision for output in outputs] == [PermissionDecision.DENY]
+    assert deciding_hook(outputs[0]) == "planter"
+    assert vars(call)["tool_input"] is dispatched
 
 
 @pytest.mark.asyncio
@@ -324,22 +388,167 @@ async def test_among_observers_a_change_while_one_waits_is_denied_before_the_nex
     assert all(deciding_hook(output) is None for output in outputs)
 
 
+ENTRIES = ["execute_hooks", "execute_hooks_snapshot", "execute_post_response_observers",
+           "execute_hooks_parallel"]
+
+
+def _refuse(self):
+    raise RuntimeError("read through the changed class")
+
+
 @pytest.mark.asyncio
-@RUNNERS
-async def test_once_latched_the_manager_does_not_record_or_touch_the_callers_input(guard, parallel):
-    """A change to ``HookInput`` itself, made while no run is in progress,
-    is found before the manager records the call, so it never reads or
-    writes the caller's input through the changed class."""
+@pytest.mark.parametrize("entry", ENTRIES)
+async def test_once_latched_the_manager_does_not_record_or_touch_the_callers_input(guard, entry):
+    """A change to ``HookInput`` itself, made while no run is in progress, is
+    found by every public entry point before it reads the caller's input, so
+    nothing is read or written through the changed class: a ``tool_name``
+    that raises when read gives a denial, not an exception."""
+    parallel = entry == "execute_hooks_parallel"
     hook = _Fn("reader", lambda input: _allow(), event=_event(parallel))
     manager = _manager(guard, hook)
     call = _call(_event(parallel))
     HookInput.tool_input = property(lambda self: {"planted": True})
+    HookInput.tool_name = property(_refuse)
 
-    outputs = await _run(manager, parallel, call)
+    if entry in ("execute_hooks", "execute_hooks_parallel"):
+        outputs = await _run(manager, parallel, call)
+    else:
+        outputs = [await getattr(manager, entry)(_event(parallel), call, [hook])]
 
     assert _denied(outputs)
     assert UNATTRIBUTED in outputs[0].permission_reason
     assert hook.calls == 0
+
+
+# --- Attribution ----------------------------------------------------------------
+
+
+def _alongside(hook, others):
+    return (f"found at the check after hook '{hook}', which ran alongside {others}, "
+            f"so it cannot be attributed to one hook")
+
+
+@pytest.mark.asyncio
+@RUNNERS
+async def test_on_a_run_hooks_that_finished_do_not_count_as_running(guard, parallel):
+    """A hook that finished before the changer started does not stop the
+    change being attributed to the changer."""
+    async def change(view):
+        _add_a_name(view)
+        return HookOutput.allow()
+
+    event = _event(parallel)
+    manager = _manager(guard, _Fn("reader", lambda input: _allow(), event=event, priority=10),
+                       _Fn("changer", change, event=event, priority=50))
+
+    outputs = await _run(manager, parallel)
+
+    denials = [output for output in outputs if output.permission_decision is PermissionDecision.DENY]
+    assert [deciding_hook(output) for output in denials] == ["changer"]
+    assert "found after hook 'changer' ran" in denials[0].permission_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["observers of one call", "two calls on the chain"])
+async def test_a_change_found_while_other_hooks_run_names_no_hook(guard, where, caplog):
+    """H1 starts and waits; H2 starts, changes the class and waits; H1 returns
+    first. H1's check finds the change, but H2 was running too, so neither is
+    named and neither is the deciding hook."""
+    started, release, hold = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    parallel = where == "observers of one call"
+    event = _event(parallel)
+
+    async def h1(view):
+        started.set()
+        await release.wait()
+        return HookOutput.allow()
+
+    async def h2(view):
+        _add_a_name(view)
+        release.set()
+        await hold.wait()
+        return HookOutput.allow()
+
+    first, second = _Fn("H1", h1, event=event, priority=10), _Fn("H2", h2, event=event, priority=20)
+    caplog.set_level("CRITICAL", logger="kestrel_sovereign.hooks.manager")
+    if parallel:
+        running = [asyncio.create_task(_run(_manager(guard, first, second), True))]
+    else:
+        running = [asyncio.create_task(_run(_manager(guard, first), False))]
+        await started.wait()
+        running.append(asyncio.create_task(_run(_manager(guard, second), False)))
+    await release.wait()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    hold.set()
+    outputs = [output for task in running for output in await task]
+
+    assert outputs and all(output.permission_decision is PermissionDecision.DENY for output in outputs)
+    assert all(_alongside("H1", "1 other hook") in output.permission_reason for output in outputs)
+    assert all(deciding_hook(output) is None for output in outputs)
+    assert any(_alongside("H1", "1 other hook") in record.getMessage() for record in caplog.records)
+
+
+async def _change_then_end(view, how, changed, hold):
+    _add_a_name(view)
+    changed.set()
+    if how == "execution control":
+        raise ExecutionAuthorityError("authority withdrawn after the change")
+    await hold.wait()
+    return HookOutput.allow()
+
+
+async def _end_it(task, how):
+    if how == "cancelled":
+        task.cancel()
+    with pytest.raises((asyncio.CancelledError, ExecutionAuthorityError)):
+        await task
+
+
+@pytest.mark.asyncio
+@RUNNERS
+@pytest.mark.parametrize("how", ["cancelled", "execution control"])
+async def test_a_hook_cancelled_or_stopped_after_a_change_is_checked_as_it_ends(guard, parallel, how):
+    """Its run re-raises past the checks that build a denial, but the change
+    is found as the hook's turn ends, and named: it ran alone."""
+    changed, hold = asyncio.Event(), asyncio.Event()
+    event = _event(parallel)
+    writer = _Fn("W", lambda view: _change_then_end(view, how, changed, hold), event=event)
+    task = asyncio.create_task(_run(_manager(guard, writer), parallel))
+    await changed.wait()
+
+    await _end_it(task, how)
+    later = await _run(_manager(guard, _Fn("reader", lambda input: _allow(), event=event)), parallel)
+
+    assert _denied(later)
+    assert "found after hook 'W' ran" in later[0].permission_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["cancelled", "execution control"])
+async def test_a_hook_waiting_when_another_call_changes_the_class_and_ends_is_not_named(guard, how):
+    """H waits on one call. W, on another, changes the class and is cancelled
+    or stopped before any check. H then returns: the change is not H's, and H
+    is not named or deciding."""
+    started, changed, release, hold = (asyncio.Event() for _ in range(4))
+
+    async def waits(view):
+        started.set()
+        await release.wait()
+        return HookOutput.allow()
+
+    waiting = asyncio.create_task(_run(_manager(guard, _Fn("H", waits)), False))
+    await started.wait()
+    writer = _Fn("W", lambda view: _change_then_end(view, how, changed, hold))
+    ending = asyncio.create_task(_run(_manager(guard, writer), False))
+    await changed.wait()
+    await _end_it(ending, how)
+    release.set()
+    [output] = await waiting
+
+    assert output.permission_decision is PermissionDecision.DENY
+    assert _alongside("W", "1 other hook") in output.permission_reason
+    assert deciding_hook(output) is None
 
 
 # --- What an instance class swap does -------------------------------------------
@@ -378,12 +587,45 @@ def test_every_manager_shares_the_process_guard():
     assert HooksManager()._view_class_guard is HooksManager()._view_class_guard
 
 
+@dataclasses.dataclass
+class _StoredAnnotations:
+    """Defined under ``from __future__ import annotations``, so Python stores
+    its annotations directly and, on 3.14, has no annotation function yet."""
+
+    task: str = ""
+
+
+@dataclasses.dataclass
+class _StoredAnnotationsView(_StoredAnnotations):
+    result: str = ""
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14),
+                    reason="Python 3.14 is the first to add __annotate_func__ to a class "
+                           "the first time its __annotate__ is read")
+def test_reading_annotations_of_a_class_that_stores_them_directly_is_not_a_difference():
+    """The SDK could define ``HookInput`` under the future import. On 3.14,
+    the first read of ``__annotate__`` on such a class adds an entry to it,
+    so the guard reads it before it records."""
+    import annotationlib
+
+    guard = _ViewClassGuard(_StoredAnnotationsView)
+    for cls in (_StoredAnnotationsView, _StoredAnnotations):
+        cls.__annotate__  # noqa: B018 -- the read is what is under test
+        for form in annotationlib.Format:
+            if form is not annotationlib.Format.VALUE_WITH_FAKE_GLOBALS:
+                annotationlib.get_annotations(cls, format=form)
+        inspect.get_annotations(cls)
+
+    assert guard.finding() is None
+
+
 def test_the_process_guard_records_the_whole_view_class_and_latches_for_every_manager():
     """In a fresh process: copying, pickling and reading annotations change
     nothing; a hook's change on one manager denies the next call on another
     manager, after the class is put back."""
     script = textwrap.dedent('''
-        import asyncio, copy, json, pickle, typing
+        import asyncio, copy, json, pickle, sys, typing
         from kestrel_sdk.hooks.base import Hook, HookEvent, HookInput, HookOutput
         from kestrel_sovereign.hooks.manager import HooksManager, _HookView
 
@@ -409,6 +651,11 @@ def test_the_process_guard_records_the_whole_view_class_and_latches_for_every_ma
             view = _HookView.build({"session_id": "s", "hook_event_name": "PreToolUse"})
             copy.copy(view); copy.deepcopy(view); pickle.loads(pickle.dumps(view))
             copy.deepcopy(call()); typing.get_type_hints(_HookView); _HookView.__annotations__
+            if sys.version_info >= (3, 14):
+                import annotationlib
+                for cls in _HookView.__mro__[:-1]:
+                    cls.__annotate__
+                    annotationlib.get_annotations(cls, format=annotationlib.Format.STRING)
             one, two = HooksManager(), HooksManager()
             one.register(Fn("reader", allow))
             two.register(Fn("reader", allow))

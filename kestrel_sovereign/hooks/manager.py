@@ -138,6 +138,22 @@ class _HookView(HookInput):
         return view
 
 
+#: Where a check that is not about one hook's run found a difference.
+BEFORE_A_VIEW = "before a view was issued"
+AS_THE_RUN_ENDS = "as the manager finished the run"
+
+
+class _HookRun:
+    """One hook's run, as the view-class guard counts it."""
+
+    __slots__ = ("hook", "running_before", "started")
+
+    def __init__(self, hook: Hook, running_before: int, started: int):
+        self.hook = hook
+        self.running_before = running_before
+        self.started = started
+
+
 class _ViewClassGuard:
     """Every class a hook's view is made of, as it was at import, and a latch.
 
@@ -154,10 +170,17 @@ class _ViewClassGuard:
     back does not clear it, or a hook could change the class, act, and
     restore it.
 
+    The finding names a hook only when that hook ran alone: no other hook was
+    running when it started or started while it ran, in any call on any
+    manager. Otherwise any of them could have made the change, so the finding
+    says how many ran alongside it and names none as deciding.
+
     Python adds some entries to a class the first time they are used: the
-    annotations of a class without its own (and Python 3.14's annotation
-    cache), and ``copyreg``'s ``__slotnames__`` on the first copy or pickle
-    of an instance. The guard uses both before it records, so a hook that
+    annotations of a class without its own, Python 3.14's annotation function
+    and cache (``__annotate__`` on a class whose annotations are stored
+    directly, as ``from __future__ import annotations`` makes them), and
+    ``copyreg``'s ``__slotnames__`` on the first copy or pickle of an
+    instance. The guard uses all of them before it records, so a hook that
     copies its view, or code that reads annotations, is not a difference.
     """
 
@@ -165,10 +188,28 @@ class _ViewClassGuard:
         classes = tuple(cls for cls in view_class.__mro__ if cls is not object)
         for cls in classes:
             _ = cls.__annotations__
+            getattr(cls, "__annotate__", None)
             copy(cls.__new__(cls))
         self._recorded = tuple((cls, cls.__bases__, dict(vars(cls))) for cls in classes)
         self._finding: Optional[str] = None
-        self._found_after: Optional[Hook] = None
+        self._attributed: Optional[_HookRun] = None
+        self._running = 0
+        self._started = 0
+
+    def start(self, hook: Hook) -> _HookRun:
+        """Count ``hook`` as running from now until :meth:`stop`."""
+        self._started += 1
+        run = _HookRun(hook, self._running, self._started)
+        self._running += 1
+        return run
+
+    def stop(self) -> None:
+        """A run :meth:`start` counted has ended."""
+        self._running -= 1
+
+    def _alongside(self, run: _HookRun) -> int:
+        """How many other hooks were running at some point while ``run`` ran."""
+        return run.running_before + self._started - run.started
 
     def _difference(self) -> Optional[str]:
         for cls, bases, entries in self._recorded:
@@ -184,28 +225,35 @@ class _ViewClassGuard:
                     return f"{name}.{key} was replaced or removed"
         return None
 
-    def finding(self, hook: Optional[Hook]) -> Optional[str]:
+    def finding(self, run: Optional[_HookRun] = None, *,
+                at: str = BEFORE_A_VIEW) -> Optional[str]:
         """``None`` while every class is as recorded; after any difference,
-        the first one found, with the hook running when it was found."""
+        the first one found, and where. ``run`` is the hook whose run just
+        ended, or ``None`` for a check ``at`` another point."""
         if self._finding is None:
             difference = self._difference()
             if difference is None:
                 return None
-            self._finding = (
-                f"{difference}, found after hook '{hook.name}' ran" if hook is not None
-                else f"{difference}, found before a view was issued, so it cannot "
-                     f"be attributed to a hook"
-            )
-            self._found_after = hook
+            if run is None:
+                self._finding = (f"{difference}, found {at}, so it cannot be "
+                                 f"attributed to a hook")
+            elif (alongside := self._alongside(run)) == 0:
+                self._finding = f"{difference}, found after hook '{run.hook.name}' ran"
+                self._attributed = run
+            else:
+                others = f"{alongside} other hook{'s' if alongside != 1 else ''}"
+                self._finding = (f"{difference}, found at the check after hook "
+                                 f"'{run.hook.name}', which ran alongside {others}, "
+                                 f"so it cannot be attributed to one hook")
             logger.critical(
                 "A hook view's class changed: %s. Every governed call in this process "
                 "is denied until it restarts.", self._finding,
             )
         return self._finding
 
-    def found_after(self, hook: Optional[Hook]) -> bool:
-        """Whether the first difference was found after ``hook`` ran."""
-        return hook is not None and self._found_after is hook
+    def attributed_to(self, run: Optional[_HookRun]) -> bool:
+        """Whether the first difference was found after ``run``, run alone."""
+        return run is not None and self._attributed is run
 
 
 #: The process's guard, recorded when this module is imported. Every manager
@@ -323,6 +371,11 @@ class _CallRecord:
         return output
 
 
+def _denies(output: Any) -> bool:
+    """Whether ``output`` is a DENY: a run that ends with one needs no other."""
+    return isinstance(output, HookOutput) and output.permission_decision is PermissionDecision.DENY
+
+
 def deciding_hook(output: Any) -> Optional[str]:
     """The name of the hook that blocked ``output``'s chain, if known.
 
@@ -427,28 +480,29 @@ class HooksManager:
             _VIEW_CLASS_GUARD if view_class_guard is None else view_class_guard
         )
 
-    def _view_class_denial(self, hook: Optional[Hook]) -> Optional[HookOutput]:
+    def _view_class_denial(self, run: Optional[_HookRun] = None, *,
+                           at: str = BEFORE_A_VIEW) -> Optional[HookOutput]:
         """A denial once any class a view is made of has differed from its
         record, in this process; ``None`` until then (rv-4849-3).
 
-        ``hook`` is the hook that just returned or raised, or ``None`` before
-        a view is issued. The denial names the hook running when the
-        difference was first found, or says it cannot be attributed.
+        ``run`` is the hook whose run just ended, or ``None`` for a check
+        ``at`` another point. The denial names the deciding hook only when the
+        difference was first found after that hook, run alone.
         """
-        finding = self._view_class_guard.finding(hook)
+        finding = self._view_class_guard.finding(run, at=at)
         if finding is None:
             return None
         logger.error(
             "Denying a governed call %s: %s",
-            f"after hook '{hook.name}' ran" if hook is not None else "before a view was issued",
+            f"after hook '{run.hook.name}' ran" if run is not None else at,
             finding,
         )
         output = HookOutput.deny(
             f"A hook view's class changed; every governed call is denied until "
             f"the process restarts ({finding})"
         )
-        if self._view_class_guard.found_after(hook):
-            setattr(output, DECIDING_HOOK_ATTRIBUTE, hook.name)
+        if self._view_class_guard.attributed_to(run):
+            setattr(output, DECIDING_HOOK_ATTRIBUTE, run.hook.name)
         return output
 
     def register(self, hook: Hook) -> None:
@@ -580,7 +634,12 @@ class HooksManager:
             - MODIFY updates the input for subsequent hooks
             - Timeout causes the hook to be skipped with a warning
             - Exceptions cause the hook to be skipped with an error log
+            - Once a view's class has differed from its record, a denial,
+              before the caller's input is read (rv-4849-3)
         """
+        denial = self._view_class_denial()
+        if denial is not None:
+            return denial
         # Snapshot matching hooks under lock to avoid race with register/unregister
         async with self._lock:
             matching_hooks = self._get_matching_hooks(event, input.tool_name)
@@ -625,7 +684,13 @@ class HooksManager:
         hook whose ``fail_closed`` / ``awaits_user_input`` flips AFTER the capture
         cannot make a buffered turn's failure silently resolve to ALLOW. Omitted
         (``None``) for live callers, which read the current flag as before.
+
+        Once a view's class has differed from its record, a denial, before the
+        caller's input is read (rv-4849-3).
         """
+        denial = self._view_class_denial()
+        if denial is not None:
+            return denial
         matching = [
             h for h in sorted(hooks, key=lambda h: h.priority)
             if not input.tool_name or h.matches(input.tool_name)
@@ -666,7 +731,13 @@ class HooksManager:
         never accounted for. Priority order and tool-name matching are honored;
         the set is caller-pinned (no live-registry read), matching
         :meth:`execute_hooks_snapshot`.
+
+        Once a view's class has differed from its record, a denial, before the
+        caller's input is read (rv-4849-3).
         """
+        denial = self._view_class_denial()
+        if denial is not None:
+            return denial
         matching = [
             h for h in sorted(hooks, key=lambda h: h.priority)
             if not input.tool_name or h.matches(input.tool_name)
@@ -714,25 +785,29 @@ class HooksManager:
         record of it (#4847). The shared slots reach the caller's input on
         every way out, including cancellation and execution-control errors.
 
-        Once a view's class has differed from its record, the run is denied
-        before the manager records or touches the caller's input, whether or
-        not any hook matches (rv-4849-3).
+        Every caller checks the view's classes before it reads the caller's
+        input (rv-4849-3). They are checked again when the run ends, before the
+        shared slots reach the caller's input: once they have differed, the
+        slots are not written through the changed class, and a run that would
+        not otherwise be denied is denied.
         """
-        denial = self._view_class_denial(None)
-        if denial is not None:
-            return denial
         if not matching_hooks:
             return HookOutput.allow()
 
         record = _CallRecord(input)
         try:
-            return await self._run_recorded_chain(
+            result = await self._run_recorded_chain(
                 event, matching_hooks, input, record,
                 freeze_response_text=freeze_response_text,
                 enforcement_overrides=enforcement_overrides,
             )
         finally:
-            record.deliver(input)
+            unchanged = self._view_class_guard.finding(at=AS_THE_RUN_ENDS) is None
+            if unchanged:
+                record.deliver(input)
+        if not unchanged and not _denies(result):
+            return self._view_class_denial(at=AS_THE_RUN_ENDS)
+        return result
 
     async def _run_recorded_chain(
         self,
@@ -773,14 +848,15 @@ class HooksManager:
         from .decision_gate import evaluate_blocking_decision
 
         for hook in matching_hooks:
-            denial = self._view_class_denial(None)
+            denial = self._view_class_denial()
             if denial is not None:
                 return denial
             hook_input, pinned = record.issue(input)
+            run = self._view_class_guard.start(hook)
             try:
                 output = await _execute_hook(event, hook, hook_input)
 
-                denial = self._view_class_denial(hook)
+                denial = self._view_class_denial(run)
                 if denial is not None:
                     return denial
                 record.accept_parameters(input, hook_input)
@@ -847,7 +923,7 @@ class HooksManager:
                 )
                 if is_execution_control_error(error):
                     raise
-                denial = self._view_class_denial(hook)
+                denial = self._view_class_denial(run)
                 if denial is not None:
                     return denial
                 record.accept_parameters(input, hook_input)
@@ -878,7 +954,7 @@ class HooksManager:
                 )
                 if is_execution_control_error(e):
                     raise
-                denial = self._view_class_denial(hook)
+                denial = self._view_class_denial(run)
                 if denial is not None:
                     return denial
                 record.accept_parameters(input, hook_input)
@@ -900,6 +976,12 @@ class HooksManager:
                     )
                 logger.error(f"Hook '{hook.name}' failed with error: {e}", exc_info=True)
                 continue
+
+            finally:
+                # On every way the hook's turn ends, including cancellation and
+                # execution-control errors, which the checks above re-raise past.
+                self._view_class_guard.finding(run)
+                self._view_class_guard.stop()
 
         result = HookOutput.allow()
         if record.context is not None:
@@ -933,10 +1015,13 @@ class HooksManager:
 
         Returns:
             List of HookOutput from all executed hooks. Once a view's class
-            has differed from its record, a single denial, whether or not any
-            hook matches (rv-4849-3).
+            has differed from its record, a single denial before the caller's
+            input is read, whether or not any hook matches (rv-4849-3). When
+            the difference is found as the run ends, the shared slots are not
+            written to the caller's input through the changed class, and a
+            denial is added unless an output already denies.
         """
-        denial = self._view_class_denial(None)
+        denial = self._view_class_denial()
         if denial is not None:
             return [denial]
         # Snapshot matching hooks under lock
@@ -952,13 +1037,14 @@ class HooksManager:
         record = _CallRecord(input)
 
         async def execute_with_timeout(hook: Hook) -> Optional[HookOutput]:
-            denial = self._view_class_denial(None)
+            denial = self._view_class_denial()
             if denial is not None:
                 return denial
             hook_input, pinned = record.issue(input, share_response=True)
+            run = self._view_class_guard.start(hook)
             try:
                 output = await _execute_hook(event, hook, hook_input)
-                denial = self._view_class_denial(hook)
+                denial = self._view_class_denial(run)
                 if denial is not None:
                     return denial
                 if record.changed(hook_input, pinned):
@@ -972,7 +1058,7 @@ class HooksManager:
                 )
                 if is_execution_control_error(error):
                     raise
-                denial = self._view_class_denial(hook)
+                denial = self._view_class_denial(run)
                 if denial is not None:
                     return denial
                 if record.changed(hook_input, pinned):
@@ -987,7 +1073,7 @@ class HooksManager:
                 )
                 if is_execution_control_error(e):
                     raise
-                denial = self._view_class_denial(hook)
+                denial = self._view_class_denial(run)
                 if denial is not None:
                     return denial
                 if record.changed(hook_input, pinned):
@@ -996,14 +1082,25 @@ class HooksManager:
                 if require_complete or _hook_is_enforcing(hook):
                     return _deny_for_failed_hook(hook, "raised " + type(e).__name__, [], None)
                 return None
+            finally:
+                # On every way the hook's turn ends, including cancellation and
+                # execution-control errors, which the checks above re-raise past.
+                self._view_class_guard.finding(run)
+                self._view_class_guard.stop()
 
         from kestrel_sovereign._async_ownership import gather_owned
         try:
             results = await gather_owned(execute_with_timeout(hook) for hook in matching_hooks)
         finally:
-            # On every way out, including cancellation (#4847).
-            record.deliver(input)
-        return [r for r in results if r is not None]
+            # On every way out, including cancellation (#4847), but never
+            # through a class that has differed from its record (rv-4849-3).
+            unchanged = self._view_class_guard.finding(at=AS_THE_RUN_ENDS) is None
+            if unchanged:
+                record.deliver(input)
+        outputs = [r for r in results if r is not None]
+        if not unchanged and not any(_denies(output) for output in outputs):
+            outputs.append(self._view_class_denial(at=AS_THE_RUN_ENDS))
+        return outputs
 
     def _get_matching_hooks(
         self,
