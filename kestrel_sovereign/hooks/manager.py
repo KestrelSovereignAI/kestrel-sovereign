@@ -9,7 +9,7 @@ import asyncio
 import logging
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields
 from typing import Any, Dict, List, Optional
 
 from kestrel_sdk.hooks.base import (
@@ -46,98 +46,198 @@ class FailedHookDenial(HookOutput):
 DECIDING_HOOK_ATTRIBUTE = "deciding_hook"
 
 
-class _NativePostHookInput(HookInput):
-    """Separate identity/params while preserving the shared post-result slot.
+#: The ``HookInput`` fields a call's hooks share by reference with the caller:
+#: the arguments and the result, so the changes hooks make to them reach the
+#: caller, as they always have. Every other field, including any the SDK adds
+#: later, is fixed: each hook gets its own copy, built from the manager's
+#: record of the call, and a hook that changes its copy is denied (#4847).
+SHARED_HOOK_INPUT_FIELDS = frozenset({"tool_input", "tool_response"})
 
-    Result replacement is the existing parallel post-hook contract. Sharing
-    that slot also prevents a later no-op observer from restoring an older
-    payload after another observer withheld it.
+_ABSENT = object()
+
+
+def _fixed_hook_input_fields() -> tuple:
+    """Every ``HookInput`` field a hook may not change, but the native action.
+
+    The native action context is fixed too; :class:`_CallRecord` keeps and
+    compares it as it always has.
+    """
+    return tuple(item.name for item in fields(HookInput)
+                 if item.init and item.name not in SHARED_HOOK_INPUT_FIELDS
+                 and item.name != "native_action")
+
+
+def _same(value: Any, recorded: Any) -> bool:
+    """Exact types and equal values, all the way through lists and dicts.
+
+    By exact type as well as value, as a native action's context fields are
+    compared: a ``str`` subclass can claim to equal anything. A view's values
+    are copies of the record, so an unchanged view always matches, in order.
+    """
+    if type(value) is not type(recorded):
+        return False
+    if type(recorded) is dict:
+        return len(value) == len(recorded) and all(
+            _same(key, recorded_key) and _same(item, recorded_item)
+            for (key, item), (recorded_key, recorded_item)
+            in zip(value.items(), recorded.items()))
+    if type(recorded) in (list, tuple):
+        return len(value) == len(recorded) and all(map(_same, value, recorded))
+    return value == recorded
+
+
+def _view_slot(name: str) -> property:
+    """A view's ``name``: its owner's when the view shares it, else its own."""
+    own = f"_own_{name}"
+
+    def read(view):
+        state = view.__dict__
+        if name in state.get("_shared", ()):
+            return getattr(state["_owner"], name)
+        return state.get(own)
+
+    def write(view, value):
+        state = view.__dict__
+        if name in state.get("_shared", ()):
+            setattr(state["_owner"], name, value)
+        else:
+            state[own] = value
+
+    return property(read, write)
+
+
+class _HookView(HookInput):
+    """One hook's own view of a call (#4847).
+
+    Built from the manager's record of the call, never from the caller's input
+    or another hook's view. Its fixed fields are its own copies: a hook that
+    changes one changes only this view, and is denied. Its shared slots read
+    and write through an owner: for an ordinary call, the run's
+    :class:`_SharedSlots`; for a native action's post-result slot, the
+    caller's input, as before (#4848 item 4). Sharing the result slot is the
+    parallel post-hook contract, and it stops a later no-op observer from
+    restoring an older payload after another observer withheld it.
+
+    ``dataclasses.replace`` on a view gives a detached copy whose slots are
+    its own, which is the SDK's dataclass copy contract.
     """
 
+    tool_input = _view_slot("tool_input")
+    tool_response = _view_slot("tool_response")
+
     @classmethod
-    def from_input(cls, original):
-        values = {item.name: getattr(original, item.name)
-                  for item in fields(HookInput) if item.init}
-        values['tool_input'] = deepcopy(original.tool_input)
+    def build(cls, values, *, owner=None, shared=frozenset()):
         view = cls(**values)
-        view._response_owner = original
-        view.__dict__.pop('_detached_response', None)
+        state = view.__dict__
+        state["_owner"], state["_shared"] = owner, frozenset(shared)
+        for name in shared:
+            state.pop(f"_own_{name}", None)
         return view
 
-    @property
-    def tool_response(self):
-        owner = self.__dict__.get('_response_owner')
-        return owner.tool_response if owner is not None else self.__dict__.get('_detached_response')
 
-    @tool_response.setter
-    def tool_response(self, value):
-        owner = self.__dict__.get('_response_owner')
-        if owner is None:
-            self._detached_response = value
-        else:
-            owner.tool_response = value
+class _SharedSlots:
+    """The argument and result slots an ordinary call's hooks share (#4847).
+
+    Each hook's view reads and writes them here rather than on the caller's
+    input, which no hook is handed. The caller's input gets them back when
+    governance ends, on every way out.
+    """
+
+    __slots__ = tuple(sorted(SHARED_HOOK_INPUT_FIELDS))
+
+    def __init__(self, input):
+        for name in self.__slots__:
+            setattr(self, name, getattr(input, name))
+
+    def deliver(self, input):
+        for name in self.__slots__:
+            setattr(input, name, getattr(self, name))
 
 
-class _CallIdentity:
-    """Hold a call's identity fixed while governance hooks run (#4847).
+class _CallRecord:
+    """The manager's record of a call while its governance hooks run (#4847).
 
-    A call's identity is its ``tool_name`` and ``feature_name`` and, for a
-    native action, its content-free action context. It is recorded before
-    the first hook and compared after each one, and a change denies the
-    call. Permission lookups, approvals and audit rows are keyed on that
-    identity, while the call that runs is the one its caller dispatched, so
-    no hook may change which call is being governed.
+    Recorded from the caller's input before the first hook, by value. It is
+    the only source of the call's fixed fields: every hook's view is built
+    from it and compared with it after the hook, and the caller's input is
+    never handed to a hook. Permission lookups, approvals and audit rows are
+    keyed on these fields while the call that runs is the one its caller
+    dispatched, so no hook may change what another hook, the manager or a
+    later reader sees in them.
 
-    A native action's hooks each get a detached copy of the input, pinned
-    to the recorded identity. Every other call's hooks share the caller's
-    own input, as they always have; a change to it is caught after the hook
-    that made it, and the denial puts the recorded identity back.
+    For a native action it also holds the content-free action context, pinned
+    afresh on each view, and the action's parameters stay detached per hook
+    and are accepted back after it, as before.
     """
 
     def __init__(self, input):
         self.context = (NativeActionContext(**input.native_action.to_dict())
                         if input.native_action is not None else None)
-        self.tool, self.feature = input.tool_name, input.feature_name
-        self.pinned = None
+        self.values = {name: deepcopy(getattr(input, name))
+                       for name in _fixed_hook_input_fields()}
+        self.slots = _SharedSlots(input) if self.context is None else None
 
-    def pin(self, input):
+    def issue(self, input, *, share_response=False):
+        """A new view for one hook, and the native context pinned on it."""
+        values = deepcopy(self.values)
         if self.context is None:
-            input.native_action = None
-        else:
-            self.pinned = NativeActionContext(**self.context.to_dict())
-            input.native_action = self.pinned
-            input.tool_name, input.feature_name = self.tool, self.feature
+            values.update(native_action=None, tool_input=None, tool_response=None)
+            view = _HookView.build(values, owner=self.slots,
+                                   shared=SHARED_HOOK_INPUT_FIELDS)
+            return view, None
+        pinned = NativeActionContext(**self.context.to_dict())
+        values.update(native_action=pinned, tool_input=deepcopy(input.tool_input),
+                      tool_response=input.tool_response)
+        if share_response:
+            return _HookView.build(values, owner=input, shared={"tool_response"}), pinned
+        return _HookView.build(values), pinned
 
-    def prepare(self, input, *, share_response=False):
-        if self.context is not None and share_response:
-            return _NativePostHookInput.from_input(input)
-        return (replace(input, tool_input=deepcopy(input.tool_input))
-                if self.context is not None else input)
-
-    def accept_parameters(self, input, hook_input):
+    def accept_parameters(self, input, view):
         if self.context is not None:
-            input.tool_input = deepcopy(hook_input.tool_input)
+            input.tool_input = deepcopy(view.tool_input)
 
-    def changed(self, input):
-        # By exact type as well as value, as the context fields are: a str
-        # subclass can claim to equal any name.
-        if any(type(value) is not type(recorded) or value != recorded
-               for value, recorded in ((input.tool_name, self.tool),
-                                       (input.feature_name, self.feature))):
+    def rewrite(self, input, updated_input):
+        """Apply a hook's MODIFY: the caller's input and later hooks see it.
+
+        A POST_RESPONSE hook rewrites the response text rather than tool
+        arguments, so the record takes the rewritten text too, and a later
+        hook in the chain audits it (#2033). This is the only way a fixed
+        field changes, and only the manager makes it.
+        """
+        input.tool_input = updated_input
+        if self.slots is not None:
+            self.slots.tool_input = updated_input
+        if "response_text" in updated_input:
+            input.response_text = updated_input["response_text"]
+            self.values["response_text"] = deepcopy(updated_input["response_text"])
+
+    def deliver(self, input):
+        """Give the caller's input the shared slots' final values."""
+        if self.slots is not None:
+            self.slots.deliver(input)
+
+    def changed(self, view, pinned):
+        """Whether the hook that held ``view`` changed a fixed field on it."""
+        if type(view) is not _HookView or type(view.__dict__) is not dict:
             return True
+        state = view.__dict__
+        if not all(_same(state.get(name, _ABSENT), recorded)
+                   for name, recorded in self.values.items()):
+            return True
+        native = state.get("native_action")
         if self.context is None:
-            return input.native_action is not None
-        return (input.native_action is not self.pinned
-                or any(type(getattr(self.pinned, key)) is not type(value)
-                       or getattr(self.pinned, key) != value
+            return native is not None
+        return (native is not pinned or type(native) is not type(self.context)
+                or any(type(getattr(pinned, key)) is not type(value)
+                       or getattr(pinned, key) != value
                        for key, value in self.context.to_dict().items()))
 
-    def deny(self, input, hook):
-        native = self.context is not None or input.native_action is not None
-        input.tool_name, input.feature_name = self.tool, self.feature
-        self.pin(input)
+    def deny(self, view, hook):
+        injected = (type(view) is _HookView and type(view.__dict__) is dict
+                    and view.__dict__.get("native_action") is not None)
         output = HookOutput.deny(
-            'Native action identity changed during governance' if native
+            'Native action identity changed during governance'
+            if self.context is not None or injected
             else 'Call identity changed during governance'
         )
         setattr(output, DECIDING_HOOK_ATTRIBUTE, hook.name)
@@ -499,7 +599,35 @@ class HooksManager:
         watchdog-bypass still reads the live ``awaits_user_input`` (whether the
         hook actually blocks on a human is a runtime property, and a captured-
         enforcing hook that crashes/times out still denies via the override).
+
+        Each hook gets its own view of the call, built from the manager's
+        record of it (#4847). The shared slots reach the caller's input on
+        every way out, including cancellation and execution-control errors.
         """
+        if not matching_hooks:
+            return HookOutput.allow()
+
+        record = _CallRecord(input)
+        try:
+            return await self._run_recorded_chain(
+                event, matching_hooks, input, record,
+                freeze_response_text=freeze_response_text,
+                enforcement_overrides=enforcement_overrides,
+            )
+        finally:
+            record.deliver(input)
+
+    async def _run_recorded_chain(
+        self,
+        event: HookEvent,
+        matching_hooks: List[Hook],
+        input: HookInput,
+        record: _CallRecord,
+        *,
+        freeze_response_text: bool,
+        enforcement_overrides: Optional[Dict[int, bool]],
+    ) -> HookOutput:
+        """The chain :meth:`_run_hook_chain` runs, with its record of the call."""
         def _resolve_enforcing(hook) -> bool:
             """Authoritative fail-closed verdict for THIS run. Prefers the
             caller-captured override (turn-start value) over a live read so a
@@ -510,9 +638,6 @@ class HooksManager:
                 if override is not None:
                     return override
             return _hook_is_enforcing(hook)
-
-        if not matching_hooks:
-            return HookOutput.allow()
 
         logger.debug(
             f"Executing {len(matching_hooks)} hooks for {event.value}"
@@ -530,17 +655,14 @@ class HooksManager:
 
         from .decision_gate import evaluate_blocking_decision
 
-        identity = _CallIdentity(input)
-
         for hook in matching_hooks:
-            hook_input = identity.prepare(input)
-            identity.pin(hook_input)
+            hook_input, pinned = record.issue(input)
             try:
                 output = await _execute_hook(event, hook, hook_input)
 
-                identity.accept_parameters(input, hook_input)
-                if identity.changed(hook_input):
-                    return identity.deny(input, hook)
+                record.accept_parameters(input, hook_input)
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
 
                 logger.debug(
                     f"Hook '{hook.name}' returned: "
@@ -593,13 +715,8 @@ class HooksManager:
                             k: v for k, v in updated_input.items()
                             if k != "response_text"
                         }
-                    input.tool_input = updated_input
+                    record.rewrite(input, updated_input)
                     accumulated_updated_input = updated_input
-                    # POST_RESPONSE hooks rewrite the response text rather
-                    # than tool args; keep ``input.response_text`` in sync so
-                    # a subsequent hook in the chain audits the rewritten text.
-                    if "response_text" in updated_input:
-                        input.response_text = updated_input["response_text"]
 
             except asyncio.TimeoutError as error:
                 from kestrel_sovereign.execution_custody import (
@@ -607,9 +724,9 @@ class HooksManager:
                 )
                 if is_execution_control_error(error):
                     raise
-                identity.accept_parameters(input, hook_input)
-                if identity.changed(hook_input):
-                    return identity.deny(input, hook)
+                record.accept_parameters(input, hook_input)
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
                 # FAIL CLOSED for enforcing hooks: a deny-capable hook that times
                 # out must not silently become "allowed" — that turns a block
                 # into a pass (#1723). Enforcement is the CAPTURED turn-start
@@ -635,9 +752,9 @@ class HooksManager:
                 )
                 if is_execution_control_error(e):
                     raise
-                identity.accept_parameters(input, hook_input)
-                if identity.changed(hook_input):
-                    return identity.deny(input, hook)
+                record.accept_parameters(input, hook_input)
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
                 # FAIL CLOSED for enforcing hooks: a crashed deny-capable hook
                 # (e.g. an approval hook whose queue backend raised) must deny,
                 # not allow (#1723). Enforcement is the CAPTURED turn-start
@@ -656,7 +773,7 @@ class HooksManager:
                 continue
 
         result = HookOutput.allow()
-        if identity.context is not None:
+        if record.context is not None:
             result.updated_input = deepcopy(input.tool_input)
         elif accumulated_updated_input is not None:
             result.updated_input = accumulated_updated_input
@@ -695,22 +812,17 @@ class HooksManager:
         if not matching_hooks:
             return []
 
-        # A physical observer gets its own identity slot. It cannot replace
-        # another observer's context while the parallel group is awaiting.
-        # Every slot is recorded before the first observer runs: a call's
-        # observers share its input, so a slot recorded later could take an
-        # identity another observer had already changed (#4847). For the
-        # same reason a change is denied, and undone, by the first observer
-        # whose check sees it, which need not be the observer that made it.
-        identities = [_CallIdentity(input) for _ in matching_hooks]
+        # Each observer gets its own view, built from one record of the call
+        # taken before the first observer runs. It cannot change another
+        # observer's view or the record while the group is awaiting (#4847).
+        record = _CallRecord(input)
 
-        async def execute_with_timeout(hook: Hook, identity: _CallIdentity) -> Optional[HookOutput]:
-            hook_input = identity.prepare(input, share_response=True)
-            identity.pin(hook_input)
+        async def execute_with_timeout(hook: Hook) -> Optional[HookOutput]:
+            hook_input, pinned = record.issue(input, share_response=True)
             try:
                 output = await _execute_hook(event, hook, hook_input)
-                if identity.changed(hook_input):
-                    return identity.deny(hook_input, hook)
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
                 if require_complete and not isinstance(output, HookOutput):
                     raise TypeError("Required hook returned no valid output")
                 return output
@@ -720,8 +832,8 @@ class HooksManager:
                 )
                 if is_execution_control_error(error):
                     raise
-                if identity.changed(hook_input):
-                    return identity.deny(hook_input, hook)
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
                 logger.warning(f"Hook '{hook.name}' timed out (parallel)")
                 if require_complete or _hook_is_enforcing(hook):
                     return _deny_for_failed_hook(hook, "timed out", [], None)
@@ -732,17 +844,19 @@ class HooksManager:
                 )
                 if is_execution_control_error(e):
                     raise
-                if identity.changed(hook_input):
-                    return identity.deny(hook_input, hook)
+                if record.changed(hook_input, pinned):
+                    return record.deny(hook_input, hook)
                 logger.error(f"Hook '{hook.name}' failed (parallel): {e}")
                 if require_complete or _hook_is_enforcing(hook):
                     return _deny_for_failed_hook(hook, "raised " + type(e).__name__, [], None)
                 return None
 
         from kestrel_sovereign._async_ownership import gather_owned
-        results = await gather_owned(
-            execute_with_timeout(hook, identity) for hook, identity in zip(matching_hooks, identities)
-        )
+        try:
+            results = await gather_owned(execute_with_timeout(hook) for hook in matching_hooks)
+        finally:
+            # On every way out, including cancellation (#4847).
+            record.deliver(input)
         return [r for r in results if r is not None]
 
     def _get_matching_hooks(
