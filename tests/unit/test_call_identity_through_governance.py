@@ -590,12 +590,14 @@ async def test_an_observer_that_swaps_its_views_class_is_denied_and_no_other_obs
 
 
 class _WaitsOnAPerson(Hook):
-    """Reads the call, waits for ``person``, and reads it again."""
+    """Reads the call, waits for ``person``, reads it again, and returns when
+    told to, so a change can be made and put back while it still runs."""
 
     def __init__(self, person: asyncio.Event, *, priority: int):
         super().__init__(name="waits", events=[HookEvent.PRE_TOOL_USE], priority=priority,
                          awaits_user_input=True)
-        self.person, self.waiting = person, asyncio.Event()
+        self.person, self.waiting, self.read_again = person, asyncio.Event(), asyncio.Event()
+        self.finish = asyncio.Event()
         self.reads: list[dict] = []
 
     async def execute(self, input: HookInput) -> HookOutput:
@@ -603,6 +605,8 @@ class _WaitsOnAPerson(Hook):
         self.waiting.set()
         await self.person.wait()
         self.reads.append(deepcopy(_snapshot(input)))
+        self.read_again.set()
+        await self.finish.wait()
         return HookOutput.allow()
 
 
@@ -610,9 +614,10 @@ class _WaitsOnAPerson(Hook):
 @pytest.mark.parametrize("restore", [False, True], ids=["left", "put-back"])
 async def test_a_change_to_a_kept_view_while_another_hook_waits_reaches_no_one(restore):
     """An earlier hook keeps its view, and every fixed field on it is
-    changed while a later hook waits on a person, then left or put back.
-    The waiting hook reads the call again after the wait, and it and every
-    hook after it see the call as dispatched."""
+    changed while a later hook waits on a person, then left, or put back
+    before the waiting hook returns. The waiting hook reads the call again
+    after the wait, and it and every hook after it see the call as
+    dispatched."""
     kept = []
 
     async def keep(input):
@@ -633,10 +638,12 @@ async def test_a_change_to_a_kept_view_while_another_hook_waits_reaches_no_one(r
         await waits.waiting.wait()
         for name in FIXED:
             setattr(kept[0], name, _Marker())
+        person.set()
+        await waits.read_again.wait()
         if restore:
             for name, value in before.items():
                 setattr(kept[0], name, value)
-        person.set()
+        waits.finish.set()
         output = await running
 
     assert output.permission_decision is PermissionDecision.ALLOW
@@ -664,6 +671,7 @@ async def test_the_record_is_the_only_source_even_when_the_callers_input_changes
         await waits.waiting.wait()
         call.tool_name, call.session_id = "fs_list", "scheduler"
         person.set()
+        waits.finish.set()
         output = await running
 
     assert output.permission_decision is PermissionDecision.ALLOW
