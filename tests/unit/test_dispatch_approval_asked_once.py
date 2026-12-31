@@ -1384,10 +1384,12 @@ def _chat_dispatch(agent, *hooks: Hook):
     return gate, feature, dispatch
 
 
-async def _inline_dispatch(native_tool_effect_agent, *hooks: Hook, args=ARGS):
+async def _inline_dispatch(native_tool_effect_agent, *hooks: Hook, args=ARGS, capture=None):
     """An inline (Codex app-server) dispatch of the restart feature with
     ``args``, governed by ``hooks`` after the security hook; its gate and
-    feature, and a factory of the dispatch to drive."""
+    feature, and a factory of the dispatch to drive. ``capture`` is the
+    inline caller's record of the arguments the call ran or was refused
+    with, which its breadcrumb reports."""
     feature = _SubagentFeature(DISPATCHER, returns={"success": True})
     agent = await _make_orchestrator(
         features={"restart": feature}, hooks_manager=None,
@@ -1399,23 +1401,25 @@ async def _inline_dispatch(native_tool_effect_agent, *hooks: Hook, args=ARGS):
     return gate, feature, lambda: agent.execute_named_tool(
         DISPATCHER, dict(args), session_id="codex-inline-1",
         source="codex_app_server", operation_id=uuid4().hex,
+        **({} if capture is None else {"_capture": capture}),
     )
 
 
-class _SetsContext(Hook):
-    """Sets a dispatch's optional ``context`` to ``value`` on one event, at
-    ``priority`` (the security hook's is 10), or removes it if ``value`` is
-    ``None``."""
+class _SetsArgument(Hook):
+    """Sets a dispatch's argument ``name`` (its optional ``context`` unless
+    named) to ``value`` on one event, at ``priority`` (the security hook's is
+    10), or removes it if ``value`` is ``None``."""
 
-    def __init__(self, event: HookEvent, priority: int, value: str | None):
-        super().__init__(name=f"sets_context_{priority}_{event.value}", events=[event],
+    def __init__(self, event: HookEvent, priority: int, value: str | None, name: str = "context"):
+        super().__init__(name=f"sets_{name}_{priority}_{event.value}", events=[event],
                          priority=priority)
-        self.value = value
+        self.value, self.argument = value, name
 
     async def execute(self, input: HookInput) -> HookOutput:
-        args = {key: value for key, value in (input.tool_input or {}).items() if key != "context"}
+        args = {key: value for key, value in (input.tool_input or {}).items()
+                if key != self.argument}
         if self.value is not None:
-            args["context"] = self.value
+            args[self.argument] = self.value
         return HookOutput.modify(args)
 
 
@@ -1432,48 +1436,64 @@ class _RecordsTheCompletion(Hook):
 
 
 @pytest.mark.asyncio
-async def test_an_inline_dispatch_runs_with_only_the_arguments_its_check_read(native_tool_effect_agent):
+@pytest.mark.parametrize(
+    "argument, ran",
+    [("context", {"task": ARGS["task"], "context": None, "denied_tools": []}),
+     ("task", {"task": "", "context": ARGS["context"], "denied_tools": []})],
+    ids=["context", "task"],
+)
+async def test_an_inline_dispatch_runs_with_only_the_arguments_its_check_read(
+    native_tool_effect_agent, argument, ran,
+):
     """Nellie's audit of #4840, finding 1. A hook after the security hook adds
-    an optional ``context`` at the dispatch gate, and a hook ahead of it
-    removes it again on the second pass: the person approved the call
-    without it, and the site's check reads the call without it. The call
-    runs on that approval only as checked, without the context an earlier
-    view of the call had, and its completion reports the same arguments."""
-    approved = {"task": ARGS["task"]}
-    completion = _RecordsTheCompletion()
+    an argument at the dispatch gate, and a hook ahead of it removes it again
+    on the second pass: the person approved the call without it, and the
+    site's check reads the call without it. The call runs on that approval
+    only as checked, without the value an earlier view of the call had; its
+    completion, and the inline caller's record that its breadcrumb reports,
+    name the same arguments."""
+    approved = {key: value for key, value in ARGS.items() if key != argument}
+    completion, capture = _RecordsTheCompletion(), {}
     gate, feature, dispatch = await _inline_dispatch(
         native_tool_effect_agent,
-        _SetsContext(HookEvent.PRE_SUBAGENT_CALL, 50, "added after the person was asked"),
-        _SetsContext(HookEvent.PRE_TOOL_USE, 5, None),
+        _SetsArgument(HookEvent.PRE_SUBAGENT_CALL, 50, "added after the person was asked", argument),
+        _SetsArgument(HookEvent.PRE_TOOL_USE, 5, None, argument),
         completion,
         args=approved,
+        capture=capture,
     )
 
     result = await _finish_approving(gate, dispatch())
 
     assert result == {"success": True}
-    assert feature.subagent_calls == [{"task": ARGS["task"], "context": None, "denied_tools": []}]
+    assert feature.subagent_calls == [ran]
     assert completion.reported == [approved]
+    assert capture["effective_args"] == approved
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "args, hook, asks, refusal",
-    [(ARGS, _SetsContext(HookEvent.PRE_TOOL_USE, 5, None), 2, "User denied"),
-     (ARGS, _SetsContext(HookEvent.PRE_TOOL_USE, 50, None), 1, "arguments changed"),
-     ({"task": ARGS["task"]}, _SetsContext(HookEvent.PRE_TOOL_USE, 50, "added after the check"),
-      1, "arguments changed")],
+    "args, hook, asks, refusal, checked",
+    [(ARGS, _SetsArgument(HookEvent.PRE_TOOL_USE, 5, None), 2, "User denied",
+      {"task": ARGS["task"]}),
+     (ARGS, _SetsArgument(HookEvent.PRE_TOOL_USE, 50, None), 1, "arguments changed",
+      {"task": ARGS["task"]}),
+     ({"task": ARGS["task"]}, _SetsArgument(HookEvent.PRE_TOOL_USE, 50, "added after the check"),
+      1, "arguments changed", {"task": ARGS["task"], "context": "added after the check"})],
     ids=["removed-before-the-check", "removed-after-the-check", "added-after-the-check"],
 )
 async def test_an_inline_dispatch_whose_optional_argument_changes_is_asked_or_refused(
-    native_tool_effect_agent, args, hook, asks, refusal,
+    native_tool_effect_agent, args, hook, asks, refusal, checked,
 ):
     """An optional argument removed from, or added to, an approved inline
     dispatch on its second pass: removed before the security hook, the call
     is not the one approved and its person is asked again (here they refuse);
     changed after it, the site's check refuses it. It never runs on the
-    approval."""
-    gate, feature, dispatch = await _inline_dispatch(native_tool_effect_agent, hook, args=args)
+    approval. The refusal is recorded with the arguments the check read: the
+    completion and the inline caller's record both name them."""
+    completion, capture = _RecordsTheCompletion(), {}
+    gate, feature, dispatch = await _inline_dispatch(
+        native_tool_effect_agent, hook, completion, args=args, capture=capture)
     task = asyncio.create_task(dispatch())
     try:
         await gate.answer(True, count=1)
@@ -1487,6 +1507,35 @@ async def test_an_inline_dispatch_whose_optional_argument_changes_is_asked_or_re
     assert result["success"] is False and refusal in result["error"]
     assert len(gate.asked) == asks
     assert feature.subagent_calls == []
+    assert completion.reported == [checked]
+    assert capture["effective_args"] == checked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hook, checked",
+    [(_SetsArgument(HookEvent.PRE_TOOL_USE, 50, None), {"task": ARGS["task"]}),
+     (_SetsArgument(HookEvent.PRE_TOOL_USE, 50, "rewritten after the check"),
+      {**ARGS, "context": "rewritten after the check"})],
+    ids=["removed-after-the-check", "rewritten-after-the-check"],
+)
+async def test_a_chat_dispatch_refused_at_its_site_reports_the_arguments_its_check_read(
+    native_tool_effect_agent, hook, checked,
+):
+    """Nellie's audit of #4840, finding 1, on the chat path: the record comes
+    from the same snapshot as the check. A hook after the security hook
+    changes an approved dispatch on its second pass, and the site refuses
+    it; the completion reports the arguments the check read and refused,
+    not the call as it stood before that chain."""
+    agent = await native_tool_effect_agent(did="did:test:chat-refusal-record")
+    completion = _RecordsTheCompletion()
+    gate, feature, dispatch = _chat_dispatch(agent, hook, completion)
+
+    result = await _finish_approving(gate, dispatch())
+
+    assert result["success"] is False and "arguments changed" in result["error"]
+    feature.execute_as_subagent.assert_not_awaited()
+    assert completion.reported == [checked]
 
 
 def _forcing_another_identity(monkeypatch) -> list:

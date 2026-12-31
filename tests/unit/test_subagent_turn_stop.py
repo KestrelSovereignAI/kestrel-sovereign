@@ -23,6 +23,13 @@ from kestrel_sdk.tools import ToolResult
 from kestrel_sovereign._async_ownership import raise_owned_outcome
 from kestrel_sovereign.agent.invocation import InvocationCancelledError
 from kestrel_sovereign.agent.orchestrator_engine import is_failure_envelope
+from kestrel_sovereign.execution_custody import (
+    ExecutionAuthorityError,
+    ProcessRuntimeExecutionFence,
+    bind_execution_cleanup,
+    bind_execution_custody,
+)
+from kestrel_sovereign.features.base import stopped_before_dispatch
 from kestrel_sovereign.features.security.approval_queue import (
     ApprovalQueue,
     ApprovalStatus,
@@ -586,6 +593,38 @@ async def test_a_dispatch_that_starts_after_stop_sends_nothing(subagent):
     assert results["envelope"]["success"] is False
     assert results["envelope"]["error"].startswith("Stopped:")
     assert results["envelope"]["error"].endswith("It had made no tool call.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_stopped_dispatch_on_a_turn_only_closing_its_work_reports_no_stop(subagent):
+    """``stopped_before_dispatch`` answers for a stopped turn with a Stopped
+    failure, which the dispatch then records as its outcome, at the canonical
+    loop's start and before a custom dispatcher (#4821). Producing it is work:
+    on a turn whose execution custody allows only cleanup, the helper raises
+    the custody refusal and reports nothing."""
+    agent, feature = subagent
+    invocation_id = "turn-4821-stopped-cleanup-only"
+    seen = {}
+
+    async def dispatch():
+        assert agent.cancel_current_request(request_id=invocation_id)
+        seen["working"] = stopped_before_dispatch(feature, agent)
+        with (
+            bind_execution_custody(ProcessRuntimeExecutionFence("4821-stopped-cleanup-only")),
+            bind_execution_cleanup(None),
+        ):
+            try:
+                seen["closing"] = stopped_before_dispatch(feature, agent)
+            except ExecutionAuthorityError as refusal:
+                seen["closing"] = refusal
+
+    await _expect_stopped(asyncio.create_task(_stopped_turn(agent, invocation_id, dispatch)))
+
+    assert seen["working"]["success"] is False
+    assert seen["working"]["error"].startswith("Stopped:")
+    assert isinstance(seen["closing"], ExecutionAuthorityError), seen["closing"]
+    assert "cleanup-only" in str(seen["closing"])
 
 
 @pytest.mark.asyncio
