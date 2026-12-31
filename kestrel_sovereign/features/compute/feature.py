@@ -626,9 +626,10 @@ class ComputeFeature(Feature):
 
                     denial = classify_denial(scope)
                     # REJECTED is final. Only a refusal somebody decided
-                    # earns it: a request nobody answered, or one withdrawn
-                    # because its turn was stopped, leaves the script
-                    # PENDING_REVIEW, to be asked about again (#4821).
+                    # earns it: a request nobody answered, one withdrawn
+                    # because its turn was stopped, or one cancelled leaves
+                    # the script PENDING_REVIEW, to be asked about again
+                    # (#4821).
                     if not denial.undecided:
                         script.state = ScriptState.REJECTED
                     if denial.is_user_denial:

@@ -22,6 +22,7 @@ from kestrel_sdk.tools import ToolResult
 
 from kestrel_sovereign._async_ownership import raise_owned_outcome
 from kestrel_sovereign.agent.invocation import InvocationCancelledError
+from kestrel_sovereign.agent.orchestrator_engine import is_failure_envelope
 from kestrel_sovereign.features.security.approval_queue import (
     ApprovalQueue,
     ApprovalStatus,
@@ -266,7 +267,10 @@ async def test_a_stop_before_the_first_response_is_handled_sends_no_repair_reque
 
     assert sends == [], "the subagent asked its model again after the Stop"
     assert results["text"].startswith("Stopped:")
-    assert results["text"].endswith("It had made no tool call.")
+    assert results["text"].endswith(
+        "It had made no tool call. Its last message, which may be unfinished: "
+        "Let me check the file."
+    )
 
 
 @pytest.mark.asyncio
@@ -356,7 +360,8 @@ async def test_a_stopped_subagent_counts_the_calls_its_provider_ran_inline(subag
     assert results["text"].startswith("Stopped:")
     assert results["text"].endswith(
         "The 2 tool call(s) it made, each with what it returned: "
-        "gated: returned success; after: returned a failure (approval:stopped)."
+        "gated: returned success; after: returned a failure (approval:stopped). "
+        "Its last message, which may be unfinished: Let me check the next file."
     )
 
 
@@ -575,8 +580,12 @@ async def test_a_dispatch_that_starts_after_stop_sends_nothing(subagent):
     await _expect_stopped(asyncio.create_task(_stopped_turn(agent, invocation_id, dispatch)))
 
     assert sends == [], "a dispatch started after the Stop asked its model"
-    assert results["envelope"]["result"].startswith("Stopped:")
-    assert results["envelope"]["result"].endswith("It had made no tool call.")
+    # Review round 7, P2: nothing ran, so the dispatch is a failure; its
+    # tools are mounted only after a success.
+    assert is_failure_envelope(results["envelope"])
+    assert results["envelope"]["success"] is False
+    assert results["envelope"]["error"].startswith("Stopped:")
+    assert results["envelope"]["error"].endswith("It had made no tool call.")
 
 
 @pytest.mark.asyncio
@@ -652,7 +661,10 @@ async def test_a_stop_during_the_continuation_decision_sends_no_repair(subagent,
 
     assert decided == [1]
     assert sends == [], "the repair request went out after the Stop"
-    assert results["text"].endswith("It had made no tool call.")
+    assert results["text"].endswith(
+        "It had made no tool call. Its last message, which may be unfinished: "
+        "Let me check the file."
+    )
 
 
 @pytest.mark.asyncio
@@ -693,4 +705,77 @@ async def test_a_stop_before_the_continuation_decision_skips_the_decision(subage
 
     assert sends == [1]
     assert decided == [], "the continuation decision was asked after the Stop"
+    assert results["text"].endswith(
+        "gated: returned success. Its last message, which may be unfinished: "
+        "Let me check the next file."
+    )
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_stop_is_seen_before_the_context_budget_gate(subagent):
+    """Review round 7, P3: the continuation's budget gate can refuse. After a
+    Stop that refusal must not replace the result listing what ran."""
+    agent, feature = subagent
+    invocation_id = "turn-4821-before-gate"
+    sends, results = [], {}
+
+    async def execute(*, tool_name, args, tools_by_name, **_kwargs):
+        assert agent.cancel_current_request(request_id=invocation_id)
+        return {"success": True}
+
+    async def send(**_kwargs):
+        sends.append(1)
+        return _Resp(content="done")
+
+    def gate(*_args, **_kwargs):
+        raise AssertionError("the budget gate ran after the Stop")
+
+    feature._execute_subagent_tool = execute
+    feature._subagent_gate_send = gate
+    agent.llm_service.generate_with_messages = send
+
+    await _expect_stopped(asyncio.create_task(drive_native(
+        agent,
+        _run_in_tool_batch(agent, feature, results=results, first_calls=[_Call("gated", id="c1")]),
+        invocation_id=invocation_id,
+    )))
+
+    assert sends == []
+    assert results["text"].endswith("gated: returned success.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_stop_during_the_last_iteration_is_reported_as_a_stop(subagent):
+    """Review round 7, P3: the last iteration's response asks for calls the
+    loop never runs. After a Stop the result says what ran, not "Maximum
+    tool call iterations exceeded"."""
+    agent, feature = subagent
+    invocation_id = "turn-4821-last-iteration"
+    executed, results = [], {}
+
+    async def execute(*, tool_name, args, tools_by_name, **_kwargs):
+        executed.append(tool_name)
+        return {"success": True}
+
+    async def send(**_kwargs):
+        assert agent.cancel_current_request(request_id=invocation_id)
+        return _Resp(tool_calls=[_Call("after", id="next")])
+
+    feature._execute_subagent_tool = execute
+    agent.llm_service.generate_with_messages = send
+
+    async def loop():
+        results["text"] = await feature._handle_feature_tool_calls(
+            _Resp(tool_calls=[_Call("gated", id="c1")]),
+            tools=_SCHEMAS, system_prompt="sp", max_iterations=1,
+            runtime_tools=feature._compose_subagent_runtime_tools(),
+        )
+
+    await _expect_stopped(asyncio.create_task(_stopped_turn(agent, invocation_id, loop)))
+
+    assert executed == ["gated"]
+    assert results["text"].startswith("Stopped:")
     assert results["text"].endswith("gated: returned success.")

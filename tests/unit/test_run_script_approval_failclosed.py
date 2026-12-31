@@ -294,6 +294,10 @@ def _queue_answering(*scopes):
         ("unanswered", ScriptState.PENDING_REVIEW),
         ("stopped", ScriptState.PENDING_REVIEW),
         ("timeout", ScriptState.PENDING_REVIEW),
+        # Review round 7: a cancellation is no decision either (a channel
+        # prompt that failed or expired, a torn-down task).
+        ("cancelled", ScriptState.PENDING_REVIEW),
+        ("cancelled_all", ScriptState.PENDING_REVIEW),
         # A decision rejects it, as before.
         ("user_denied", ScriptState.REJECTED),
         ("denied", ScriptState.REJECTED),

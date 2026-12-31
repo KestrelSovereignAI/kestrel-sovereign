@@ -752,11 +752,11 @@ class Feature(_SdkFeature):
         if not tools or not self._signals_unfinished_tool_work(content):
             return response
         # Confirming and repairing each ask a model again. After the turn was
-        # stopped neither may: the narration is not an answer, so the result
-        # says how far the subagent got (#4821). A finished answer returned
-        # above, Stop or not.
+        # stopped neither may. The message may be a finished answer that
+        # matches the pattern, or narration; the result keeps it beside how
+        # far the subagent got (#4821).
         if stop_requested is not None and stop_requested():
-            return self._subagent_stopped_result(calls_made)
+            return self._subagent_stopped_result(calls_made, last_message=content)
         # The pattern is usually a finished answer's plan; confirm it first
         # when the decision check is on (#3527).
         require_execution_work(host)
@@ -774,7 +774,7 @@ class Feature(_SdkFeature):
         # The decision above is a model request too, and Stop can land
         # while it runs.
         if stop_requested is not None and stop_requested():
-            return self._subagent_stopped_result(calls_made)
+            return self._subagent_stopped_result(calls_made, last_message=content)
 
         logger.warning(
             "[SUBAGENT %s] Model signaled continuation without tool_calls; issuing one repair turn",
@@ -2084,8 +2084,10 @@ class Feature(_SdkFeature):
 
             stop_requested = current_turn_cancel_token(host)
             if stop_requested is not None and stop_requested():
+                # A failure: nothing ran, so the dispatch must not count as one
+                # that worked (its tools are mounted only after a success).
                 require_execution_work(host)
-                return {"success": True, "result": self._subagent_stopped_result(())}
+                return {"success": False, "error": self._subagent_stopped_result(())}
             # The first request is gated like every later one (#4068): its
             # system prompt travels beside the user prompt, and the only model
             # known before a response is ``model_override``.
@@ -3303,6 +3305,10 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             # whole, so this is where an unbounded run is caught -- see
             # ``_subagent_context_overflow`` for why it refuses instead of
             # trimming.
+            # Stop first: after a Stop the gate's refusal would replace the
+            # result that lists what the subagent did.
+            if stop_requested is not None and stop_requested():
+                return self._subagent_stopped_result(calls_made)
             continuation_tools = tools if tools else None
             check = self._subagent_gate_send(
                 messages, effective_model, continuation_tools,
@@ -3314,8 +3320,6 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             # turns don't hit the same "requires a tool_executor"
             # provider error the initial subagent call avoided
             # (codex round 1 P2 on #1461 follow-up).
-            if stop_requested is not None and stop_requested():
-                return self._subagent_stopped_result(calls_made)
             require_execution_work(host)
             response = await self._subagent_measured_send(
                 check,
@@ -3378,9 +3382,15 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             # Add assistant response with new tool calls to messages
             messages.append(self._build_subagent_assistant_tool_history_msg(response))
 
+        # The last response's calls never run. After a Stop that is the Stop's
+        # doing, and the result says what the subagent did.
+        if stop_requested is not None and stop_requested():
+            return self._subagent_stopped_result(calls_made)
         return "Error: Maximum tool call iterations exceeded"
 
-    def _subagent_stopped_result(self, calls_made: Sequence[str]) -> str:
+    def _subagent_stopped_result(
+        self, calls_made: Sequence[str], *, last_message: str = "",
+    ) -> str:
         """What a subagent loop returns when it observes its turn's Stop.
 
         The loop checks Stop before each call and model request it makes, so
@@ -3393,6 +3403,10 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         call with what that call returned (:func:`_call_outcome`) rather than
         a count of "completed" calls: the loop cannot see effects, and a count
         miscounted inline calls one way and refused calls the other (#4821).
+
+        ``last_message`` is a message the subagent's model returned that the
+        loop did not get to treat as its answer: the repair that would have
+        decided was not sent. It is kept, because it may be the answer.
         """
         logger.info(
             "[SUBAGENT %s] Stop requested for this turn; ending after %d tool call(s)",
@@ -3405,11 +3419,15 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             "the Stop."
         )
         if not calls_made:
-            return f"{text} It had made no tool call."
-        return (
-            f"{text} The {len(calls_made)} tool call(s) it made, each with "
-            f"what it returned: {'; '.join(calls_made)}."
-        )
+            text = f"{text} It had made no tool call."
+        else:
+            text = (
+                f"{text} The {len(calls_made)} tool call(s) it made, each with "
+                f"what it returned: {'; '.join(calls_made)}."
+            )
+        if last_message:
+            text = f"{text} Its last message, which may be unfinished: {last_message}"
+        return text
 
     # =========================================================================
     # Tool Discovery

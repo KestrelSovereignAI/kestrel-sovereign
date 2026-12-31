@@ -203,11 +203,10 @@ class DenialClassification:
 
     @property
     def undecided(self) -> bool:
-        """Nobody decided against the call: nobody answered, or the turn was
-        stopped and the request withdrawn. A consumer that records a lasting
-        verdict, such as a rejected script, must not record one for it
-        (#4821)."""
-        return self.unanswered or self.scope == "stopped"
+        """The request ended before anybody decided it (``_UNDECIDED_SCOPES``).
+        A consumer that records a lasting verdict, such as a rejected script,
+        must not record one for it (#4821)."""
+        return self.scope in _UNDECIDED_SCOPES
 
     def refusal(self, subject: str) -> str:
         """The model-facing sentence for a call this denial refused.
@@ -259,6 +258,10 @@ _NON_USER_DENIAL_SCOPES: Dict[str, tuple] = {
 
 # Scopes that mean nobody answered the request (#4821).
 _UNANSWERED_SCOPES = frozenset({"timeout", "unanswered"})
+# Scopes with which a request ended before anybody decided it: nobody
+# answered, its turn was stopped, or it was cancelled (a channel prompt that
+# failed or expired, a torn-down task) (#4821).
+_UNDECIDED_SCOPES = _UNANSWERED_SCOPES | frozenset({"stopped", "cancelled", "cancelled_all"})
 
 
 def classify_denial(scope: Optional[str]) -> DenialClassification:
