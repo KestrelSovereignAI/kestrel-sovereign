@@ -78,8 +78,21 @@ class _NativePostHookInput(HookInput):
             owner.tool_response = value
 
 
-class _NativeHookIdentity:
-    """Pin content-free action identity independently of mutable hook input."""
+class _CallIdentity:
+    """Hold a call's identity fixed while governance hooks run (#4847).
+
+    A call's identity is its ``tool_name`` and ``feature_name`` and, for a
+    native action, its content-free action context. It is recorded before
+    the first hook and compared after each one, and a change denies the
+    call. Permission lookups, approvals and audit rows are keyed on that
+    identity, while the call that runs is the one its caller dispatched, so
+    no hook may change which call is being governed.
+
+    A native action's hooks each get a detached copy of the input, pinned
+    to the recorded identity. Every other call's hooks share the caller's
+    own input, as they always have; a change to it is caught after the hook
+    that made it, and the denial puts the recorded identity back.
+    """
 
     def __init__(self, input):
         self.context = (NativeActionContext(**input.native_action.to_dict())
@@ -106,17 +119,23 @@ class _NativeHookIdentity:
             input.tool_input = deepcopy(hook_input.tool_input)
 
     def changed(self, input):
+        if input.tool_name != self.tool or input.feature_name != self.feature:
+            return True
         if self.context is None:
             return input.native_action is not None
         return (input.native_action is not self.pinned
-                or input.tool_name != self.tool or input.feature_name != self.feature
                 or any(type(getattr(self.pinned, key)) is not type(value)
                        or getattr(self.pinned, key) != value
                        for key, value in self.context.to_dict().items()))
 
     def deny(self, input, hook):
+        native = self.context is not None or input.native_action is not None
+        input.tool_name, input.feature_name = self.tool, self.feature
         self.pin(input)
-        output = HookOutput.deny('Native action identity changed during governance')
+        output = HookOutput.deny(
+            'Native action identity changed during governance' if native
+            else 'Call identity changed during governance'
+        )
         setattr(output, DECIDING_HOOK_ATTRIBUTE, hook.name)
         return output
 
@@ -507,17 +526,17 @@ class HooksManager:
 
         from .decision_gate import evaluate_blocking_decision
 
-        native_identity = _NativeHookIdentity(input)
+        identity = _CallIdentity(input)
 
         for hook in matching_hooks:
-            hook_input = native_identity.prepare(input)
-            native_identity.pin(hook_input)
+            hook_input = identity.prepare(input)
+            identity.pin(hook_input)
             try:
                 output = await _execute_hook(event, hook, hook_input)
 
-                native_identity.accept_parameters(input, hook_input)
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(input, hook)
+                identity.accept_parameters(input, hook_input)
+                if identity.changed(hook_input):
+                    return identity.deny(input, hook)
 
                 logger.debug(
                     f"Hook '{hook.name}' returned: "
@@ -584,9 +603,9 @@ class HooksManager:
                 )
                 if is_execution_control_error(error):
                     raise
-                native_identity.accept_parameters(input, hook_input)
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(input, hook)
+                identity.accept_parameters(input, hook_input)
+                if identity.changed(hook_input):
+                    return identity.deny(input, hook)
                 # FAIL CLOSED for enforcing hooks: a deny-capable hook that times
                 # out must not silently become "allowed" — that turns a block
                 # into a pass (#1723). Enforcement is the CAPTURED turn-start
@@ -612,9 +631,9 @@ class HooksManager:
                 )
                 if is_execution_control_error(e):
                     raise
-                native_identity.accept_parameters(input, hook_input)
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(input, hook)
+                identity.accept_parameters(input, hook_input)
+                if identity.changed(hook_input):
+                    return identity.deny(input, hook)
                 # FAIL CLOSED for enforcing hooks: a crashed deny-capable hook
                 # (e.g. an approval hook whose queue backend raised) must deny,
                 # not allow (#1723). Enforcement is the CAPTURED turn-start
@@ -633,7 +652,7 @@ class HooksManager:
                 continue
 
         result = HookOutput.allow()
-        if native_identity.context is not None:
+        if identity.context is not None:
             result.updated_input = deepcopy(input.tool_input)
         elif accumulated_updated_input is not None:
             result.updated_input = accumulated_updated_input
@@ -672,16 +691,20 @@ class HooksManager:
         if not matching_hooks:
             return []
 
-        async def execute_with_timeout(hook: Hook) -> Optional[HookOutput]:
-            # A physical observer gets its own identity slot. It cannot replace
-            # another observer's context while the parallel group is awaiting.
-            native_identity = _NativeHookIdentity(input)
-            hook_input = native_identity.prepare(input, share_response=True)
-            native_identity.pin(hook_input)
+        # A physical observer gets its own identity slot. It cannot replace
+        # another observer's context while the parallel group is awaiting.
+        # Every slot is recorded before the first observer runs: a call's
+        # observers share its input, so a slot recorded later could take an
+        # identity another observer had already changed (#4847).
+        identities = [_CallIdentity(input) for _ in matching_hooks]
+
+        async def execute_with_timeout(hook: Hook, identity: _CallIdentity) -> Optional[HookOutput]:
+            hook_input = identity.prepare(input, share_response=True)
+            identity.pin(hook_input)
             try:
                 output = await _execute_hook(event, hook, hook_input)
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(hook_input, hook)
+                if identity.changed(hook_input):
+                    return identity.deny(hook_input, hook)
                 if require_complete and not isinstance(output, HookOutput):
                     raise TypeError("Required hook returned no valid output")
                 return output
@@ -691,8 +714,8 @@ class HooksManager:
                 )
                 if is_execution_control_error(error):
                     raise
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(hook_input, hook)
+                if identity.changed(hook_input):
+                    return identity.deny(hook_input, hook)
                 logger.warning(f"Hook '{hook.name}' timed out (parallel)")
                 if require_complete or _hook_is_enforcing(hook):
                     return _deny_for_failed_hook(hook, "timed out", [], None)
@@ -703,15 +726,17 @@ class HooksManager:
                 )
                 if is_execution_control_error(e):
                     raise
-                if native_identity.changed(hook_input):
-                    return native_identity.deny(hook_input, hook)
+                if identity.changed(hook_input):
+                    return identity.deny(hook_input, hook)
                 logger.error(f"Hook '{hook.name}' failed (parallel): {e}")
                 if require_complete or _hook_is_enforcing(hook):
                     return _deny_for_failed_hook(hook, "raised " + type(e).__name__, [], None)
                 return None
 
         from kestrel_sovereign._async_ownership import gather_owned
-        results = await gather_owned(execute_with_timeout(hook) for hook in matching_hooks)
+        results = await gather_owned(
+            execute_with_timeout(hook, identity) for hook, identity in zip(matching_hooks, identities)
+        )
         return [r for r in results if r is not None]
 
     def _get_matching_hooks(
