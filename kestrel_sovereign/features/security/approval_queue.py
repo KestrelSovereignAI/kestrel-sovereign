@@ -574,7 +574,8 @@ class ApprovalQueue:
                 auto paths and the no-approver guard. Only raising a second
                 request and waiting on a person is skipped; the call is then
                 approved ``once``, after a ``user_approved`` audit row whose
-                choice is ``approved_at_dispatch``. It answers only an
+                choice is ``approved_at_dispatch``, and the dispatch runs it
+                only with the approved arguments. It answers only an
                 ordinary ``tool_execution`` request for its own call on this
                 queue; anything else raises ``ValueError``.
 

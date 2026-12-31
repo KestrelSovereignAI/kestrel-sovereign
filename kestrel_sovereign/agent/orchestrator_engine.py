@@ -134,6 +134,7 @@ from kestrel_sovereign.execution_custody import (
 )
 from kestrel_sovereign.hooks.decision_gate import (
     decided_tool_input,
+    dispatch_approval_refusal,
     evaluate_blocking_decision,
 )
 from kestrel_sovereign.logging_config import (
@@ -1638,8 +1639,13 @@ class OrchestratorEngineMixin:
         # DENY and ASK are BOTH blocking (F038): an ASK routes the call
         # to the approval queue and the tool MUST NOT run until approval
         # lands. The shared gate keeps this contract identical to
-        # ``execute_named_tool`` and the subagent/scheduler paths.
-        blocked = evaluate_blocking_decision(hook_output)
+        # ``execute_named_tool`` and the subagent/scheduler paths. A dispatch
+        # a person's approval answered runs only with the arguments they
+        # approved, whatever a later hook rewrote (#4821).
+        blocked = (
+            evaluate_blocking_decision(hook_output)
+            or dispatch_approval_refusal(hook_input, hook_output)
+        )
         if blocked is not None:
             logging.info(
                 "[HOOKS] Tool blocked (%s): %s.%s - reason %s",
@@ -2749,8 +2755,12 @@ class OrchestratorEngineMixin:
         )
         # PRE_TOOL_USE can also DENY/ASK (e.g. SecurityHook enforcing
         # a deny-list per-tool); honor that even though the outer
-        # PRE_SUBAGENT_CALL already passed.
-        inner_blocked = evaluate_blocking_decision(inner_pre_output)
+        # PRE_SUBAGENT_CALL already passed. A dispatch a person's approval
+        # answered runs only with the arguments they approved (#4821).
+        inner_blocked = (
+            evaluate_blocking_decision(inner_pre_output)
+            or dispatch_approval_refusal(inner_pre, inner_pre_output)
+        )
         if inner_blocked is not None:
             # The breadcrumb and the completion hook both report what this
             # chain refused, not what the outer PRE_SUBAGENT_CALL chain

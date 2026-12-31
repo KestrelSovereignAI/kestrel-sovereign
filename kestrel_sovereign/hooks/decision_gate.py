@@ -18,10 +18,11 @@ apart again: chat, subagent, and scheduler dispatch all route through
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 from kestrel_sdk.hooks.base import PermissionDecision
@@ -33,9 +34,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ApprovalAuditEvidence", "BlockedDecision", "DispatchApproval", "begin_host_approval",
-    "decided_tool_input", "evaluate_blocking_decision", "feature_dispatch_scope",
-    "grant_dispatch_approval", "host_approval_scope", "take_dispatch_approval",
-    "take_host_approval",
+    "decided_tool_input", "dispatch_approval_refusal", "evaluate_blocking_decision",
+    "feature_dispatch_scope", "grant_dispatch_approval", "host_approval_scope",
+    "same_arguments", "take_dispatch_approval", "take_host_approval",
 ]
 
 
@@ -87,25 +88,53 @@ def take_host_approval(queue, tool_name: str) -> ApprovalAuditEvidence | None:
     return decision
 
 
-@dataclass(frozen=True)
+def same_arguments(left: Any, right: Any) -> bool:
+    """Equal at every level, and of the same type at every level.
+
+    ``==`` treats ``1``, ``1.0`` and ``True`` as one value, in a dict key as
+    well as in a value, so two calls a tool can tell apart compare equal.
+    Here they differ.
+    """
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        typed = {(type(key), key): value for key, value in right.items()}
+        return len(left) == len(right) and all(
+            (type(key), key) in typed and same_arguments(value, typed[(type(key), key)])
+            for key, value in left.items()
+        )
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(map(same_arguments, left, right))
+    return left == right
+
+
+@dataclass
 class DispatchApproval:
     """A person's ``once`` approval of one dispatch at its PRE_SUBAGENT_CALL (#4821).
 
-    Bound to the approval queue that asked and to the exact call. The
-    dispatch's PRE_TOOL_USE pass hands it to that queue, which runs every
-    check it runs for any request and skips only the second human wait.
+    Bound to the approval queue that asked, to the dispatch's own task, and
+    to the exact call. The dispatch's PRE_TOOL_USE pass hands it to that
+    queue, which runs every check it runs for any request and skips only the
+    second human wait. The call then runs only with the arguments the person
+    approved (:func:`dispatch_approval_refusal`).
     """
 
     queue: Any
     feature_name: str
     tool_name: str
     tool_input: Any
+    #: The task the approval was given in: the dispatch's own. A task it
+    #: started, or any other, can neither take it nor spend it.
+    task: Any = field(default=None, repr=False)
 
     def answers(self, queue: Any, feature_name: str, tool_name: str, tool_input: Any) -> bool:
         """Whether this approval is for this call, asked on this queue."""
-        return self.queue is queue and (
-            self.feature_name, self.tool_name, self.tool_input,
-        ) == (feature_name, tool_name, tool_input or {})
+        return (
+            self.queue is queue
+            and self.feature_name == feature_name
+            and self.tool_name == tool_name
+            and same_arguments(self.tool_input, tool_input or {})
+        )
 
 
 @dataclass
@@ -114,6 +143,9 @@ class _DispatchApproval:
     #: The approval a person gave at this dispatch's PRE_SUBAGENT_CALL,
     #: until its PRE_TOOL_USE pass takes it.
     granted: DispatchApproval | None = None
+    #: The approval that pass took, until the dispatch checks the arguments
+    #: it is about to execute against it.
+    taken: DispatchApproval | None = None
 
 
 _dispatch_approval: ContextVar[_DispatchApproval | None] = ContextVar(
@@ -133,11 +165,11 @@ async def feature_dispatch_scope():
     was asked again about the identical call.
 
     The scope carries a person's approval from the first pass to the second
-    pass of this dispatch only. Every other dispatch, and every call the
-    dispatched subagent makes, asks on its own. The second pass still goes
-    through the approval queue, so every check other than the person's
-    answer runs on it, as on any request: a sponsor policy, for one, is
-    applied only to that pass.
+    pass of this dispatch only. Every other dispatch, every call the
+    dispatched subagent makes, and every task started inside the scope asks
+    on its own. The second pass still goes through the approval queue, so
+    every check other than the person's answer runs on it, as on any
+    request: a sponsor policy, for one, is applied only to that pass.
     """
     trace = _DispatchApproval()
     token = _dispatch_approval.set(trace)
@@ -153,7 +185,10 @@ def grant_dispatch_approval(queue: Any, feature_name: str, tool_name: str, tool_
     trace = _dispatch_approval.get()
     if trace is None or not trace.active:
         return False
-    trace.granted = DispatchApproval(queue, feature_name, tool_name, deepcopy(tool_input or {}))
+    trace.granted = DispatchApproval(
+        queue, feature_name, tool_name, deepcopy(tool_input or {}),
+        task=asyncio.current_task(),
+    )
     return True
 
 
@@ -162,17 +197,48 @@ def take_dispatch_approval(
 ) -> DispatchApproval | None:
     """The approval a person already gave this PRE_TOOL_USE pass's call, if any.
 
-    Single use, and taken by the first PRE_TOOL_USE pass after the grant,
-    match or not: the dispatch's own pass comes before its subagent runs,
-    so no later call can find the grant. Arguments rewritten between the two
-    passes do not match, nor does a pass asking another queue, and the call
-    is asked about again.
+    Only the dispatch's own task can take it. A task started inside the
+    scope inherits the scope's context, and with it the grant, but not the
+    task: its call asks on its own and leaves the grant alone. In the
+    dispatch's task the grant is single use, and taken by the first
+    PRE_TOOL_USE pass after it, match or not: the dispatch's own pass comes
+    before its subagent runs, so no later call can find the grant. Arguments
+    rewritten between the two passes, even only in type, do not match, nor
+    does a pass asking another queue, and the call is asked about again.
     """
     trace = _dispatch_approval.get()
     if trace is None or not trace.active or trace.granted is None:
         return None
+    if trace.granted.task is not asyncio.current_task():
+        return None
     granted, trace.granted = trace.granted, None
-    return granted if granted.answers(queue, feature_name, tool_name, tool_input) else None
+    if not granted.answers(queue, feature_name, tool_name, tool_input):
+        return None
+    trace.taken = granted
+    return granted
+
+
+def dispatch_approval_refusal(hook_input: Any, hook_output: Any) -> BlockedDecision | None:
+    """Refuse a dispatch whose arguments changed after its pass took the person's approval.
+
+    Call once the dispatch's PRE_TOOL_USE chain has allowed it, before it
+    runs. When that pass took the approval, the arguments the chain decided
+    on, which are the ones that execute (:func:`decided_tool_input`), must be
+    the arguments the person approved: a hook after the security hook may
+    have rewritten them. ``None`` when they match, or when the pass took no
+    approval.
+    """
+    trace = _dispatch_approval.get()
+    if trace is None or trace.taken is None or trace.taken.task is not asyncio.current_task():
+        return None
+    taken, trace.taken = trace.taken, None
+    if same_arguments(taken.tool_input, decided_tool_input(hook_input, hook_output) or {}):
+        return None
+    return BlockedDecision(
+        PermissionDecision.DENY,
+        f"{taken.feature_name}.{taken.tool_name} was not run: its arguments changed after "
+        "a person approved it at its dispatch gate",
+    )
 
 
 @dataclass(frozen=True)
