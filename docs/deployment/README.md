@@ -420,6 +420,30 @@ creates the app can create it with only its holding revision. A listing
 with no application revision (every `Revision.holding` true) is then the
 first-install case.
 
+**Which revision is holding** (rv-4412-L5 condition 2, #4557). A revision
+is holding only when its name is exactly the one quiesce gives the
+profile's `maintenance_image` and it runs exactly that image. The name
+alone proves nothing: `create_revision` refuses `hold-*` suffixes, but a
+revision made in the portal or with `az` can take one. So:
+
+- A revision with the holding revision's name that runs any other image
+  (or no digest-pinned one) is refused as inconsistent wherever the app is
+  listed, quiesced or released.
+- Any other `hold-*` revision, made by hand or by quiesce for an earlier
+  `maintenance_image`, is not holding. While it carries no traffic it
+  lists as an application revision, so the app is never a first install.
+  While it carries traffic it is refused: a release could neither tell
+  what it serves nor roll back to it. Move its traffic, or set
+  `maintenance_image` back to the image it runs.
+- A profile that sets no `maintenance_image` has no holding revision.
+
+Revisions cannot be deleted in Container Apps, so changing
+`maintenance_image` leaves the earlier holding revision listed. While it
+still serves (an app never released since, or left held), releases are
+refused as above, so change `maintenance_image` only while an application
+revision serves. Once it is inactive, quiesce treats it like any other
+revision.
+
 **Jobs.** `check_job` makes every check `run_job` makes before its intent
 (the job, the image, the pinned secrets, the timeout) and nothing else: no
 intent, no submit. A release calls it while the app still serves, so a job
