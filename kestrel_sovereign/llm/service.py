@@ -2195,7 +2195,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return
         if not self._is_permanent_auth_error(exc):
             return
-        reason = type(exc).__name__ if redact_content else str(exc)[:200]
+        reason = provider_error_text(exc, redact=redact_content)[:200]
         self._disabled_routes[name] = reason
         logger.warning(
             "Route %s disabled for the rest of this session after permanent "
@@ -6421,6 +6421,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         invocation_context = self._resolve_invocation_context(invocation_context)
         if redact_content and not invocation_context.redact_content:
             invocation_context = replace(invocation_context, redact_content=True)
+        # #4784: on the strict (redacted) audit no error below says more than
+        # its type, in a log line or in the verdict's reasoning, and no log
+        # line carries a traceback: a provider's error text can echo the
+        # withheld prose this audit is judging (#2674, #4729).
+        redact = invocation_context.redact_content
         local_only = self._effective_force_local_only(force_local_only)
         if not self.providers:
             return {"risk_level": 1, "reasoning": "Audit skipped - no providers available.", "audited": False}
@@ -6595,6 +6600,8 @@ No other text or formatting.
                 except (ModelNotAvailableForRoute, DispatchDenied) as exc:
                     if is_execution_control_error(exc):
                         raise
+                    # Kestrel's own refusal, which carries no provider text:
+                    # readable on a redacted audit too, as in #4729's aggregate.
                     errors[provider["name"]] = str(exc)
                     logger.debug(
                         "Audit: skipping %s (cannot resolve concrete model: %s)",
@@ -6616,7 +6623,7 @@ No other text or formatting.
                     supports_structured = False
                     logger.debug(
                         "Audit: could not read capabilities for %s (%s); treating as no structured output",
-                        provider["name"], exc,
+                        provider["name"], provider_error_text(exc, redact=redact),
                     )
                 if not supports_structured:
                     errors[provider["name"]] = "route does not support structured output (response_format)"
@@ -6669,14 +6676,14 @@ No other text or formatting.
                     # A malformed/unparseable audit payload from this route must
                     # not short-circuit the whole audit (#2032): record it and try
                     # the next eligible provider rather than forcing risk_level=3.
-                    errors[provider["name"]] = f"malformed audit response: {exc}"
-                    logger.warning(f"Audit provider {provider['name']} returned unparseable JSON: {exc}")
+                    errors[provider["name"]] = f"malformed audit response: {provider_error_text(exc, redact=redact)}"
+                    logger.warning(f"Audit provider {provider['name']} returned unparseable JSON: {errors[provider['name']]}")
                     continue
                 except (LLMProviderError, openai.APIError, openai.APIConnectionError, httpx.HTTPError, ConnectionError, TimeoutError) as exc:
                     if is_execution_control_error(exc):
                         raise
-                    errors[provider["name"]] = str(exc)
-                    logger.warning(f"Audit provider {provider['name']} failed: {exc}")
+                    errors[provider["name"]] = provider_error_text(exc, redact=redact)
+                    logger.warning(f"Audit provider {provider['name']} failed: {errors[provider['name']]}")
                     continue
 
             if errors:
@@ -6691,7 +6698,7 @@ No other text or formatting.
         except json.JSONDecodeError as e:
             if is_execution_control_error(e):
                 raise
-            logger.error(f"Failed to parse audit JSON: {e}")
+            logger.error(f"Failed to parse audit JSON: {provider_error_text(e, redact=redact)}")
             return {
                 "risk_level": 3,
                 "reasoning": "Audit model returned malformed JSON.",
@@ -6700,28 +6707,31 @@ No other text or formatting.
         except LLMProviderError as e:
             if is_execution_control_error(e):
                 raise
-            logger.error(f"Audit provider failed: {e}")
+            diagnostic = provider_error_text(e, redact=redact)
+            logger.error(f"Audit provider failed: {diagnostic}")
             return {
                 "risk_level": 3,
-                "reasoning": f"Audit provider failed: {e}",
+                "reasoning": f"Audit provider failed: {diagnostic}",
                 "audited": False,
             }
         except (ValueError, KeyError, AttributeError, TypeError) as e:
             if is_execution_control_error(e):
                 raise
-            logger.error(f"Data validation error in audit: {e}", exc_info=True)
+            diagnostic = provider_error_text(e, redact=redact)
+            logger.error(f"Data validation error in audit: {diagnostic}", exc_info=not redact)
             return {
                 "risk_level": 3,
-                "reasoning": f"Audit failed: {e}",
+                "reasoning": f"Audit failed: {diagnostic}",
                 "audited": False,
             }
         except (openai.APIError, openai.APIConnectionError, httpx.HTTPError, ConnectionError, TimeoutError) as e:
             if is_execution_control_error(e):
                 raise
-            logger.error(f"Network/API error in audit: {e}", exc_info=True)
+            diagnostic = provider_error_text(e, redact=redact)
+            logger.error(f"Network/API error in audit: {diagnostic}", exc_info=not redact)
             return {
                 "risk_level": 3,
-                "reasoning": f"Audit failed: {e}",
+                "reasoning": f"Audit failed: {diagnostic}",
                 "audited": False,
             }
         except ExecutionAuthorityError:
@@ -6729,10 +6739,11 @@ No other text or formatting.
         except Exception as e:
             if is_execution_control_error(e):
                 raise
-            logger.error(f"Unexpected audit error: {e}", exc_info=True)
+            diagnostic = provider_error_text(e, redact=redact)
+            logger.error(f"Unexpected audit error: {diagnostic}", exc_info=not redact)
             return {
                 "risk_level": 3,
-                "reasoning": f"Audit failed: {e}",
+                "reasoning": f"Audit failed: {diagnostic}",
                 "audited": False,
             }
 
@@ -6931,7 +6942,7 @@ No other text or formatting.
                     # call rather than answer from another model, as the
                     # streaming loops do (#1429).
                     raise LLMServiceError(
-                        f"Harness-owned route {provider['name']} failed: {e}"
+                        f"Harness-owned route {provider['name']} failed: {diagnostic}"
                     ) from e
 
                 if self._configured_routes_exhausted(
@@ -8024,7 +8035,7 @@ No other text or formatting.
                     # Don't fall back: the request itself is broken, not the
                     # provider. Marked: the provider answered the request
                     # (#4714, rv-4714-1).
-                    diagnostic = type(e).__name__ if _redact else str(e)
+                    diagnostic = provider_error_text(e, redact=_redact)
                     logger.error(f"Provider {provider['name']} rejected request (400): {diagnostic}")
                     raise mark_request_rejected(
                         LLMServiceError(f"Request rejected by {provider['name']}: {diagnostic}")
@@ -8055,7 +8066,7 @@ No other text or formatting.
                         invocation_context=invocation_context, route=provider, tools=tools,
                         response_format=response_format, force_local_only=force_local_only,
                     )
-                diagnostic = type(e).__name__ if _redact else str(e)
+                diagnostic = provider_error_text(e, redact=_redact)
                 logger.error(f"Provider {provider['name']} failed: {diagnostic}")
                 if is_harness_owned_failure(provider, e):
                     # The subscription harness owns its RPC and inactivity timeouts.
@@ -8106,7 +8117,7 @@ No other text or formatting.
 
         aggregate = LLMServiceError(
             f"All providers failed for generate_with_messages "
-            f"(last: {last_provider_name}): {type(last_error).__name__ if _redact else last_error}"
+            f"(last: {last_provider_name}): {provider_error_text(last_error, redact=_redact)}"
         )
         state_aggregate_verdicts(aggregate, route_errors)
         raise mark_routes_spent(aggregate, route_errors) from last_error

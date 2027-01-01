@@ -202,7 +202,7 @@ class _RecordingHost(StreamingMixin):
         assert budgeted_plan_model is None
         return provider.get("model", "test-model")
 
-    def _maybe_disable_route(self, provider, exc):
+    def _maybe_disable_route(self, provider, exc, *, redact_content=False):
         self.disabled_attempts.append(provider["name"])
 
     def _check_model_tool_support(self, providers, tools, model_override=None):

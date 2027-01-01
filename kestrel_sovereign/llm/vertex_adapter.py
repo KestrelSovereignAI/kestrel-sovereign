@@ -569,7 +569,9 @@ class VertexAIAdapter(LLMAdapter):
             ), finish_reason)
 
         except Exception as e:
-            logger.error(f"Vertex AI streaming error: {e}")
+            # Type only: the caller's route walk logs the text when the turn
+            # is not redacted (#4784, as #4729 did for get_response).
+            logger.error("Vertex AI streaming error: %s", type(e).__name__)
             raise
 
     async def get_streaming_response(
@@ -666,7 +668,9 @@ class VertexAIAdapter(LLMAdapter):
                     yield item
 
         except Exception as e:
-            logger.error(f"Vertex AI streaming with tools failed: {e}")
+            # Type only: the caller's route walk logs the text when the turn
+            # is not redacted (#4784, as #4729 did for get_response).
+            logger.error("Vertex AI streaming with tools failed: %s", type(e).__name__)
             raise
 
     async def continue_with_tool_results(

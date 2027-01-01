@@ -116,7 +116,7 @@ from .completion_protocol import adapter_call, adapter_stream, response_usage_on
 from .codex_adapter import CodexAdapter, CodexPromptTurn, CodexRetriedPromptTurn
 from .anthropic_adapter import AnthropicAdapter
 from .codex_app_server import CodexAppServerTransportError
-from .error_handling import LLMError
+from .error_handling import LLMError, provider_error_text
 from .image_transport import CODEX_CATALOG, VisionAdmission
 from .generation_gate import (
     UnfinishedAfterInlineToolsError,
@@ -427,13 +427,14 @@ class StreamInterruptedError(IncompleteGenerationError):
         )
 
 
-def _failed_after_output(provider: str, error: Exception) -> LLMStreamingError:
+def _failed_after_output(provider: str, error: Exception, *, redact: bool) -> LLMStreamingError:
     """What a route loop raises when ``provider`` failed after sending output.
 
     See "No fallback after output" in the module docstring. The error carries
     the gate's verdict on the attempt: ``error``'s own incomplete generation
     when it has one, else a :class:`StreamInterruptedError` caused by
-    ``error``.
+    ``error``. Its message says ``error`` as :func:`provider_error_text` does:
+    only the type on a redacted turn (#4784).
     """
     underlying = judge_generation(error=error, provider=provider)
     if not isinstance(underlying, IncompleteGenerationError):
@@ -441,22 +442,23 @@ def _failed_after_output(provider: str, error: Exception) -> LLMStreamingError:
         underlying.__cause__ = error
     return LLMStreamingError(
         f"Route {provider} failed after streaming part of its response; not "
-        f"falling back to another route: {error}",
+        f"falling back to another route: {provider_error_text(error, redact=redact)}",
         provider=provider,
         underlying=underlying,
     )
 
 
 def _failed_after_inline_tools(
-    provider: str, error: UnfinishedAfterInlineToolsError,
+    provider: str, error: UnfinishedAfterInlineToolsError, *, redact: bool,
 ) -> LLMStreamingError:
     """What a route loop raises when the gate rejected ``provider``'s response
     after its call ran tools inside it, before sending any output.
 
-    See "No fallback after an inline tool" in the module docstring.
+    See "No fallback after an inline tool" in the module docstring. On a
+    redacted turn its message names the verdict's type only (#4784).
     """
     return LLMStreamingError(
-        str(error), provider=provider, underlying=error,
+        error.describe(redact=redact), provider=provider, underlying=error,
     )
 
 
@@ -1714,6 +1716,12 @@ class StreamingMixin:
         providers_to_use, target_model = resolution
         explicit_selection, configured_vendors = resolution.meta
 
+        # #4784: on a redacted turn (an enforcing audit's buffered turn) a
+        # provider's error text, which can echo the withheld prompt, reaches
+        # no log line or raised message of this walk: only its type, as in
+        # the non-streaming walks (#4729). Every line below formats the
+        # error through provider_error_text.
+        redact = bool(getattr(invocation_context, "redact_content", False))
         last_error = None
         route_errors: list[BaseException] = []
         last_provider_name = None
@@ -1817,7 +1825,8 @@ class StreamingMixin:
                 if is_execution_control_error(e):
                     raise
                 require_execution_work(self)
-                logger.error(f"Provider {provider['name']} failed: {e}")
+                diagnostic = provider_error_text(e, redact=redact)
+                logger.error(f"Provider {provider['name']} failed: {diagnostic}")
                 last_error = e
                 route_errors.append(e)
                 if is_harness_owned_failure(provider, e):
@@ -1834,19 +1843,19 @@ class StreamingMixin:
                     # re-authenticates. See #1429 and openclaw commit
                     # 3a64dc7623.
                     raise LLMStreamingError(
-                        f"Harness-owned route {provider_name} failed: {e}",
+                        f"Harness-owned route {provider_name} failed: {diagnostic}",
                         provider=provider_name,
                         underlying=e,
                     )
-                self._maybe_disable_route(provider, e)
+                self._maybe_disable_route(provider, e, redact_content=redact)
                 if route_emitted:
-                    raise _failed_after_output(provider_name, e)
+                    raise _failed_after_output(provider_name, e, redact=redact)
                 if explicit_selection:
                     # No silent fallthrough when the user has explicitly narrowed
                     # routing. Fail loudly — the caller / agent / user must see
                     # the specific error, not a response from a different model.
                     raise LLMStreamingError(
-                        f"Selected route {provider_name} failed: {e}",
+                        f"Selected route {provider_name} failed: {diagnostic}",
                         provider=provider_name,
                         underlying=e,
                     )
@@ -1857,12 +1866,12 @@ class StreamingMixin:
                         "Configured routes exhausted: preferred vendor %s route "
                         "%s failed and every remaining route is an unconfigured "
                         "vendor. Error: %s",
-                        providers_to_use[0].get("vendor"), provider_name, e,
+                        providers_to_use[0].get("vendor"), provider_name, diagnostic,
                     )
                     exhausted = LLMStreamingError(
                         f"Preferred route {provider_name} failed and the only "
                         f"remaining routes are unconfigured vendors; refusing to "
-                        f"silently swap vendors: {e}",
+                        f"silently swap vendors: {diagnostic}",
                         provider=provider_name,
                         underlying=e,
                     )
@@ -1874,14 +1883,15 @@ class StreamingMixin:
                 # don't corrupt the stream with a note about it.
                 logger.warning(
                     "Falling through from %s to next provider in chain: %s",
-                    provider_name, e,
+                    provider_name, diagnostic,
                 )
                 continue
 
         provider_type = "local" if force_local_only else "all"
-        logger.error(f"All {provider_type} providers failed for streaming. Last error: {last_error}")
+        last_diagnostic = "None" if last_error is None else provider_error_text(last_error, redact=redact)
+        logger.error(f"All {provider_type} providers failed for streaming. Last error: {last_diagnostic}")
         aggregate = LLMStreamingError(
-            f"All {provider_type} providers failed: {last_error}",
+            f"All {provider_type} providers failed: {last_diagnostic}",
             provider=last_provider_name,
             underlying=last_error,
         )
@@ -2049,6 +2059,12 @@ class StreamingMixin:
         providers, target_model = resolution
         explicit_selection, configured_vendors = resolution.meta
 
+        # #4784: on a redacted turn (an enforcing audit's buffered turn) a
+        # provider's error text, which can echo the withheld prompt, reaches
+        # no log line or raised message of this walk: only its type, as in
+        # the non-streaming walks (#4729). Every line below formats the
+        # error through provider_error_text.
+        redact = bool(getattr(invocation_context, "redact_content", False))
         last_error = None
         route_errors: list[BaseException] = []
         last_provider_name = None
@@ -2132,7 +2148,8 @@ class StreamingMixin:
                 if is_execution_control_error(e):
                     raise
                 require_execution_work(self)
-                logger.error(f"Provider {provider['name']} failed: {e}")
+                diagnostic = provider_error_text(e, redact=redact)
+                logger.error(f"Provider {provider['name']} failed: {diagnostic}")
                 last_error = e
                 route_errors.append(e)
                 if is_harness_owned_failure(provider, e):
@@ -2140,16 +2157,16 @@ class StreamingMixin:
                     # owns auth, kestrel doesn't disable the route on its
                     # behalf.
                     raise LLMStreamingError(
-                        f"Harness-owned route {provider['name']} failed: {e}",
+                        f"Harness-owned route {provider['name']} failed: {diagnostic}",
                         provider=provider["name"],
                         underlying=e,
                     )
-                self._maybe_disable_route(provider, e)
+                self._maybe_disable_route(provider, e, redact_content=redact)
                 if route_emitted:
-                    raise _failed_after_output(provider["name"], e)
+                    raise _failed_after_output(provider["name"], e, redact=redact)
                 if explicit_selection:
                     raise LLMStreamingError(
-                        f"Selected route {provider['name']} failed: {e}",
+                        f"Selected route {provider['name']} failed: {diagnostic}",
                         provider=provider["name"],
                         underlying=e,
                     )
@@ -2160,12 +2177,12 @@ class StreamingMixin:
                         "Configured routes exhausted in stream_with_messages: "
                         "preferred vendor %s route %s failed and every remaining "
                         "route is an unconfigured vendor. Error: %s",
-                        providers[0].get("vendor"), provider["name"], e,
+                        providers[0].get("vendor"), provider["name"], diagnostic,
                     )
                     exhausted = LLMStreamingError(
                         f"Preferred route {provider['name']} failed and the "
                         f"only remaining routes are unconfigured vendors; "
-                        f"refusing to silently swap vendors: {e}",
+                        f"refusing to silently swap vendors: {diagnostic}",
                         provider=provider["name"],
                         underlying=e,
                     )
@@ -2174,13 +2191,14 @@ class StreamingMixin:
                     state_aggregate_verdicts(exhausted, route_errors)
                     raise exhausted
                 logger.warning(
-                    "Falling through from %s: %s", provider["name"], e,
+                    "Falling through from %s: %s", provider["name"], diagnostic,
                 )
                 continue
 
-        logger.error(f"All providers failed for stream_with_messages: {last_error}")
+        last_diagnostic = "None" if last_error is None else provider_error_text(last_error, redact=redact)
+        logger.error(f"All providers failed for stream_with_messages: {last_diagnostic}")
         aggregate = LLMStreamingError(
-            f"All providers failed: {last_error}",
+            f"All providers failed: {last_diagnostic}",
             provider=last_provider_name,
             underlying=last_error,
         )
@@ -2562,6 +2580,12 @@ class StreamingMixin:
         # Strip tools if the target model can't handle them
         tools = self._check_model_tool_support(providers, tools, model_override)
 
+        # #4784: on a redacted turn (an enforcing audit's buffered turn) a
+        # provider's error text, which can echo the withheld prompt, reaches
+        # no log line or raised message of this walk: only its type, as in
+        # the non-streaming walks (#4729). Every line below formats the
+        # error through provider_error_text.
+        redact = bool(getattr(invocation_context, "redact_content", False))
         last_error = None
         route_errors: list[BaseException] = []
         last_provider_name = None
@@ -2736,7 +2760,8 @@ class StreamingMixin:
                 if is_execution_control_error(e) or is_tool_execution_terminal_error(e):
                     raise
                 require_execution_work(self)
-                logger.error(f"Provider {provider['name']} failed: {e}")
+                diagnostic = provider_error_text(e, redact=redact)
+                logger.error(f"Provider {provider['name']} failed: {diagnostic}")
                 last_error = e
                 route_errors.append(e)
                 last_provider_name = provider["name"]
@@ -2745,18 +2770,18 @@ class StreamingMixin:
                     # owns auth, kestrel doesn't disable the route on its
                     # behalf.
                     raise LLMStreamingError(
-                        f"Harness-owned route {provider['name']} failed: {e}",
+                        f"Harness-owned route {provider['name']} failed: {diagnostic}",
                         provider=provider["name"],
                         underlying=e,
                     )
-                self._maybe_disable_route(provider, e)
+                self._maybe_disable_route(provider, e, redact_content=redact)
                 if route_emitted:
-                    raise _failed_after_output(provider["name"], e)
+                    raise _failed_after_output(provider["name"], e, redact=redact)
                 if isinstance(e, UnfinishedAfterInlineToolsError):
-                    raise _failed_after_inline_tools(provider["name"], e)
+                    raise _failed_after_inline_tools(provider["name"], e, redact=redact)
                 if explicit_selection:
                     raise LLMStreamingError(
-                        f"Selected route {provider['name']} failed: {e}",
+                        f"Selected route {provider['name']} failed: {diagnostic}",
                         provider=provider["name"],
                         underlying=e,
                     )
@@ -2768,12 +2793,12 @@ class StreamingMixin:
                         "stream_with_tool_detection: preferred vendor %s route "
                         "%s failed and every remaining route is an unconfigured "
                         "vendor. Error: %s",
-                        providers[0].get("vendor"), provider["name"], e,
+                        providers[0].get("vendor"), provider["name"], diagnostic,
                     )
                     exhausted = LLMStreamingError(
                         f"Preferred route {provider['name']} failed and the "
                         f"only remaining routes are unconfigured vendors; "
-                        f"refusing to silently swap vendors: {e}",
+                        f"refusing to silently swap vendors: {diagnostic}",
                         provider=provider["name"],
                         underlying=e,
                     )
@@ -2782,13 +2807,14 @@ class StreamingMixin:
                     state_aggregate_verdicts(exhausted, route_errors)
                     raise exhausted
                 logger.warning(
-                    "Falling through from %s: %s", provider["name"], e,
+                    "Falling through from %s: %s", provider["name"], diagnostic,
                 )
                 continue
 
-        logger.error(f"All providers failed for stream_with_tool_detection: {last_error}")
+        last_diagnostic = "None" if last_error is None else provider_error_text(last_error, redact=redact)
+        logger.error(f"All providers failed for stream_with_tool_detection: {last_diagnostic}")
         aggregate = LLMStreamingError(
-            f"All providers failed: {last_error}",
+            f"All providers failed: {last_diagnostic}",
             provider=last_provider_name,
             underlying=last_error,
         )

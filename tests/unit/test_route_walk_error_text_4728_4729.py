@@ -273,7 +273,9 @@ async def test_a_redacted_reraise_carries_only_the_type():
 
 @pytest.mark.asyncio
 async def test_the_vertex_adapter_logs_only_the_type(caplog):
-    """The one adapter that logged its error's text itself (#4729)."""
+    """Vertex's non-streaming method logs only the type (#4729). Its two
+    streaming methods did not until #4784; test_streaming_walk_error_text_4784
+    holds them to the same rule."""
     from types import SimpleNamespace
 
     from kestrel_sovereign.llm.vertex_adapter import VertexAIAdapter
