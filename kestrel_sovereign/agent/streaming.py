@@ -1839,10 +1839,15 @@ class StreamingMixin:
         # mark the change as shown (#4586).
         await show_record_change_on_turn(self, session_id=session_id)
 
-        # Get session-filtered conversation history
+        # Get session-filtered conversation history. The turn that seeds a
+        # Codex thread reset without compaction reads the whole session, as
+        # its pre-turn estimate did (#4852). Optional for the same reason as
+        # the compaction hook above.
+        _reseed_bound = getattr(self, "_codex_reseed_history_bound", None)
         history = await load_context_history(
             self.privacy_agent.get_conversation_history,
             session_id=session_id,
+            bound=_reseed_bound(session_id) if callable(_reseed_bound) else None,
         )
 
         # Get constitution the same way as process_input

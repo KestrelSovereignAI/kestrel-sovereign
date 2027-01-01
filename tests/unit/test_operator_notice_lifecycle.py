@@ -215,6 +215,7 @@ def _turn_agent(
         _session_briefed=False,
         _maybe_compact_codex_thread=AsyncMock(),
         _note_codex_history_plan=MagicMock(),
+        _codex_reseed_history_bound=MagicMock(return_value=None),
         _get_governing_constitution=AsyncMock(return_value="constitution"),
         _assemble_post_build_system_prompt=(
             lambda system_prompt, _context, *, user_prompt: system_prompt

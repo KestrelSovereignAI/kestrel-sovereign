@@ -515,18 +515,30 @@ fresh thread seeded from Kestrel's own history (#4800,
 [`agent/codex_reseed.py`](../../kestrel_sovereign/agent/codex_reseed.py)).
 Codex keeps every turn as it was sent, retrieved context included, and Kestrel
 replays past turns without it, so the fresh seed can be far smaller. The
-estimate reads the turn's own history load and counter and adds the pinned
-summary, the incoming message, the ceiling of the turn's retrieval budget and
-the thread's fixed cost: measured on the thread's first request, and never
-under the configured Codex base (`KESTREL_OPENAI_PLAN_RESEED_FIXED_TOKENS`,
-default 8,650) plus Kestrel's count of the thread's instructions and tools.
+estimate reads the history with the turn's own loader and counter and adds
+the pinned summary, the incoming message, the ceiling of the turn's retrieval
+budget and the thread's fixed cost: measured on the thread's first request,
+and never under the configured Codex base
+(`KESTREL_OPENAI_PLAN_RESEED_FIXED_TOKENS`, default 8,650) plus Kestrel's count
+of the thread's instructions and tools. The read is the whole session, back to
+its last compaction summary or to its start, bounded by the recorded plan's
+history allocation in tokens rather than by the 50-row window ordinary turns
+read (#4852): it widens until it holds the session and stops when the rows
+read spend that allocation, and a read that stops there is cut. The turn that
+seeds the fresh thread reads the same way, through the same bound. Nothing was
+compacted, so while that reset stands a drop of the session's thread between
+turns (a Stop, a poisoned or refused turn) makes the next turn read the same
+way too, bounded by the session's latest plan. Kestrel does not predict a
+turn's route, so that turn reads this way whichever provider serves it, and
+recording its plan spends the read; every other turn reads the row window.
 When the seed fits under the threshold and would hold the whole session
 history, Kestrel resets the thread alone and stores nothing. The history is
-whole only when the load was not cut at its row limit, no row is over the
+whole only when the read was not cut at the allocation, no row is over the
 per-message cap, the planner's recorded plan for the thread's latest turn
 ([`HistoryPlanSignal`](../../kestrel_sovereign/agent/context_stages.py)) kept
-every row as that turn's prompt was sent, and the whole history, the pinned
-summary and the incoming message fit the smaller of that plan's history
+every row it loaded as that turn's prompt was sent (a row settled away where a
+cut read opens belongs to the cut, not to the plan), and the whole history,
+the pinned summary and the incoming message fit the smaller of that plan's history
 allocation and the one the reseed turn will plan with. The second is sized by
 the planner's own budget at the current row count, because the history share
 steps down at 10 and 30 rows; a check that fails only against it is logged as
@@ -540,14 +552,14 @@ compaction error leave the thread unchanged and allow the turn to proceed.
 
 Two rules stop a reset without compaction from repeating: a thread that is
 back at the threshold within four turns of one compacts without a new
-estimate, and a reseed turn that did not send every loaded row whole (in its
-plan or in the prompt prepared for Codex) compacts at the next turn at any
-occupancy. The adapter keeps these facts per
-session in
+estimate, and a reseed turn whose read was cut, or that did not send every
+loaded row whole (in its plan or in the prompt prepared for Codex), compacts
+at the next turn at any occupancy. The second rule holds for every fresh
+thread seeded while the reset stands, not only the first. A changed thread
+configuration replaces the thread during a turn that has already read the row
+window; if that window left out part of the session, the next turn compacts.
+The adapter keeps these facts per session in
 [`llm/codex_thread_seed.py`](../../kestrel_sovereign/llm/codex_thread_seed.py).
-The 50-row history load still cuts most sessions long before the threshold, so
-ordinary chat rarely qualifies until a reseed reads the whole session back to
-its last compaction summary (#4852).
 
 See the adapter modules in [`kestrel_sovereign/llm/`](../../kestrel_sovereign/llm/)
 and the routing contract in
