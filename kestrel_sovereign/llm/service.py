@@ -8117,7 +8117,7 @@ No other text or formatting.
 
         aggregate = LLMServiceError(
             f"All providers failed for generate_with_messages "
-            f"(last: {last_provider_name}): {type(last_error).__name__ if _redact else last_error}"
+            f"(last: {last_provider_name}): {provider_error_text(last_error, redact=_redact)}"
         )
         state_aggregate_verdicts(aggregate, route_errors)
         raise mark_routes_spent(aggregate, route_errors) from last_error

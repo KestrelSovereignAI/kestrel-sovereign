@@ -357,4 +357,8 @@ def test_no_route_walk_handler_says_a_provider_error_itself(owner, method):
     assert handlers
     found = [(line, how) for handler in handlers for statement in handler.body
              for line, how in _formats(statement, handler.name)]
+    # The walk's last error outlives its handler: the lines after the loop
+    # say it too.
+    found += [(line, f"last_error: {how}") for line, how in _formats(tree, "last_error")
+              if how not in ("exc_info", "logger.exception")]
     assert not found, f"{method} says a provider error itself at (line, how): {found}"
