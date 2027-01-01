@@ -126,7 +126,7 @@ class _FakeService(StreamingMixin):
         """Stub for #1370 model/provider stamping."""
         pass
 
-    def _maybe_disable_route(self, provider, exc):
+    def _maybe_disable_route(self, provider, exc, *, redact_content=False):
         """Stub for route disabling logic."""
         pass
 
@@ -241,7 +241,7 @@ class _RoutingService(StreamingMixin):
         """Stub for #1370 model/provider stamping."""
         pass
 
-    def _maybe_disable_route(self, provider, exc):
+    def _maybe_disable_route(self, provider, exc, *, redact_content=False):
         """Stub for route disabling logic."""
         pass
 

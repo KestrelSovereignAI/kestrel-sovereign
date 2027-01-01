@@ -817,8 +817,8 @@ async def with_retry(
             # fallback) is visible, not silent. Never the provider's text,
             # here or in the other lines of this loop: the loop cannot see the
             # turn's ``redact_content``, and that text can echo a withheld
-            # prompt (#4729). The route walk, which has the flag, logs the
-            # final error's text on an unredacted turn.
+            # prompt (#4729). Each route walk, streaming or not, has the flag
+            # and logs an error's text only on an unredacted turn (#4784).
             status_code = getattr(e, "status_code", None)
             logger.warning(
                 "LLM retry %d/%d after %.1fs (status=%s, budget=%s, retry_after=%s): %s",
