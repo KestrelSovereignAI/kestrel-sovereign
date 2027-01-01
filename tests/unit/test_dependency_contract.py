@@ -45,7 +45,7 @@ SECURITY_FLOORS = {
     "aiohttp": "3.14.4",
     "diffusers": "0.38.0",
     "httplib2": "0.32.0",
-    "pypdf": "6.21.4",
+    "pypdf": "7.2.0",
     "pytest": "9.0.3",
     "requests": "2.33.0",
     # GHSA-jhr6-gm9c-rqjv (#3718). The advisory names 5.6.0, which only warns
@@ -55,7 +55,7 @@ SECURITY_FLOORS = {
     # GHSA-mmhr-3c5m-f64f and GHSA-6655-6qjp-jx7x (2026-11-13).
     "soupsieve": "4.0.0",
     "torch": "2.13.0",
-    "transformers": "5.5.0",
+    "transformers": "5.25.0",
     "web3": "7.15.0",
 }
 
@@ -67,6 +67,8 @@ TRANSITIVE_SECURITY_FLOORS = {
     "fsspec": "2026.6.0",
     # requests-oauthlib via msrest (cloud extra)
     "oauthlib": "4.0.0",
+    # arize-phoenix (phoenix extra)
+    "pyarrow": "26.0.1",
     # google-auth (base) and ldap3 (observability extra)
     "pyasn1": "0.6.5",
 }
@@ -74,7 +76,7 @@ TRANSITIVE_SECURITY_FLOORS = {
 #: Lowest patched versions in ``package-lock.json`` (#3771). The npm lock
 #: feeds only the frontend tests; ``CONSOLE_CDN_PACKAGES`` covers what ships.
 NPM_SECURITY_FLOORS = {
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.0",
     # jsdom (frontend test DOM)
     "undici": "7.30.1",
     # css-tree via jsdom (frontend test DOM)

@@ -234,7 +234,7 @@ dependencies = [
     # >=6.13.3 bounds FlateDecode decompression work on malicious PDFs;
     # >=6.21.4 fixes unbounded memory, runtime and infinite loops when parsing
     # xref tables/streams, page trees and encrypted files (#3771).
-    "pypdf>=6.21.4",
+    "pypdf>=7.2.0",
     # Graph operations (lightweight)
     "networkx==3.6.1",
     # Misc
@@ -324,7 +324,7 @@ ml = [
     "torchvision>=0.28.0",
     # These floors close unsafe remote-code/model-loading trust boundaries.
     "diffusers>=0.38.0",
-    "transformers>=5.5.0,<6",
+    "transformers>=5.25.0,<6",
     # Torch imports setuptools on supported interpreters; keep the transitive
     # toolchain past its path-traversal advisory.
     "setuptools>=83.0.0",
