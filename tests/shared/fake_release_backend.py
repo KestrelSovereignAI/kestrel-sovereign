@@ -21,9 +21,11 @@ from kestrel_sovereign.features.deploy.contract import (
     ContractOperation,
     ImageDigestRef,
     JobExecutionId,
+    JobLogLocator,
     JobOutcome,
     JobSubmissionPhase,
     JobSubmitError,
+    LogSystem,
     QuiesceError,
     QuiesceRecord,
     Revision,
@@ -42,6 +44,8 @@ from kestrel_sovereign.features.deploy.secrets import parse_secret_reference
 
 #: The digest every image of this fake resolves to.
 FAKE_DIGEST = "sha256:" + "e" * 64
+#: Where this fake says every job's logs are (#4549).
+FAKE_LOG_WORKSPACE = "fake-workspace"
 
 
 class FakeReleaseBackend:
@@ -130,6 +134,7 @@ class FakeRevisionBackend(FakeReleaseBackend):
         {
             ContractOperation.RUN_JOB,
             ContractOperation.CHECK_JOB,
+            ContractOperation.JOB_LOG_LOCATOR,
             ContractOperation.JOB_OUTCOME,
             ContractOperation.FIND_JOB_EXECUTIONS,
             ContractOperation.CREATE_REVISION,
@@ -434,6 +439,19 @@ class FakeRevisionBackend(FakeReleaseBackend):
             self._check_job(image, job, secret_refs, timeout)
         except TypeError as e:
             raise DeployManagerError(f"check_job failed: {e}") from e
+
+    async def job_log_locator(self, job: str, *, profile: Any) -> JobLogLocator:
+        """Where ``job``'s logs are: one workspace, queried by execution id (#4549)."""
+        await self._gate("job_log_locator")
+        if job not in self.jobs:
+            raise DeployManagerError(f"job {job} does not exist")
+        return JobLogLocator(
+            job,
+            LogSystem.AZURE_LOG_ANALYTICS,
+            f"fake workspace {FAKE_LOG_WORKSPACE}",
+            workspace=FAKE_LOG_WORKSPACE,
+            query=f"logs | where job == '{job}' and execution == '{{execution}}'",
+        )
 
     def _execution(self, execution: JobExecutionId) -> Optional[_FakeExecution]:
         for found in self.executions.get(execution.job, []):

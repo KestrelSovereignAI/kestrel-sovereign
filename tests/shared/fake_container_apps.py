@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.mgmt.appcontainers.models import (
+    AppLogsConfiguration,
     Configuration,
     Container,
     ContainerApp,
@@ -46,6 +47,8 @@ from azure.mgmt.appcontainers.models import (
     JobExecutionContainer,
     JobExecutionTemplate,
     JobTemplate,
+    LogAnalyticsConfiguration,
+    ManagedEnvironment,
     ManagedServiceIdentity,
     RegistryCredentials,
     Revision,
@@ -57,6 +60,11 @@ from azure.mgmt.appcontainers.models import (
 )
 
 ENVIRONMENT_DOMAIN = "wonderfulsky-1234.westus3.azurecontainerapps.io"
+#: The Log Analytics workspace (``customerId``) every seeded environment
+#: sends its logs to unless a test says otherwise, and the shared key its
+#: configuration holds, which a locator must never carry.
+LOG_WORKSPACE = "11111111-2222-3333-4444-555555555555"
+LOG_SHARED_KEY = "fake-shared-key-never-copied"
 #: The volume type that projects app secrets into files.
 SECRET_VOLUME = "Secret"
 
@@ -193,7 +201,7 @@ class _Environments(_Operations):
                     environment_name=environment_name)
         if (resource_group_name, environment_name) not in self._owner.environments:
             raise ResourceNotFoundError(f"environment {environment_name} not found")
-        return object()
+        return copy.deepcopy(self._owner.environments[(resource_group_name, environment_name)])
 
     def begin_create_or_update(self, *args: Any, **kwargs: Any) -> None:
         raise AssertionError("a Container Apps environment is never created (C2)")
@@ -253,7 +261,7 @@ class FakeContainerApps:
         self.starts: List[Tuple[str, Any, Dict[str, Any]]] = []
         self.apps: Dict[str, ContainerApp] = {}
         self.revisions: Dict[str, List[Revision]] = {}
-        self.environments: set = set()
+        self.environments: Dict[Tuple[str, str], ManagedEnvironment] = {}
         self.jobs: Dict[str, Job] = {}
         self.executions: Dict[str, List[JobExecution]] = {}
         #: Listings a deactivated revision keeps reporting replicas for.
@@ -466,8 +474,24 @@ class FakeContainerApps:
             self._app(name).provisioning_state = "Succeeded"
             self._apply_update(name, envelope)
 
-    def add_environment(self, resource_group: str, name: str) -> None:
-        self.environments.add((resource_group, name))
+    def add_environment(
+        self,
+        resource_group: str,
+        name: str,
+        *,
+        logs: Optional[AppLogsConfiguration] = None,
+    ) -> ManagedEnvironment:
+        """An environment sending its logs to ``LOG_WORKSPACE`` unless ``logs`` says otherwise."""
+        if logs is None:
+            logs = AppLogsConfiguration(
+                destination="log-analytics",
+                log_analytics_configuration=LogAnalyticsConfiguration(
+                    customer_id=LOG_WORKSPACE, shared_key=LOG_SHARED_KEY
+                ),
+            )
+        environment = ManagedEnvironment(location="westus3", app_logs_configuration=logs)
+        self.environments[(resource_group, name)] = environment
+        return environment
 
     def add_app(
         self,

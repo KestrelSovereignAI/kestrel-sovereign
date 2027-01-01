@@ -72,6 +72,10 @@ class ContractOperation(Enum):
     # calls it before it quiesces, so a misconfigured job refuses while
     # the app still serves (#4412 L5).
     CHECK_JOB = "check_job"
+    # Where a job's execution logs are (#4549, rv-4549-1). Optional: a
+    # release records the locator when its backend declares this, and says
+    # it has none when it does not; it never guesses.
+    JOB_LOG_LOCATOR = "job_log_locator"
     # Revision operations.
     CREATE_REVISION = "create_revision"
     LIST_REVISIONS = "list_revisions"
@@ -758,6 +762,105 @@ class JobOutcome(Enum):
 _TERMINAL_OUTCOMES = frozenset(
     {JobOutcome.SUCCEEDED, JobOutcome.FAILED, JobOutcome.TIMED_OUT, JobOutcome.CANCELLED}
 )
+
+
+class LogSystem(Enum):
+    """Where a job's logs go, as its backend reads it (#4549)."""
+
+    #: An Azure Log Analytics workspace, read with a KQL query.
+    AZURE_LOG_ANALYTICS = "azure_log_analytics"
+    #: The platform keeps no logs; only a live stream shows them.
+    NOT_STORED = "not_stored"
+    #: The logs go somewhere the backend cannot name (``note`` says why).
+    UNKNOWN = "unknown"
+
+
+#: The text a locator's query names the execution by; ``for_execution``
+#: replaces it with the execution's exact id.
+LOG_QUERY_EXECUTION = "{execution}"
+
+_LOCATOR_FIELDS = frozenset({"job", "system", "note", "workspace", "query"})
+
+
+@dataclass(frozen=True)
+class JobLogLocator:
+    """Where one job's execution logs are, as its backend declares it (#4549).
+
+    A release reads it before it quiesces and records it before the submit
+    intent, so a release that ends in ``failed_hold`` still says where to
+    look (rv-4549-1). It names a place and never holds a credential or a
+    log line.
+
+    ``note`` says in plain words where the logs are, or why no place can be
+    named. ``workspace`` and ``query`` are set for ``AZURE_LOG_ANALYTICS``
+    only. ``query`` names the execution as :data:`LOG_QUERY_EXECUTION`:
+    :meth:`for_execution` fills it, for the id ``run_job`` returned or one
+    ``find_job_executions`` found.
+    """
+
+    job: str
+    system: LogSystem
+    note: str
+    workspace: Optional[str] = None
+    query: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        job = _text("job name", self.job)
+        if _PARENT_NAME.fullmatch(job) is None:
+            raise InexactIdentityError(f"job name {job!r} is not a valid name")
+        if type(self.system) is not LogSystem:
+            raise TypeError("JobLogLocator.system must be a LogSystem")
+        if type(self.note) is not str or not self.note.strip():
+            raise TypeError("JobLogLocator.note must be a non-empty str")
+        queried = self.system is LogSystem.AZURE_LOG_ANALYTICS
+        for name in ("workspace", "query"):
+            value = getattr(self, name)
+            if queried and (type(value) is not str or not value.strip()):
+                raise TypeError(f"a {self.system.value} locator needs a {name}")
+            if not queried and value is not None:
+                raise TypeError(f"a {self.system.value} locator has no {name}")
+        if queried and self.query.count(LOG_QUERY_EXECUTION) == 0:
+            raise TypeError(f"the query must name the execution as {LOG_QUERY_EXECUTION}")
+
+    def for_execution(self, execution: JobExecutionId) -> dict[str, Optional[str]]:
+        """This locator for one execution of its job: the query names it exactly."""
+        if type(execution) is not JobExecutionId:
+            raise TypeError("execution must be a JobExecutionId")
+        if execution.job != self.job:
+            raise DeployManagerError(
+                f"execution {execution} is of job {execution.job}, not {self.job}"
+            )
+        filled = self.to_dict()
+        filled["execution"] = execution.name
+        if self.query is not None:
+            filled["query"] = self.query.replace(LOG_QUERY_EXECUTION, execution.name)
+        return filled
+
+    def to_dict(self) -> dict[str, Optional[str]]:
+        return {
+            "job": self.job,
+            "system": self.system.value,
+            "note": self.note,
+            "workspace": self.workspace,
+            "query": self.query,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "JobLogLocator":
+        """A locator as ``to_dict`` wrote it; anything else is refused."""
+        if not isinstance(value, Mapping) or set(value) != _LOCATOR_FIELDS:
+            raise TypeError(f"a job log locator has exactly the fields {sorted(_LOCATOR_FIELDS)}")
+        try:
+            system = LogSystem(value["system"])
+        except ValueError as error:
+            raise TypeError(f"unknown log system {value['system']!r}") from error
+        return cls(
+            job=value["job"],
+            system=system,
+            note=value["note"],
+            workspace=value["workspace"],
+            query=value["query"],
+        )
 
 # A release id travels with a job execution as its label, so it must be a
 # plain token every backend can carry in an environment value or a label.

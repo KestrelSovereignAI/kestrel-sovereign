@@ -29,6 +29,7 @@ from .build import BuildTarget
 from .contract import (
     ContractOperation,
     ImageDigestRef,
+    JobExecutionId,
     VersionedSecretRef,
     require_capabilities,
     require_release_tag,
@@ -67,7 +68,13 @@ from .providers.base import DeployProvider
 from .providers.cloudrun import CloudRunProvider
 from .persistence import validate_cloudrun_persistence
 from .release_config import ReleaseSettings, refuse_release_strategy_deploy
-from .release_ledger import ReleaseLedger, ReleasePhase, describe_record, operator_clear_value
+from .release_ledger import (
+    ReleaseLedger,
+    ReleasePhase,
+    ReleaseRecord,
+    describe_record,
+    operator_clear_value,
+)
 from .secrets import secret_ref_text
 from .stop_the_world import (
     ReleaseResult,
@@ -78,6 +85,19 @@ from .stop_the_world import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _execution_logs(record: ReleaseRecord) -> Optional[Dict[str, Any]]:
+    """Where the release's migration logs are (#4549): its locator, filled in
+    for its execution when it has one. ``None`` when no locator was recorded.
+    With no execution id, the locator is unfilled: fill it for an execution
+    ``find_job_executions`` lists under the release id."""
+    locator = record.job_log_locator
+    if locator is None:
+        return None
+    if record.execution is None:
+        return locator.to_dict()
+    return locator.for_execution(JobExecutionId(record.migrate_job, record.execution))
 
 
 class DeployManagerCore:
@@ -1108,6 +1128,7 @@ class DeployManagerCore:
             "lock": None if record is None else record.to_dict(),
             "latest_release": None if entry is None else entry.record.to_dict(),
             "latest_release_where": None if last is None else ledger.where(last.release_id),
+            "latest_release_logs": None if entry is None else _execution_logs(entry.record),
             "requires_operator": entry is not None and entry.record.requires_operator,
         }
 

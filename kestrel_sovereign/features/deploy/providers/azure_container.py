@@ -59,11 +59,14 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..contract import (
+    LOG_QUERY_EXECUTION,
     SERVICE_OPERATIONS,
     ContractOperation,
     ImageDigestRef,
     InexactIdentityError,
     JobExecutionId,
+    JobLogLocator,
+    LogSystem,
     JobOutcome,
     JobSubmissionPhase,
     JobSubmitError,
@@ -137,6 +140,24 @@ _HOLDING_DIGEST_CHARACTERS = 12
 #: otherwise; one replica is enough to answer 503.
 _HOLDING_MIN_REPLICAS = 0
 _HOLDING_MAX_REPLICAS = 1
+#: ``appLogsConfiguration.destination`` values (compared casefolded).
+_LOGS_TO_LOG_ANALYTICS = "log-analytics"
+_LOGS_TO_AZURE_MONITOR = "azure-monitor"
+_LOGS_NOT_STORED = "none"
+#: One job execution's console output in the environment's Log Analytics
+#: workspace: the replicas the system log names for the execution, then
+#: their console lines. ``{job}`` is filled when the locator is made;
+#: ``{execution}`` (``LOG_QUERY_EXECUTION``) when it is filled for one
+#: execution. Checked against a Kestrel environment on 2027-01-01: each
+#: execution selected exactly its own replica (#4549, rv-4549-1 item 3).
+_LOG_ANALYTICS_EXECUTION_QUERY = (
+    "let replicas = ContainerAppSystemLogs_CL"
+    " | where JobName_s == '{job}' and ExecutionName_s == '" + LOG_QUERY_EXECUTION + "'"
+    " and isnotempty(ReplicaName_s) | distinct ReplicaName_s;"
+    " ContainerAppConsoleLogs_CL"
+    " | where ContainerJobName_s == '{job}' and ContainerGroupName_s in (replicas)"
+    " | order by TimeGenerated asc"
+)
 #: The environment variable that labels a job execution with the release
 #: that submitted it (au-4412-1 C4). An execution template can carry no
 #: other per-execution label, and recovery finds executions by it.
@@ -613,6 +634,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             ContractOperation.RESOLVE_SECRET,
             ContractOperation.RUN_JOB,
             ContractOperation.CHECK_JOB,
+            ContractOperation.JOB_LOG_LOCATOR,
             ContractOperation.JOB_OUTCOME,
             ContractOperation.FIND_JOB_EXECUTIONS,
             ContractOperation.CREATE_REVISION,
@@ -871,6 +893,10 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         The environment is read, never created: a missing one is a
         precondition the operator provisions (X5).
         """
+        self._read_environment(environment)
+
+    def _read_environment(self, environment: str) -> Any:
+        """The Container Apps environment, read by id; absent or unreadable raises."""
         parts = _MANAGED_ENVIRONMENT_ID.fullmatch(environment)
         if parts["subscription"].casefold() != self.subscription_id.casefold():
             raise DeployManagerError(
@@ -879,7 +905,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             )
         azure_error, not_found = self._azure_errors()
         try:
-            self._get_client().managed_environments.get(
+            return self._get_client().managed_environments.get(
                 resource_group_name=parts["group"], environment_name=parts["name"]
             )
         except not_found as e:
@@ -2145,6 +2171,88 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         await intents.record_submit_intent(intent)
         return await asyncio.to_thread(self._submit_job_execution, intent, execution)
 
+    def _read_release_job(self, job: str, environment: str) -> Any:
+        """The release job, read by name; it must exist, in ``environment`` (X5)."""
+        azure_error, not_found = self._azure_errors()
+        try:
+            found = self._get_client().jobs.get(
+                resource_group_name=self.resource_group, job_name=job
+            )
+        except not_found as e:
+            raise DeployManagerError(
+                f"Container Apps job {job} does not exist in resource group "
+                f"{self.resource_group}; provision it before releasing (it is never "
+                "created here)"
+            ) from e
+        except azure_error as e:
+            raise DeployManagerError(f"could not read Container Apps job {job}: {e}") from e
+        if not _same_resource(found.environment_id, environment):
+            raise DeployManagerError(
+                f"Container Apps job {job} is not in managed_environment {environment}"
+            )
+        return found
+
+    async def job_log_locator(self, job: str, *, profile: DeploymentProfile) -> JobLogLocator:
+        """Where ``job``'s execution logs are: its environment's log destination (#4549).
+
+        Reads only: the job, then its environment's ``appLogsConfiguration``.
+        A Log Analytics destination gives its workspace (``customerId``) and
+        a query for one execution; the shared key is never read into the
+        locator. A destination that stores nothing, or one the environment
+        does not name a workspace for (``azure-monitor`` routes logs by
+        diagnostic settings), is declared as such, not guessed (rv-4549-1).
+
+        Raises:
+            DeployManagerError: the job or its environment could not be read.
+        """
+        try:
+            return await asyncio.to_thread(self._job_log_locator, job, profile)
+        except (DeployManagerError, TypeError) as e:
+            raise operation_error(ContractOperation.JOB_LOG_LOCATOR, e, logger) from e
+
+    def _job_log_locator(self, job: str, profile: DeploymentProfile) -> JobLogLocator:
+        environment = require_managed_environment(profile)
+        self._read_release_job(job, environment)
+        logs = getattr(self._read_environment(environment), "app_logs_configuration", None)
+        destination = getattr(logs, "destination", None)
+        where = f"Container Apps environment {environment}"
+        if destination is None:
+            return JobLogLocator(
+                job, LogSystem.UNKNOWN,
+                f"{where} reports no appLogsConfiguration.destination, so where its logs go "
+                "is unknown",
+            )
+        kind = destination.casefold()
+        if kind == _LOGS_NOT_STORED:
+            return JobLogLocator(
+                job, LogSystem.NOT_STORED,
+                f"{where} stores no logs (appLogsConfiguration.destination=none); only "
+                "`az containerapp job logs show` streams them while an execution runs",
+            )
+        if kind == _LOGS_TO_LOG_ANALYTICS:
+            analytics = getattr(logs, "log_analytics_configuration", None)
+            workspace = getattr(analytics, "customer_id", None)
+            if type(workspace) is not str or not workspace.strip():
+                return JobLogLocator(
+                    job, LogSystem.UNKNOWN,
+                    f"{where} sends its logs to Log Analytics but names no workspace "
+                    "(logAnalyticsConfiguration.customerId)",
+                )
+            return JobLogLocator(
+                job, LogSystem.AZURE_LOG_ANALYTICS,
+                f"Log Analytics workspace {workspace} of {where}: run the query there "
+                "(az monitor log-analytics query --workspace <workspace> "
+                "--analytics-query <query>)",
+                workspace=workspace,
+                query=_LOG_ANALYTICS_EXECUTION_QUERY.replace("{job}", job),
+            )
+        return JobLogLocator(
+            job, LogSystem.UNKNOWN,
+            f"locator unknown: {where} sends its logs to {destination}"
+            + (" by diagnostic settings, which the environment does not name"
+               if kind == _LOGS_TO_AZURE_MONITOR else ""),
+        )
+
     async def check_job(
         self,
         image: ImageDigestRef,
@@ -2216,23 +2324,8 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
 
         identity = _job_identity(profile, self.preflight(profile, image, refs))
         environment = require_managed_environment(profile)
-        azure_error, not_found = self._azure_errors()
-        try:
-            found = self._get_client().jobs.get(
-                resource_group_name=self.resource_group, job_name=job
-            )
-        except not_found as e:
-            raise DeployManagerError(
-                f"Container Apps job {job} does not exist in resource group "
-                f"{self.resource_group}; provision it before releasing (it is never "
-                "created here)"
-            ) from e
-        except azure_error as e:
-            raise DeployManagerError(f"could not read Container Apps job {job}: {e}") from e
-
+        found = self._read_release_job(job, environment)
         where = f"Container Apps job {job}"
-        if not _same_resource(found.environment_id, environment):
-            raise DeployManagerError(f"{where} is not in managed_environment {environment}")
         configuration = found.configuration
         if configuration is None or found.template is None:
             raise DeployManagerError(

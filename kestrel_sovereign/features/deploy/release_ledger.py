@@ -36,7 +36,7 @@ from typing import Any, Optional
 
 from kestrel_sdk.objectstore import ConditionalWriteRefusedError
 
-from .contract import require_release_id
+from .contract import JobLogLocator, require_release_id
 from .lock import (
     DEFAULT_LOCK_TIMING,
     DeployLockTarget,
@@ -47,8 +47,15 @@ from .models import DeployManagerError
 
 logger = logging.getLogger(__name__)
 
-#: The record format. A record of any other schema is refused, never parsed.
-RELEASE_RECORD_SCHEMA = 1
+#: The record format written. A record of any schema other than this one or
+#: one of ``_EARLIER_SCHEMAS`` is refused, never parsed.
+RELEASE_RECORD_SCHEMA = 2
+#: Earlier record formats still read, each with the fields it lacks. Schema 1
+#: predates the job log locator (#4549), read as ``None``: a record written by
+#: an earlier release must not stop the next one at recovery.
+_EARLIER_SCHEMAS = {1: frozenset({"log_locator"})}
+#: The ``.last-release`` pointer's format; it did not change with the record's.
+LAST_RELEASE_SCHEMA = 1
 #: Appended to the lock key: the object naming the latest release.
 LAST_RELEASE_SUFFIX = ".last-release"
 #: Appended to the lock key: the prefix of every release's own record.
@@ -186,7 +193,10 @@ class ReleaseRecord:
     submitted after it, no earlier than ``submit_intent_at``. ``snapshot``
     is every revision as listed before anything changed. ``mutations``
     lists each provider call that changed something, with the lock's
-    fencing token it was made under.
+    fencing token it was made under. ``log_locator`` is where the
+    migration job's logs are, as the backend declared it before the submit
+    intent (``JobLogLocator.to_dict``, #4549); ``None`` when the backend
+    declares none, or the release did not get that far.
     """
 
     release_id: str
@@ -222,6 +232,7 @@ class ReleaseRecord:
     failure: Optional[Mapping[str, str]] = None
     notes: tuple[str, ...] = ()
     operator_clear: Optional[Mapping[str, Any]] = None
+    log_locator: Optional[Mapping[str, Any]] = None
 
     def __post_init__(self) -> None:
         require_release_id(self.release_id)
@@ -231,6 +242,17 @@ class ReleaseRecord:
             raise TypeError("ReleaseRecord.phase and outcome must be their enums")
         if self.kind is not None and type(self.kind) is not ReleaseKind:
             raise TypeError("ReleaseRecord.kind must be a ReleaseKind")
+        if self.log_locator is not None:
+            locator = JobLogLocator.from_dict(self.log_locator)
+            if locator.job != self.migrate_job:
+                raise ValueError(
+                    f"ReleaseRecord.log_locator is for job {locator.job}, not {self.migrate_job}"
+                )
+
+    @property
+    def job_log_locator(self) -> Optional[JobLogLocator]:
+        """The recorded locator, or ``None`` when none was recorded."""
+        return None if self.log_locator is None else JobLogLocator.from_dict(self.log_locator)
 
     @property
     def requires_operator(self) -> bool:
@@ -261,15 +283,23 @@ class ReleaseRecord:
             document = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as error:
             raise ReleaseRecordCorruptError(f"the release record at {where} is not JSON") from error
-        expected = {item.name for item in fields(cls)} | {"schema"}
-        if type(document) is not dict or set(document) != expected:
+        if type(document) is not dict or "schema" not in document:
             raise ReleaseRecordCorruptError(
                 f"the release record at {where} does not have exactly the record's fields"
             )
-        if type(document["schema"]) is not int or document["schema"] != RELEASE_RECORD_SCHEMA:
+        schema = document["schema"]
+        readable = sorted({RELEASE_RECORD_SCHEMA, *_EARLIER_SCHEMAS})
+        if type(schema) is not int or schema not in readable:
             raise ReleaseRecordCorruptError(
-                f"the release record at {where} has schema {document['schema']!r}; this "
-                f"version reads only schema {RELEASE_RECORD_SCHEMA}"
+                f"the release record at {where} has schema {schema!r}; this version reads "
+                f"only schema {', '.join(str(known) for known in readable)}"
+            )
+        absent = _EARLIER_SCHEMAS.get(schema, frozenset())
+        expected = ({item.name for item in fields(cls)} - absent) | {"schema"}
+        if set(document) != expected:
+            raise ReleaseRecordCorruptError(
+                f"the release record at {where} does not have exactly the fields of a "
+                f"schema {schema} record"
             )
         values = {key: _frozen(value) for key, value in document.items() if key != "schema"}
         values["started_at"] = _parse_time(values["started_at"], where)
@@ -352,7 +382,7 @@ class ReleaseLedger:
         if (
             type(document) is not dict
             or set(document) != {"schema", "release_id"}
-            or document["schema"] != RELEASE_RECORD_SCHEMA
+            or document["schema"] != LAST_RELEASE_SCHEMA
         ):
             raise ReleaseRecordCorruptError(f"the pointer at {where} is not a last-release pointer")
         try:
@@ -402,7 +432,7 @@ class ReleaseLedger:
     async def point_to(self, release_id: str, *, replacing: Optional[LastRelease]) -> LastRelease:
         """Name ``release_id`` the latest release, only if ``replacing`` still is."""
         data = json.dumps(
-            {"schema": RELEASE_RECORD_SCHEMA, "release_id": require_release_id(release_id)},
+            {"schema": LAST_RELEASE_SCHEMA, "release_id": require_release_id(release_id)},
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -473,6 +503,7 @@ def operator_clear_value(*, operator: str, note: str, token: int, at: datetime) 
 
 
 __all__ = [
+    "LAST_RELEASE_SCHEMA",
     "LAST_RELEASE_SUFFIX",
     "RELEASE_RECORDS_SUFFIX",
     "RELEASE_RECORD_SCHEMA",

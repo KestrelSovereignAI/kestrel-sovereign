@@ -339,6 +339,7 @@ async def test_an_upgrade_runs_every_step_in_order_and_promotes(store):
     assert h.backend.calls == [
         "list_revisions",  # snapshot
         "check_job",
+        "job_log_locator",
         "quiesce",
         "list_revisions",  # drained
         "run_job",
@@ -1481,3 +1482,158 @@ async def test_a_lease_lost_before_the_submit_stops_and_releases():
     assert result.outcome is ReleaseOutcome.LOCK_LOST and not result.submitted
     assert h.mutating_calls() == [] and h.traffic() == {LIVE_NAME: 100}
     assert (await h.lock_record()).state is LockState.RELEASED
+
+
+# ---------------------------------------------------------------------------
+# The job log locator (#4549, rv-4549-1)
+# ---------------------------------------------------------------------------
+
+
+def _locator(job: str = JOB) -> dict[str, Any]:
+    from tests.shared.fake_release_backend import FAKE_LOG_WORKSPACE
+
+    return {
+        "job": job,
+        "system": "azure_log_analytics",
+        "note": f"fake workspace {FAKE_LOG_WORKSPACE}",
+        "workspace": FAKE_LOG_WORKSPACE,
+        "query": f"logs | where job == '{job}' and execution == '{{execution}}'",
+    }
+
+
+class _NoLocatorBackend(FakeRevisionBackend):
+    """The same backend, declaring every operation but the log locator."""
+
+    contract_operations = FakeRevisionBackend.contract_operations - {
+        ContractOperation.JOB_LOG_LOCATOR
+    }
+
+
+async def test_the_locator_is_recorded_before_quiesce_and_filled_for_the_execution():
+    h = Harness()
+    recorded_before_quiesce: list[Any] = []
+
+    async def read_the_record() -> None:
+        recorded_before_quiesce.append((await h.record()).log_locator)
+
+    h.backend.before["quiesce"] = read_the_record
+    result = await h.run()
+
+    assert result.succeeded, result.to_dict()
+    assert recorded_before_quiesce == [_locator()]
+    execution = f"{JOB}-1"
+    assert result.execution == execution
+    assert result.log_locator == _locator()
+    assert result.execution_logs == dict(
+        _locator(),
+        execution=execution,
+        query=f"logs | where job == '{JOB}' and execution == '{execution}'",
+    )
+    record = await h.record()
+    assert record.log_locator == _locator() and record.execution == execution
+    assert result.to_dict()["execution_logs"]["query"].endswith(f"'{execution}'")
+
+
+async def test_an_unconfirmed_submit_still_records_where_the_logs_are():
+    h = Harness()
+    h.backend.fail("submit", TimeoutError("no answer"))
+    result = await h.run()
+
+    record = await _assert_failed_hold(h, result, ReleasePhase.MIGRATE_SUBMIT)
+    assert record.execution is None and record.log_locator == _locator()
+    assert result.execution_logs is None
+
+
+async def test_a_backend_that_declares_no_locator_records_none_and_says_so():
+    h = Harness()
+    backend = _NoLocatorBackend(SERVICE)
+    backend.add_job(JOB, timedelta(milliseconds=400))
+    backend.new_execution_status = JobOutcome.SUCCEEDED
+    backend.seed_live("live", LIVE)
+    h.backend = backend
+    result = await h.run(backend=backend)
+
+    assert result.succeeded, result.to_dict()
+    assert "job_log_locator" not in backend.calls
+    assert result.log_locator is None and result.execution_logs is None
+    record = await h.record()
+    assert record.log_locator is None
+    assert any("declares no job_log_locator" in note for note in record.notes)
+
+
+async def test_a_locator_that_cannot_be_read_refuses_before_anything_changes():
+    h = Harness()
+    h.backend.fail("job_log_locator", DeployManagerError("workspace unreadable"))
+    result = await h.run()
+
+    assert result.outcome is ReleaseOutcome.REFUSED
+    assert result.failure.phase is ReleasePhase.JOB_CHECK
+    assert "job_log_locator failed: workspace unreadable" in result.failure.message
+    assert h.mutating_calls() == [] and h.traffic() == {LIVE_NAME: 100}
+    await _assert_released(h)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({"not": "a locator"}, id="not-a-locator"),
+        pytest.param("other-job", id="another-jobs-locator"),
+    ],
+)
+async def test_a_locator_that_is_not_for_the_job_refuses_before_anything_changes(answer):
+    from kestrel_sovereign.features.deploy.contract import JobLogLocator
+
+    h = Harness()
+
+    async def wrong(job: str, *, profile: Any) -> Any:
+        if answer == "other-job":
+            return JobLogLocator.from_dict(_locator("other-job"))
+        return answer
+
+    h.backend.job_log_locator = wrong
+    result = await h.run()
+
+    assert result.outcome is ReleaseOutcome.REFUSED
+    assert result.failure.phase is ReleasePhase.JOB_CHECK
+    assert "not a JobLogLocator for job" in result.failure.message
+    assert h.mutating_calls() == []
+
+
+async def test_recovery_names_where_the_listed_executions_logs_are():
+    from tests.shared.fake_release_backend import _FakeExecution
+    from kestrel_sovereign.features.deploy.contract import JobExecutionId
+
+    h = Harness()
+    await _seed_prior(h, _prior(PRIOR, log_locator=_locator()))
+    h.backend.executions[JOB] = [_FakeExecution(JobExecutionId(JOB, f"{JOB}-7"), PRIOR)]
+    result = await h.run()
+
+    assert result.outcome is ReleaseOutcome.FAILED_HOLD
+    assert (
+        f"logs of {JOB}-7: system=azure_log_analytics workspace=fake-workspace "
+        f"query=logs | where job == '{JOB}' and execution == '{JOB}-7'"
+    ) in result.failure.message
+
+
+async def test_recovery_names_where_the_recorded_executions_logs_are():
+    h = Harness()
+    await _seed_prior(
+        h,
+        _prior(PRIOR, execution=f"{JOB}-1", outcome=ReleaseOutcome.FAILED_HOLD,
+               log_locator=_locator()),
+    )
+    result = await h.run()
+
+    assert result.outcome is ReleaseOutcome.FAILED_HOLD
+    assert f"execution == '{JOB}-1'" in result.failure.message
+    assert h.backend.calls == []
+
+
+async def test_recovery_says_when_no_locator_was_recorded():
+    h = Harness()
+    await _seed_prior(
+        h, _prior(PRIOR, execution=f"{JOB}-1", outcome=ReleaseOutcome.FAILED_HOLD)
+    )
+    result = await h.run()
+
+    assert f"no log locator was recorded for {JOB}-1" in result.failure.message

@@ -29,7 +29,8 @@ it declares (X1). The order:
    all, a split, or a serving revision with no digest-pinned image is
    refused by name.
 7. **Job check.** Every check ``run_job`` will make, made now, while the
-   app still serves.
+   app still serves. Then the job's log locator, when the backend declares
+   ``job_log_locator``, recorded before the submit intent (#4549).
 8. **Restore point** (Q3): the profile's ``database`` and the time, recorded
    before anything changes. Nothing is ever restored automatically.
 9. **Quiesce** (an upgrade only) and **confirm drained** by listing.
@@ -77,6 +78,7 @@ from .contract import (
     ContractOperation,
     ImageDigestRef,
     JobExecutionId,
+    JobLogLocator,
     JobOutcome,
     JobSubmissionPhase,
     JobSubmitError,
@@ -85,6 +87,7 @@ from .contract import (
     RevisionId,
     SubmitIntent,
     VersionedSecretRef,
+    declared_capabilities,
     drain_shortfalls,
     require_capabilities,
     require_revision_suffix,
@@ -220,6 +223,11 @@ class ReleaseResult:
     submitted: bool = False
     revision: Optional[str] = None
     execution: Optional[str] = None
+    #: Where the migration job's logs are, as recorded before the submit
+    #: (``JobLogLocator.to_dict``); ``None`` when the backend declares none.
+    log_locator: Optional[dict[str, Any]] = None
+    #: ``log_locator`` filled in for ``execution``, once there is one.
+    execution_logs: Optional[dict[str, Any]] = None
     job_outcome: Optional[str] = None
     migrate_command_field: Optional[str] = None
     restore_point: Optional[dict[str, str]] = None
@@ -267,6 +275,8 @@ class ReleaseResult:
             "submitted": self.submitted,
             "revision": self.revision,
             "execution": self.execution,
+            "log_locator": self.log_locator,
+            "execution_logs": self.execution_logs,
             "job_outcome": self.job_outcome,
             "migrate_command_field": self.migrate_command_field,
             "restore_point": self.restore_point,
@@ -378,6 +388,18 @@ def _classify(revisions: Sequence[Revision]) -> _Classified:
             "could not roll back to it by its recorded digest; nothing was changed",
         )
     return _Classified(ReleaseKind.UPGRADE, target, None)
+
+
+def _logs_of(record: ReleaseRecord, execution: JobExecutionId) -> str:
+    """Where ``execution``'s logs are, by ``record``'s locator, for a refusal."""
+    locator = record.job_log_locator
+    if locator is None:
+        return f"; no log locator was recorded for {execution}"
+    filled = locator.for_execution(execution)
+    where = " ".join(
+        f"{key}={filled[key]}" for key in ("system", "workspace", "query") if filled[key]
+    )
+    return f"; logs of {execution}: {where} ({filled['note']})"
 
 
 def _snapshot_value(revisions: Sequence[Revision]) -> tuple[dict[str, Any], ...]:
@@ -537,6 +559,8 @@ class StopTheWorldRelease:
             return last
         prior = entry.record
         found = await self._executions_of(prior)
+        if prior.execution is not None:
+            found += _logs_of(prior, JobExecutionId(prior.migrate_job, prior.execution))
         raise _Stop(
             ReleasePhase.RECOVERY,
             f"{describe_record(prior)}: its migration may have run, so this release refuses "
@@ -562,7 +586,9 @@ class StopTheWorldRelease:
                 "; no listed execution carries its release id, which does not prove the job "
                 "never ran"
             )
-        return f"; executions carrying its release id: {', '.join(str(e) for e in found)}"
+        return f"; executions carrying its release id: {', '.join(str(e) for e in found)}" + "".join(
+            _logs_of(prior, execution) for execution in found
+        )
 
     async def _open_record(self, last: Optional[LastRelease]) -> None:
         self._result.phase = ReleasePhase.RECORD
@@ -661,11 +687,45 @@ class StopTheWorldRelease:
             # Record only a checked binding, before quiesce. Existing records
             # have a strict schema and notes already survive every phase.
             self._notes.append(f"job_managed_identity={self._profile.job_managed_identity}")
+        await self._read_log_locator()
+
+    async def _read_log_locator(self) -> None:
+        """Where the migration's logs will be (#4549, rv-4549-1).
+
+        Read at the job check, while the app still serves: a backend that
+        declares ``job_log_locator`` and cannot answer refuses the release
+        here. One that declares none gets no locator, and the release says
+        so. The locator is recorded with the restore point, before quiesce
+        and before the submit intent, so a release that ends in
+        ``failed_hold`` with no execution id still names where to look.
+        """
+        job = self._settings.migrate_job
+        if ContractOperation.JOB_LOG_LOCATOR not in declared_capabilities(self._backend):
+            self._notes.append(
+                f"{type(self._backend).__name__} declares no job_log_locator, so no log "
+                f"locator is recorded for job {job}"
+            )
+            return
+        locator = await self._call(
+            ReleasePhase.JOB_CHECK,
+            "job_log_locator",
+            lambda: self._backend.job_log_locator(job, profile=self._profile),
+        )
+        if type(locator) is not JobLogLocator or locator.job != job:
+            raise _Stop(
+                ReleasePhase.JOB_CHECK,
+                f"job_log_locator answered {locator!r}, not a JobLogLocator for job {job}",
+            )
+        self._result.log_locator = locator.to_dict()
 
     async def _record_restore_point(self) -> None:
         self._result.phase = ReleasePhase.RESTORE_POINT
         restore_point = {"database": self._settings.database, "recorded_at": _iso(self._clock())}
-        await self._advance(ReleasePhase.RESTORE_POINT, restore_point=restore_point)
+        await self._advance(
+            ReleasePhase.RESTORE_POINT,
+            restore_point=restore_point,
+            log_locator=self._result.log_locator,
+        )
         self._result.restore_point = restore_point
 
     async def _quiesce(self) -> RevisionId:
@@ -773,6 +833,10 @@ class StopTheWorldRelease:
                 f"run_job failed at or after recording the submit intent: {error}",
             ) from error
         self._result.execution = str(execution)
+        if self._result.log_locator is not None:
+            self._result.execution_logs = JobLogLocator.from_dict(
+                self._result.log_locator
+            ).for_execution(execution)
         await self._advance(ReleasePhase.MIGRATE_SUBMIT, execution=execution.name)
         return execution
 
