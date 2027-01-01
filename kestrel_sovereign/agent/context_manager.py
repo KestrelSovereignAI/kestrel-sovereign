@@ -3312,12 +3312,12 @@ class ContextManager:
     ) -> int:
         """What recall may borrow of the history slice (#4802).
 
-        Only a history the lumpy anchor keeps whole lends, and only what it
-        needs neither as the formatter sends it nor as the anchor counts it,
-        so the anchor stays at 0. A history the anchor cuts needs its whole
-        slice, and released slack for a latest exchange larger than that.
-        Released slack is never lent: RAG and the history stage draw on it
-        after recall, as they did before.
+        Only the part the history needs neither as the formatter sends it
+        nor as the lumpy anchor counts it, so the anchor stays at 0. A history the
+        anchor cuts counts more than its slice, so it lends nothing: it needs
+        the whole slice, and released slack for a latest exchange larger than
+        that. Released slack is never lent: RAG and the history stage draw on
+        it after recall, as they did before.
 
         The loan also leaves the payload the room the serving step needs
         beside the sections: the live message and the security addendum, the
@@ -3326,8 +3326,6 @@ class ContextManager:
         recall returns.
         """
         ceiling = budget.history
-        if self._lumpy_anchor(history, ceiling):
-            return 0
         whole = self.context_builder.format_conversation_history(history=history, max_tokens=None)
         need = max(
             self.counter.count_messages(whole),

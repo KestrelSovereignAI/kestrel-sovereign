@@ -31,9 +31,9 @@ from kestrel_sovereign.agent.token_counter import _discovered_context_limits
 from kestrel_sovereign.security.input_guardrails import wrap_user_input
 from tests.unit.test_continuity_sent_form_follow_ups import asks_for
 from tests.unit.test_pinned_summary_slot import (  # noqa: F401 (fixture)
-    add_messages, chat, live_message, served, stored_history, words,
+    add_messages, add_summary, chat, live_message, served, stored_history, words,
 )
-from tests.unit.test_replay_without_retrieved_context import question
+from tests.unit.test_replay_without_retrieved_context import long_summary, question
 
 CODE = "AMB-4417"
 STATED = f"Synthetic vault amber uses code {CODE}."
@@ -482,6 +482,40 @@ async def test_a_full_recall_leaves_the_served_prompt_its_history(
         without_the_loan(before)
         assert await sent_of_the_history() == 8, "it was all sent before the loan"
     assert await sent_of_the_history() == 8
+    before_the_loan, lent = filled["offered"]
+    assert lent > before_the_loan, "recall must borrow some of it"
+
+
+async def test_a_full_recall_beside_a_pinned_summary_leaves_the_served_prompt_whole(
+    chat, monkeypatch,  # noqa: F811
+):
+    """The pinned summary is sent too: its tokens are no room for recall."""
+    known_window(chat, monkeypatch)
+    await add_summary(chat, STATED + long_summary() * 5)
+    await chat.turn(asks_for("amber"))
+    await add_messages(chat, [f"Synthetic filler item {n}." for n in range(4)])
+    chat.constitution = words(chat, 0.5)
+    with monkeypatch.context() as before:
+        without_the_loan(before)
+        planned = await chat.plan(FOLLOW_UP_QUESTION)
+    assert planned.pinned_summary is not None and "[cut:" in planned.pinned_summary["content"]
+    count = chat.manager.counter.count_messages
+    pad = chat.built.history_plan.history_allocation - 1_200 - count(planned.formatted_history)
+    await add_messages(chat, ["Synthetic long note." + " word" * pad, "Noted."])
+    filled = fill_recall(chat, monkeypatch)
+    filled["share"] = 1.0
+
+    async def sent() -> list:
+        assembly = await chat.plan(FOLLOW_UP_QUESTION)
+        assert assembly.pinned_summary is not None and len(assembly.formatted_history) == 8
+        live = live_message(FOLLOW_UP_QUESTION, assembly.dynamic_user_context)
+        prepared, _ = await served(monkeypatch, chat.built, live, security=True)
+        return prepared.messages
+
+    with monkeypatch.context() as before:
+        without_the_loan(before)
+        assert len(await sent()) == 2 + 1 + 8, "all of it was sent before the loan"
+    assert len(await sent()) == 2 + 1 + 8
     before_the_loan, lent = filled["offered"]
     assert lent > before_the_loan, "recall must borrow some of it"
 
