@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -230,7 +231,7 @@ def test_the_script_dispatches_the_flag_to_the_pr_checks_command():
     """Through the real entry point: the flag reaches pr_checks_main."""
     root = Path(run_tests.__file__).resolve().parent
     proc = subprocess.run(
-        ["python3", str(root / "run_tests.py"), "--pr-checks", "--base", "no-such-ref-4838"],
+        [sys.executable, str(root / "run_tests.py"), "--pr-checks", "--base", "no-such-ref-4838"],
         cwd=root, capture_output=True, text=True, timeout=120,
     )
     assert proc.returncode == 2
