@@ -329,8 +329,8 @@ def _git(repo: Path, *args: str) -> str:
         env={
             "PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(repo),
             "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
-            "GIT_AUTHOR_NAME": "UncleSaurus", "GIT_AUTHOR_EMAIL": "unclesaurus@proton.me",
-            "GIT_COMMITTER_NAME": "UncleSaurus", "GIT_COMMITTER_EMAIL": "unclesaurus@proton.me",
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
         },
     ).stdout.strip()
 
