@@ -480,6 +480,31 @@ class TestPlanRequestsRunInTheDedicatedDirectory:
             await client.request("thread/start", {"model": "gpt-5.5"})
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("method, params", [
+        ("config/read", {"includeLayers": True}),
+        ("thread/start", {"model": "gpt-5.5"}),
+        ("turn/start", {"threadId": "thread"}),
+    ])
+    async def test_a_respawn_during_admission_pins_the_new_runtimes_directory(
+        self, plan_client, tmp_path, monkeypatch, method, params,
+    ):
+        client, sent, acknowledged = plan_client
+        replacement = tmp_path / "replacement-home" / "thread-cwd"
+        replacement.mkdir(parents=True)
+
+        async def respawn():
+            # The old runtime home, and its directory, are gone.
+            client._thread_cwd = replacement.resolve()
+            acknowledged["cwd"] = str(client._thread_cwd)
+
+        monkeypatch.setattr(client, "ensure_started", respawn)
+        await client.request(method, params)
+
+        assert sent == [(method, {**params, "cwd": str(replacement.resolve()), **(
+            {} if method == "config/read" else {"environments": []}
+        ), **({"modelProvider": "openai"} if method == "thread/start" else {})})]
+
+    @pytest.mark.asyncio
     async def test_plan_request_without_a_runtime_directory_is_refused(self, plan_client):
         client, sent, _ = plan_client
         client._thread_cwd = None

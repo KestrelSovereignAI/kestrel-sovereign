@@ -1166,7 +1166,7 @@ class TestAdapterTextPath:
         app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
         adapter._client = app
         app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
-        app._thread_cwd = tmp_path / "thread-cwd"
+        app._thread_cwd = tmp_path / "thread-cwd-first"
         app._initialized = True
         original_request = app.request
         transport = _FakeAppServer(_TEXT_TURN)
@@ -1182,7 +1182,9 @@ class TestAdapterTextPath:
         async def ensure_started():
             nonlocal restart_on_turn, restarting
             if restarting:
+                # A respawn brings a new runtime home and its own directory.
                 app._runtime_home.name = "second"
+                app._thread_cwd = tmp_path / "thread-cwd-second"
                 restart_on_turn = restarting = False
 
         async def rpc(method, params, *, timeout, on_write=None):
@@ -1227,7 +1229,12 @@ class TestAdapterTextPath:
         ]
         assert "Original context" in turns[-1][1]["input"][0]["text"]
         assert turns[-1][1]["environments"] == []
-        assert turns[-1][1]["cwd"] == str(app._thread_cwd)
+        # Every request runs in the directory of the runtime it was sent to.
+        directories = {"first": str(tmp_path / "thread-cwd-first"), "second": str(tmp_path / "thread-cwd-second")}
+        pinned = [(runtime, method, params["cwd"]) for runtime, method, params in sent
+                  if method in {"config/read", "thread/start", "turn/start"}]
+        assert pinned and all(cwd == directories[runtime] for runtime, _, cwd in pinned), pinned
+        assert ("second", "turn/start", directories["second"]) in pinned
 
     @pytest.mark.asyncio
     async def test_get_response_text_and_usage(self):

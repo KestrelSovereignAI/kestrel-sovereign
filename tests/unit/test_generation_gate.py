@@ -2504,6 +2504,7 @@ async def test_codex_turn_admission_restart_renders_the_replacement_model(tmp_pa
     async def request(method, params=None, **kwargs):
         if method == "turn/start" and app.thread_runtime == "first":
             app._runtime_home.name = "second"
+            app._thread_cwd = tmp_path / "thread-cwd-second"
         return await guarded_request(method, params, **kwargs)
 
     async def rpc(method, params, *, timeout, on_write=None):
