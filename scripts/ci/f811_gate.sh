@@ -30,7 +30,7 @@ case "$EVENT_NAME" in
   push)
     # Only a branch push has a meaningful predecessor. A tag push is
     # publish.yml's release gate; anchor on refs/heads/ so it cannot
-    # reach the before-SHA path. Same trap as the dedupe gate above.
+    # reach the before-SHA path. The dedupe gate in ci.yml does the same.
     case "$REF" in
       refs/heads/*) base="$PUSH_BEFORE" ;;
       *) skip "ref $REF is not a branch" ;;

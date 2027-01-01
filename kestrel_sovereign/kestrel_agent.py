@@ -8993,7 +8993,9 @@ Expected Duration: {expected_duration}
         history and fit under the threshold (#4800, ``agent/codex_reseed``):
 
         * a reseed turn whose plan did not keep every loaded row compacts at
-          the next turn, at any occupancy and without an estimate;
+          the next turn, at any occupancy and without an estimate, and so does
+          a later turn that seeds a thread the adapter replaced while the
+          reset stands (#4852);
         * a thread that is back at the threshold within
           ``RESEED_GUARD_TURNS`` turns of a reset without compaction
           compacts without an estimate, so the two cannot alternate;
@@ -9048,7 +9050,8 @@ Expected Duration: {expected_duration}
             await self._compact_codex_session(adapter, session_id, pct)
             return
         if decision.fits:
-            adapter.reset_thread(session_id, reseeded_estimate=decision.estimate_tokens)
+            adapter.reset_thread(
+                session_id, reseeded_estimate=decision.estimate_tokens, reseed_plan=decision.plan)
             logging.info(
                 "openai:plan: reset the thread without compacting (#4800): %s",
                 decision.describe(),
@@ -9066,6 +9069,11 @@ Expected Duration: {expected_duration}
     ) -> Optional[ReseedDecision]:
         """Estimate a fresh seed from the turn's own history load (#4800).
 
+        With a recorded plan the load is the whole session back to its last
+        compaction summary, bounded by that plan's history allocation in
+        tokens (#4852). Without one the check compacts whatever the load, so
+        the ordinary row window is read for the log line.
+
         Returns None, after logging why, when the estimate cannot be
         computed: the caller then compacts as before (rv-4800-1 Q1).
         """
@@ -9074,6 +9082,7 @@ Expected Duration: {expected_duration}
             history = await load_context_history(
                 self.privacy_agent.get_conversation_history,
                 session_id=session_id,
+                bound=None if plan is None else self.context_manager.reseed_history_bound(plan),
             )
             estimate = await self.context_manager.estimate_fresh_seed(
                 history, session_id=session_id, query=user_input, plan=plan,
@@ -9141,6 +9150,29 @@ Expected Duration: {expected_duration}
                 "openai:plan: compaction at %s occupancy not applied (%s)",
                 _occupancy_text(pct), reason,
             )
+
+    def _codex_reseed_history_bound(self, session_id: Optional[str]):
+        """What bounds this turn's history read, when it seeds a reset thread (#4852).
+
+        After a reset without compaction the turn that seeds the fresh Codex
+        thread reads the whole session back to its last compaction summary,
+        bounded by the allocation of the plan the reset was decided with, as
+        the pre-turn estimate read it: one loader and one counter (rv-4800-1
+        Q1.1). While that reset stands, so does the turn after a drop of the
+        session's thread, bounded by the session's latest plan. The route is
+        not predicted, so the turn reads this way whichever provider serves
+        it, and recording its plan spends the read. Every other turn reads the
+        ordinary row window, and gets None.
+        """
+        if not session_id:
+            return None
+        adapter = self._codex_adapter()
+        if adapter is None:
+            return None
+        plan = adapter.thread_seed_state(session_id).reseed_history_plan
+        if plan is None:
+            return None
+        return self.context_manager.reseed_history_bound(plan)
 
     def _note_codex_history_plan(self, session_id: Optional[str], context_result) -> None:
         """Hand the turn's history plan to the Codex adapter (#4800).
@@ -9300,6 +9332,7 @@ Expected Duration: {expected_duration}
             history = await load_context_history(
                 self.privacy_agent.get_conversation_history,
                 session_id=session_id,
+                bound=self._codex_reseed_history_bound(session_id),
             )
             logging.debug(
                 "Conversation history loaded: count=%d session_scoped=%s",

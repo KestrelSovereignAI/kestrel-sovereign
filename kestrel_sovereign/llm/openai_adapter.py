@@ -76,6 +76,7 @@ from .output_ceiling import (
     output_ceiling_notice_chunk,
     output_limit_cut_notice,
 )
+from .cancellation import await_or_cancelled
 from .retry import with_retry
 from kestrel_sovereign.execution_custody import (
     owned_native_http_client,
@@ -609,11 +610,17 @@ class OpenAIAdapter(LLMAdapter):
                 options=kwargs.get("request_options"),
             )
 
-            response = await with_retry(
-                client.chat.completions.create,
-                model=model,
-                messages=normalized_messages,
-                **extra_kwargs
+            # Stop reaches a request in flight only through its cancel token
+            # (#4842): a feature subagent's request runs inside a tool batch
+            # that Stop joins rather than cancels.
+            response = await await_or_cancelled(
+                with_retry(
+                    client.chat.completions.create,
+                    model=model,
+                    messages=normalized_messages,
+                    **extra_kwargs
+                ),
+                kwargs.get("cancel_token"),
             )
 
             reported_native_usage = getattr(response, "usage", None)

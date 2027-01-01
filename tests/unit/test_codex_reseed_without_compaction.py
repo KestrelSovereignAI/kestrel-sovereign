@@ -18,13 +18,13 @@ from types import SimpleNamespace
 import pytest
 
 from kestrel_sovereign.agent.codex_reseed import (
-    CUT_ALLOCATION, CUT_ALLOCATION_MOVED, CUT_HEADROOM, CUT_MESSAGE_CAP, CUT_ROW_LIMIT,
+    CUT_ALLOCATION, CUT_ALLOCATION_MOVED, CUT_HEADROOM, CUT_LOAD_ALLOCATION, CUT_MESSAGE_CAP,
     CUT_SIGNAL_MISSING,
     DEFAULT_RESEED_FIXED_TOKENS, RESEED_FIXED_TOKENS_ENV, RESEED_GUARD_TURNS,
     FreshSeedEstimate, SeedEstimateUnavailable, decide_reseed, history_cut,
 )
 from kestrel_sovereign.agent.context_manager import (
-    CONTEXT_HISTORY_LIMIT, ContextManager, load_context_history,
+    CONTEXT_HISTORY_LIMIT, ContextManager, HistoryTokenBound, load_context_history,
 )
 from kestrel_sovereign.agent.context_stages import (
     ClippedQuestion, HistoryPlanSignal, ReplayedMessage, history_plan_signal,
@@ -75,6 +75,7 @@ class Planner:
     def __init__(self, result=FITS, *, compact_result=None):
         self.result = result
         self.estimates = []
+        self.bounds = []
         self.compactions = 0
         self.compact_result = compact_result or {
             "success": True, "tokens_saved": 1, "messages_compacted": 1}
@@ -89,6 +90,11 @@ class Planner:
     async def compact_session(self, llm_service, **_kwargs):
         self.compactions += 1
         return self.compact_result
+
+    def reseed_history_bound(self, plan):
+        """Each row counts one token against the plan's allocation (#4852)."""
+        self.bounds.append(plan)
+        return HistoryTokenBound(allocation=plan.allocation_before_pin, count=len)
 
 
 class Reader:
@@ -163,13 +169,17 @@ async def test_a_seed_that_fits_resets_the_thread_without_compacting(caplog):
 
 
 async def test_the_estimate_reads_the_turns_own_history_load():
+    """With the turn's loader, past the row window, bounded by the recorded plan (#4852)."""
     codex, planner = codex_at(85), Planner()
-    agent = agent_for(codex, planner, rows=[{"id": n, "role": "user", "content": "x"}
-                                            for n in range(CONTEXT_HISTORY_LIMIT + 5)])
+    rows = [{"id": n, "role": "user", "content": "x"} for n in range(CONTEXT_HISTORY_LIMIT + 5)]
+    agent = agent_for(codex, planner, rows=rows)
     await check(agent)
     reader = agent.privacy_agent.get_conversation_history
-    assert reader.calls[0] == (CONTEXT_HISTORY_LIMIT, SESSION)
-    assert planner.estimates[0].history.load_cut is True
+    assert [limit for limit, _ in reader.calls] == [
+        CONTEXT_HISTORY_LIMIT, CONTEXT_HISTORY_LIMIT + 1, 2 * CONTEXT_HISTORY_LIMIT]
+    assert planner.bounds == [FITTING_PLAN]
+    [call] = planner.estimates
+    assert call.history == rows and call.history.load_cut is False
 
 
 async def test_a_seed_over_the_threshold_compacts(caplog):
@@ -198,7 +208,7 @@ async def test_a_cut_load_compacts_even_when_the_tokens_fit(caplog):
     await check(agent_for(codex, planner))
     assert planner.compactions == 1
     [line] = lines(caplog, "cannot be reset without compacting")
-    assert f"history cut: {CUT_ROW_LIMIT}" in line
+    assert f"history cut: {CUT_LOAD_ALLOCATION}" in line
 
 
 async def test_a_row_over_the_per_message_cap_compacts_even_when_the_tokens_fit(caplog):
@@ -278,7 +288,7 @@ async def test_a_missing_figure_compacts_and_logs_why(monkeypatch, caplog, setup
 def reseeded(turns: int, pct: float) -> CodexAdapter:
     """A thread started by a reset without compaction, ``turns`` turns ago."""
     codex = CodexAdapter()
-    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS)
+    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS, reseed_plan=FITTING_PLAN)
     codex._session_threads[SESSION] = ("t2", "fp")
     codex._seeds.thread_started(
         SESSION, "t2", instructions_tools_tokens=INSTRUCTIONS_TOOLS, first_input_tokens=500)
@@ -447,7 +457,7 @@ async def test_a_reseed_turn_that_lost_rows_compacts_on_the_next_pass_under_the_
 ):
     caplog.set_level(logging.INFO)
     codex = _adapter_with(usage_turn(10_000))  # 10% occupancy
-    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS)
+    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS, reseed_plan=FITTING_PLAN)
     codex.note_history_plan(SESSION, plan)
     await send(codex)
     [warning] = lines(caplog, "compacts at any occupancy")
@@ -461,7 +471,7 @@ async def test_a_reseed_turn_that_lost_rows_compacts_on_the_next_pass_under_the_
 
 async def test_a_reseed_turn_that_kept_every_row_carries_on():
     codex = _adapter_with(usage_turn(10_000))
-    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS)
+    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS, reseed_plan=FITTING_PLAN)
     codex.note_history_plan(SESSION, FITTING_PLAN)
     await send(codex)
     planner = Planner()
@@ -472,7 +482,7 @@ async def test_a_reseed_turn_that_kept_every_row_carries_on():
 
 async def test_a_forced_compaction_that_is_not_applied_stays_set():
     codex = _adapter_with(usage_turn(10_000))
-    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS)
+    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS, reseed_plan=FITTING_PLAN)
     codex.note_history_plan(SESSION, None)
     await send(codex)
     planner = Planner(compact_result={"success": False, "reason": "synthetic"})
@@ -552,7 +562,7 @@ async def test_a_reused_thread_does_not_measure_again():
 async def test_the_reseeds_first_request_is_logged_beside_its_estimate(caplog):
     caplog.set_level(logging.INFO)
     codex = _adapter_with(usage_turn(23_456))
-    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS)
+    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS, reseed_plan=FITTING_PLAN)
     codex.note_history_plan(SESSION, FITTING_PLAN)
     await send(codex)
     [line] = lines(caplog, "on its first request")
@@ -589,29 +599,26 @@ BUDGET_FIGURES = dict(pinned_summary_from_history=30, message_count=6,
 
 def test_a_plan_that_sends_every_row_whole_keeps_them_all():
     loaded = [stored(n) for n in range(1, 7)]
-    signal = history_plan_signal(loaded, [sent(r) for r in loaded], omitted_at_load=0,
+    signal = history_plan_signal(loaded, [sent(r) for r in loaded], load_cut=False,
                                  history_tokens=60, history_allocation=100, **BUDGET_FIGURES)
     assert signal == HistoryPlanSignal(0, 60, 100, 30, 6, 40, 20, "gpt-5.5")
     assert signal.kept_every_row and signal.allocation_before_pin == 130
 
 
 @pytest.mark.parametrize("case, dropped", [
-    ("older rows left out", 2), ("rows left out at load", 3),
-    ("a row shortened", 1), ("the opening question clipped", 1),
+    ("older rows left out", 2), ("a row shortened", 1), ("the opening question clipped", 1),
 ])
 def test_a_plan_that_leaves_out_or_cuts_rows_records_how_many(case, dropped):
+    """Rows the load's cut settled away are its ``load_cut``, not dropped rows (#4852)."""
     loaded = [stored(n) for n in range(1, 7)]
     formatted = [sent(r) for r in loaded]
-    omitted = 0
     if case == "older rows left out":
         formatted = formatted[2:]
-    elif case == "rows left out at load":
-        omitted = 3
     elif case == "a row shortened":
         formatted[3] = sent(loaded[3], whole=False)
     else:
         formatted[0] = sent(loaded[0], cls=ClippedQuestion)
-    signal = history_plan_signal(loaded, formatted, omitted_at_load=omitted,
+    signal = history_plan_signal(loaded, formatted, load_cut=False,
                                  history_tokens=50, history_allocation=100, **BUDGET_FIGURES)
     assert signal.dropped_rows == dropped and not signal.kept_every_row
 
@@ -619,7 +626,7 @@ def test_a_plan_that_leaves_out_or_cuts_rows_records_how_many(case, dropped):
 def test_a_tool_result_cleared_on_every_thread_is_not_a_dropped_row():
     loaded = [stored(1), {"id": 2, "role": "tool", "content": '{"cleared": true}'}, stored(3)]
     formatted = [sent(loaded[0]), sent(loaded[1], whole=False), sent(loaded[2])]
-    signal = history_plan_signal(loaded, formatted, omitted_at_load=0,
+    signal = history_plan_signal(loaded, formatted, load_cut=False,
                                  history_tokens=10, history_allocation=100, **BUDGET_FIGURES)
     assert signal.kept_every_row
 
@@ -737,8 +744,10 @@ async def test_a_reseed_turn_whose_prompt_left_out_rows_compacts_at_the_next_tur
     """The plan kept every row; the prepared prompt did not (rv-4800-2 condition 5)."""
     caplog.set_level(logging.INFO)
     codex = CodexAdapter()
-    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS)
+    codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS, reseed_plan=FITTING_PLAN)
     _, unsent = await prepared_for(monkeypatch, codex, 700)
+    # The reset dropped the thread, so the adapter starts a fresh one for this turn.
+    codex._seeds.thread_started(SESSION, "t1", instructions_tools_tokens=1, first_input_tokens=1)
     codex._seeds.turn_submitted(SESSION, "t1")
     assert unsent > 0
     [warning] = lines(caplog, "compacts at any occupancy")
@@ -990,7 +999,12 @@ async def test_without_a_step_the_same_history_resets_alone(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("restored", [False, True])
 async def test_a_row_restored_with_an_old_id_is_counted(tmp_path, monkeypatch, caplog, restored):
-    """rv-4800-4: the whole history is counted, not only the rows newer than the plan."""
+    """rv-4800-4: the whole history is counted, not only the rows newer than the plan.
+
+    The restored row takes the history past the recorded allocation, so the
+    reseed's read stops there and is cut (#4852); before #4852 the check
+    reported it as insufficient headroom.
+    """
     caplog.set_level(logging.INFO)
     async with booted(tmp_path / "kestrel.db", SESSION) as chat:
         planner_window(monkeypatch, chat, SMALL_BUDGET)
@@ -1007,7 +1021,7 @@ async def test_a_row_restored_with_an_old_id_is_counted(tmp_path, monkeypatch, c
     if restored:
         assert compactions == [1]
         [line] = [text for text in logged if "cannot be reset without compacting" in text]
-        assert line.endswith(f"history cut: {CUT_HEADROOM}")
+        assert line.endswith(f"history cut: {CUT_LOAD_ALLOCATION}")
     else:
         assert compactions == []
 
