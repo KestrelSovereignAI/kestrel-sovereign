@@ -301,8 +301,8 @@ context dies with the session; the ticket does not.
 When a turn leaves work open, post a **STATE** comment on the lane's ticket or
 PR before the turn ends. Work with no ticket or PR, such as a local PRD batch,
 names its STATE destination (a tracking issue) before it is dispatched;
-without one, it is not dispatched. Post it also when the run failed, timed out or stopped
-early, because that is when a successor needs it most. When the worker cannot
+without one, it is not dispatched. Post the STATE also when the run failed,
+timed out or stopped early, because that is when a successor needs it most. When the worker cannot
 post because it was killed (a hard timeout returns no worker output), whoever
 dispatched it posts the STATE from the last durable checkpoint, saying which
 fields it could not verify. A STATE says:
