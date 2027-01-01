@@ -3,11 +3,9 @@
 Contributors, and security reporters sending a fix privately where our CI never
 runs, check a change with this one command. It is only worth anything while a
 local pass means those jobs pass in CI, so these tests hold everything that
-shapes the jobs to ``.github/workflows/ci.yml``: each step's command and
-``env:``, the workflow ``env:``, the Python version, the PostgreSQL service,
-and the absence of anything else (a new ``uses:`` step, ``shell:``,
-``working-directory:``, ``services:`` or ``defaults:``). A change to either
-side fails here.
+shapes the jobs to ``.github/workflows/ci.yml``: commands, environments,
+runner setup inputs, and the PostgreSQL service. A change to either side
+fails here.
 """
 
 from __future__ import annotations
@@ -15,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import re
 import shlex
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -28,10 +27,7 @@ import run_tests
 ROOT = Path(run_tests.__file__).resolve().parent
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
-#: Options the CI unit-test job adds for sharding and reporting. They have no
-#: meaning on a contributor's machine; everything else must match.
-CI_ONLY_UNIT_OPTIONS = ("-p", "tests.utils.unit_sharding", "-v")
-CI_ONLY_UNIT_OPTION_PREFIXES = ("--unit-shard", "--session-timeout=", "--durations=")
+UNIT_COMMAND = ("uv", "run", "--no-sync", "pytest")
 
 #: CI steps that prepare CI's own runner rather than check the change. "Set up
 #: Python" is replaced by UV_PYTHON (held below); the git step configures CI's
@@ -54,6 +50,7 @@ EXPECTED_ACTIONS = {
 SHAPING_KEYS = {"shell", "working-directory", "container", "defaults"}
 JOBS = ("lint-and-imports", "unit-tests")
 _EXPRESSION = re.compile(r"\$\{\{[^}]*\}\}")
+_RUNNER_ENV_FILES = re.compile(r"\bGITHUB_(ENV|PATH)\b")
 
 
 def _workflow() -> dict:
@@ -72,22 +69,23 @@ def _ci_steps(job: str) -> list[dict]:
     ]
 
 
-def _without_ci_only_options(tokens: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(
-        token for token in tokens
-        if token not in CI_ONLY_UNIT_OPTIONS and not token.startswith(CI_ONLY_UNIT_OPTION_PREFIXES)
-    )
-
-
 def _local(job: str) -> list[run_tests.PullRequestCheck]:
     return [check for check in run_tests.PR_CHECKS if check.job == job]
 
 
 @pytest.mark.parametrize("job", JOBS)
 def test_the_local_checks_are_cis_checks_in_cis_order(job):
-    """Same commands, same order. Only the unit run drops CI's shard and report options."""
-    ci = [_without_ci_only_options(_tokens(str(step["run"]))) for step in _ci_steps(job)]
-    assert [check.command for check in _local(job)] == ci, (
+    """The pytest argument differences are checked separately against the workflow."""
+    ci = [
+        _tokens(step["run"])[:len(UNIT_COMMAND)] if step.get("name") == "Run unit tests"
+        else _tokens(step["run"])
+        for step in _ci_steps(job)
+    ]
+    local = [
+        UNIT_COMMAND if check.command[:len(UNIT_COMMAND)] == UNIT_COMMAND else check.command
+        for check in _local(job)
+    ]
+    assert local == ci, (
         f"--pr-checks and CI job {job} differ.\nCI runs:\n"
         + "\n".join(" ".join(c) for c in ci)
     )
@@ -161,21 +159,74 @@ def test_nothing_else_shapes_the_job(job):
     assert actions == EXPECTED_ACTIONS[job]
 
 
+@pytest.mark.parametrize("job", JOBS)
+def test_no_job_level_environment(job):
+    assert "env" not in _workflow()["jobs"][job], f"{job} gained a job-level env"
+
+
+@pytest.mark.parametrize("job", JOBS)
+def test_checkout_inputs_are_pinned(job):
+    inputs = {"ref": "${{ inputs.ref }}"}
+    if job == "lint-and-imports":
+        inputs["fetch-depth"] = 0
+    _assert_action_inputs(job, "actions/checkout", inputs)
+
+
+@pytest.mark.parametrize("job", JOBS)
+def test_setup_uv_inputs_are_pinned(job):
+    _assert_action_inputs(job, "astral-sh/setup-uv", {"enable-cache": True})
+
+
+def test_setup_node_inputs_are_pinned():
+    _assert_action_inputs("unit-tests", "actions/setup-node", {
+        "node-version": run_tests.CI_NODE_MAJOR,
+        "cache": "npm",
+        "cache-dependency-path": "package-lock.json",
+    })
+
+
+def _assert_action_inputs(job: str, action: str, inputs: dict) -> None:
+    (step,) = [
+        step for step in _workflow()["jobs"][job]["steps"]
+        if step.get("uses", "").split("@")[0] == action
+    ]
+    assert step.get("with") == inputs, f"{job}: {action} inputs changed"
+
+
+@pytest.mark.parametrize("job", JOBS)
+def test_no_step_uses_actions_runner_environment_files(job):
+    # Reject references regardless of how the run block writes to the file.
+    # Include runner setup and the dedupe gate, which _ci_steps excludes.
+    for step in _workflow()["jobs"][job]["steps"]:
+        assert not _RUNNER_ENV_FILES.search(step.get("run", "")), (
+            f"{job}: {step.get('name')} can change later steps through GITHUB_ENV or GITHUB_PATH"
+        )
+
+
 def test_every_pr_check_belongs_to_one_of_the_two_jobs():
     jobs = [check.job for check in run_tests.PR_CHECKS]
     assert set(jobs) == set(JOBS)
     assert jobs == sorted(jobs, key=JOBS.index)
 
 
-def test_only_sharding_and_reporting_options_are_dropped_from_the_unit_run():
-    """The options left out have no meaning on a contributor's machine."""
-    (unit,) = [_tokens(step["run"]) for step in _ci_steps("unit-tests") if step.get("name") == "Run unit tests"]
-    dropped = [token for token in unit if token not in _without_ci_only_options(unit)]
-    assert all(
-        token in CI_ONLY_UNIT_OPTIONS or token.startswith(CI_ONLY_UNIT_OPTION_PREFIXES)
-        for token in dropped
+def test_only_reporting_and_time_budget_options_are_dropped_from_the_unit_run():
+    (ci,) = [_tokens(step["run"]) for step in _ci_steps("unit-tests") if step.get("name") == "Run unit tests"]
+    (local,) = [
+        check.command for check in _local("unit-tests")
+        if check.command[:len(UNIT_COMMAND)] == UNIT_COMMAND
+    ]
+    single_shard = {
+        "--unit-shard=ACTIONS_EXPRESSION": "--unit-shard=1",
+        "--unit-shard-count=2": "--unit-shard-count=1",
+    }
+    assert single_shard.keys() <= set(ci)
+    assert local == tuple(
+        single_shard.get(token, token) for token in ci
+        if token != "-v" and not token.startswith(("--session-timeout=", "--durations="))
     )
-    assert "-p" in dropped and "tests.utils.unit_sharding" in dropped
+    plugin = local.index("tests.utils.unit_sharding")
+    assert local[plugin - 1] == "-p"
+    assert "--unit-shard-manifests=unit-shard-manifests" in local
 
 
 # --- running the checks ------------------------------------------------------
@@ -200,13 +251,17 @@ def _unchanged(cwd):
 
 def test_runs_every_check_in_order_and_passes(tmp_path):
     calls, run = _recording_runner()
-    assert run_tests.run_pr_checks("a" * 40, tmp_path, POSTGRES, run=run, changed=_unchanged) == 0
+    assert run_tests.run_pr_checks(
+        "a" * 40, tmp_path, POSTGRES, cwd=tmp_path, run=run, changed=_unchanged,
+    ) == 0
     assert [call.command for call in calls] == [check.command for check in run_tests.PR_CHECKS]
 
 
 def test_stops_at_the_first_failure_and_returns_its_status(tmp_path):
     calls, run = _recording_runner(fail_at=2)
-    assert run_tests.run_pr_checks("a" * 40, tmp_path, POSTGRES, run=run, changed=_unchanged) == 7
+    assert run_tests.run_pr_checks(
+        "a" * 40, tmp_path, POSTGRES, cwd=tmp_path, run=run, changed=_unchanged,
+    ) == 7
     assert len(calls) == 2
 
 
@@ -217,18 +272,44 @@ def test_a_check_that_changes_tracked_files_fails(tmp_path, capsys):
     def changed(cwd):
         return " M uv.lock" if len(calls) == 3 else ""
 
-    assert run_tests.run_pr_checks("a" * 40, tmp_path, POSTGRES, run=run, changed=changed) == 1
+    assert run_tests.run_pr_checks(
+        "a" * 40, tmp_path, POSTGRES, cwd=tmp_path, run=run, changed=changed,
+    ) == 1
     assert len(calls) == 3
     assert "uv.lock" in capsys.readouterr().out
 
 
 def test_every_check_runs_with_cis_environment_in_a_fresh_uv_environment(tmp_path, monkeypatch):
-    monkeypatch.setenv("VIRTUAL_ENV", "/some/other/venv")
-    monkeypatch.setenv("PYTHONHASHSEED", "random")
+    excluded = (
+        "PYTEST_ADDOPTS", "PYTHONPATH", "KESTREL_TEST_ENV_FILE", "DATABASE_URL", "VIRTUAL_ENV",
+    )
+    allowed = (
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+        "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "UV_CACHE_DIR",
+        "XDG_CACHE_HOME", "XDG_DATA_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    )
+    for key in (*excluded, *allowed, "TEST_POSTGRES_URL", "CI", "PYTHONHASHSEED", "UV_PYTHON",
+                "UV_PROJECT_ENVIRONMENT", "RUNNER_TEMP"):
+        monkeypatch.setenv(key, f"caller-{key}")
     calls, run = _recording_runner()
-    run_tests.run_pr_checks("b" * 40, tmp_path, POSTGRES, run=run, changed=_unchanged)
-    for call in calls:
-        assert "VIRTUAL_ENV" not in call.env
+    assert run_tests.run_pr_checks(
+        "b" * 40, tmp_path, POSTGRES, cwd=tmp_path, run=run, changed=_unchanged,
+    ) == 0
+    for check, call in zip(run_tests.PR_CHECKS, calls, strict=True):
+        assert set(excluded).isdisjoint(call.env)
+        assert set(call.env) == (
+            set(allowed) | set(run_tests.CI_WORKFLOW_ENV) | set(check.env)
+            | {"CI", "UV_PYTHON", "UV_PROJECT_ENVIRONMENT", "RUNNER_TEMP"}
+        )
+        assert call.env["CI"] == "true"
+        for key in allowed:
+            assert call.env[key] == f"caller-{key}"
+        if call.command[:len(UNIT_COMMAND)] == UNIT_COMMAND:
+            assert call.env["TEST_POSTGRES_URL"] == POSTGRES
+        else:
+            assert "TEST_POSTGRES_URL" not in call.env
         for key, value in run_tests.CI_WORKFLOW_ENV.items():
             assert call.env[key] == value
         assert call.env["UV_PYTHON"] == run_tests.CI_WORKFLOW_ENV["PYTHON_VERSION"]
@@ -238,8 +319,7 @@ def test_every_check_runs_with_cis_environment_in_a_fresh_uv_environment(tmp_pat
     gate = by_command[run_tests.F811_GATE_COMMAND]
     assert gate["PR_BASE_SHA"] == "b" * 40
     assert gate["EVENT_NAME"] == "pull_request"
-    unit = by_command[("uv", "run", "--no-sync", "pytest", *run_tests.UNIT_TEST_OPTIONS)]
-    assert unit["TEST_POSTGRES_URL"] == POSTGRES
+    (unit,) = [call.env for call in calls if call.command[:len(UNIT_COMMAND)] == UNIT_COMMAND]
     assert unit["KESTREL_REQUIRE_POSTGRES_TESTS"] == "1"
 
 
@@ -249,8 +329,8 @@ def _git(repo: Path, *args: str) -> str:
         env={
             "PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(repo),
             "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
-            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
-            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+            "GIT_AUTHOR_NAME": "UncleSaurus", "GIT_AUTHOR_EMAIL": "unclesaurus@proton.me",
+            "GIT_COMMITTER_NAME": "UncleSaurus", "GIT_COMMITTER_EMAIL": "unclesaurus@proton.me",
         },
     ).stdout.strip()
 
@@ -263,7 +343,7 @@ def branch_repo(tmp_path):
     _git(repo, "init", "-q", "-b", "main")
     (repo / "kept.py").write_text("def a():\n    return 1\n")
     (repo / "changed.py").write_text("def b():\n    return 1\n")
-    (repo / ".gitignore").write_text("ignored/\n")
+    (repo / ".gitignore").write_text("ignored/\n.env.test\nnode_modules/\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "base")
     base = _git(repo, "rev-parse", "HEAD")
@@ -311,11 +391,13 @@ def test_uncommitted_changes_to_tracked_files_are_refused(branch_repo):
         run_tests.require_committed_change(cwd=repo)
 
 
-def test_a_file_left_out_of_the_commit_is_refused(branch_repo):
-    """``git commit -a`` skips new files: checked here, missing in CI."""
+def test_a_file_left_out_of_the_commit_is_refused_even_when_git_hides_untracked_files(branch_repo):
     repo, _ = branch_repo
-    (repo / "newmod.py").write_text("VALUE = 1\n")
-    with pytest.raises(run_tests.PullRequestCheckError, match="newmod.py"):
+    _git(repo, "config", "status.showUntrackedFiles", "no")
+    (repo / "newpkg").mkdir()
+    (repo / "newpkg" / "newmod.py").write_text("VALUE = 1\n")
+    assert _git(repo, "status", "--porcelain") == ""
+    with pytest.raises(run_tests.PullRequestCheckError, match="newpkg/newmod.py"):
         run_tests.require_committed_change(cwd=repo)
 
 
@@ -344,30 +426,170 @@ def test_the_command_refuses_an_uncommitted_change_before_any_check_runs(
     assert "differs from your commit" in capsys.readouterr().err
 
 
-def test_the_command_runs_the_checks_against_the_base_and_the_service(branch_repo, monkeypatch):
+def test_the_command_refuses_a_branch_missing_the_base(branch_repo, monkeypatch, capsys):
+    repo, _ = branch_repo
+    _git(repo, "checkout", "main")
+    (repo / "kept.py").write_text("def a():\n    return 3\n")
+    _git(repo, "commit", "-qam", "advance main")
+    _git(repo, "checkout", "fix")
+    monkeypatch.setattr(run_tests, "throwaway_postgres", lambda: pytest.fail("started postgres"))
+    assert run_tests.pr_checks_main(["--pr-checks", "--base", "main"], cwd=repo) == 2
+    assert "rebase onto main" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("git_action", ["rev-parse", "merge-base"])
+def test_git_errors_prevent_a_checkout(branch_repo, monkeypatch, capsys, git_action):
+    repo, _ = branch_repo
+
+    def run(command, **kwargs):
+        if command[1] == git_action and command[-1] != "main^{commit}":
+            return SimpleNamespace(returncode=128, stdout="", stderr="git failed")
+        assert command[-5:-3] != ["worktree", "add"]
+        return subprocess.run(command, **kwargs)
+
+    monkeypatch.setattr(run_tests, "_run", run)
+    assert run_tests.pr_checks_main(["--pr-checks", "--base", "main"], cwd=repo) == 2
+    assert "git failed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("edit_tracked_file", [False, True], ids=["passes", "tracked-edit"])
+def test_checks_and_tracked_status_use_a_detached_checkout(
+    branch_repo, monkeypatch, edit_tracked_file, capsys,
+):
     repo, base = branch_repo
+    head = _git(repo, "rev-parse", "HEAD")
+    original = _git(repo, "worktree", "list", "--porcelain")
+    for flag, name in (("--assume-unchanged", "kept.py"), ("--skip-worktree", "changed.py")):
+        _git(repo, "update-index", flag, name)
+        (repo / name).write_text("hidden caller edit\n")
+    for path in (".env.test", "node_modules/local", "ignored/local"):
+        target = repo / path
+        target.parent.mkdir(exist_ok=True)
+        target.write_text("caller only\n")
+    hooks = repo / ".git" / "hooks"
+    _git(repo, "config", "core.hooksPath", str(hooks))
+    hook = hooks / "post-checkout"
+    hook.write_text("#!/bin/sh\ntouch .env.test\n")
+    hook.chmod(0o755)
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo))
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+
     ran = []
+    run_pr_checks = run_tests.run_pr_checks
+
+    def run_checks(base_sha, runner_temp, postgres, *, cwd):
+        assert (base_sha, postgres) == (base, POSTGRES)
+        assert cwd == runner_temp / "tree"
+        assert _git(cwd, "rev-parse", "HEAD") == head
+        assert _git(cwd, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+
+        def run(command, *, cwd, env):
+            assert cwd == runner_temp / "tree"
+            assert "hidden caller edit" not in (cwd / "kept.py").read_text()
+            assert "hidden caller edit" not in (cwd / "changed.py").read_text()
+            assert not any((cwd / path).exists() for path in (".env.test", "node_modules", "ignored"))
+            (cwd / "untracked-output").touch()
+            if edit_tracked_file:
+                (cwd / "changed.py").write_text("changed during the check\n")
+            ran.append(tuple(command))
+            return SimpleNamespace(returncode=0)
+
+        return run_pr_checks(base_sha, runner_temp, postgres, cwd=cwd, run=run)
+
     monkeypatch.setattr(run_tests, "throwaway_postgres", _fake_postgres)
-    monkeypatch.setattr(
-        run_tests, "run_pr_checks",
-        lambda base_sha, runner_temp, postgres, *, cwd: ran.append((base_sha, postgres, cwd)) or 0,
-    )
+    monkeypatch.setattr(run_tests, "run_pr_checks", run_checks)
+    result = run_tests.pr_checks_main(["--pr-checks", "--base", "main"], cwd=repo)
+    assert _git(repo, "worktree", "list", "--porcelain") == original
+    assert (repo / "changed.py").read_text() == "hidden caller edit\n"
+    assert (repo / ".env.test").read_text() == "caller only\n"
+    if edit_tracked_file:
+        assert result == 1
+        assert ran == [run_tests.PR_CHECKS[0].command]
+        assert "it changed tracked files" in capsys.readouterr().out
+    else:
+        assert result == 0
+        assert ran == [check.command for check in run_tests.PR_CHECKS]
+
+
+def test_a_failed_checkout_leaves_no_registered_worktree(branch_repo, monkeypatch, capsys):
+    repo, _ = branch_repo
+    original = _git(repo, "worktree", "list", "--porcelain")
+
+    def run(command, **kwargs):
+        result = subprocess.run(command, **kwargs)
+        if command[-5:-3] == ["worktree", "add"]:
+            assert result.returncode == 0, result.stderr
+            return SimpleNamespace(returncode=1, stderr="checkout failed")
+        return result
+
+    monkeypatch.setattr(run_tests, "_run", run)
+    monkeypatch.setattr(run_tests, "throwaway_postgres", lambda: pytest.fail("started postgres"))
+    assert run_tests.pr_checks_main(["--pr-checks", "--base", "main"], cwd=repo) == 2
+    assert _git(repo, "worktree", "list", "--porcelain") == original
+    assert "checkout failed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("missing_executable", [False, True], ids=["exit-status", "spawn-error"])
+def test_worktree_removal_failure_reports_how_to_prune(
+    branch_repo, monkeypatch, capsys, missing_executable,
+):
+    repo, _ = branch_repo
+
+    def run(command, **kwargs):
+        if command[:4] == ["git", "worktree", "remove", "--force"]:
+            if missing_executable:
+                raise OSError("git disappeared")
+            return SimpleNamespace(returncode=1, stderr="worktree is locked")
+        return subprocess.run(command, **kwargs)
+
+    monkeypatch.setattr(run_tests, "_run", run)
+    monkeypatch.setattr(run_tests, "throwaway_postgres", _fake_postgres)
+    monkeypatch.setattr(run_tests, "run_pr_checks", lambda *a, **k: 7)
+    assert run_tests.pr_checks_main(["--pr-checks", "--base", "main"], cwd=repo) == 7
+    error = capsys.readouterr().err
+    assert ("git disappeared" if missing_executable else "worktree is locked") in error
+    assert "git worktree prune" in error
+
+
+@pytest.mark.parametrize(("version_output", "exit_status"), [
+    ("v22.1.2\n", 0),
+    ("v23.1.2\n", 0),
+    ("v23.1.2\n", 1),
+    ("unexpected output", 0),
+    (None, 0),
+], ids=["matches", "differs", "query-failed", "unrecognized", "missing"])
+def test_node_major_mismatch_is_a_notice(branch_repo, monkeypatch, capsys, version_output, exit_status):
+    repo, _ = branch_repo
+
+    def run(command, **kwargs):
+        if command == ["node", "--version"]:
+            assert kwargs["cwd"] != repo
+            assert kwargs["env"]["CI"] == "true"
+            if version_output is None:
+                raise FileNotFoundError("node")
+            return SimpleNamespace(returncode=exit_status, stdout=version_output)
+        return subprocess.run(command, **kwargs)
+
+    monkeypatch.setattr(run_tests, "_run", run)
+    monkeypatch.setattr(run_tests, "throwaway_postgres", _fake_postgres)
+    monkeypatch.setattr(run_tests, "run_pr_checks", lambda *a, **k: 0)
     assert run_tests.pr_checks_main(["--pr-checks", "--base", "main"], cwd=repo) == 0
-    assert ran == [(base, POSTGRES, repo)]
+    output = capsys.readouterr().out
+    if version_output == "v23.1.2\n" and exit_status == 0:
+        assert output.splitlines() == ["Notice: local Node.js is major 23. CI uses major 22."]
+    else:
+        assert output == ""
 
 
-def test_the_script_dispatches_the_flag_to_the_pr_checks_command():
-    """Through the real entry point: the flag reaches pr_checks_main.
-
-    A base that doesn't exist (or a tree that isn't a commit) is refused before
-    any check or container starts.
-    """
-    proc = subprocess.run(
-        [sys.executable, str(ROOT / "run_tests.py"), "--pr-checks", "--base", "no-such-ref-4838"],
-        cwd=ROOT, capture_output=True, text=True, timeout=120,
-    )
-    assert proc.returncode == 2
-    assert "run_tests.py --pr-checks:" in proc.stderr, proc.stdout + proc.stderr
+def test_the_script_dispatches_the_flag_to_the_pr_checks_command(monkeypatch):
+    argv = ["--pr-checks", "--base", "no-such-ref-4838"]
+    monkeypatch.setattr(sys, "argv", ["run_tests.py", *argv])
+    captured = []
+    monkeypatch.setattr(run_tests, "pr_checks_main", lambda args: captured.append(args) or 2)
+    with pytest.raises(SystemExit) as caught:
+        run_tests.main()
+    assert caught.value.code == 2
+    assert captured == [argv]
 
 
 def test_contributing_tells_contributors_to_run_the_command():
@@ -377,7 +599,7 @@ def test_contributing_tells_contributors_to_run_the_command():
 
 # --- the PostgreSQL service --------------------------------------------------
 
-def _docker(ready_after: int = 1, start_fails: bool = False):
+def _docker(ready_after: int = 1, start_fails: bool = False, removal_fails: bool = False):
     calls = []
 
     def run(command, **kwargs):
@@ -387,7 +609,11 @@ def _docker(ready_after: int = 1, start_fails: bool = False):
         if command[1] == "exec":
             probes = sum(1 for call in calls if call[1] == "exec")
             return SimpleNamespace(returncode=0 if probes >= ready_after else 2, stderr="")
-        return SimpleNamespace(returncode=0, stderr="")
+        assert command[1:3] == ["rm", "--force"]
+        return SimpleNamespace(
+            returncode=1 if removal_fails else 0,
+            stderr="could not remove container" if removal_fails else "",
+        )
 
     return calls, run
 
@@ -418,6 +644,64 @@ def test_the_service_is_removed_when_the_checks_fail(docker_on_path):
         with run_tests.throwaway_postgres(run=run, sleep=lambda s: None):
             raise RuntimeError("a check crashed")
     assert calls[-1][:3] == ("docker", "rm", "--force")
+
+
+def test_container_removal_failure_is_reported(docker_on_path, capsys):
+    calls, run = _docker(removal_fails=True)
+    with run_tests.throwaway_postgres(run=run):
+        pass
+    error = capsys.readouterr().err
+    assert "could not remove container" in error
+    assert calls[0][calls[0].index("--name") + 1] in error
+
+
+@pytest.mark.parametrize("signame", ("SIGTERM", "SIGHUP"))
+@pytest.mark.parametrize("stage", ("checkout", "docker-startup", "check"))
+def test_termination_cleans_up_and_restores_handlers(
+    branch_repo, docker_on_path, monkeypatch, signame, stage,
+):
+    signum = getattr(signal, signame, None)
+    if signum is None:
+        pytest.skip(f"{signame} is unavailable")
+    repo, _ = branch_repo
+    original = _git(repo, "worktree", "list", "--porcelain")
+    calls, docker_run = _docker()
+    postgres = run_tests.throwaway_postgres
+
+    def git_and_node(command, **kwargs):
+        result = subprocess.run(command, **kwargs)
+        if stage == "checkout" and command[-5:-3] == ["worktree", "add"]:
+            signal.raise_signal(signum)
+        return result
+
+    def docker(command, **kwargs):
+        result = docker_run(command, **kwargs)
+        if stage == "docker-startup" and command[1] == "run":
+            signal.raise_signal(signum)
+        return result
+
+    def check(*args, **kwargs):
+        if stage == "check":
+            signal.raise_signal(signum)
+        return 0
+
+    monkeypatch.setattr(run_tests, "_run", git_and_node)
+    monkeypatch.setattr(run_tests, "throwaway_postgres", lambda: postgres(run=docker))
+    monkeypatch.setattr(run_tests, "run_pr_checks", check)
+    # Mutation tests can remove either handler without terminating pytest.
+    previous = signal.signal(signum, signal.SIG_IGN)
+    try:
+        with pytest.raises(SystemExit) as caught:
+            run_tests.pr_checks_main(["--pr-checks", "--base", "main"], cwd=repo)
+        assert caught.value.code == 128 + signum
+        assert signal.getsignal(signum) == signal.SIG_IGN
+    finally:
+        signal.signal(signum, previous)
+    assert _git(repo, "worktree", "list", "--porcelain") == original
+    if stage == "checkout":
+        assert not calls
+    else:
+        assert calls[-1][:3] == ("docker", "rm", "--force")
 
 
 def test_a_service_that_never_gets_ready_is_refused_and_removed(docker_on_path):

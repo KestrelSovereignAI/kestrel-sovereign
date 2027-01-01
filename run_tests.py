@@ -43,6 +43,7 @@ import importlib.util
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -52,6 +53,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple, Optional
+from uuid import uuid4
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -587,15 +589,24 @@ def configure_ci_defaults(args: argparse.Namespace) -> None:
 
 #: What ``run_tests.py --pr-checks`` runs (#4838): every check in CI's
 #: ``lint-and-imports`` and ``unit-tests`` jobs, with CI's commands, CI's
-#: environment and CI's Python, in CI's order, in a fresh uv environment, and
-#: against a throwaway copy of the unit job's PostgreSQL service. A contributor
-#: can check a change before sending it, including a security fix sent
-#: privately, where our CI never runs. CI runs other jobs on a pull request
-#: too; this does not. tests/unit/test_pr_checks.py holds all of it to
+#: environment and CI's Python, in CI's order, in a clean checkout and a fresh
+#: uv environment, against a throwaway copy of the unit job's PostgreSQL
+#: service. A contributor can check a change before sending it, including a
+#: security fix sent privately, where our CI never runs. CI runs other jobs on
+#: pull requests. tests/unit/test_pr_checks.py holds these checks to
 #: .github/workflows/ci.yml.
 PR_CHECKS_BASE_DEFAULT = "origin/main"
 #: ci.yml's workflow-level ``env:``, which every CI step sees.
 CI_WORKFLOW_ENV = {"PYTHON_VERSION": "3.13", "KESTREL_AUDIT_MODE": "skip", "PYTHONHASHSEED": "0"}
+CI_NODE_MAJOR = "22"
+#: Host settings needed by the tools, their caches, and network clients.
+PR_CHECKS_HOST_ENV = (
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+    "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR",
+    "UV_CACHE_DIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+)
 #: The unit-tests job's PostgreSQL service.
 CI_POSTGRES_IMAGE = "pgvector/pgvector:pg16"
 CI_POSTGRES_ENV = {
@@ -626,8 +637,12 @@ F811_GATE_ENV = MappingProxyType({
     "PR_BASE_SHA": BASE_COMMIT,
     "CALLED_REF": "",
 })
-#: The unit-test job's pytest options, less sharding and CI's reporting flags.
-UNIT_TEST_OPTIONS = ("tests/unit/", "-n", "logical", "--tb=short", "--maxfail=25", "--timeout=60")
+#: Keep the collection checks with one shard. The manifests stay in the worktree.
+UNIT_TEST_OPTIONS = (
+    "tests/unit/", "-p", "tests.utils.unit_sharding", "--unit-shard=1", "--unit-shard-count=1",
+    "--unit-shard-manifests=unit-shard-manifests", "-n", "logical", "--tb=short", "--maxfail=25",
+    "--timeout=60",
+)
 UNIT_TEST_ENV = MappingProxyType({
     "KESTREL_AUDIT_MODE": "skip",
     "TEST_POSTGRES_URL": POSTGRES_URL,
@@ -666,12 +681,19 @@ class PullRequestCheckError(Exception):
     """A pull-request check could not start (not a failing check)."""
 
 
+def _pr_checks_host_env() -> dict[str, str]:
+    return {key: os.environ[key] for key in PR_CHECKS_HOST_ENV if key in os.environ}
+
+
+def _pr_checks_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return _run(
+        ["git", *args], cwd=cwd, env=_pr_checks_host_env(), capture_output=True, text=True,
+    )
+
+
 def resolve_pr_checks_base(ref: str, *, cwd: Path = PROJECT_ROOT) -> str:
     """Return the commit ``ref`` names, or raise if this clone doesn't have it."""
-    proc = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-        cwd=cwd, capture_output=True, text=True,
-    )
+    proc = _pr_checks_git(cwd, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
     if proc.returncode != 0:
         raise PullRequestCheckError(
             f"base {ref!r} is not a commit in this clone. Run `git fetch origin main`, "
@@ -680,23 +702,32 @@ def resolve_pr_checks_base(ref: str, *, cwd: Path = PROJECT_ROOT) -> str:
     return proc.stdout.strip()
 
 
+def _require_pr_checks_head(cwd: Path, base_ref: str, base_sha: str) -> str:
+    head = _pr_checks_git(cwd, "rev-parse", "--verify", "HEAD")
+    if head.returncode != 0:
+        raise PullRequestCheckError(f"could not resolve HEAD: {head.stderr.strip()}")
+    head_sha = head.stdout.strip()
+    # Check the same commit the worktree will use even if HEAD moves.
+    ancestor = _pr_checks_git(cwd, "merge-base", "--is-ancestor", base_sha, head_sha)
+    if ancestor.returncode == 1:
+        raise PullRequestCheckError(
+            f"HEAD does not contain the base commit. Please rebase onto {base_ref} and retry."
+        )
+    if ancestor.returncode != 0:
+        raise PullRequestCheckError(f"could not check base ancestry: {ancestor.stderr.strip()}")
+    return head_sha
+
+
 def _git_status(cwd: Path, *options: str) -> str:
-    proc = subprocess.run(
-        ["git", "status", "--porcelain", *options], cwd=cwd, capture_output=True, text=True,
-    )
+    proc = _pr_checks_git(cwd, "status", "--porcelain", *options)
     if proc.returncode != 0:
         raise PullRequestCheckError(f"`git status` failed: {proc.stderr.strip()}")
     return proc.stdout.rstrip()
 
 
 def require_committed_change(*, cwd: Path = PROJECT_ROOT) -> None:
-    """Raise unless the working tree is exactly a commit.
-
-    CI checks a commit. An uncommitted edit, or a new file left out of the
-    commit (``git commit -a`` skips untracked files), would be checked here and
-    missing in CI. Ignored files are not part of any commit and don't count.
-    """
-    status = _git_status(cwd)
+    """Refuse tracked edits and untracked files before checking the commit."""
+    status = _git_status(cwd, "--untracked-files=all")
     if status:
         raise PullRequestCheckError(
             "the working tree differs from your commit. CI checks a commit, so "
@@ -707,6 +738,58 @@ def require_committed_change(*, cwd: Path = PROJECT_ROOT) -> None:
 def tracked_changes(cwd: Path) -> str:
     """Tracked files that differ from the commit, as ``git status`` lists them."""
     return _git_status(cwd, "--untracked-files=no")
+
+
+def _pr_checks_cleanup(command: list[str], failure: str, *, run, **kwargs) -> None:
+    try:
+        result = run(command, capture_output=True, text=True, **kwargs)
+    except OSError as exc:
+        print(f"{failure}: {exc}", file=sys.stderr)
+        return
+    if result.returncode != 0:
+        print(f"{failure} (exit {result.returncode}): {result.stderr.strip()}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def _pr_checks_worktree(cwd: Path, tree: Path, head_sha: str):
+    added = None
+    try:
+        # Local post-checkout hooks can repopulate ignored files in a new worktree.
+        added = _pr_checks_git(
+            cwd, "-c", f"core.hooksPath={tree.parent / 'no-hooks'}",
+            "worktree", "add", "--detach", str(tree), head_sha,
+        )
+        if added.returncode != 0:
+            raise PullRequestCheckError(f"could not create worktree: {added.stderr.strip()}")
+        yield tree
+    finally:
+        # A signal can interrupt git before it reports a successful checkout.
+        # A failed checkout can also leave a registered worktree on disk.
+        if added is None or added.returncode == 0 or tree.exists():
+            _pr_checks_cleanup(
+                ["git", "worktree", "remove", "--force", str(tree)],
+                f"could not remove worktree {tree}. Run `git worktree prune` to clean up",
+                run=_run, cwd=cwd, env=_pr_checks_host_env(),
+            )
+
+
+def _exit_on_pr_checks_signal(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+@contextlib.contextmanager
+def _pr_checks_termination_handlers():
+    previous = {}
+    try:
+        for name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, name, None)
+            if signum is not None:
+                previous[signum] = signal.getsignal(signum)
+                signal.signal(signum, _exit_on_pr_checks_signal)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def postgres_url(port: int) -> str:
@@ -734,19 +817,20 @@ def throwaway_postgres(*, run=subprocess.run, sleep=time.sleep, timeout_seconds:
             f"the unit tests need CI's PostgreSQL service ({CI_POSTGRES_IMAGE}), and "
             "--pr-checks starts it with Docker. Install Docker and start it."
         )
-    name = f"kestrel-pr-checks-{os.getpid()}"
+    name = f"kestrel-pr-checks-{uuid4().hex}"
     port = _free_loopback_port()
     env_args = [arg for key, value in CI_POSTGRES_ENV.items() for arg in ("-e", f"{key}={value}")]
-    started = run(
-        ["docker", "run", "--detach", "--rm", "--name", name,
-         "--publish", f"127.0.0.1:{port}:5432", *env_args, CI_POSTGRES_IMAGE],
-        capture_output=True, text=True,
-    )
-    if started.returncode != 0:
-        raise PullRequestCheckError(
-            f"could not start the PostgreSQL service ({CI_POSTGRES_IMAGE}): {started.stderr.strip()}"
-        )
+    started = None
     try:
+        started = run(
+            ["docker", "run", "--detach", "--rm", "--name", name,
+             "--publish", f"127.0.0.1:{port}:5432", *env_args, CI_POSTGRES_IMAGE],
+            capture_output=True, text=True,
+        )
+        if started.returncode != 0:
+            raise PullRequestCheckError(
+                f"could not start the PostgreSQL service ({CI_POSTGRES_IMAGE}): {started.stderr.strip()}"
+            )
         # Over TCP: during initialization the image runs a temporary server on
         # its Unix socket only, so a socket probe would pass too early.
         ready = ["docker", "exec", name, "pg_isready", "-h", "127.0.0.1", "-p", "5432",
@@ -760,14 +844,17 @@ def throwaway_postgres(*, run=subprocess.run, sleep=time.sleep, timeout_seconds:
             sleep(1)
         yield postgres_url(port)
     finally:
-        run(["docker", "rm", "--force", name], capture_output=True, text=True)
+        # The daemon may have started the container before an interrupted CLI exited.
+        if started is None or started.returncode == 0:
+            _pr_checks_cleanup(
+                ["docker", "rm", "--force", name], f"could not remove PostgreSQL container {name}",
+                run=run,
+            )
 
 
-def check_environment(check: PullRequestCheck, *, base_sha: str, postgres: str,
-                      runner_temp: Path) -> dict[str, str]:
-    """The environment CI gives ``check``'s step, on this machine."""
-    filled = {BASE_COMMIT: base_sha, POSTGRES_URL: postgres}
-    env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
+def _pr_checks_runner_env(runner_temp: Path) -> dict[str, str]:
+    env = _pr_checks_host_env()
+    env["CI"] = "true"
     env.update(CI_WORKFLOW_ENV)
     env.update({
         # ci.yml's "Set up Python" step: uv python install $PYTHON_VERSION.
@@ -776,12 +863,36 @@ def check_environment(check: PullRequestCheck, *, base_sha: str, postgres: str,
         "UV_PROJECT_ENVIRONMENT": str(runner_temp / "venv"),
         "RUNNER_TEMP": str(runner_temp),
     })
+    return env
+
+
+def check_environment(check: PullRequestCheck, *, base_sha: str, postgres: str,
+                      runner_temp: Path) -> dict[str, str]:
+    """The environment CI gives ``check``'s step, on this machine."""
+    filled = {BASE_COMMIT: base_sha, POSTGRES_URL: postgres}
+    env = _pr_checks_runner_env(runner_temp)
     env.update({key: filled.get(value, value) for key, value in check.env.items()})
     return env
 
 
+def _notice_node_version(cwd: Path, runner_temp: Path) -> None:
+    try:
+        version = _run(
+            ["node", "--version"], cwd=cwd, env=_pr_checks_runner_env(runner_temp),
+            capture_output=True, text=True,
+        )
+    except OSError:
+        # The JavaScript checks will report an unavailable executable.
+        return
+    if version.returncode == 0:
+        major = re.match(r"v(\d+)\.", version.stdout)
+        if major and major[1] != CI_NODE_MAJOR:
+            print(f"Notice: local Node.js is major {major[1]}. CI uses major {CI_NODE_MAJOR}.",
+                  flush=True)
+
+
 def run_pr_checks(base_sha: str, runner_temp: Path, postgres: str, *, run=subprocess.run,
-                  changed=tracked_changes, cwd: Path = PROJECT_ROOT) -> int:
+                  changed=tracked_changes, cwd: Path) -> int:
     """Run every pull-request check in CI's order; stop at the first failure."""
     total = len(PR_CHECKS)
     for number, check in enumerate(PR_CHECKS, start=1):
@@ -813,15 +924,20 @@ def pr_checks_main(argv: list[str], *, cwd: Path = PROJECT_ROOT) -> int:
     parser.add_argument("--pr-checks", action="store_true", required=True)
     parser.add_argument(
         "--base", default=PR_CHECKS_BASE_DEFAULT, metavar="REF",
-        help=f"the commit your change starts from (default: {PR_CHECKS_BASE_DEFAULT})",
+        help=f"the base commit your branch must contain (default: {PR_CHECKS_BASE_DEFAULT})",
     )
     args = parser.parse_args(argv)
     try:
-        require_committed_change(cwd=cwd)
-        base_sha = resolve_pr_checks_base(args.base, cwd=cwd)
-        with tempfile.TemporaryDirectory(prefix="kestrel-pr-checks-") as runner_temp, \
-                throwaway_postgres() as postgres:
-            return run_pr_checks(base_sha, Path(runner_temp), postgres, cwd=cwd)
+        with _pr_checks_termination_handlers():
+            require_committed_change(cwd=cwd)
+            base_sha = resolve_pr_checks_base(args.base, cwd=cwd)
+            head_sha = _require_pr_checks_head(cwd, args.base, base_sha)
+            with tempfile.TemporaryDirectory(prefix="kestrel-pr-checks-") as temp:
+                runner_temp = Path(temp)
+                with _pr_checks_worktree(cwd, runner_temp / "tree", head_sha) as tree:
+                    _notice_node_version(tree, runner_temp)
+                    with throwaway_postgres() as postgres:
+                        return run_pr_checks(base_sha, runner_temp, postgres, cwd=tree)
     except PullRequestCheckError as exc:
         print(f"run_tests.py --pr-checks: {exc}", file=sys.stderr)
         return 2
