@@ -80,6 +80,8 @@ class _RuntimeFakeApp:
         self.requests.append((method, params))
         if method == "model/list":
             return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
+        if method == "config/read":
+            return {"config": {}, "origins": {}, "layers": []}
         return {}
 
     def open_turn_sink(self, thread_id):
@@ -95,7 +97,6 @@ def _runtime_adapter() -> tuple[CodexAdapter, _RuntimeFakeApp]:
     adapter._thread_locks = {}
     adapter.contribute_system_prompt = lambda model, instructions: instructions
     adapter._effective_model_param = lambda model, catalog=None: None
-    adapter._resolve_thread_cwd = lambda: "/tmp"
     adapter._ensure_codex_approval_bridge = lambda app: None
     app = _RuntimeFakeApp()
     adapter._app_server = lambda: app

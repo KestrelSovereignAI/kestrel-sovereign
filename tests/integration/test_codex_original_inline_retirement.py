@@ -38,7 +38,7 @@ for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
     if method == "config/read":
-        send({"id": message["id"], "result": {"config": {}}})
+        send({"id": message["id"], "result": {"config": {}, "origins": {}, "layers": []}})
     elif method == "model/list":
         send({"id": message["id"], "result": {"data": [{
             "model": "local-fixture", "isDefault": True, "inputModalities": ["text", "image"],

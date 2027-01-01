@@ -94,6 +94,7 @@ class _AppServer:
         self.turn_start_requests = 0
         self.app = app = CodexAppServerClient(binary="offline-codex-not-invoked", require_chatgpt_account=chatgpt)
         app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+        app._thread_cwd = "/kestrel/codex-home-first/thread-cwd"
         app._initialized = True
         app._proc = SimpleNamespace(stdin=_Stdin(self), returncode=None, pid=None)
         original_request = app.request
@@ -147,7 +148,7 @@ class _AppServer:
             # The OpenAI Plan client accepts only a thread the app-server
             # confirms as environment-free, on the provider and model asked.
             result["thread"]["environments"] = []
-            result.update(model=params.get("model"), modelProvider="openai")
+            result.update(model=params.get("model"), modelProvider="openai", cwd=params.get("cwd"))
         self.app._dispatch({"id": mid, "result": result})
 
     async def iter_turn_events(self, sink, **kwargs):

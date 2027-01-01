@@ -232,6 +232,8 @@ async def test_codex_native_finalization_never_downgrades_original_control(monke
             )))
             await entered.wait()
             return {"turn": {"id": "offline-original-turn"}}
+        if method == "config/read":
+            return {"config": {}, "origins": {}, "layers": []}
         return {}
     async def execute(*args):
         entered.set()

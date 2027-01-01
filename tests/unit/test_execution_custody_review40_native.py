@@ -422,7 +422,7 @@ async def test_actual_codex_turn_releases_a_cancelled_successful_lock_acquisitio
         if method == "model/list":
             return {"data": [{"model": "offline"}]}
         if method == "config/read":
-            return {"config": {}}
+            return {"config": {}, "origins": {}, "layers": []}
         pytest.fail(f"cancelled lock acquisition reached {method}")
 
     adapter._app_server = lambda: SimpleNamespace(ensure_started=started, request=request)

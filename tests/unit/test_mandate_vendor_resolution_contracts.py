@@ -468,10 +468,14 @@ class TestExplicitMandateValidation:
 
         svc = _make_service()
         adapter = CodexAdapter()
-        app = MagicMock(
-            ensure_started=AsyncMock(),
-            request=AsyncMock(return_value={"data": [{"model": "gpt-6.2-sol"}]}),
-        )
+        catalog = {"data": [{"model": "gpt-6.2-sol"}]}
+
+        async def answer(method, *_args, **_kwargs):
+            if method == "config/read":
+                return {"config": {}, "origins": {}, "layers": []}
+            return catalog
+
+        app = MagicMock(ensure_started=AsyncMock(), request=AsyncMock(side_effect=answer))
         adapter._client = app
         plan = _route("openai:plan", "openai", "plan", model="auto")
         plan["adapter"] = adapter
@@ -481,8 +485,6 @@ class TestExplicitMandateValidation:
         if failed_step == "startup":
             app.ensure_started.side_effect = failure
         else:
-            catalog = app.request.return_value
-
             async def request_with_failed_config(method, *_args, **_kwargs):
                 if method == "config/read":
                     raise failure

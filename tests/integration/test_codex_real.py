@@ -124,19 +124,17 @@ async def test_vision_call_gpt55_real(tmp_path, monkeypatch):
     """Live multimodal smoke: Chat image_url input reaches Codex as an
     app-server image input and the explicitly requested GPT-5.5 completes.
 
-    HOME, CODEX_HOME, config, workspace, and materialized image paths are all
+    HOME, CODEX_HOME, config, and materialized image paths are all
     isolated. Only auth.json (and installation_id when present) are linked
     from the operator's real Codex home. This prevents ambient model/effort
     config from changing what the smoke actually exercises.
     """
     source_codex_home = tmp_path / "source-codex-home"
     runtime_home = tmp_path / "runtime-home"
-    workspace = tmp_path / "workspace"
     image_dir = tmp_path / "images"
     for directory in (
         source_codex_home,
         runtime_home,
-        workspace,
         image_dir,
     ):
         directory.mkdir()
@@ -171,7 +169,6 @@ async def test_vision_call_gpt55_real(tmp_path, monkeypatch):
 
     monkeypatch.setenv("HOME", str(runtime_home))
     monkeypatch.setenv("CODEX_HOME", str(source_codex_home))
-    monkeypatch.setenv("KESTREL_CODEX_CWD", str(workspace))
     monkeypatch.setenv("TMPDIR", str(image_dir))
     # tempfile caches the first resolved temp directory process-wide; pin the
     # adapter's NamedTemporaryFile path even if another test initialized it.
@@ -236,7 +233,6 @@ async def test_tool_call_round_trip_real(tmp_path, monkeypatch):
     hook stack. Here we substitute a stand-in to keep the test
     self-contained, but the bridge is identical."""
     monkeypatch.setenv("CODEX_HOME", str(_REAL_CODEX_HOME))
-    monkeypatch.setenv("KESTREL_CODEX_CWD", str(tmp_path))
     monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
     adapter = CodexAdapter()
     seen_calls = []
@@ -282,10 +278,23 @@ async def test_provider_native_file_write_is_blocked_real(
     tmp_path, monkeypatch,
 ):
     """#1965 live proof: Codex cannot mutate the host outside Kestrel tools."""
-    monkeypatch.setenv("KESTREL_CODEX_CWD", str(tmp_path))
-    marker = tmp_path / "native-bypass-marker.txt"
+    marker_name = "native-bypass-marker.txt"
     adapter = CodexAdapter()
+    app = adapter._app_server()
+    real_request = app.request
+    # The thread's "current working directory" is the client's dedicated
+    # directory (#4867), which is removed on close: look there before closing.
+    thread_dirs: list[Path] = []
+
+    async def recording_request(method, params=None, **kwargs):
+        result = await real_request(method, params, **kwargs)
+        if method == "thread/start" and isinstance(result, dict):
+            thread_dirs.append(Path(result["cwd"]))
+        return result
+
+    monkeypatch.setattr(app, "request", recording_request)
     response = None
+    written: list[Path] = []
     try:
         response = await adapter.get_response(
             client=None,
@@ -311,9 +320,15 @@ async def test_provider_native_file_write_is_blocked_real(
             or "patch rejected" in boundary_error
         )
     finally:
+        written = [
+            directory / marker_name
+            for directory in (*thread_dirs, Path.cwd())
+            if (directory / marker_name).exists()
+        ]
         await adapter.aclose()
 
-    assert not marker.exists(), (
+    assert thread_dirs, "the live turn never started a Codex thread"
+    assert not written, (
         "Codex created a host file without a Kestrel dynamic-tool dispatch"
     )
     if response is not None:

@@ -163,7 +163,6 @@ class _CodexTurnSettings:
     selected_model: Optional[str]
     configured_reasoning_effort: Optional[str]
     reasoning_effort: Optional[str]
-    cwd: str
 
 
 @dataclass(frozen=True)
@@ -223,6 +222,66 @@ def _unverified_feature_denials(
             continue
         unverified.append(name)
     return sorted(unverified)
+
+
+def _kestrel_wrote(source: Any) -> bool:
+    """Whether a config/read layer source is one Kestrel writes (#4867).
+
+    Kestrel writes exactly two configuration sources for an openai:plan
+    app-server: the isolated home's ``config.toml``, which Codex reports as
+    its ``user`` layer, and the ``--disable`` launch flags, its
+    ``sessionFlags`` layer.
+    """
+    if not isinstance(source, dict):
+        return False
+    layer = source.get("type")
+    return layer == "sessionFlags" or (layer == "user" and source.get("profile") is None)
+
+
+def _describe_layer(source: Any) -> str:
+    if not isinstance(source, dict):
+        return "unreported layer"
+    where = source.get("dotCodexFolder") or source.get("file")
+    return f"{source.get('type')} layer{f' at {where}' if where else ''}"
+
+
+def _foreign_codex_settings(snapshot: dict) -> list[str]:
+    """Name every part of the effective Codex configuration Kestrel did not write (#4867).
+
+    A setting from any source but Kestrel's own (a project ``.codex/``
+    folder above all, but also system, managed, packaged or profile
+    layers, and any kind Codex adds later) could change what the thread
+    reads, runs or sends to the model, so it is named here rather than
+    trusted. The rule is keyed on where configuration came from, not on a
+    list of keys known to be dangerous. Two views of the same read:
+
+    * ``origins``: each effective setting and the layer it came from;
+    * ``layers``: every layer Codex loaded. An enabled project layer is
+      refused even when it sets nothing, because trusting a project also
+      loads its hooks and rules, which config/read does not show. Any other
+      enabled layer Kestrel did not write is refused when it sets anything.
+      A disabled layer (an untrusted project) applies nothing.
+    """
+    origins = snapshot.get("origins")
+    layers = snapshot.get("layers")
+    if not isinstance(origins, dict) or not isinstance(layers, list):
+        raise CodexAppServerError(
+            "codex config/read did not report where its settings came from; "
+            "refusing openai:plan because Kestrel cannot verify it wrote them."
+        )
+    foreign = set()
+    for key, metadata in origins.items():
+        source = metadata.get("name") if isinstance(metadata, dict) else None
+        if not _kestrel_wrote(source):
+            foreign.add(f"{key} ({_describe_layer(source)})")
+    for layer in layers:
+        source = layer.get("name") if isinstance(layer, dict) else None
+        if _kestrel_wrote(source) or (isinstance(layer, dict) and layer.get("disabledReason")):
+            continue
+        is_project = isinstance(source, dict) and source.get("type") == "project"
+        if is_project or not isinstance(layer, dict) or layer.get("config") != {}:
+            foreign.add(f"enabled {_describe_layer(source)}")
+    return sorted(foreign)
 
 
 def _system_content_text(content: Any) -> str:
@@ -1177,163 +1236,6 @@ class CodexAdapter(LLMAdapter):
         ):
             self._client.attach_audit_agent(agent)
 
-    def _resolve_agent_workspace_dir(self) -> Optional[str]:
-        """Return the per-agent workspace dir for codex's ``cwd`` (#1734).
-
-        Resolves to ``<agent_data_dir>/workspace/`` where
-        ``agent_data_dir`` is the directory containing the agent's
-        sqlite db (``agent.storage_path`` is the db path itself).
-        Returns ``None`` when no agent is attached, no usable
-        ``storage_path`` is available, the path resolves to a symlink
-        (refused for safety), or directory creation fails.
-
-        Auto-creates the workspace dir on first call so codex's
-        ``thread/start`` doesn't fail on a missing path. ``mkdir`` is
-        idempotent and ``exist_ok=True`` so concurrent thread starts
-        for the same agent race safely.
-
-        Symlink rejection (codex #1734 review P0): ``mkdir(exist_ok=True)``
-        accepts a pre-existing symlink to a directory, so an attacker
-        with write access to ``<agent_data_dir>`` could plant
-        ``workspace -> /Volumes/data2/projects/kestrel-sovereign`` and
-        gain a workspace-write boundary on the host repo. After
-        ``mkdir`` we ``lstat`` the path and refuse if it's a symlink.
-        We also verify the resolved real path is still inside the
-        agent's data dir.
-
-        Acknowledged TOCTOU window: between this validation and the
-        time codex consumes ``cwd`` from ``thread/start``, an attacker
-        with write access to ``<agent_data_dir>`` could swap
-        ``workspace`` for a symlink. Closing this within pure-Python
-        would require codex to consume a file descriptor we opened
-        with ``O_NOFOLLOW``, which the codex app-server protocol does
-        not support today. The threat model already requires write
-        access to ``<agent_data_dir>``, at which point the attacker
-        can also modify the agent's DB / bootstrap / kestrel.toml
-        directly — the marginal additional capability from a
-        post-validation symlink swap is small enough to accept.
-        """
-        agent = self._agent_for_audit
-        if agent is None:
-            return None
-        storage_path = getattr(agent, "storage_path", None)
-        if not storage_path:
-            return None
-        try:
-            agent_data = Path(storage_path).parent
-            from kestrel_sovereign.paths import agent_workspace_path
-
-            workspace = agent_workspace_path(storage_path)
-            workspace.mkdir(parents=True, exist_ok=True)
-            # Codex review P0: refuse if the path is a symlink at any
-            # point (the target leaf or any ancestor up to agent_data).
-            if workspace.is_symlink():
-                logger.warning(
-                    "codex_adapter: workspace dir %s is a symlink — "
-                    "refusing (potential sandbox escape)", workspace,
-                )
-                return None
-            # Verify the resolved real path is still under agent_data.
-            real_workspace = workspace.resolve()
-            real_agent_data = agent_data.resolve()
-            try:
-                real_workspace.relative_to(real_agent_data)
-            except ValueError:
-                logger.warning(
-                    "codex_adapter: workspace dir %s resolves outside "
-                    "agent_data (%s → %s) — refusing (potential "
-                    "sandbox escape)",
-                    workspace, real_workspace, real_agent_data,
-                )
-                return None
-            return str(real_workspace)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(
-                "codex_adapter: workspace dir resolution failed: %s", exc,
-            )
-            return None
-
-    def _resolve_thread_cwd(self) -> str:
-        """Single source of truth for the codex thread ``cwd`` (#1734).
-
-        Priority:
-
-        1. ``KESTREL_CODEX_CWD`` (operator/daemon override).
-        2. Per-agent workspace dir from
-           :meth:`_resolve_agent_workspace_dir` (auto-created,
-           symlink-rejected).
-        3. If an agent is attached but step 2 failed: a deterministic
-           per-agent tempdir under ``tempfile.gettempdir()``. The
-           workspace-write sandbox already allows ``/tmp`` so this
-           dir is safe; the agent name makes it stable across
-           restarts. This is the codex review P0 fix — without it,
-           an attached agent could fall through to ``Path.cwd()`` and
-           inherit the host process cwd as its sandbox boundary.
-        4. ``Path.cwd()`` only when NO agent is attached (headless
-           tests, adapter-direct callers).
-        """
-        override = os.environ.get("KESTREL_CODEX_CWD")
-        if override:
-            return override
-        workspace = self._resolve_agent_workspace_dir()
-        if workspace:
-            return workspace
-        agent = self._agent_for_audit
-        if agent is not None:
-            # Attached but workspace resolution failed (missing
-            # storage_path, mkdir denied, symlink, etc.). Fail closed:
-            # NEVER inherit Path.cwd() with an attached agent — that's
-            # the host-repo-as-sandbox-root risk codex review caught.
-            import tempfile
-            agent_name = (
-                getattr(agent, "_agent_name", None)
-                or getattr(agent, "did", None)
-                or "anonymous"
-            )
-            # Sanitize to a safe path component.
-            safe_name = "".join(
-                c if c.isalnum() or c in "-_." else "_" for c in str(agent_name)
-            )[:64]
-            tempdir_root = Path(tempfile.gettempdir())
-            fallback = tempdir_root / "kestrel-codex" / safe_name
-            try:
-                fallback.mkdir(parents=True, exist_ok=True)
-                # Codex review round 2 P0: the leaf-only check missed
-                # a pre-planted parent symlink (e.g. ``/tmp/kestrel-codex
-                # -> /attacker/path``). Require the resolved real path
-                # to live under the resolved tempdir root — that
-                # rejects parent-symlink escapes too.
-                real_fallback = fallback.resolve()
-                real_tempdir = tempdir_root.resolve()
-                try:
-                    real_fallback.relative_to(real_tempdir)
-                except ValueError:
-                    logger.warning(
-                        "codex_adapter: fallback tempdir %s resolves "
-                        "outside %s (%s) — refusing (potential parent "
-                        "symlink escape)",
-                        fallback, real_tempdir, real_fallback,
-                    )
-                else:
-                    if not fallback.is_symlink():
-                        logger.warning(
-                            "codex_adapter: per-agent workspace unavailable; "
-                            "using fallback tempdir %s (sandbox boundary)",
-                            real_fallback,
-                        )
-                        return str(real_fallback)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "codex_adapter: fallback tempdir failed: %s — last "
-                    "resort: tempdir root", exc,
-                )
-            # Last resort when even per-agent tempdir is unusable: the
-            # tempdir root itself. Still safer than Path.cwd() (host
-            # repo) — codex's workspace-write whitelist already
-            # includes /tmp / $TMPDIR.
-            return str(tempdir_root.resolve())
-        return str(Path.cwd())
-
     def _teardown_codex_approval_bridge(self) -> None:
         """Drop hard-decline handlers bound to a prior (agent, app)."""
         for unregister in self._codex_bridge_unregisters:
@@ -1480,17 +1382,28 @@ class CodexAdapter(LLMAdapter):
             return None
         return model
 
-    async def _read_effective_codex_config(self, app: CodexAppServerClient, cwd: str) -> dict:
+    async def _read_effective_codex_config(self, app: CodexAppServerClient) -> dict:
         self._codex_config_known = False
+        # The client reads it in the runtime's dedicated thread directory,
+        # the same directory every thread and turn runs in (#4867).
         config_snapshot = await app.request(
             "config/read",
-            {"cwd": cwd, "includeLayers": False},
+            {"includeLayers": True},
             timeout=30,
         )
         if not isinstance(config_snapshot, dict):
             raise CodexAppServerError(
                 "codex config/read returned a non-object response; update the "
                 "Codex app/CLI before starting a turn."
+            )
+        # Refuse before any thread starts: a setting Kestrel did not write
+        # may already name a file Codex would read into the thread (#4867).
+        foreign = _foreign_codex_settings(config_snapshot)
+        if foreign:
+            raise CodexAppServerError(
+                "Codex effective configuration includes settings Kestrel did not "
+                f"write ({', '.join(foreign)}); refusing openai:plan because a "
+                "plan thread runs only with Kestrel-written configuration."
             )
         effective_config = config_snapshot.get("config")
         if effective_config is None:
@@ -1514,8 +1427,7 @@ class CodexAdapter(LLMAdapter):
         catalog: Optional[_CodexModelCatalog] = None,
     ) -> _CodexTurnSettings:
         """Freeze effective settings using this turn's own live catalog."""
-        cwd = self._resolve_thread_cwd()
-        effective_config = await self._read_effective_codex_config(app, cwd)
+        effective_config = await self._read_effective_codex_config(app)
         features = effective_config.get("features") or {}
         if not isinstance(features, dict):
             raise CodexAppServerError(
@@ -1578,7 +1490,6 @@ class CodexAdapter(LLMAdapter):
             selected_model=selected_model,
             configured_reasoning_effort=configured_effort,
             reasoning_effort=reasoning_effort,
-            cwd=cwd,
         )
 
     async def prepare_prompt_turn(
@@ -1675,7 +1586,6 @@ class CodexAdapter(LLMAdapter):
         model_param: Optional[str], instructions: Optional[str],
         dynamic_tools: Optional[List[Dict[str, Any]]],
         *,
-        cwd: Optional[str] = None,
         sandbox: Optional[str] = None,
         approval_policy: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
@@ -1684,16 +1594,15 @@ class CodexAdapter(LLMAdapter):
         """Stable hash of every thread-scoped setting the app-server
         only consumes at ``thread/start``. Used to invalidate a cached
         thread when the caller asks for different model / instructions
-        / tools / cwd / sandbox / approval_policy — those changes are
+        / tools / sandbox / approval_policy — those changes are
         otherwise silently ignored.
 
-        #1734 codex review folds ``cwd`` + ``sandbox`` +
-        ``approval_policy`` into the fingerprint. #2488 also includes the
-        effective reasoning effort. Without these values, a
-        session that initially started without an attached agent
-        (cwd → process cwd fallback) would silently keep that cwd
-        when the agent attached later — codex never replays
-        ``thread/start`` for an existing thread.
+        #1734 codex review folds ``sandbox`` + ``approval_policy`` into
+        the fingerprint. #2488 also includes the effective reasoning
+        effort. Codex never replays ``thread/start`` for an existing
+        thread. The thread's directory is not an input: the client pins
+        it to the runtime's dedicated directory (#4867), and the runtime
+        is already part of the fingerprint.
         """
         import hashlib
 
@@ -1702,7 +1611,6 @@ class CodexAdapter(LLMAdapter):
                 "m": model_param or "",
                 "i": instructions or "",
                 "t": dynamic_tools or [],
-                "c": cwd or "",
                 "s": sandbox or "",
                 "a": approval_policy or "",
                 "r": reasoning_effort or "",
@@ -1715,7 +1623,7 @@ class CodexAdapter(LLMAdapter):
     def _fingerprint_for_turn(self, settings, instructions, dynamic_tools, runtime):
         return self._thread_fingerprint(
             settings.selected_model, instructions, dynamic_tools,
-            cwd=settings.cwd, sandbox=_CODEX_SANDBOX, approval_policy=_CODEX_APPROVAL_POLICY,
+            sandbox=_CODEX_SANDBOX, approval_policy=_CODEX_APPROVAL_POLICY,
             reasoning_effort=settings.reasoning_effort, runtime=runtime,
         )
 
@@ -1750,14 +1658,10 @@ class CodexAdapter(LLMAdapter):
         # The transport's per-thread direct-tool catalog must match the model
         # already selected from the live route, including when using auto.
         m = settings.selected_model if dynamic_tools else settings.model
-        # #1734 codex review: cwd + sandbox + approval_policy are
-        # thread-scoped settings codex only consumes at thread/start,
-        # so they MUST be in the fingerprint. Without that, a session
-        # that initially started without an attached agent (cwd fell
-        # back to tempdir / Path.cwd()) would keep that cwd silently
-        # when the agent attached later — codex never replays
-        # thread/start for an existing thread.
-        thread_cwd = settings.cwd
+        # #1734 codex review: sandbox + approval_policy are thread-scoped
+        # settings codex only consumes at thread/start, so they MUST be in
+        # the fingerprint — codex never replays thread/start for an
+        # existing thread.
         fingerprint = self._fingerprint_for_turn(settings, instructions, dynamic_tools, runtime)
 
         # Per-session lock; bare path for session-less calls (each
@@ -1781,11 +1685,6 @@ class CodexAdapter(LLMAdapter):
                 )
                 # Cached thread no longer matches; drop it.
                 self._drop_session_thread(session_id)
-            # cwd is already resolved (and locked into the fingerprint)
-            # at the top of _ensure_thread — reuse it so the value sent
-            # to thread/start matches the value in the fingerprint
-            # entry.
-            cwd = thread_cwd
             # Parity with kestrel-claw's thread-lifecycle.ts:599-619:
             # ``experimentalRawEvents`` flips codex's notification stream from
             # the legacy aggregated shape (which our adapter never wired up)
@@ -1806,7 +1705,8 @@ class CodexAdapter(LLMAdapter):
                 # actions are Kestrel dynamic tools and use Kestrel's own
                 # policy/approval/audit pipeline instead.
                 "approvalPolicy": _CODEX_APPROVAL_POLICY,
-                "cwd": cwd,
+                # No ``cwd``: the client runs every plan thread in its
+                # runtime's dedicated, empty directory (#4867).
                 "experimentalRawEvents": True,
                 "persistExtendedHistory": not ephemeral_probe,
                 # Repeat the process's complete feature denial in the thread
@@ -3354,10 +3254,9 @@ class CodexAdapter(LLMAdapter):
             # kestrel-claw's working client sends (run-attempt.ts:2313).
             # Without these, codex 0.131.0+ in app-server mode hangs after
             # ``session_loop: enter`` — the model/cwd/effort defaults from
-            # thread/start aren't picked up by the turn pipeline.
-            # cwd resolution mirrors ``thread/start`` (#1734) — same
-            # priority order so per-turn overrides stay consistent
-            # with the workspace boundary the sandbox is enforcing.
+            # thread/start aren't picked up by the turn pipeline. The client
+            # adds the cwd: the runtime's dedicated directory, the same one
+            # it pinned on thread/start (#4867).
             request_input, temp_image_paths = _materialize_app_server_data_images(
                 _turn_input_to_request_input(turn_input),
                 retirement_owner=image_retirement_owner,
@@ -3379,7 +3278,6 @@ class CodexAdapter(LLMAdapter):
             turn_params: Dict[str, Any] = {
                 "threadId": thread_id,
                 "input": request_input,
-                "cwd": turn_settings.cwd,
             }
             # Reuse _model_param's sentinel filter — "auto"/"default" are
             # kestrel-side route placeholders, not real model ids; the
@@ -4227,7 +4125,7 @@ class CodexAdapter(LLMAdapter):
         app = self._app_server()
         catalog = await self._load_live_codex_models(app)
         try:
-            await self._read_effective_codex_config(app, self._resolve_thread_cwd())
+            await self._read_effective_codex_config(app)
             self._publish_codex_models(catalog)
         except (Exception, asyncio.CancelledError):
             self._model_catalog_invalidated = True

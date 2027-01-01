@@ -1309,7 +1309,7 @@ class _CodexAppServer:
 
     async def request(self, method, params=None, *, timeout=120):
         if method == "config/read":
-            return {"config": {}, "origins": {}}
+            return {"config": {}, "origins": {}, "layers": []}
         if method == "model/list":
             return {"data": [{"model": "gpt-5.5", "displayName": "GPT-5.5", "hidden": False}], "nextCursor": None}
         if method == "thread/start":
@@ -1963,7 +1963,7 @@ class _PromptProfileCodexServer(_CodexAppServer):
     async def request(self, method, params=None, *, timeout=120):
         self.requests.append((method, params))
         if method == "config/read":
-            return {"config": {"model": "gpt-5.5"}}
+            return {"config": {"model": "gpt-5.5"}, "origins": {}, "layers": []}
         return await super().request(method, params, timeout=timeout)
 
     async def aclose(self):
@@ -2348,10 +2348,10 @@ async def test_codex_attempt_config_uses_transport_deadline(tmp_path, monkeypatc
                 if config_outcome == "runtime-changed" and self.config_reads >= 2:
                     if self.config_reads == 2:
                         raise CodexAppServerRuntimeChanged("Codex process changed during config/read")
-                    return {"config": {"model": "gpt-5.4"}}
+                    return {"config": {"model": "gpt-5.4"}, "origins": {}, "layers": []}
                 if self.unmarked:
                     self.requests.append((method, params))
-                    return {"config": {}}
+                    return {"config": {}, "origins": {}, "layers": []}
             if method == "model/list" and (self.unmarked or config_outcome == "runtime-changed"):
                 return {"data": [{"model": model, "hidden": False}
                                  for model in ("gpt-5.5", "gpt-5.4")], "nextCursor": None}
@@ -2437,7 +2437,7 @@ async def test_automatic_codex_attempt_reads_changed_effective_default(tmp_path,
 
         async def request(self, method, params=None, *, timeout=120):
             if method == "config/read":
-                return {"config": {"model": self.model}}
+                return {"config": {"model": self.model}, "origins": {}, "layers": []}
             if method == "model/list":
                 return {"data": [{"model": model, "hidden": False}
                                  for model in ("gpt-5.5", "gpt-5.4")], "nextCursor": None}
@@ -2495,6 +2495,7 @@ async def test_codex_turn_admission_restart_renders_the_replacement_model(tmp_pa
     adapter = CodexAdapter()
     app = adapter._client = CodexAppServerClient(binary="fixture-codex", require_chatgpt_account=True)
     app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+    app._thread_cwd = tmp_path / "thread-cwd"
     app._initialized = True
     transport = _PromptProfileCodexServer()
     sent = []
@@ -2503,6 +2504,7 @@ async def test_codex_turn_admission_restart_renders_the_replacement_model(tmp_pa
     async def request(method, params=None, **kwargs):
         if method == "turn/start" and app.thread_runtime == "first":
             app._runtime_home.name = "second"
+            app._thread_cwd = tmp_path / "thread-cwd-second"
         return await guarded_request(method, params, **kwargs)
 
     async def rpc(method, params, *, timeout, on_write=None):
@@ -2513,11 +2515,11 @@ async def test_codex_turn_admission_restart_renders_the_replacement_model(tmp_pa
         if method == "model/list":
             return {"data": [{"model": model, "hidden": False}], "nextCursor": None}
         if method == "config/read":
-            return {"config": {"model": model}}
+            return {"config": {"model": model}, "origins": {}, "layers": []}
         result = await transport.request(method, params, timeout=timeout)
         if method == "thread/start":
             result["thread"].update(id=f"thread-{runtime}", environments=[])
-            result.update(model=model, modelProvider="openai")
+            result.update(model=model, modelProvider="openai", cwd=params["cwd"])
         return result
 
     monkeypatch.setattr(app, "request", request)

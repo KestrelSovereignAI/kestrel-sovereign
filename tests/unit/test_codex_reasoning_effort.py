@@ -104,7 +104,7 @@ class _ConfigAwareAppServer:
         params = params or {}
         self.requests.append((method, params))
         if method == "config/read":
-            return {"config": dict(self.config), "origins": {}}
+            return {"config": dict(self.config), "origins": {}, "layers": []}
         if method == "model/list":
             if self.model_list_error is not None:
                 raise self.model_list_error

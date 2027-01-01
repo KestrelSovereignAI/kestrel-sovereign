@@ -76,7 +76,7 @@ class FakeCodexAppServer:
     ) -> Any:
         params = params or {}
         if method == "config/read":
-            return {"config": {}}
+            return {"config": {}, "origins": {}, "layers": []}
         if method == "model/list":
             return {"data": [{"model": "gpt-5.5", "isDefault": True}], "nextCursor": None}
         if method == "thread/start":
@@ -130,7 +130,6 @@ class FakeCodexAppServer:
 
 
 def _adapter(app: FakeCodexAppServer, monkeypatch, tmp_path) -> CodexAdapter:
-    monkeypatch.setenv("KESTREL_CODEX_CWD", str(tmp_path))
     adapter = CodexAdapter()
     adapter._client = app
     return adapter
@@ -368,7 +367,6 @@ def _plan_route(agent, app: FakeCodexAppServer, monkeypatch, tmp_path) -> dict:
     from kestrel_sovereign.llm import codex_app_server
     from kestrel_sovereign.llm.provider_registry import ProviderRegistry
 
-    monkeypatch.setenv("KESTREL_CODEX_CWD", str(tmp_path))
     monkeypatch.setattr(
         codex_app_server, "resolve_codex_binary", lambda: "/usr/bin/false",
     )

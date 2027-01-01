@@ -236,7 +236,7 @@ async def test_general_plan_listing_refreshes_its_expired_catalog_even_with_a_wa
             requests.append(advertised_model)
             return {"data": [{"model": advertised_model}]}
         assert method == "config/read"
-        return {"config": {}}
+        return {"config": {}, "origins": {}, "layers": []}
 
     monkeypatch.setattr(codex_adapter, "time", SimpleNamespace(monotonic=lambda: now), raising=False)
     adapter._client = SimpleNamespace(ensure_started=AsyncMock(), request=request)
@@ -398,7 +398,7 @@ async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp
 
     async def request(method, params, *, timeout):
         if method == "config/read":
-            return {"config": {"model": configured}}
+            return {"config": {"model": configured}, "origins": {}, "layers": []}
         return {"data": [
             {"model": "unconfigured-default", "isDefault": True},
             {"model": "plan-window-test"},

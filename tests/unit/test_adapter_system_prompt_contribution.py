@@ -157,6 +157,8 @@ class TestCodexInstructionsAugmentation:
             if method == "thread/start":
                 self.thread_start_params = params
                 return {"thread": {"id": "t1"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
+            if method == "config/read":
+                return {"config": {}, "origins": {}, "layers": []}
             return {}
 
     @pytest.mark.asyncio

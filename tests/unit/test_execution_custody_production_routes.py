@@ -447,6 +447,8 @@ async def test_codex_shutdown_retains_reader_normalized_terminal_error():
             )))
             await started.wait()
             return {"turn": {"id": "synthetic-turn"}}
+        if method == "config/read":
+            return {"config": {}, "origins": {}, "layers": []}
         return {}
 
     async def events(*args, **kwargs):
