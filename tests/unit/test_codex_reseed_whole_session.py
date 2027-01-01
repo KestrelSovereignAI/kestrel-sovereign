@@ -39,9 +39,10 @@ from tests.unit.test_codex_reseed_without_compaction import (
 
 #: More rows than one history window holds.
 LONG_SESSION = CONTEXT_HISTORY_LIMIT + 20
-#: Tokens of a short row, and of a row 50 of which fit the history allocation
-#: at SMALL_BUDGET (5,000 tokens from 30 rows) and 70 of which do not.
-SHORT_ROW, LONG_ROW = 30, 80
+#: Content tokens of a short row, and of a row 50 of which fit the history
+#: allocation at SMALL_BUDGET (5,000 tokens from 30 rows) and 70 of which do
+#: not, once each is replayed with its speaker and its sent time (#4801).
+SHORT_ROW, LONG_ROW = 30, 65
 #: A model tiktoken knows (o200k), and text it counts unlike cl100k does.
 KNOWN_MODEL = "gpt-4o"
 DEPOT_TEXT = "Synthetic depot ledger: crates 12-19 moved to bay 7; über-pallet check ✓ passed. " * 20
