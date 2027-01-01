@@ -6,8 +6,8 @@ import asyncio
 import hashlib
 import json
 import os
-from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from datetime import timedelta
 from uuid import UUID
 
@@ -348,11 +348,40 @@ class PrivateInbox(DeliveryEvidence):
             after = rows[-1]["sequence"]
 
     @asynccontextmanager
-    async def next(self):
-        """One worker per session. Connection reset releases the lock even on cancellation."""
-        async with self.pool.acquire() as conn:
-            await self._reap(conn)
-            async for candidate in self._session_heads(conn):
+    async def next(
+        self,
+        *,
+        select: Callable[[asyncpg.Connection], AbstractAsyncContextManager[PrivateInbox | None]]
+        | None = None,
+    ) -> AsyncIterator[ChannelWork | None]:
+        """Poll on one pooled connection, holding one worker lock per conversation.
+
+        A trusted host can supply a selector context to fence policy selection
+        on this connection before any inbox access. It may yield None to skip
+        the poll or an inbox with the same pool, account, campaign and spending
+        window. Leave no transaction open at yield and let poll errors and
+        cancellation propagate. The context stays entered through dispatch and
+        cleanup; Core alone returns the connection.
+        """
+        async with (
+            self.pool.acquire() as conn,
+            (select(conn) if select is not None else nullcontext(self)) as inbox,
+        ):
+            if conn.is_in_transaction():
+                raise RuntimeError("Private inbox selector left a transaction open")
+            if inbox is None:
+                yield None
+                return
+            if (
+                not isinstance(inbox, PrivateInbox)
+                or inbox.pool is not self.pool
+                or inbox.account != self.account
+                or inbox.budget.campaign != self.budget.campaign
+                or inbox.window != self.window
+            ):
+                raise ValueError("Private inbox selector returned a different scope")
+            await inbox._reap(conn)
+            async for candidate in inbox._session_heads(conn):
                 session = str(candidate["session"])
                 if not await conn.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1,0))", session):
                     continue
@@ -367,7 +396,7 @@ class PrivateInbox(DeliveryEvidence):
                         candidate["session"],
                     )
                     if row is not None:
-                        work = ChannelWork(self, conn, row)
+                        work = ChannelWork(inbox, conn, row)
                         try:
                             yield work
                         finally:
@@ -388,8 +417,17 @@ class ChannelWork:
     async def finish_dispatch(self):
         # Stop new borrowers before waiting for an in-flight transaction.
         self._dispatch_finished = True
-        async with self._dispatch_lock:
-            pass
+        cancelled = None
+        while True:
+            try:
+                async with self._dispatch_lock:
+                    break
+            except asyncio.CancelledError as error:
+                # Do not release the pooled connection or advisory locks
+                # under a borrower, even if cancellation arrives during cleanup.
+                cancelled = error
+        if cancelled is not None:
+            raise cancelled
 
     @asynccontextmanager
     async def dispatch_connection(self):
