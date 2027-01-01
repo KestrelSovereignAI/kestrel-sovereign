@@ -1435,6 +1435,15 @@ class TestOrdinaryMemoriesBesideASummary:
         assert with_clip == without and with_clip.message_ids == (self.SUMMARY_ID, 1, 2)
 
     @pytest.mark.asyncio
+    async def test_a_clip_alone_that_does_not_fit_leaves_nothing_out(self, caplog):
+        """Its row is sent as a message of its own, so recall found nothing to show (#4802)."""
+        clip = self._summary(9, "Pinned: " + "p" * 300, **{EXTRA_PLACE: True})
+
+        with caplog.at_level(logging.WARNING, logger="kestrel_sovereign.agent.memory_manager"):
+            assert await self._block(0, clip) is None
+        assert "none fit" not in caplog.text
+
+    @pytest.mark.asyncio
     async def test_the_cut_that_leaves_room_is_made_before_escaping(self):
         text = "Synthetic a < b & c > d. " * 300
         ordinary = [self._ordinary(n) for n in range(1, 4)]

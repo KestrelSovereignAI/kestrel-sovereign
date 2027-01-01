@@ -151,13 +151,20 @@ def without_the_loan(monkeypatch) -> None:
 
 
 def fill_recall(chat, monkeypatch) -> dict:  # noqa: F811
-    """Recall that returns the returned dict's ``share`` of what it is offered."""
+    """Recall that returns the returned dict's ``share`` of what it is offered.
+
+    Exactly that share, so a full block leaves no margin beside the wrapper.
+    """
     count, filled = chat.manager.counter.count, {"share": 0.0, "offered": []}
 
     async def recall(_budget, *_args, max_tokens, **_options):
         filled["offered"].append(max_tokens)
         tokens = int(max_tokens * filled["share"])
-        return build_memory_section(" a" * (tokens - 60), count) if tokens > 60 else None
+        if tokens <= 0:
+            return None
+        block = build_memory_section(" a" * tokens, count)
+        assert block.tokens == tokens, "the filler must cost exactly what it is offered"
+        return block
 
     monkeypatch.setattr(chat.manager, "_produce_memories", recall)
     return filled
