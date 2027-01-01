@@ -49,6 +49,9 @@ uv run kestrel doctor
 ## Running tests
 
 ```bash
+# CI's lint-and-imports and unit-tests jobs, as CI runs them (see "Pull requests")
+./run_tests.py --pr-checks
+
 # Unit tests (fast, no external provider required)
 ./run_tests.py --unit --skip-check
 
@@ -121,7 +124,16 @@ Keep the subject line under 72 characters. Use the body for "why", not "what".
 
 1. Fork the repo and create your branch from `main`.
 2. Make your changes with tests.
-3. Run the test suite locally — all unit tests must pass.
+3. Rebase onto current `main`, commit everything, and run
+   `./run_tests.py --pr-checks`. It runs CI's `lint-and-imports` and
+   `unit-tests` jobs with CI's commands, environment and Python version, in
+   CI's order, in a fresh uv environment, and stops at the first failure. It
+   starts CI's PostgreSQL image in a throwaway Docker container for the unit
+   tests and removes it afterwards. It needs `uv`, Docker, Node.js (CI uses
+   22) and npm. If your branch doesn't start from `origin/main`, pass
+   `--base <commit>`. CI runs more jobs on a pull request than these two
+   (integration, native PostgreSQL, install and interoperability checks), so
+   a pass here is not a full CI pass: those results show on your pull request.
 4. Open a PR with a clear description: what changed, why, and how to verify it.
 5. Reference any related issues (`Closes #123`).
 

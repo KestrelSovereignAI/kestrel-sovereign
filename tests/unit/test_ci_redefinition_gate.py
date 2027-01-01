@@ -1,4 +1,4 @@
-"""The F811 gate in ``.github/workflows/ci.yml``.
+"""The F811 gate: ``scripts/ci/f811_gate.sh``, run by ``.github/workflows/ci.yml``.
 
 ``lint-and-imports`` was named for a linter it did not run. Its checks were
 ``compileall`` and an import validation, and a module with two top-level
@@ -10,13 +10,15 @@ added on both sides — a branch's unsquashed commit against main's squashed
 copy — and it reached main once (#3065), caught only because a behavioural test
 happened to exercise the shadowed path. See #3067.
 
-The gate is shell embedded in YAML, which nothing else type-checks, and its
-failure mode is silent: every path that cannot resolve a base commit passes.
-Get the base resolution wrong and the gate is *inert* rather than absent, which
-is worse — a green check reporting on an empty set. So these tests run the
-ACTUAL script extracted from the workflow, against REAL git repositories with
-real merge-bases, stubbing only ``uvx`` so the argv handed to ruff is
-observable. Nothing about the gate is restated here.
+The gate is shell, which nothing else type-checks, and its failure mode is
+silent: every path that cannot resolve a base commit passes. Get the base
+resolution wrong and the gate is *inert* rather than absent, which is worse — a
+green check reporting on an empty set. So these tests run the ACTUAL script
+the workflow step runs, with the env the step's own ``env:`` block resolves to,
+against REAL git repositories with real merge-bases, stubbing only ``uvx`` so
+the argv handed to ruff is observable. Nothing about the gate is restated here.
+The script is a file, not YAML, so that ``run_tests.py --pr-checks`` runs the
+same check for contributors (#4838).
 
 Four layers are covered, because a bug in any one disarms it:
 
@@ -40,7 +42,11 @@ from pathlib import Path
 import pytest
 import yaml
 
-CI_WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+GATE_SCRIPT = REPO_ROOT / "scripts" / "ci" / "f811_gate.sh"
+#: The exact command the workflow step runs: the runner's default shell options.
+GATE_STEP_RUN = "bash -e scripts/ci/f811_gate.sh"
 
 GATE_STEP_ID = "f811-gate"
 GATE_HOST_JOB = "lint-and-imports"
@@ -65,7 +71,9 @@ def _gate_step() -> dict:
 
 
 def _ruff_version() -> str:
-    return str(_gate_step()["env"]["RUFF_VERSION"])
+    pins = re.findall(r'^RUFF_VERSION="([^"]*)"$', GATE_SCRIPT.read_text(), re.MULTILINE)
+    assert len(pins) == 1, f"expected one RUFF_VERSION pin in {GATE_SCRIPT}, found {pins}"
+    return pins[0]
 
 
 # ---------------------------------------------------------------------------
@@ -232,7 +240,10 @@ def _run_gate(
     ruff_exit: int = 0,
     stub_ruff: bool = True,
 ) -> GateRun:
-    script = _gate_step()["run"]
+    assert str(_gate_step()["run"]).strip() == GATE_STEP_RUN, (
+        "the workflow step no longer runs the gate script this harness tests"
+    )
+    script = GATE_SCRIPT.read_text()
     assert "${{" not in script, (
         "the gate interpolates an Actions expression into its script body; route "
         f"it through env: instead, or a branch name can inject shell:\n{script}"
@@ -680,6 +691,15 @@ class TestWiring:
         assert "if" not in step, (
             "the gate must run on every trigger; the unresolvable-base cases "
             "are handled inside the script, where they are commented"
+        )
+
+    def test_the_step_runs_the_shared_gate_script(self):
+        """CI and ``run_tests.py --pr-checks`` run one file, so they can't differ."""
+        step = _gate_step()
+        assert str(step["run"]).strip() == GATE_STEP_RUN
+        assert "RUFF_VERSION" not in step.get("env", {}), (
+            "the ruff pin lives in the script only; a second pin in the step "
+            "would be the one contributors never see"
         )
 
     def test_pinned_ruff_version_is_exact(self):

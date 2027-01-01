@@ -247,3 +247,6 @@ site.staging/
 # root where the next `git add -A` sweeps it into an unrelated commit. Ignoring
 # the pattern is cheaper than remembering to delete it every time.
 .git-commit-msg*.txt
+
+# run_tests.py --pr-checks: the unit tests write stall samples here, as in CI
+stall-diagnostics/
