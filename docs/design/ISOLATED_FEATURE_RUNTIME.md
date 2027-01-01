@@ -535,6 +535,11 @@ without invoking a service tool. Core warns and skips registration when
 `receive_only` is `true` and the `send_tool` field is present, or when neither
 a send tool nor `receive_only: true` is supplied.
 
+Core resolves the channel and its send tool from the current handshake after
+the send passes the traffic gate. A send queued during replacement uses the
+new child's capability. Core refreshes the channel registry before reopening
+traffic, including when health recovery restarts the same client wrapper.
+
 This initialize response fragment shows a receive-only email channel.
 
 ```json

@@ -3,9 +3,10 @@
 import asyncio
 import json
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from kestrel_sdk.isolated_feature import (
@@ -18,6 +19,7 @@ from kestrel_sdk.isolated_feature import (
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from tests.shared.original_task_admission import assert_unknown_task_admission
 from kestrel_sovereign.feature_registry import InstalledFeatureRuntime
+from kestrel_sovereign.features.channels.registry import ChannelRegistry
 from kestrel_sovereign.features.channels.route_ownership import (
     ChannelRouteOwnershipStore,
 )
@@ -27,7 +29,6 @@ from kestrel_sovereign.features.hosted_telegram_dispatch import (
 )
 from kestrel_sovereign.features.isolated_runtime import (
     HostedTelegramRouteAttestation,
-    ProxyChannelAdapter,
     ProxyFeature,
     set_hosted_telegram_route_attestation_resolver,
 )
@@ -44,9 +45,11 @@ from tests.integration.test_isolated_feature_config_transition import (
 class DispatchService(IsolatedFeatureService):
     """Supported external protocol fixture, no mocked native host state."""
 
-    def __init__(self, events):
+    def __init__(self, events, *, receive_only=False):
         super().__init__(name="hosted-dispatch-wire", version="1")
         self.events = events
+        self.receive_only = receive_only
+        self.advertise_channel(channel_type="telegram", send_tool="telegram_send")
         self.activation_entered = asyncio.Event()
         self.activation_release = asyncio.Event()
         self.activation_release.set()
@@ -63,6 +66,12 @@ class DispatchService(IsolatedFeatureService):
                 "to": {"type": "string"}, "message": {"type": "string"}},
                 "required": ["to", "message"]},
         ), self.send)
+
+    async def on_initialize(self, params):
+        result = await super().on_initialize(params)
+        if self.receive_only:
+            result["capabilities"]["channel"] = {"channel_type": "telegram", "receive_only": True}
+        return result
 
     async def activate(self, payload):
         self.events.append("activate")
@@ -99,12 +108,17 @@ class WireClient(_SDKWireClient):
         return await self._rpc.call_tool(name, arguments, **kwargs)
 
     @property
+    def capabilities(self):
+        return self._rpc.capabilities
+
+    @property
     def supports_tool_execution_context(self):
         return self._rpc.supports_tool_execution_context
 
 
 @asynccontextmanager
-async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unknown=False, expected_denied=False):
+async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unknown=False,
+                   expected_denied=False, replacement_receive_only=False):
     backend = SQLiteBackend(str(tmp_path / "route.db"))
     await backend.connect()
     store = ChannelRouteOwnershipStore(backend)
@@ -112,7 +126,7 @@ async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unkno
 
     def client_factory(**kwargs):
         host_reader, service_reader = _QueueReader(), _QueueReader()
-        service = DispatchService(events)
+        service = DispatchService(events, receive_only=bool(services) and replacement_receive_only)
         services.append(service)
         tasks.append(asyncio.create_task(service.serve(service_reader, _QueueWriter(host_reader))))
         rpc = IsolatedFeatureClient(host_reader, _QueueWriter(service_reader))
@@ -121,6 +135,7 @@ async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unkno
         return client
 
     agent = _hosted_lifecycle_agent(tmp_path)
+    agent.features["ChannelFeature"] = SimpleNamespace(registry=ChannelRegistry())
     binding = HostedTelegramBinding("tenant", agent.did, "123", "555", "g" * 43)
     authority = factory(binding, events) if factory is not None else None
     set_hosted_telegram_route_attestation_resolver(agent, lambda _: HostedTelegramRouteAttestation(
@@ -213,7 +228,7 @@ async def test_refused_or_malformed_activation_never_calls_tool(tmp_path, monkey
 @pytest.mark.asyncio
 async def test_actual_bridge_and_replacement_both_traverse_current_authority(tmp_path, monkeypatch):
     async with sdk_host(tmp_path, monkeypatch, ordinary_authority) as (proxy, services, clients, events):
-        adapter = ProxyChannelAdapter(proxy, channel_type="telegram", send_tool="telegram_send")
+        adapter = proxy.agent.features["ChannelFeature"].registry.get("telegram")
         first = await adapter.send_message("555", "first")
         assert first.message_id == "777"
         await proxy.reload()
@@ -223,6 +238,38 @@ async def test_actual_bridge_and_replacement_both_traverse_current_authority(tmp
         assert second.message_id == "777"
         assert [len(service.sends) for service in services] == [1, 1]
         assert events == ["authority-enter", "activate", "send", "authority-exit"] * 2
+
+
+@pytest.mark.asyncio
+async def test_hosted_channel_send_queued_across_reload_refuses_receive_only_child(tmp_path, monkeypatch):
+    async with sdk_host(
+        tmp_path, monkeypatch, ordinary_authority, replacement_receive_only=True,
+    ) as (proxy, services, _, events):
+        adapter = proxy.agent.features["ChannelFeature"].registry.get("telegram")
+        reload_task = send_task = None
+        try:
+            async with asyncio.timeout(5):
+                async with proxy._traffic_gate.admit():
+                    reload_task = asyncio.create_task(proxy.reload())
+                    while not proxy._traffic_gate.closed:
+                        await asyncio.sleep(0)
+                    send_task = asyncio.create_task(adapter.send_message("555", "queued"))
+                    while not proxy._host_ingress_admissions:
+                        await asyncio.sleep(0)
+                    assert not send_task.done()
+                await reload_task
+                receipt = await send_task
+            assert len(services) == 2
+            assert services[1].sends == []
+            assert events == []
+            assert receipt.status.value == "failure"
+            assert "receive-only channel" in receipt.error
+        finally:
+            for task in (send_task, reload_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
 
 
 @pytest.mark.asyncio
@@ -698,7 +745,8 @@ async def test_revoked_entry_does_not_export_hosted_arguments_or_poison_proxy(tm
                 if path == "tool":
                     await proxy.call_isolated_tool("telegram_send", arguments)
                 else:
-                    await ProxyChannelAdapter(proxy, channel_type="telegram", send_tool="telegram_send").send_message("555", secret)
+                    adapter = proxy.agent.features["ChannelFeature"].registry.get("telegram")
+                    await adapter.send_message("555", secret)
         pending, seen = [denied.value], set()
         while pending:
             error = pending.pop()

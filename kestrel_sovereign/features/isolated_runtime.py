@@ -800,6 +800,22 @@ class _TrafficGateClosedError(RuntimeError):
     """A non-waiting admission arrived during a finite transition."""
 
 
+class _ChannelSendUnavailable(RuntimeError):
+    """The admitted child cannot send through the requested channel."""
+
+
+@dataclass(frozen=True)
+class _ChannelSend:
+    channel_type: str
+
+
+@dataclass(frozen=True)
+class _ChannelCapability:
+    channel_type: str
+    send_tool: str | None
+    link_tool: str
+
+
 class _TerminalLifecyclePermitRevoked(RuntimeError):
     """A terminal transition superseded an initializer before it acquired ownership."""
 
@@ -9145,9 +9161,8 @@ class ProxyFeature(Feature):
         await self._register_replacement_permissions(refreshed_tools)
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
-        self._unregister_channel_bridge()
         self._tools = refreshed_tools
-        self._register_channel_bridge()
+        self._refresh_channel_bridge()
 
     async def _register_replacement_permissions(self, tools: List[AgentTool]) -> None:
         """Prepare policies for a new inventory before it becomes callable."""
@@ -9250,7 +9265,7 @@ class ProxyFeature(Feature):
         if not self._terminal_lifecycle_latched and not self._stopping:
             self._terminal_cleanup_uncertain = False
         if register_channel_bridge:
-            self._register_channel_bridge(channel_config)
+            self._refresh_channel_bridge(channel_config)
 
     def _unpublish_client(self, expected_client: Any = None) -> Any:
         """Remove the current child from host-visible proxy state.
@@ -13186,33 +13201,46 @@ class ProxyFeature(Feature):
             and getattr(context, "version", None) in versions
         )
 
-    def _register_channel_bridge(
-        self, config: Optional[Dict[str, Any]] = None
-    ) -> None:
-        """Register the adapter used for channel discovery, inbound events and sends."""
+    def _live_channel_capability(self, *, warn: bool = False) -> _ChannelCapability | None:
+        """Read and validate the currently published child's channel handshake."""
         channel = self._client_capabilities().get("channel")
         if not isinstance(channel, dict):
-            return
+            return None
         channel_type = channel.get("channel_type")
         send_tool = channel.get("send_tool")
         receive_only = channel.get("receive_only") is True
         if receive_only and "send_tool" in channel:
-            logger.warning(
-                "Isolated feature %s advertised a contradictory channel capability: "
-                "receive_only=true requires omitting send_tool",
-                self.name,
-            )
-            return
+            if warn:
+                logger.warning(
+                    "Isolated feature %s advertised a contradictory channel capability: "
+                    "receive_only=true requires omitting send_tool",
+                    self.name,
+                )
+            return None
         if not channel_type or (not send_tool and not receive_only):
-            logger.warning(
-                "Isolated feature %s advertised an incomplete channel capability: %r",
-                self.name,
-                channel,
-            )
+            if warn:
+                logger.warning(
+                    "Isolated feature %s advertised an incomplete channel capability: %r",
+                    self.name,
+                    channel,
+                )
+            return None
+        link_tool = channel.get("link_tool")
+        return _ChannelCapability(
+            channel_type=str(channel_type),
+            send_tool=None if receive_only else str(send_tool),
+            link_tool=str(link_tool) if link_tool else f"{channel_type}_link",
+        )
+
+    def _refresh_channel_bridge(self, config: Optional[Dict[str, Any]] = None) -> None:
+        """Publish the live child's channel registration before admitting traffic."""
+        self._unregister_channel_bridge()
+        channel = self._live_channel_capability(warn=True)
+        if channel is None:
             return
 
-        channel_feature = self._channel_feature()
-        registry = getattr(channel_feature, "registry", None) if channel_feature else None
+        channel_type = channel.channel_type
+        registry = self._channel_registry()
         if registry is None:
             logger.warning(
                 "Isolated channel feature %s cannot bridge: ChannelFeature/registry "
@@ -13224,10 +13252,8 @@ class ProxyFeature(Feature):
 
         adapter = ProxyChannelAdapter(
             self,
-            channel_type=str(channel_type),
-            send_tool=None if receive_only else str(send_tool),
-            status_tool=channel.get("status_tool"),
-            config=self._channel_config(str(channel_type), config),
+            channel_type=channel_type,
+            config=self._channel_config(channel_type, config),
         )
         registry.register(adapter)
         self._channel_adapter = adapter
@@ -13235,9 +13261,8 @@ class ProxyFeature(Feature):
         # persisted ``channel_link`` part when it runs (#2081). Prefer an
         # explicitly advertised ``link_tool``; otherwise fall back to the
         # ``<channel_type>_link`` naming convention (e.g. ``whatsapp_link``).
-        self._channel_type = str(channel_type)
-        link_tool = channel.get("link_tool")
-        self._link_tool = str(link_tool) if link_tool else f"{channel_type}_link"
+        self._channel_type = channel_type
+        self._link_tool = channel.link_tool
         logger.info(
             "Bridged isolated feature %s into ChannelFeature.registry as channel '%s'",
             self.name,
@@ -13247,8 +13272,7 @@ class ProxyFeature(Feature):
     def _unregister_channel_bridge(self) -> None:
         if self._channel_adapter is None:
             return
-        channel_feature = self._channel_feature()
-        registry = getattr(channel_feature, "registry", None) if channel_feature else None
+        registry = self._channel_registry()
         if registry is not None:
             # Only remove our own adapter: a reload or a native adapter may have
             # since replaced this channel_type, and we must not evict it.
@@ -13258,6 +13282,30 @@ class ProxyFeature(Feature):
         self._channel_adapter = None
         self._channel_type = None
         self._link_tool = None
+
+    def _resolve_channel_send_tool(self, channel_type: str) -> str:
+        """Resolve the registry owner and its send tool under traffic admission."""
+        require_execution_work(self.agent)
+        registry = self._channel_registry()
+        adapter = registry.get(channel_type) if registry is not None else None
+        channel = self._live_channel_capability()
+        if (
+            adapter is None
+            or adapter is not self._channel_adapter
+            or channel is None
+            or channel.channel_type != channel_type
+        ):
+            raise _ChannelSendUnavailable(f"No live adapter for channel '{channel_type}'")
+        if channel.send_tool is None:
+            raise _ChannelSendUnavailable(f"'{channel_type}' is a receive-only channel")
+        if not adapter.is_connected:
+            raise _ChannelSendUnavailable(f"Channel '{channel_type}' is not connected")
+        if adapter.config and not adapter.config.enabled:
+            raise _ChannelSendUnavailable(f"Channel '{channel_type}' is disabled")
+        return channel.send_tool
+
+    def _channel_registry(self) -> Any:
+        return getattr(self._channel_feature(), "registry", None)
 
     def _channel_feature(self) -> Any:
         features = getattr(self.agent, "features", None)
@@ -13297,7 +13345,9 @@ class ProxyFeature(Feature):
         )
 
     @_detached_host_ingress_control()
-    async def call_isolated_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def call_isolated_tool(
+        self, name: str | _ChannelSend, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
         from kestrel_sovereign.execution_custody import bind_execution_runtime
         from kestrel_sovereign.features.hosted_telegram_dispatch import (
             is_hosted_send, start_dispatch, wait_dispatch,
@@ -13307,7 +13357,10 @@ class ProxyFeature(Feature):
             # not an overridable __str__/__eq__ that could hide the actual
             # JSON tool name from the hosted dispatch authority boundary.
             name = str.__str__(name)
-        if is_hosted_send(self, name):
+        # Hosted Telegram must establish its original dispatch owner before
+        # waiting at the gate. The owner receives the channel selector and
+        # resolves it inside its admission, just like ordinary channel sends.
+        if is_hosted_send(self, "telegram_send" if isinstance(name, _ChannelSend) else name):
             with ExitStack() as runtime_stack:
                 owner = start_dispatch(self, name, args, runtime_stack=runtime_stack)
                 self = name = args = runtime_stack = None
@@ -13323,8 +13376,11 @@ class ProxyFeature(Feature):
         with bind_execution_runtime(self.agent):
             return await self._call_isolated_tool_owned(name, args)
 
-    async def _call_isolated_tool_owned(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def _call_isolated_tool_owned(
+        self, target: str | _ChannelSend, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
         context = _scheduled_tool_execution_context()
+        name = target.channel_type if isinstance(target, _ChannelSend) else target
         requested_at = asyncio.get_running_loop().time()
         experienced_wake = False
         # The gate keeps a selected client alive through the complete RPC.  It
@@ -13339,6 +13395,8 @@ class ProxyFeature(Feature):
                     if self._client is None and self._idle_retired:
                         wake_idle = True
                     else:
+                        if isinstance(target, _ChannelSend):
+                            name = self._resolve_channel_send_tool(target.channel_type)
                         # This preflight belongs *inside* admission. Otherwise a
                         # terminal shutdown with no published client would leak a
                         # scheduler-specific error instead of the stable fail-closed
@@ -13367,6 +13425,8 @@ class ProxyFeature(Feature):
                 if wake_idle:
                     experienced_wake = True
                     await self._wake_idle_runtime()
+        except _ChannelSendUnavailable as error:
+            return {"status": "error", "error": str(error), "success": False, "tool": name}
         except (_TrafficGateTerminalError, _TerminalLifecyclePermitRevoked):
             if context is not None:
                 # Scheduled work must surface terminal admission as an
@@ -15808,8 +15868,10 @@ class ProxyFeature(Feature):
                                     task, client
                                 ),
                             )
-                            require_execution_work(self.agent)
+                            if not self._supervisor_owns_client_restart(client, gen):
+                                break
                             self._capture_process_identity(client)
+                            self._refresh_channel_bridge()
                             self._last_cold_start_seconds = (
                                 asyncio.get_running_loop().time() - started
                             )
@@ -15845,6 +15907,7 @@ class ProxyFeature(Feature):
                                 terminal_unwind = True
                                 self._latch_terminal_lifecycle()
                                 raise
+                            self._unregister_channel_bridge()
                             logger.warning(
                                 "Isolated feature %s restart failed", self.name
                             )
@@ -17430,15 +17493,11 @@ class ProxyChannelAdapter(ChannelAdapter):
         proxy: "ProxyFeature",
         *,
         channel_type: str,
-        send_tool: str | None,
-        status_tool: Optional[str] = None,
         config: Any = None,
     ):
         super().__init__(config)
         self._proxy = proxy
         self._channel_type = channel_type
-        self._send_tool = send_tool
-        self._status_tool = status_tool
         # Registered only after the service reports ready; treat as connected
         # until told otherwise. The send receipt carries the real per-send truth.
         self._connected = True
@@ -17464,15 +17523,8 @@ class ProxyChannelAdapter(ChannelAdapter):
 
     async def send_message(self, to: str, content: str, **kwargs) -> DeliveryReceipt:
         try:
-            if self._send_tool is None:
-                return DeliveryReceipt(
-                    message_id=str(uuid4()),
-                    status=DeliveryStatus.FAILURE,
-                    channel_type=self._channel_type,
-                    error=f"'{self._channel_type}' is a receive-only channel",
-                )
             result = await self._proxy.call_isolated_tool(
-                self._send_tool, {"to": to, "message": content}
+                _ChannelSend(self._channel_type), {"to": to, "message": content}
             )
             return _delivery_receipt_from_result(self._channel_type, result)
         finally:
