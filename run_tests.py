@@ -38,15 +38,20 @@ Usage:
 
 import argparse
 import asyncio
+import contextlib
 import importlib.util
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Optional
+from types import MappingProxyType
+from typing import NamedTuple, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -580,35 +585,80 @@ def configure_ci_defaults(args: argparse.Namespace) -> None:
     args.no_fail_fast = True
 
 
-#: The checks a pull request must pass, as CI runs them, in CI's order (#4838).
-#: ``run_tests.py --pr-checks`` runs these exact commands so a contributor can
-#: check a change before sending it, including a security fix sent privately,
-#: where our CI never runs. tests/unit/test_pr_checks.py holds each command to
-#: the step in .github/workflows/ci.yml that runs it.
+#: What ``run_tests.py --pr-checks`` runs (#4838): every check in CI's
+#: ``lint-and-imports`` and ``unit-tests`` jobs, with CI's commands, CI's
+#: environment and CI's Python, in CI's order, in a fresh uv environment, and
+#: against a throwaway copy of the unit job's PostgreSQL service. A contributor
+#: can check a change before sending it, including a security fix sent
+#: privately, where our CI never runs. CI runs other jobs on a pull request
+#: too; this does not. tests/unit/test_pr_checks.py holds all of it to
+#: .github/workflows/ci.yml.
 PR_CHECKS_BASE_DEFAULT = "origin/main"
+#: ci.yml's workflow-level ``env:``, which every CI step sees.
+CI_WORKFLOW_ENV = {"PYTHON_VERSION": "3.13", "KESTREL_AUDIT_MODE": "skip", "PYTHONHASHSEED": "0"}
+#: The unit-tests job's PostgreSQL service.
+CI_POSTGRES_IMAGE = "pgvector/pgvector:pg16"
+CI_POSTGRES_ENV = {
+    "POSTGRES_USER": "kestrel_user",
+    "POSTGRES_PASSWORD": "kestrel_password",
+    "POSTGRES_DB": "kestrel",
+}
+#: Values --pr-checks fills in when it runs.
+BASE_COMMIT = "<the base commit>"
+POSTGRES_URL = "<the throwaway PostgreSQL service>"
+
+
+class PullRequestCheck(NamedTuple):
+    """One CI step: its job, what it checks, its command and its step ``env:``."""
+
+    job: str
+    what: str
+    command: tuple[str, ...]
+    env: Mapping[str, str] = MappingProxyType({})
+
+
 F811_GATE_COMMAND = ("bash", "-e", "scripts/ci/f811_gate.sh")
+#: The gate's inputs for a change proposed onto the base commit.
+F811_GATE_ENV = MappingProxyType({
+    "EVENT_NAME": "pull_request",
+    "REF": "",
+    "PUSH_BEFORE": "",
+    "PR_BASE_SHA": BASE_COMMIT,
+    "CALLED_REF": "",
+})
 #: The unit-test job's pytest options, less sharding and CI's reporting flags.
 UNIT_TEST_OPTIONS = ("tests/unit/", "-n", "logical", "--tb=short", "--maxfail=25", "--timeout=60")
-PR_CHECKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    # (CI job, what it checks, command)
-    ("lint-and-imports", "no redefinitions in changed files (ruff F811)", F811_GATE_COMMAND),
-    ("lint-and-imports", "Python 3.11 syntax",
-     ("uv", "run", "--no-project", "--python", "3.11", "python", "-m", "compileall", "-q",
-      "kestrel_sovereign")),
-    ("lint-and-imports", "install dependencies", ("uv", "sync")),
-    ("lint-and-imports", "every module imports",
-     ("uv", "run", "python", "run_tests.py", "--kestrel", "--skip-check", "--validate-only")),
-    ("unit-tests", "install test dependencies",
-     ("uv", "sync", "--frozen", "--extra", "cloud", "--extra", "claude-plan")),
-    ("unit-tests", "provider test dependencies import",
-     ("uv", "run", "--no-sync", "python", "-c",
-      "import claude_agent_sdk; import google.cloud.run_v2; import google.cloud.secretmanager; "
-      "import azure.mgmt.appcontainers; import azure.keyvault.secrets; import azure.mgmt.msi")),
-    ("unit-tests", "install JavaScript test dependencies", ("npm", "ci", "--no-audit", "--no-fund")),
-    ("unit-tests", "unit tests", ("uv", "run", "--no-sync", "pytest", *UNIT_TEST_OPTIONS)),
-    ("unit-tests", "voice playback JavaScript tests",
-     ("node", "--test", "tests/js/test_voice_playback.mjs", "tests/js/test_voice_playback_worklet.mjs")),
-    ("unit-tests", "frontend JavaScript tests", ("npm", "run", "test:js")),
+UNIT_TEST_ENV = MappingProxyType({
+    "KESTREL_AUDIT_MODE": "skip",
+    "TEST_POSTGRES_URL": POSTGRES_URL,
+    "KESTREL_REQUIRE_POSTGRES_TESTS": "1",
+    "KESTREL_TEST_STALL_DIAGNOSTICS_DIR": "stall-diagnostics",
+})
+PR_CHECKS: tuple[PullRequestCheck, ...] = (
+    PullRequestCheck("lint-and-imports", "no redefinitions in changed files (ruff F811)",
+                     F811_GATE_COMMAND, F811_GATE_ENV),
+    PullRequestCheck("lint-and-imports", "Python 3.11 syntax",
+                     ("uv", "run", "--no-project", "--python", "3.11", "python", "-m", "compileall",
+                      "-q", "kestrel_sovereign")),
+    PullRequestCheck("lint-and-imports", "install dependencies", ("uv", "sync")),
+    PullRequestCheck("lint-and-imports", "every module imports",
+                     ("uv", "run", "python", "run_tests.py", "--kestrel", "--skip-check",
+                      "--validate-only")),
+    PullRequestCheck("unit-tests", "install test dependencies",
+                     ("uv", "sync", "--frozen", "--extra", "cloud", "--extra", "claude-plan")),
+    PullRequestCheck("unit-tests", "provider test dependencies import",
+                     ("uv", "run", "--no-sync", "python", "-c",
+                      "import claude_agent_sdk; import google.cloud.run_v2; "
+                      "import google.cloud.secretmanager; import azure.mgmt.appcontainers; "
+                      "import azure.keyvault.secrets; import azure.mgmt.msi")),
+    PullRequestCheck("unit-tests", "install JavaScript test dependencies",
+                     ("npm", "ci", "--no-audit", "--no-fund")),
+    PullRequestCheck("unit-tests", "unit tests",
+                     ("uv", "run", "--no-sync", "pytest", *UNIT_TEST_OPTIONS), UNIT_TEST_ENV),
+    PullRequestCheck("unit-tests", "voice playback JavaScript tests",
+                     ("node", "--test", "tests/js/test_voice_playback.mjs",
+                      "tests/js/test_voice_playback_worklet.mjs")),
+    PullRequestCheck("unit-tests", "frontend JavaScript tests", ("npm", "run", "test:js")),
 )
 
 
@@ -630,58 +680,135 @@ def resolve_pr_checks_base(ref: str, *, cwd: Path = PROJECT_ROOT) -> str:
     return proc.stdout.strip()
 
 
-def require_committed_change(*, cwd: Path = PROJECT_ROOT) -> None:
-    """Raise unless every tracked file is committed.
-
-    CI checks a commit, and the redefinition gate reads only committed files.
-    With uncommitted edits the local run would check a tree CI never sees.
-    """
+def _git_status(cwd: Path, *options: str) -> str:
     proc = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=no"],
-        cwd=cwd, capture_output=True, text=True,
+        ["git", "status", "--porcelain", *options], cwd=cwd, capture_output=True, text=True,
     )
     if proc.returncode != 0:
         raise PullRequestCheckError(f"`git status` failed: {proc.stderr.strip()}")
-    if proc.stdout.strip():
+    return proc.stdout.rstrip()
+
+
+def require_committed_change(*, cwd: Path = PROJECT_ROOT) -> None:
+    """Raise unless the working tree is exactly a commit.
+
+    CI checks a commit. An uncommitted edit, or a new file left out of the
+    commit (``git commit -a`` skips untracked files), would be checked here and
+    missing in CI. Ignored files are not part of any commit and don't count.
+    """
+    status = _git_status(cwd)
+    if status:
         raise PullRequestCheckError(
-            "tracked files have uncommitted changes. CI checks a commit, so commit "
-            "your change first:\n" + proc.stdout.rstrip()
+            "the working tree differs from your commit. CI checks a commit, so "
+            "commit these (or remove or ignore them) first:\n" + status
         )
 
 
-def f811_gate_environment(base_sha: str, runner_temp: Path) -> dict[str, str]:
-    """The gate's inputs for a local change: a pull request onto ``base_sha``."""
-    return {
-        **os.environ,
-        "EVENT_NAME": "pull_request",
-        "PR_BASE_SHA": base_sha,
-        "REF": "",
-        "PUSH_BEFORE": "",
-        "CALLED_REF": "",
+def tracked_changes(cwd: Path) -> str:
+    """Tracked files that differ from the commit, as ``git status`` lists them."""
+    return _git_status(cwd, "--untracked-files=no")
+
+
+def postgres_url(port: int) -> str:
+    """The unit tests' URL for CI's PostgreSQL service published on ``port``."""
+    env = CI_POSTGRES_ENV
+    return (f"postgresql://{env['POSTGRES_USER']}:{env['POSTGRES_PASSWORD']}"
+            f"@localhost:{port}/{env['POSTGRES_DB']}")
+
+
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@contextlib.contextmanager
+def throwaway_postgres(*, run=subprocess.run, sleep=time.sleep, timeout_seconds: float = 120):
+    """Start CI's PostgreSQL service image on a free loopback port; remove it after.
+
+    Its own container, never a database already running here: CI's port may
+    belong to something else on this machine.
+    """
+    if shutil.which("docker") is None:
+        raise PullRequestCheckError(
+            f"the unit tests need CI's PostgreSQL service ({CI_POSTGRES_IMAGE}), and "
+            "--pr-checks starts it with Docker. Install Docker and start it."
+        )
+    name = f"kestrel-pr-checks-{os.getpid()}"
+    port = _free_loopback_port()
+    env_args = [arg for key, value in CI_POSTGRES_ENV.items() for arg in ("-e", f"{key}={value}")]
+    started = run(
+        ["docker", "run", "--detach", "--rm", "--name", name,
+         "--publish", f"127.0.0.1:{port}:5432", *env_args, CI_POSTGRES_IMAGE],
+        capture_output=True, text=True,
+    )
+    if started.returncode != 0:
+        raise PullRequestCheckError(
+            f"could not start the PostgreSQL service ({CI_POSTGRES_IMAGE}): {started.stderr.strip()}"
+        )
+    try:
+        # Over TCP: during initialization the image runs a temporary server on
+        # its Unix socket only, so a socket probe would pass too early.
+        ready = ["docker", "exec", name, "pg_isready", "-h", "127.0.0.1", "-p", "5432",
+                 "-U", CI_POSTGRES_ENV["POSTGRES_USER"], "-d", CI_POSTGRES_ENV["POSTGRES_DB"]]
+        deadline = time.monotonic() + timeout_seconds
+        while run(ready, capture_output=True, text=True).returncode != 0:
+            if time.monotonic() >= deadline:
+                raise PullRequestCheckError(
+                    f"the PostgreSQL service was not ready after {timeout_seconds:.0f} s"
+                )
+            sleep(1)
+        yield postgres_url(port)
+    finally:
+        run(["docker", "rm", "--force", name], capture_output=True, text=True)
+
+
+def check_environment(check: PullRequestCheck, *, base_sha: str, postgres: str,
+                      runner_temp: Path) -> dict[str, str]:
+    """The environment CI gives ``check``'s step, on this machine."""
+    filled = {BASE_COMMIT: base_sha, POSTGRES_URL: postgres}
+    env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
+    env.update(CI_WORKFLOW_ENV)
+    env.update({
+        # ci.yml's "Set up Python" step: uv python install $PYTHON_VERSION.
+        "UV_PYTHON": CI_WORKFLOW_ENV["PYTHON_VERSION"],
+        # A fresh environment, as on CI's runner, and never this checkout's .venv.
+        "UV_PROJECT_ENVIRONMENT": str(runner_temp / "venv"),
         "RUNNER_TEMP": str(runner_temp),
-    }
+    })
+    env.update({key: filled.get(value, value) for key, value in check.env.items()})
+    return env
 
 
-def run_pr_checks(base_sha: str, runner_temp: Path, *, run=subprocess.run, cwd: Path = PROJECT_ROOT) -> int:
+def run_pr_checks(base_sha: str, runner_temp: Path, postgres: str, *, run=subprocess.run,
+                  changed=tracked_changes, cwd: Path = PROJECT_ROOT) -> int:
     """Run every pull-request check in CI's order; stop at the first failure."""
     total = len(PR_CHECKS)
-    for number, (job, what, command) in enumerate(PR_CHECKS, start=1):
-        print(f"\n[{number}/{total}] {what} (CI job {job})\n$ {' '.join(command)}", flush=True)
-        env = f811_gate_environment(base_sha, runner_temp) if command == F811_GATE_COMMAND else None
-        result = run(list(command), cwd=cwd, env=env)
+    for number, check in enumerate(PR_CHECKS, start=1):
+        print(f"\n[{number}/{total}] {check.what} (CI job {check.job})\n$ {' '.join(check.command)}",
+              flush=True)
+        env = check_environment(check, base_sha=base_sha, postgres=postgres, runner_temp=runner_temp)
+        result = run(list(check.command), cwd=cwd, env=env)
         if result.returncode != 0:
-            print(f"\nFAILED at [{number}/{total}] {what}: exit {result.returncode}. "
+            print(f"\nFAILED at [{number}/{total}] {check.what}: exit {result.returncode}. "
                   "CI would fail this pull request here.", flush=True)
             return result.returncode
-    print(f"\nAll {total} pull-request checks passed.", flush=True)
+        modified = changed(cwd)
+        if modified:
+            print(f"\nFAILED at [{number}/{total}] {check.what}: it changed tracked files. "
+                  "CI checks your commit, which doesn't have these changes:\n"
+                  f"{modified}", flush=True)
+            return 1
+    print(f"\nAll {total} checks from CI's lint-and-imports and unit-tests jobs passed. "
+          "CI runs other jobs on a pull request too, so this is not a full CI run.", flush=True)
     return 0
 
 
 def pr_checks_main(argv: list[str], *, cwd: Path = PROJECT_ROOT) -> int:
-    """``run_tests.py --pr-checks [--base REF]``: the checks CI runs on a pull request."""
+    """``run_tests.py --pr-checks [--base REF]``: CI's lint and unit-test jobs, locally."""
     parser = argparse.ArgumentParser(
         prog="run_tests.py --pr-checks",
-        description="Run the checks CI runs on a pull request, in CI's order.",
+        description="Run the checks in CI's lint-and-imports and unit-tests jobs, in CI's order.",
     )
     parser.add_argument("--pr-checks", action="store_true", required=True)
     parser.add_argument(
@@ -692,11 +819,12 @@ def pr_checks_main(argv: list[str], *, cwd: Path = PROJECT_ROOT) -> int:
     try:
         require_committed_change(cwd=cwd)
         base_sha = resolve_pr_checks_base(args.base, cwd=cwd)
+        with tempfile.TemporaryDirectory(prefix="kestrel-pr-checks-") as runner_temp, \
+                throwaway_postgres() as postgres:
+            return run_pr_checks(base_sha, Path(runner_temp), postgres, cwd=cwd)
     except PullRequestCheckError as exc:
         print(f"run_tests.py --pr-checks: {exc}", file=sys.stderr)
         return 2
-    with tempfile.TemporaryDirectory(prefix="kestrel-pr-checks-") as runner_temp:
-        return run_pr_checks(base_sha, Path(runner_temp), cwd=cwd)
 
 
 def main():
