@@ -18,16 +18,24 @@ tools: the measurement subtracts only the turn text, so both cover the same
 three things.
 
 The history "fits" only when no row would be left out or cut: not by the
-load's row limit (``ContextHistory.load_cut``), not by the per-message cap, and
-not by the history allocation. The allocation is the planner's to apply, so
-the planner records what its last plan did
-(:class:`~.context_stages.HistoryPlanSignal`) beside the Codex thread, and the
-check reads it here: that plan kept every row, and the whole history, the
-pinned summary and the incoming message fit the smaller of that plan's
-allocation and the one the reseed turn will plan with. The second is sized by
-the planner's own budget at this turn's row count, with the recorded plan's
-system floor and tool reserve, because the history share steps down as a
-session grows (rv-4800-4).
+load, not by the per-message cap, and not by the history allocation. The
+allocation is the planner's to apply, so the planner records what its last
+plan did (:class:`~.context_stages.HistoryPlanSignal`) beside the Codex
+thread, and the check reads it here: that plan kept every row, and the whole
+history, the pinned summary and the incoming message fit the smaller of that
+plan's allocation and the one the reseed turn will plan with. The second is
+sized by the planner's own budget at this turn's row count, with the recorded
+plan's system floor and tool reserve, because the history share steps down as
+a session grows (rv-4800-4).
+
+The load is the whole session back to its last compaction summary, or to its
+start, bounded by the recorded plan's history allocation in tokens, not by a
+row count (#4852, ``ContextManager.reseed_history_bound``). A load that stops
+at the allocation is cut (``ContextHistory.load_cut``), and a cut load
+compacts. The turn that seeds the fresh thread reads through the same bound,
+which the adapter keeps with the reseed marker until a turn reaches that
+thread. Without a recorded plan there is no allocation to read by, and the
+check compacts whatever the load.
 
 The adapter keeps the facts only it sees (the fixed cost, the recorded plan,
 the reseed marker) in ``kestrel_sovereign.llm.codex_thread_seed``.
@@ -60,7 +68,7 @@ RESEED_FIXED_TOKENS_ENV = "KESTREL_OPENAI_PLAN_RESEED_FIXED_TOKENS"
 DEFAULT_RESEED_FIXED_TOKENS = 8650
 
 #: Why a fresh thread would not hold the whole session history.
-CUT_ROW_LIMIT = "row limit"
+CUT_LOAD_ALLOCATION = "allocation spent at load"
 CUT_MESSAGE_CAP = "a row over the per-message cap"
 CUT_ALLOCATION = "allocation (previous plan dropped rows)"
 CUT_HEADROOM = "insufficient headroom"
@@ -143,15 +151,16 @@ def history_cut(
     """Why a fresh thread would leave out stored history, or None when it would not.
 
     ``missing`` says why ``plan`` is None (see :func:`recorded_history_plan`).
-    The pinned summary counts once: the recorded allocation is taken from
-    before it paid its part, and this turn's is sized without it.
+    Without a plan there is no allocation to read the session by, so that is
+    named first. The pinned summary counts once: the recorded allocation is
+    taken from before it paid its part, and this turn's is sized without it.
     """
-    if estimate.load_cut:
-        return CUT_ROW_LIMIT
-    if estimate.shortened_rows:
-        return CUT_MESSAGE_CAP
     if plan is None:
         return f"{CUT_SIGNAL_MISSING} ({missing})"
+    if estimate.load_cut:
+        return CUT_LOAD_ALLOCATION
+    if estimate.shortened_rows:
+        return CUT_MESSAGE_CAP
     if not plan.kept_every_row:
         return CUT_ALLOCATION
     if estimate.history_allocation_now is None:

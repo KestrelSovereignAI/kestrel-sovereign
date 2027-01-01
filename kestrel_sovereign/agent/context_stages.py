@@ -563,6 +563,13 @@ class HistoryPlanSignal:
     ``mandatory_system_tokens`` and ``tools_tokens`` the floor and tool
     reserve it was built with, so a later check can size another count's
     allocation with the same budget (rv-4800-4).
+
+    ``load_cut`` says the load itself left out older rows of the session. It
+    is not a dropped row: an ordinary turn reads only its newest rows, and
+    ``dropped_rows`` and ``kept_every_row`` speak for the rows it loaded. A
+    turn that seeds a thread reset without compaction reads the whole session
+    back to its last compaction summary, and a cut there means the fresh
+    thread lacks part of it (#4852).
     """
 
     dropped_rows: int
@@ -573,6 +580,7 @@ class HistoryPlanSignal:
     mandatory_system_tokens: int
     tools_tokens: int
     budget_model: str
+    load_cut: bool = False
 
     @property
     def kept_every_row(self) -> bool:
@@ -618,6 +626,7 @@ def history_plan_signal(
     formatted: List[Dict[str, Any]],
     *,
     omitted_at_load: int,
+    load_cut: bool,
     history_tokens: int,
     history_allocation: int,
     pinned_summary_from_history: int,
@@ -636,6 +645,7 @@ def history_plan_signal(
         mandatory_system_tokens=mandatory_system_tokens,
         tools_tokens=tools_tokens,
         budget_model=budget_model,
+        load_cut=load_cut,
     )
 
 

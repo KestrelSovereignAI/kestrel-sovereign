@@ -515,14 +515,22 @@ fresh thread seeded from Kestrel's own history (#4800,
 [`agent/codex_reseed.py`](../../kestrel_sovereign/agent/codex_reseed.py)).
 Codex keeps every turn as it was sent, retrieved context included, and Kestrel
 replays past turns without it, so the fresh seed can be far smaller. The
-estimate reads the turn's own history load and counter and adds the pinned
-summary, the incoming message, the ceiling of the turn's retrieval budget and
-the thread's fixed cost: measured on the thread's first request, and never
-under the configured Codex base (`KESTREL_OPENAI_PLAN_RESEED_FIXED_TOKENS`,
-default 8,650) plus Kestrel's count of the thread's instructions and tools.
+estimate reads the history with the turn's own loader and counter and adds
+the pinned summary, the incoming message, the ceiling of the turn's retrieval
+budget and the thread's fixed cost: measured on the thread's first request,
+and never under the configured Codex base
+(`KESTREL_OPENAI_PLAN_RESEED_FIXED_TOKENS`, default 8,650) plus Kestrel's count
+of the thread's instructions and tools. The read is the whole session, back to
+its last compaction summary or to its start, bounded by the recorded plan's
+history allocation in tokens rather than by the 50-row window ordinary turns
+read (#4852): it widens until it holds the session and stops when the rows
+read spend that allocation, and a read that stops there is cut. The turn that
+seeds the fresh thread reads the same way, through the same bound, which the
+adapter keeps with the reseed marker until a turn reaches that thread; every
+other turn reads the row window.
 When the seed fits under the threshold and would hold the whole session
 history, Kestrel resets the thread alone and stores nothing. The history is
-whole only when the load was not cut at its row limit, no row is over the
+whole only when the read was not cut at the allocation, no row is over the
 per-message cap, the planner's recorded plan for the thread's latest turn
 ([`HistoryPlanSignal`](../../kestrel_sovereign/agent/context_stages.py)) kept
 every row as that turn's prompt was sent, and the whole history, the pinned
@@ -540,14 +548,14 @@ compaction error leave the thread unchanged and allow the turn to proceed.
 
 Two rules stop a reset without compaction from repeating: a thread that is
 back at the threshold within four turns of one compacts without a new
-estimate, and a reseed turn that did not send every loaded row whole (in its
-plan or in the prompt prepared for Codex) compacts at the next turn at any
-occupancy. The adapter keeps these facts per
+estimate, and a reseed turn whose read was cut, or that did not send every
+loaded row whole (in its plan or in the prompt prepared for Codex), compacts
+at the next turn at any occupancy. The adapter keeps these facts per
 session in
 [`llm/codex_thread_seed.py`](../../kestrel_sovereign/llm/codex_thread_seed.py).
-The 50-row history load still cuts most sessions long before the threshold, so
-ordinary chat rarely qualifies until a reseed reads the whole session back to
-its last compaction summary (#4852).
+A thread the adapter itself replaces after the reseed turn (a changed thread
+configuration, a poisoned turn) is seeded by an ordinary turn, from the row
+window.
 
 See the adapter modules in [`kestrel_sovereign/llm/`](../../kestrel_sovereign/llm/)
 and the routing contract in

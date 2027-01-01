@@ -101,22 +101,81 @@ logger = logging.getLogger(__name__)
 CONTEXT_HISTORY_LIMIT = 50
 
 
-async def load_context_history(
-    reader: Callable[..., Awaitable[List[Dict[str, Any]]]], *, session_id: Optional[str],
+@dataclass(frozen=True)
+class HistoryTokenBound:
+    """Bounds a history read by a history allocation, in tokens (#4852).
+
+    ``count`` is the planner's count of rows as a fresh thread would be sent
+    them, and ``allocation`` the tokens they may take. It must grow with the
+    rows, so that rows past the allocation cannot fit under it.
+    """
+
+    allocation: int
+    count: Callable[[List[Dict[str, Any]]], int]
+
+    def holds(self, rows: List[Dict[str, Any]]) -> bool:
+        return self.count(rows) <= self.allocation
+
+    def newest_within(self, rows: List[Dict[str, Any]]) -> ContextHistory:
+        """The newest of ``rows`` that fit the allocation, as a cut load."""
+        within, over = 0, len(rows)  # how many newest rows fit; how many do not
+        while over - within > 1:
+            middle = (within + over) // 2
+            if self.holds(rows[len(rows) - middle:]):
+                within = middle
+            else:
+                over = middle
+        return ContextHistory(rows[len(rows) - within:], load_cut=True)
+
+
+async def _history_window(
+    reader: Callable[..., Awaitable[List[Dict[str, Any]]]],
+    session_id: Optional[str],
+    limit: int,
 ) -> ContextHistory:
-    """Load a turn through its privacy-aware reader, including cut evidence.
+    """The newest ``limit`` rows, with evidence of older ones.
 
     Native readers know whether older rows exist before decrypting any text.
     A plain-list reader needs one extra row only at the ambiguous full boundary.
     Use one snapshot for both the evidence and the rows handed to the planner.
     """
-    limit = CONTEXT_HISTORY_LIMIT
     rows = await reader(limit=limit, session_id=session_id)
     if isinstance(rows, ContextHistory):
         return rows
     if len(rows) == limit:
         rows = await reader(limit=limit + 1, session_id=session_id)
     return ContextHistory.window(rows, limit)
+
+
+async def load_context_history(
+    reader: Callable[..., Awaitable[List[Dict[str, Any]]]],
+    *,
+    session_id: Optional[str],
+    bound: Optional[HistoryTokenBound] = None,
+) -> ContextHistory:
+    """Load a turn through its privacy-aware reader, including cut evidence.
+
+    Without ``bound`` the load is the newest ``CONTEXT_HISTORY_LIMIT`` rows,
+    as every ordinary turn reads them.
+
+    With ``bound`` it is the read of a Codex thread reset without compaction
+    (#4852): the pre-turn estimate and the turn that seeds the fresh thread
+    read the whole session, back to its last compaction summary (compacted
+    rows are excluded from every read) or to its start. The read widens
+    until it holds the whole session, and stops when the rows read spend the
+    allocation. A read that stops there is cut, and holds the newest rows
+    that fit.
+    """
+    limit = CONTEXT_HISTORY_LIMIT
+    while True:
+        window = await _history_window(reader, session_id, limit)
+        if bound is None:
+            return window
+        if not bound.holds(window):
+            return bound.newest_within(window)
+        if not window.load_cut:
+            return window
+        limit *= 2
 
 
 # Per-async-task tracking of constitutional-injection clauses for the
@@ -1274,6 +1333,7 @@ class ContextManager:
         window_known = not window_is_estimated and self.counter.resolved_context_limit() is not None
         history_plan = None if not window_known else history_plan_signal(
             history, assembly.formatted_history, omitted_at_load=omitted_at_load,
+            load_cut=load_cut,
             history_tokens=history_tokens, history_allocation=budget.history,
             pinned_summary_from_history=(
                 assembly.pinned_summary.from_history
@@ -3025,8 +3085,9 @@ class ContextManager:
     ) -> FreshSeedEstimate:
         """What a fresh Codex thread seeded from ``history`` would carry (#4800).
 
-        ``history`` is the turn's own load (``load_context_history``). Its rows
-        are formatted and counted as the planner sends them, stale tool
+        ``history`` is read by the turn's own loader (``load_context_history``),
+        bounded by :meth:`reseed_history_bound` when there is a plan (#4852).
+        Its rows are formatted and counted as the planner sends them, stale tool
         results cleared and without the context they were first sent with
         (#4795), and the pinned summary is read as the planner reads it
         (#4797). The incoming message and the
@@ -3054,12 +3115,8 @@ class ContextManager:
         query: Optional[str],
         plan: Optional[HistoryPlanSignal],
     ) -> FreshSeedEstimate:
-        from kestrel_sovereign.agent.operator_signals import strip_replayed_governance_notices
-
         load_cut = isinstance(history, ContextHistory) and history.load_cut
-        # As the planner does: its own copy, stale tool results cleared.
-        rows = strip_replayed_governance_notices(deepcopy(history))
-        self._microcompact_tool_results(rows)
+        rows, replayed = self._replay(history)
         budget = create_budget(self.model, len(rows), elastic=True)
         retrieval_tokens = budget.memories + budget.rag
         assembly = ContextAssembly()
@@ -3090,7 +3147,6 @@ class ContextManager:
             if query else []
         )
 
-        replayed = self.context_builder.format_conversation_history(history=rows)
         return FreshSeedEstimate(
             rows=len(rows),
             load_cut=load_cut,
@@ -3101,6 +3157,41 @@ class ContextManager:
             history_allocation_now=allocation_now,
             shortened_rows=rows_not_sent_whole(rows, replayed),
         )
+
+    def _replay(self, history: List[Dict]) -> Tuple[List[Dict], List[Dict]]:
+        """``history`` as the planner replays it: the rows, and them formatted.
+
+        As the planner does: its own copy, replayed governance notices
+        stripped, stale tool results cleared, and each row without the context
+        it was first sent with (#4795).
+        """
+        from kestrel_sovereign.agent.operator_signals import strip_replayed_governance_notices
+
+        rows = strip_replayed_governance_notices(deepcopy(history))
+        self._microcompact_tool_results(rows)
+        return rows, self.context_builder.format_conversation_history(history=rows)
+
+    def reseed_history_bound(self, plan: HistoryPlanSignal) -> HistoryTokenBound:
+        """What bounds a reseed's history read: ``plan``'s history allocation (#4852).
+
+        ``plan`` is the one the reset without compaction is decided with. The
+        allocation is the plan's before the pinned summary took its part, and
+        rows are counted as the estimate counts its history, for the model the
+        plan was sized for. The pre-turn estimate and the turn that seeds the
+        fresh thread read through this one bound: one loader and one counter
+        (rv-4800-1 Q1.1). History past that allocation cannot fit it, so a
+        read that stops there is a cut, as a cut load always was (rv-4800-1
+        Q2).
+        """
+
+        def count(rows: List[Dict[str, Any]]) -> int:
+            token = _MODEL_FOR_BUDGET.set(plan.budget_model)
+            try:
+                return self.counter.count_messages(self._replay(rows)[1])
+            finally:
+                _MODEL_FOR_BUDGET.reset(token)
+
+        return HistoryTokenBound(allocation=plan.allocation_before_pin, count=count)
 
     async def check_compaction_needed(self, utilization_threshold: float = 70.0) -> Dict[str, Any]:
         """Delegate to ConversationManager."""

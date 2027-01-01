@@ -14,18 +14,24 @@ session, beside its session-to-thread mapping:
   that left out rows the plan kept counts them as dropped;
 * the reseed marker: the estimate a reset without compaction was decided on,
   and how many turns have reached Codex since (rv-4800-1 Q4);
+* the plan that reset was decided with, until a turn reaches the fresh
+  thread: that turn reads the whole session, bounded by the plan's history
+  allocation, as the estimate did (#4852);
 * a forced compaction, set when the reseed turn's own plan did not keep every
-  loaded row, and acted on at the next turn at any occupancy (rv-4800-2
-  condition 5, rv-4800-3 item 4).
+  loaded row or its load was cut, and acted on at the next turn at any
+  occupancy (rv-4800-2 condition 5, rv-4800-3 item 4).
 
 A thread the adapter drops for its own reasons (a changed thread
-configuration, a poisoned or unsubmitted turn) is not a compaction: the next
-thread is seeded from the same history, so the marker and a forced compaction
-stay. A recorded plan stays too, naming the thread it reached, so the pre-turn
-check can see it belongs to another thread. Only ``reset`` (the pre-turn
-check's own reset, after a compaction or in its place) replaces them.
+configuration, a poisoned or unsubmitted turn) is not a compaction, so the
+marker and a forced compaction stay. Until a turn reaches a thread reset
+without compaction, the next thread is seeded from the same whole-session
+read; after that, from the row window an ordinary turn reads. A recorded plan
+stays too, naming the thread it reached, so the pre-turn check can see it
+belongs to another thread. Only ``reset`` (the pre-turn check's own reset,
+after a compaction or in its place) replaces them.
 
-Design rulings: rv-4800-1, rv-4800-2 and rv-4800-3 on #4800.
+Design rulings: rv-4800-1, rv-4800-2 and rv-4800-3 on #4800; the reseed's
+whole-session read is #4852.
 """
 
 from __future__ import annotations
@@ -61,6 +67,10 @@ class CodexSeedState:
     reseed_turns: int
     #: Why the next pre-turn check must compact, at any occupancy.
     forced_compaction: Optional[str]
+    #: The plan that reset was decided with, while no turn has reached the
+    #: fresh thread: the turn that seeds it reads its history bounded by this
+    #: plan's allocation (#4852). None for every other turn.
+    reseed_history_plan: Any
 
 
 @dataclass
@@ -75,6 +85,7 @@ class _SessionSeed:
     plan_thread_id: Optional[str] = None
     history_plan: Any = None
     reseeded_estimate: Optional[int] = None
+    reseed_plan: Any = None
     reseed_turns: int = 0
     forced_compaction: Optional[str] = None
 
@@ -139,6 +150,8 @@ class CodexSeedLedger:
             reason = "the reseed turn's plan recorded no history signal"
         elif plan.dropped_rows > 0:
             reason = f"the reseed turn dropped {plan.dropped_rows} loaded row(s)"
+        elif plan.load_cut:
+            reason = "the reseed turn's history load was cut"
         else:
             return
         record.forced_compaction = reason
@@ -187,13 +200,25 @@ class CodexSeedLedger:
         record.measured_fixed_tokens = None
         record.awaiting_first_usage = False
 
-    def reset(self, session_id: Optional[str], *, reseeded_estimate: Optional[int]) -> None:
-        """The pre-turn check reset the thread: compacted, or reseeded alone."""
+    def reset(
+        self, session_id: Optional[str], *, reseeded_estimate: Optional[int],
+        reseed_plan: Any = None,
+    ) -> None:
+        """The pre-turn check reset the thread: compacted, or reseeded alone.
+
+        A reset without compaction names its estimate and the plan it was
+        decided with; a reset after a compaction names neither.
+        """
+        if (reseeded_estimate is None) != (reseed_plan is None):
+            raise ValueError(
+                "a reset without compaction needs both its estimate and the plan "
+                "it was decided with, and a reset after a compaction neither")
         if not session_id:
             return
         self._sessions.pop(session_id, None)
         if reseeded_estimate is not None:
-            self._sessions[session_id] = _SessionSeed(reseeded_estimate=reseeded_estimate)
+            self._sessions[session_id] = _SessionSeed(
+                reseeded_estimate=reseeded_estimate, reseed_plan=reseed_plan)
 
     def state(self, session_id: str, thread_id: Optional[str]) -> CodexSeedState:
         record = self._sessions.get(session_id) or _SessionSeed()
@@ -208,4 +233,5 @@ class CodexSeedLedger:
             reseeded_estimate=record.reseeded_estimate,
             reseed_turns=record.reseed_turns,
             forced_compaction=record.forced_compaction,
+            reseed_history_plan=record.reseed_plan if record.reseed_turns == 0 else None,
         )

@@ -4,8 +4,9 @@ Covers the adapter env knob and the agent-side pre-turn orchestration
 (_maybe_compact_codex_thread): gate to the resolved CodexAdapter, fire only at
 /above the occupancy threshold, and compact + reset_thread so the next turn
 reseeds the compacted view. The sessions here are longer than the history
-load, so a reset without compaction (#4800) never applies: see
-``test_codex_reseed_without_compaction`` for that.
+allocation, so a reset without compaction (#4800, #4852) never applies: see
+``test_codex_reseed_without_compaction`` and ``test_codex_reseed_whole_session``
+for that.
 """
 import functools
 import logging
@@ -14,11 +15,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from kestrel_sovereign.agent.codex_reseed import FreshSeedEstimate
+from kestrel_sovereign.agent.codex_reseed import CUT_LOAD_ALLOCATION, FreshSeedEstimate
+from kestrel_sovereign.agent.context_manager import HistoryTokenBound
+from kestrel_sovereign.agent.context_stages import HistoryPlanSignal
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter, _env_int
 from kestrel_sovereign.kestrel_agent import KestrelAgent
 
 NEXT_MESSAGE = "Synthetic next message."
+#: What the thread's latest turn planned with (#4800).
+LATEST_PLAN = HistoryPlanSignal(
+    dropped_rows=0, history_tokens=1, history_allocation=10, pinned_summary_from_history=0,
+    message_count=50, mandatory_system_tokens=1, tools_tokens=0, budget_model="gpt-5.5")
 
 
 def test_env_int_parsing(monkeypatch):
@@ -38,8 +45,11 @@ class _FakeContextManager:
         self.compact_calls = 0
         self.estimate_calls = 0
 
+    def reseed_history_bound(self, plan):
+        return HistoryTokenBound(allocation=plan.allocation_before_pin, count=len)
+
     async def estimate_fresh_seed(self, history, **_kwargs):
-        # A session longer than the history load: a reseed would cut it.
+        # A session longer than the history allocation: a reseed would cut it.
         self.estimate_calls += 1
         return FreshSeedEstimate(
             rows=len(history), load_cut=True, history_tokens=1, pinned_summary_tokens=0,
@@ -78,8 +88,10 @@ def _fake_agent(*, primary_adapter, compact_result):
 def _codex_with_occupancy(pct):
     a = CodexAdapter()
     a._session_threads["s"] = ("t1", "fp")
-    # As a fresh thread records it when it starts (#4800).
+    # As a fresh thread records it when it starts, and its turn's plan (#4800).
     a._seeds.thread_started("s", "t1", instructions_tools_tokens=100, first_input_tokens=10)
+    a.note_history_plan("s", LATEST_PLAN)
+    a._seeds.turn_submitted("s", "t1")
     # window 1000; used = pct% of it
     a._record_thread_occupancy("s", {
         "last": {"inputTokens": int(pct * 10)}, "modelContextWindow": 1000})
@@ -90,7 +102,7 @@ def _decided_on_the_cut(caplog) -> None:
     """The estimate was decided on, not abandoned: compaction is for the cut load."""
     messages = [record.getMessage() for record in caplog.records]
     assert not [m for m in messages if "could not be computed" in m], messages
-    assert [m for m in messages if m.endswith("history cut: row limit")], messages
+    assert [m for m in messages if m.endswith(f"history cut: {CUT_LOAD_ALLOCATION}")], messages
 
 
 @pytest.mark.asyncio
