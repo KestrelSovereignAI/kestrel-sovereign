@@ -340,6 +340,9 @@ local = [
     # imports a local model directory's custom modules even with
     # trust_remote_code=False (GHSA-jhr6-gm9c-rqjv); 5.6 and 5.7 only warn.
     "sentence-transformers>=6.0.0,<7",
+    # sentence-transformers accepts any transformers 5.x, so this extra
+    # carries the security floor itself rather than relying on [ml].
+    "transformers>=5.25.0,<6",
     "spacy>=3.7.0",
     "setuptools>=83.0.0",
     "numpy==2.4.6",
@@ -366,6 +369,9 @@ observability = [
 # does not yet declare.
 phoenix = [
     "arize-phoenix>=22.3,<23",
+    # arize-phoenix declares pyarrow with no lower bound, and a pip install
+    # of this extra does not read uv.lock; hold the security floor here.
+    "pyarrow>=26.0.1",
 ]
 # Feature: Cloud GPU/serverless deployment (Azure only now)
 # Note: GCP Compute Engine, Vast.ai, and RunPod support are in the

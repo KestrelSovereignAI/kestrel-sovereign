@@ -45,6 +45,7 @@ SECURITY_FLOORS = {
     "aiohttp": "3.14.4",
     "diffusers": "0.38.0",
     "httplib2": "0.32.0",
+    "pyarrow": "26.0.1",
     "pypdf": "7.2.0",
     "pytest": "9.0.3",
     "requests": "2.33.0",
@@ -67,8 +68,6 @@ TRANSITIVE_SECURITY_FLOORS = {
     "fsspec": "2026.6.0",
     # requests-oauthlib via msrest (cloud extra)
     "oauthlib": "4.0.0",
-    # arize-phoenix (phoenix extra)
-    "pyarrow": "26.0.1",
     # google-auth (base) and ldap3 (observability extra)
     "pyasn1": "0.6.5",
 }
@@ -286,6 +285,35 @@ def test_security_floors_are_declared():
 
         for requirement in declarations:
             _assert_requirement_floor(requirement, floor)
+
+
+#: Extras that pull a security-floored package in through a dependency whose
+#: own requirement admits vulnerable versions. A pip install of one extra reads
+#: neither ``uv.lock`` nor another extra, so each must declare the floor itself.
+SECURITY_FLOORED_EXTRAS = {
+    "local": ("transformers",),  # sentence-transformers: transformers>=5.0
+    "ml": ("transformers",),
+    "phoenix": ("pyarrow",),  # arize-phoenix: pyarrow with no lower bound
+}
+
+
+def test_each_extra_declares_its_security_floors():
+    extras = _pyproject()["project"]["optional-dependencies"]
+
+    for extra, packages in SECURITY_FLOORED_EXTRAS.items():
+        requirements = [Requirement(raw) for raw in extras[extra]]
+        for package in packages:
+            declarations = [
+                requirement
+                for requirement in requirements
+                if canonicalize_name(requirement.name) == canonicalize_name(package)
+            ]
+            assert declarations, (
+                f"[{extra}] installs {package} without declaring its security "
+                f"floor {package}>={SECURITY_FLOORS[package]}"
+            )
+            for requirement in declarations:
+                _assert_requirement_floor(requirement, Version(SECURITY_FLOORS[package]))
 
 
 def _assert_locked_floors(floors: dict[str, str]) -> None:

@@ -3421,6 +3421,7 @@ local = [
     { name = "sentence-transformers" },
     { name = "setuptools" },
     { name = "spacy" },
+    { name = "transformers" },
 ]
 mcp-integration = [
     { name = "kestrel-feature-mcp" },
@@ -3446,6 +3447,7 @@ observability = [
 ]
 phoenix = [
     { name = "arize-phoenix" },
+    { name = "pyarrow" },
 ]
 search = [
     { name = "tavily-python" },
@@ -3564,6 +3566,7 @@ requires-dist = [
     { name = "protobuf", specifier = ">=5.29.5" },
     { name = "psutil", specifier = ">=7.1.3" },
     { name = "psycopg2-binary", specifier = ">=2.9.10" },
+    { name = "pyarrow", marker = "extra == 'phoenix'", specifier = ">=26.0.1" },
     { name = "pycryptodome", specifier = "==3.23.0" },
     { name = "pydantic", specifier = "==2.13.4" },
     { name = "pygments", specifier = "==2.20.0" },
@@ -3602,6 +3605,7 @@ requires-dist = [
     { name = "toml", specifier = "==0.10.2" },
     { name = "torch", marker = "extra == 'ml'", specifier = ">=2.13.0" },
     { name = "torchvision", marker = "extra == 'ml'", specifier = ">=0.28.0" },
+    { name = "transformers", marker = "extra == 'local'", specifier = ">=5.25.0,<6" },
     { name = "transformers", marker = "extra == 'ml'", specifier = ">=5.25.0,<6" },
     { name = "tree-sitter", specifier = ">=0.25,<1" },
     { name = "tree-sitter-bash", specifier = ">=0.25,<1" },
