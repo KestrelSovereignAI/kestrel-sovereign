@@ -28,7 +28,7 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from kestrel_sovereign.conversation_speakers import (
-    project_conversation_message, project_conversation_role,
+    label_history_message, project_conversation_message, project_conversation_role,
 )
 from kestrel_sovereign.llm.adapter import LLMAdapter
 from kestrel_sovereign.security.input_guardrails import wrap_user_input
@@ -137,11 +137,15 @@ class QuestionEnds:
     length: int
     head: str = field(repr=False)
     tail: str = field(repr=False)
+    #: What the whole question is labelled with (``history_message_labels``).
+    #: A clip of it is still that message, sent at the same time.
+    labels: tuple[str, ...] = ()
 
     def render(self) -> str:
         removed = self.tokens - int(self.tokens * (len(self.head) + len(self.tail)) / self.length)
         mark = truncation_marker(removed, self.row_id)
-        return wrap_user_input(self.head + mark + self.tail) if self.head else mark
+        body = wrap_user_input(self.head + mark + self.tail) if self.head else mark
+        return label_history_message(self.labels, body)
 
 
 class ReplayedMessage(dict):
@@ -229,8 +233,7 @@ def fit_latest_reply(
             settle_opening(detached, cut=True, after_slot=after_slot)
             return detached
         size = len(ends.head) // 2
-        ends = QuestionEnds(ends.row_id, ends.tokens, ends.length,
-                            ends.head[:size], ends.tail[-size:] if size else "")
+        ends = replace(ends, head=ends.head[:size], tail=ends.tail[-size:] if size else "")
 
 
 class PinnedSummary(ReplayedMessage):

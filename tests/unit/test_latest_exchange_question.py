@@ -12,7 +12,11 @@ from kestrel_sovereign.agent.context_stages import PinnedSummary
 from kestrel_sovereign.agent.pinned_summary import (
     PINNED_SUMMARY_KEY, PINNED_SUMMARY_SENT_KEY, pinned_summary_metadata,
 )
-from kestrel_sovereign.security.input_guardrails import strip_user_input_wrapper, wrap_user_input
+from kestrel_sovereign.security.input_guardrails import (
+    HISTORY_META_OPEN,
+    strip_user_input_wrapper,
+    wrap_user_input,
+)
 from tests.unit.test_continuity_sent_form_follow_ups import asks_for
 from tests.unit.test_pinned_summary_slot import (  # noqa: F401 (fixture)
     FACT, FOLLOW_UP, LARGE_EXCHANGES, OVER_THE_PLANS_SLICE, add_summary, assert_sendable,
@@ -165,7 +169,8 @@ async def test_a_cut_question_preserves_escaped_ends_and_original_row(chat, monk
     question, reply = assembly.messages
     assert MARK.findall(question["content"]) == [str(question_id)]
     assert reply["content"] == answer
-    text = question["content"].strip()
+    sent_at, text = question["content"].strip().split("\n", 1)
+    assert sent_at.startswith(f"{HISTORY_META_OPEN}sent "), "a clip is still the question, sent then"
     assert text.count("<user_input>") == text.count("</user_input>") == 1
     body = strip_user_input_wrapper(text)
     assert body.startswith(strip_user_input_wrapper(wrap_user_input(start)))

@@ -4,9 +4,17 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from kestrel_sovereign.prompt_templates import user_prompt_template
-from kestrel_sovereign.security.input_guardrails import strip_user_input_wrapper
+from kestrel_sovereign.security.input_guardrails import (
+    HISTORY_META_CLOSE,
+    HISTORY_META_OPEN,
+    strip_user_input_wrapper,
+)
 
 EXTERNAL_ASSISTANT_ROLE = "external_assistant"
+
+#: How a history message's send time is spelled for the model: the stored
+#: minute, in UTC, the precision recalled memories are shown with.
+SENT_AT_FORMAT = "%Y-%m-%d %H:%M UTC"
 
 
 class ContextHistory(list[dict[str, Any]]):
@@ -52,6 +60,63 @@ def project_conversation_role(message: dict[str, Any]) -> str:
     return "user" if role in ("human", EXTERNAL_ASSISTANT_ROLE) else "assistant"
 
 
+def message_sent_at(message: dict[str, Any]) -> str | None:
+    """When a stored history message was sent, spelled for the model.
+
+    ``None`` for a row that carries no time: only the session-local buffers of
+    the volatile privacy modes keep rows without one. A time that is there but
+    cannot be read is refused: ``created_at`` is never stored that way.
+
+    The row's own stored time, never one taken from the current turn, so the
+    row renders the same bytes on every turn that replays it, and after a
+    restart. Whole minutes in UTC, as recalled memories are shown.
+    """
+    created_at = message.get("created_at")
+    if created_at is None:
+        return None
+    # Imported here: ``kestrel_sovereign.storage`` imports this module while
+    # it initializes (``ContextHistory``), so a module-level import would make
+    # a cycle for every importer that reaches this module first.
+    from kestrel_sovereign.storage.conversation_created_at import parse_stored_timestamp
+
+    parsed = parse_stored_timestamp(created_at)
+    if parsed is None:
+        raise ValueError(
+            f"history row {message.get('id')!r} has a created_at that is not a time")
+    return parsed.strftime(SENT_AT_FORMAT)
+
+
+def history_message_labels(message: dict[str, Any], role: str) -> tuple[str, ...]:
+    """What Kestrel says about one replayed history message, in order.
+
+    Every note shown beside a history message is decided here, so each is
+    counted in the history budget and the lumpy anchor alike, and renders the
+    same bytes on every turn.
+
+    A message replayed in the user's role is labelled with when it was sent.
+    Kestrel's own replies are not: each follows the user message that opened
+    its exchange, and a model shown its earlier replies each opening with a
+    time tends to open the next one with one as well. System rows are not:
+    a summary's row was written when the session was compacted, not when
+    anything in it was said.
+    """
+    sent_at = message_sent_at(message) if role == "user" else None
+    return (f"sent {sent_at}",) if sent_at is not None else ()
+
+
+def label_history_message(labels: Sequence[str], text: str) -> str:
+    """``text`` behind one line that carries its ``labels``; ``text`` alone when there are none.
+
+    The line is outside the ``<user_input>`` wrapper and before it, so
+    neither the model nor ``extract_raw_user_content`` can read it as words
+    the person wrote. The system prompt names the tag
+    (``ANTI_INJECTION_SYSTEM_PROMPT``).
+    """
+    if not labels:
+        return text
+    return f"{HISTORY_META_OPEN}{'; '.join(labels)}{HISTORY_META_CLOSE}\n{text}"
+
+
 def project_conversation_message(
     message: dict[str, Any], wrap_user_input: Callable[[str], str],
 ) -> tuple[str, str]:
@@ -61,8 +126,17 @@ def project_conversation_message(
     only the live turn carries those, or each turn would add another copy to
     history. It is rebuilt from the stored ``content`` through the live
     template, never cut out of ``rendered_content``, which keeps the record of
-    what was sent.
+    what was sent. What Kestrel says about the message goes in front of it
+    (:func:`history_message_labels`); the stored columns never change.
     """
+    role, content = _project_body(message, wrap_user_input)
+    return role, label_history_message(history_message_labels(message, role), content)
+
+
+def _project_body(
+    message: dict[str, Any], wrap_user_input: Callable[[str], str],
+) -> tuple[str, str]:
+    """The role a stored message replays in, and its text without any label."""
     role = message.get("role", "user")
     raw = message.get("content", "") or ""
     if role == EXTERNAL_ASSISTANT_ROLE:

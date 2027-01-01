@@ -162,7 +162,7 @@ Conversation rows have two different content contracts:
 | Field | Contract |
 |---|---|
 | `content` | Canonical conversation content used by search, recall, summarization, and user-facing history. For a user turn this is the clean input, normally in the standard user-input wrapper, without retrieved context injected into it. |
-| `rendered_content` with `metadata.sent_form=true` | Write-once transport form that was actually sent for that user/system turn, including any retrieval block. It is the record of what was sent. System rows and operator notices replay it unchanged; past user turns do not. |
+| `rendered_content` with `metadata.sent_form=true` | Write-once transport form that was actually sent for that user/system turn, including any retrieval block. It is the record of what was sent. System rows replay it unchanged, and operator notices replay it behind the time line described below; past user turns do not replay it. |
 
 The split prevents transient retrieval text from becoming the user's canonical
 utterance, and from being sent again on later turns. Both columns use the
@@ -179,6 +179,24 @@ prompt template with an empty context. It is never cut out of
 Canonical content, not injected transport text, is what manual compaction and
 conversation search consume. This governs history that Kestrel sends. A resumed
 Codex thread keeps its earlier turns on the provider's side, as they were sent.
+
+Every replayed message in the user's role (the person's turns, operator
+notices, imported transcripts) opens with one line that says when it was sent,
+for example `<message_meta>sent 2026-03-02 09:15 UTC</message_meta>` (#4801).
+The time is the row's stored `created_at` in whole minutes, so a row renders
+the same bytes on every turn and after a restart, and the line counts toward
+the history budget and the lumpy anchor. It is added on replay only: no column
+changes. The line sits outside `<user_input>`, a literal copy typed inside a
+message is defanged like `<user_input>`, and the system prompt tells the model
+that Kestrel wrote it. Assistant replies carry no time line, because a model
+shown its earlier replies each opening with a time tends to open the next one
+with one as well; a reply is dated by the message that opened its exchange.
+System rows carry none, because a summary row's time is when it was written,
+not when its facts were said. Rows with no stored time (the session-local
+buffers of the volatile privacy modes) carry none. The live turn carries none,
+so a resumed Codex thread, which holds the turns as they were sent live, has no
+time line for them; a reseeded thread does. Every note shown beside a history
+message comes from `conversation_speakers.history_message_labels`.
 
 Before history rendering, microcompaction replaces older, unprotected tool
 result bodies in the in-memory history copy with compact JSON markers while

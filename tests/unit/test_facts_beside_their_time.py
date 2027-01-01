@@ -1,8 +1,8 @@
 """Whether each fact the model is sent stands beside the time it was stated.
 
-A recalled row is rendered with its time. A row of the turn's own history is
-sent without one, so while a session's history holds a fact, nothing in the
-context says when it was stated.
+A recalled row is rendered with its time, and so is a row of the turn's own
+history that the person sent (#4801). A reply that repeats a fact carries at
+most the time of the message that opened its exchange.
 """
 
 from __future__ import annotations
@@ -60,8 +60,6 @@ async def asked(chat) -> list[Mention]:
             for mention in mentions(await chat.plan(question(beacon)))]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "history rows are sent without the time they were stated"))
 async def test_every_fact_in_the_sent_context_is_beside_the_time_it_was_stated(chat):
     found = await asked(chat)
     undated = [mention for mention in found if not mention.dated]
@@ -95,8 +93,8 @@ async def test_a_fact_kept_by_a_reply_stays_in_context_without_its_time(chat):
     assert [m.source for m in found if not m.dated] == ["history"] * (turns * (turns - 1) // 2)
 
 
-async def test_only_history_rows_show_a_fact_without_its_time(chat):
-    """The gap above, exactly: each fact is sent once, by history, and undated.
+async def test_history_rows_show_each_fact_beside_its_time_as_recall_does(chat):
+    """Each fact is sent once, by history, beside the time it was stated (#4801).
 
     In a new session the same facts are recalled, and each carries its time.
     """
@@ -105,6 +103,7 @@ async def test_only_history_rows_show_a_fact_without_its_time(chat):
     assert {mention.source for mention in here} == {"history"}
     assert {mention.channel for mention in here} == channels
     assert len(here) == len(FACTS) ** 2, "each fact once per question"
+    assert all(mention.dated for mention in here)
 
     chat.session_id = str(uuid.uuid4())
     recalled = await asked(chat)
