@@ -17,7 +17,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 from datetime import timedelta
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 
@@ -28,7 +28,13 @@ from azure.core.exceptions import (  # noqa: E402
     HttpResponseError,
     ServiceResponseError,
 )
-from azure.mgmt.appcontainers.models import Secret, TrafficWeight  # noqa: E402
+from azure.mgmt.appcontainers.models import (  # noqa: E402
+    Container,
+    Scale,
+    Secret,
+    Template,
+    TrafficWeight,
+)
 
 from kestrel_sovereign.features.deploy.contract import (  # noqa: E402
     ImageDigestRef,
@@ -487,7 +493,7 @@ async def test_a_rollback_during_a_quiesce_write_that_may_apply_is_refused(seede
 
 async def test_the_holding_revision_is_never_promoted(seeded):
     record = await seeded.provider.quiesce(seeded.profile, **WAIT)
-    with pytest.raises(DeployManagerError, match="is the holding revision"):
+    with pytest.raises(DeployManagerError, match="a holding revision is never promoted"):
         await seeded.provider.promote(record.holding)
 
 
@@ -861,11 +867,12 @@ def test_maintenance_image_is_returned(seeded):
 # ---------------------------------------------------------------------------
 
 
-def _hold_only(seeded: SeededRelease) -> None:
+def _hold_only(seeded: SeededRelease, image: Optional[str] = None) -> None:
     """The app as the infrastructure creates it for a first install: only its
     holding revision, on the maintenance image, which may scale to zero and so,
     with no requests, reads ``ScaledToZero`` at no replicas while it carries
-    all of the traffic (Frinz prod, 2026-12-18)."""
+    all of the traffic (Frinz prod, 2026-12-18). ``image`` puts another image
+    under the holding revision's name."""
     seeded.fake.apps.pop(seeded.service)
     seeded.fake.revisions.pop(seeded.service)
     seeded.fake.add_app(
@@ -873,7 +880,7 @@ def _hold_only(seeded: SeededRelease) -> None:
         environment=seeded.environment,
         identity=seeded.identity,
         registry=seeded.registry,
-        live_image=str(seeded.maintenance_image),
+        live_image=image or str(seeded.maintenance_image),
         live_suffix=HOLDING.split("--", 1)[1],
         min_replicas=0,
     )
@@ -966,3 +973,158 @@ async def test_a_holding_revision_woken_to_its_maximum_reads_ready_and_drained(s
     (listed,) = await seeded.provider.list_revisions(seeded.profile)
     assert (listed.holding, listed.ready, listed.replicas) == (True, True, 1)
     assert drain_shortfalls(listed.id, [listed]) == []
+
+
+# ---------------------------------------------------------------------------
+# which revision is holding: the configured one, and no other
+# (rv-4412-L5 condition 2, #4557)
+# ---------------------------------------------------------------------------
+
+#: The maintenance image a profile named before its current one.
+EARLIER_MAINTENANCE = "frinzacr.azurecr.io/maintenance@sha256:" + "8" * 64
+
+
+def _hand_made(
+    seeded: SeededRelease, suffix: str, image: str, *, serving: bool = False
+) -> RevisionId:
+    """A revision made outside ``create_revision`` (in the portal, say), which
+    may take a ``hold-*`` name. It is inactive at no replicas unless it is
+    ``serving``, when it carries all of the app's traffic."""
+    app = seeded.app()
+    revision = seeded.fake._new_revision(
+        app,
+        Template(
+            revision_suffix=suffix,
+            containers=[Container(name=seeded.service, image=image)],
+            scale=Scale(min_replicas=1, max_replicas=1),
+        ),
+    )
+    if serving:
+        app.configuration.ingress.traffic = [TrafficWeight(revision_name=revision.name, weight=100)]
+        seeded.fake._route(app)
+    else:
+        revision.active = False
+        revision.replicas = 0
+    return RevisionId(seeded.service, revision.name)
+
+
+#: ``hold-*`` revisions that are not the profile's holding revision: each
+#: fails the name test, the image test, or both.
+NOT_THE_HOLDING_REVISION = [
+    pytest.param("hold-x", "live", id="hand-made-running-the-application"),
+    pytest.param("hold-x", "maintenance", id="hand-made-running-maintenance"),
+    pytest.param("hold-888888888888", EARLIER_MAINTENANCE, id="an-earlier-maintenance-image"),
+    pytest.param("hold-9999999999990", "maintenance", id="the-holding-name-extended"),
+]
+
+
+def _image(seeded: SeededRelease, image: str) -> str:
+    return {
+        "live": str(seeded.live_image),
+        "maintenance": str(seeded.maintenance_image),
+    }.get(image, image)
+
+
+@pytest.mark.parametrize(("suffix", "image"), NOT_THE_HOLDING_REVISION)
+async def test_a_hold_revision_that_is_not_the_configured_one_is_not_holding(
+    seeded, suffix, image
+):
+    """So an app that has run anything else never reads as a first install,
+    where every revision is holding."""
+    _hold_only(seeded)
+    other = _hand_made(seeded, suffix, _image(seeded, image))
+    listed = {r.id: r for r in await seeded.provider.list_revisions(seeded.profile)}
+    assert listed[RevisionId(seeded.service, HOLDING)].holding is True
+    assert listed[other].holding is False
+    assert not all(revision.holding for revision in listed.values())
+
+
+@pytest.mark.parametrize(("suffix", "image"), NOT_THE_HOLDING_REVISION)
+async def test_a_hold_revision_that_is_not_the_configured_one_is_refused_while_serving(
+    seeded, suffix, image
+):
+    other = _hand_made(seeded, suffix, _image(seeded, image), serving=True)
+    seeded.fake.calls.clear()
+    refused = (
+        rf"{other} carries 100% of the traffic under a reserved hold-\* name, but the "
+        rf"holding revision of maintenance_image \S+ is {HOLDING}\."
+    )
+    with pytest.raises(DeployManagerError, match=refused):
+        await seeded.provider.list_revisions(seeded.profile)
+    with pytest.raises(DeployManagerError, match=refused):
+        await seeded.provider.quiesce(seeded.profile, **WAIT)
+    assert _writes(seeded) == []
+    assert _traffic(seeded) == {other.name: 100}
+
+
+@pytest.mark.parametrize(
+    ("image", "runs"),
+    [
+        pytest.param("live", "frinzacr.azurecr.io/frinz@sha256:1{64}", id="the-application"),
+        pytest.param(EARLIER_MAINTENANCE, "frinzacr.azurecr.io/maintenance@sha256:8{64}",
+                     id="an-earlier-maintenance-image"),
+        pytest.param("frinzacr.azurecr.io/maintenance:latest", "no digest-pinned image",
+                     id="a-tag"),
+    ],
+)
+async def test_the_holding_revisions_name_on_another_image_is_refused(seeded, image, runs):
+    """Refused as inconsistent wherever the app is listed, not classified."""
+    _hold_only(seeded, _image(seeded, image))
+    seeded.fake.calls.clear()
+    refused = (
+        rf"revision {HOLDING} runs {runs}, not maintenance_image "
+        rf"{seeded.maintenance_image}; it is not used as the holding revision"
+    )
+    with pytest.raises(DeployManagerError, match=refused):
+        await seeded.provider.list_revisions(seeded.profile)
+    with pytest.raises(DeployManagerError, match=refused):
+        await seeded.provider.quiesce(seeded.profile, **WAIT)
+    assert _writes(seeded) == []
+
+
+async def test_quiesce_drains_past_the_holding_revision_of_an_earlier_maintenance_image(seeded):
+    earlier = _hand_made(seeded, "hold-888888888888", EARLIER_MAINTENANCE)
+    record = await seeded.provider.quiesce(seeded.profile, **WAIT)
+    assert record.holding == RevisionId(seeded.service, HOLDING)
+    assert record.prior_traffic == ((seeded.live, 100),)
+    listed = {r.id: r for r in await seeded.provider.list_revisions(seeded.profile)}
+    assert (listed[earlier].holding, listed[earlier].active) == (False, False)
+    assert drain_shortfalls(record.holding, list(listed.values())) == []
+
+
+async def test_without_a_maintenance_image_no_revision_is_holding(seeded):
+    held = _hand_made(seeded, HOLDING.split("--", 1)[1], str(seeded.maintenance_image))
+    profile = dataclasses.replace(seeded.profile, maintenance_image=None)
+    listed = {r.id: r for r in await seeded.provider.list_revisions(profile)}
+    assert listed[held].holding is False
+    assert not any(revision.holding for revision in listed.values())
+
+
+async def test_without_a_maintenance_image_a_serving_hold_revision_is_refused(seeded):
+    _hold_only(seeded)
+    profile = dataclasses.replace(seeded.profile, maintenance_image=None)
+    with pytest.raises(
+        DeployManagerError,
+        match=rf"{HOLDING} carries 100% .* but the profile sets no maintenance_image",
+    ):
+        await seeded.provider.list_revisions(profile)
+
+
+async def test_a_maintenance_image_that_is_not_digest_pinned_refuses_the_listing(seeded):
+    profile = dataclasses.replace(
+        seeded.profile, maintenance_image="frinzacr.azurecr.io/maintenance:latest"
+    )
+    seeded.fake.calls.clear()
+    with pytest.raises(DeployManagerError, match="^list_revisions failed: .* names the tag 'latest'"):
+        await seeded.provider.list_revisions(profile)
+    assert seeded.fake.calls == []
+
+
+async def test_a_hand_made_hold_revision_is_never_promoted_or_rolled_back_to(seeded):
+    hand_made = _hand_made(seeded, "hold-x", str(seeded.live_image))
+    seeded.fake.calls.clear()
+    with pytest.raises(DeployManagerError, match=r"reserved hold-\* name; a holding revision is never promoted"):
+        await seeded.provider.promote(hand_made)
+    with pytest.raises(DeployManagerError, match="a holding revision is never rolled back to"):
+        await seeded.provider.rollback(hand_made, seeded.live_image, **ACTIVATE)
+    assert _writes(seeded) == []

@@ -291,6 +291,13 @@ def require_managed_environment(profile: DeploymentProfile) -> str:
     return environment
 
 
+def _configured_maintenance_image(profile: DeploymentProfile) -> Optional[ImageDigestRef]:
+    """The profile's ``maintenance_image`` if it sets one; a malformed one raises."""
+    if not (profile.maintenance_image or "").strip():
+        return None
+    return require_maintenance_image(profile)
+
+
 def require_maintenance_image(profile: DeploymentProfile) -> ImageDigestRef:
     """The digest-pinned image of the holding revision quiesce routes traffic to."""
     reference = (profile.maintenance_image or "").strip()
@@ -336,8 +343,66 @@ def _revision_name(service: str, suffix: str) -> str:
     return f"{service}--{suffix}"
 
 
-def _is_holding(revision: RevisionId) -> bool:
+def _holding_id(service: str, maintenance: ImageDigestRef) -> RevisionId:
+    """The one holding revision quiesce routes traffic to for ``maintenance``."""
+    return RevisionId(service, _revision_name(service, _holding_suffix(maintenance)))
+
+
+def _reserved_for_holding(revision: RevisionId) -> bool:
+    """Whether the name carries a ``hold-*`` suffix, reserved for holding revisions.
+
+    Such a revision is never created by ``create_revision``, promoted or
+    rolled back to. The name alone does not make it *the* holding revision:
+    see ``_is_holding``.
+    """
     return revision.name.startswith(_revision_name(revision.service, HOLDING_SUFFIX_PREFIX))
+
+
+def _is_holding(
+    revision: RevisionId,
+    image: Optional[ImageDigestRef],
+    traffic: int,
+    maintenance: Optional[ImageDigestRef],
+) -> bool:
+    """Whether ``revision`` is the profile's holding revision (rv-4412-L5 condition 2).
+
+    It is only when its name is exactly the one quiesce gives
+    ``maintenance`` and it runs exactly that image. An app whose every
+    revision is holding is a first install, so anything that fails either
+    test is not holding:
+
+    * that name running another image is refused: the revision quiesce
+      would route traffic to does not run the maintenance image;
+    * any other ``hold-*`` revision, made by hand or by quiesce for an
+      earlier ``maintenance_image``, cannot be told from one that ran the
+      application. It reads as an application revision, so the app is not a
+      first install, while it carries no traffic; while it carries traffic it
+      is refused, since a release could neither tell what it serves nor roll
+      back to it.
+    """
+    if not _reserved_for_holding(revision):
+        return False
+    if maintenance is not None and revision == _holding_id(revision.service, maintenance):
+        if image != maintenance:
+            raise DeployManagerError(
+                f"revision {revision} runs {image or 'no digest-pinned image'}, not "
+                f"maintenance_image {maintenance}; it is not used as the holding revision"
+            )
+        return True
+    if traffic:
+        configured = (
+            "the profile sets no maintenance_image"
+            if maintenance is None
+            else f"the holding revision of maintenance_image {maintenance} is "
+            f"{_holding_id(revision.service, maintenance)}"
+        )
+        raise DeployManagerError(
+            f"revision {revision} carries {traffic}% of the traffic under a reserved "
+            f"{HOLDING_SUFFIX_PREFIX}* name, but {configured}. A release can neither tell "
+            "whether it serves the application nor roll back to it; move its traffic, or "
+            "set maintenance_image to the image it runs, and try again"
+        )
+    return False
 
 
 def _pinned_image(template: Any) -> Optional[ImageDigestRef]:
@@ -1363,7 +1428,12 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
                 f"after {after}, so its traffic is not confirmed{note}"
             ) from write_error
         configured = self._configured_split(app)
-        effective = {r.id.name: r.traffic for r in self._revisions(service) if r.traffic}
+        # Traffic only: read raw, so a split being verified is never classified.
+        effective = {
+            found.name: found.traffic_weight
+            for found in self._read_revisions(service)
+            if found.traffic_weight
+        }
         if configured != dict(wanted) or effective != dict(wanted):
             raise DeployManagerError(
                 f"traffic of container app {service} reads {effective or 'nothing'} "
@@ -1404,22 +1474,33 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             raise DeployManagerError(f"revision {revision} does not exist")
         return found
 
-    def _as_revision(self, service: str, found: Any) -> Revision:
+    @staticmethod
+    def _as_revision(
+        service: str, found: Any, maintenance: Optional[ImageDigestRef]
+    ) -> Revision:
         revision = RevisionId(service, found.name)
+        image = _pinned_image(found.template)
+        traffic = found.traffic_weight or 0
         replicas = found.replicas
         return Revision(
             id=revision,
-            image=_pinned_image(found.template),
-            traffic=found.traffic_weight or 0,
+            image=image,
+            traffic=traffic,
             # Only an explicit False reads as inactive; a count is only a count.
             active=found.active is not False,
             replicas=replicas if type(replicas) is int else None,
             ready=_is_ready(found),
-            holding=_is_holding(revision),
+            holding=_is_holding(revision, image, traffic, maintenance),
         )
 
-    def _revisions(self, service: str) -> Tuple[Revision, ...]:
-        return tuple(self._as_revision(service, found) for found in self._read_revisions(service))
+    def _revisions(
+        self, service: str, maintenance: Optional[ImageDigestRef]
+    ) -> Tuple[Revision, ...]:
+        """Every revision of ``service``, holding judged against ``maintenance``."""
+        return tuple(
+            self._as_revision(service, found, maintenance)
+            for found in self._read_revisions(service)
+        )
 
     @staticmethod
     def _serving_weights(service: str, revisions: Sequence[Revision]) -> Dict[str, int]:
@@ -1706,15 +1787,15 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         does not exist, or is not in multiple-revision mode with ingress, is
         refused by name rather than read as empty.
         """
-        service = profile.service_name
         try:
-            return await asyncio.to_thread(self._list_release_revisions, service)
+            return await asyncio.to_thread(self._list_release_revisions, profile)
         except DeployManagerError as e:
             raise operation_error(ContractOperation.LIST_REVISIONS, e, logger) from e
 
-    def _list_release_revisions(self, service: str) -> Tuple[Revision, ...]:
-        self._release_app(service)
-        return self._revisions(service)
+    def _list_release_revisions(self, profile: DeploymentProfile) -> Tuple[Revision, ...]:
+        maintenance = _configured_maintenance_image(profile)
+        self._release_app(profile.service_name)
+        return self._revisions(profile.service_name, maintenance)
 
     async def create_revision(
         self,
@@ -1801,7 +1882,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         service = profile.service_name
         app = self._settled_app(service)
         self._require_app_bindings(app, profile, identity, image)
-        revisions = self._revisions(service)
+        revisions = self._revisions(service, _configured_maintenance_image(profile))
         if any(r.id == revision for r in revisions):
             raise DeployManagerError(
                 f"revision {revision} already exists; a revision suffix names one release "
@@ -1880,9 +1961,10 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             raise operation_error(ContractOperation.PROMOTE, e, logger) from e
 
     def _promote(self, revision: RevisionId) -> None:
-        if _is_holding(revision):
+        if _reserved_for_holding(revision):
             raise DeployManagerError(
-                f"revision {revision} is the holding revision; it is never promoted"
+                f"revision {revision} bears a reserved {HOLDING_SUFFIX_PREFIX}* name; a "
+                "holding revision is never promoted"
             )
         self._release_app(revision.service)
         found = self._require_revision(revision)
@@ -1956,9 +2038,10 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             raise operation_error(ContractOperation.ROLLBACK, e, logger) from e
 
     def _prepare_rollback(self, revision: RevisionId, image: ImageDigestRef) -> None:
-        if _is_holding(revision):
+        if _reserved_for_holding(revision):
             raise DeployManagerError(
-                f"revision {revision} is the holding revision; it is never rolled back to"
+                f"revision {revision} bears a reserved {HOLDING_SUFFIX_PREFIX}* name; a "
+                "holding revision is never rolled back to"
             )
         self._settled_app(revision.service)
         found = self._require_revision(revision)
@@ -2006,6 +2089,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         holding: Optional[RevisionId] = None
         prior: Optional[Tuple[Tuple[RevisionId, int], ...]] = None
         try:
+            maintenance = require_maintenance_image(profile)
             holding, prior = await asyncio.to_thread(self._quiesce_plan, profile)
             await asyncio.to_thread(self._prepare_holding, profile, holding)
             await self._poll(
@@ -2020,9 +2104,11 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
                     f"health={found.health_state}); no traffic was moved"
                 ),
             )
-            quiesced = await asyncio.to_thread(self._hold_and_deactivate, service, holding)
+            quiesced = await asyncio.to_thread(
+                self._hold_and_deactivate, service, holding, maintenance
+            )
             await self._poll(
-                lambda: self._revisions(service),
+                lambda: self._revisions(service, maintenance),
                 lambda revisions: not drain_shortfalls(holding, revisions),
                 timeout=remaining(),
                 interval=poll_interval,
@@ -2047,8 +2133,8 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         identity = self.preflight(profile, maintenance, {})
         app = self._settled_app(service)
         self._require_app_bindings(app, profile, identity, maintenance)
-        revisions = self._revisions(service)
-        holding = RevisionId(service, _revision_name(service, _holding_suffix(maintenance)))
+        revisions = self._revisions(service, maintenance)
+        holding = _holding_id(service, maintenance)
         prior = tuple((r.id, r.traffic) for r in revisions if r.traffic and not r.holding)
         return holding, prior
 
@@ -2059,7 +2145,8 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         service = profile.service_name
         maintenance = require_maintenance_image(profile)
         app = self._settled_app(service)
-        revisions = self._revisions(service)
+        # The listing refuses a revision of this name on any other image.
+        revisions = self._revisions(service, maintenance)
         listed = {r.id: r for r in revisions}
         if holding not in listed:
             container = Container(
@@ -2072,19 +2159,16 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
                 app, holding, maintenance, container, scale,
                 self._serving_weights(service, revisions), None,
             )
-        elif listed[holding].image != maintenance:
-            raise DeployManagerError(
-                f"revision {holding} runs {listed[holding].image}, not maintenance_image "
-                f"{maintenance}; it is not used as the holding revision"
-            )
         elif not listed[holding].active:
             self._set_active(holding, True)
 
-    def _hold_and_deactivate(self, service: str, holding: RevisionId) -> Tuple[RevisionId, ...]:
+    def _hold_and_deactivate(
+        self, service: str, holding: RevisionId, maintenance: ImageDigestRef
+    ) -> Tuple[RevisionId, ...]:
         """All traffic to the ready holding revision, then every other revision off."""
         self._route_all_traffic(holding)
         quiesced = []
-        for revision in self._revisions(service):
+        for revision in self._revisions(service, maintenance):
             if revision.id != holding and revision.active:
                 self._set_active(revision.id, False)
                 quiesced.append(revision.id)
