@@ -87,7 +87,8 @@ class _PlanApp:
             snapshot = {"config": {}}
             if self.origins is not None:
                 snapshot["origins"] = self.origins
-            if self.layers is not None:
+            # Codex reports ``layers`` only when asked for them.
+            if self.layers is not None and (params or {}).get("includeLayers") is True:
                 snapshot["layers"] = self.layers
             return snapshot
         if method == "model/list":
