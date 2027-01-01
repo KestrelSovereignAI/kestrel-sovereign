@@ -14,7 +14,10 @@ from itertools import pairwise
 import pytest
 
 from kestrel_sovereign.agent.context_builder import ContextBuilder
-from kestrel_sovereign.agent.context_stages import emit_content_for_msg, fit_latest_reply
+from kestrel_sovereign.agent.context_stages import (
+    emit_content_for_msg,
+    fit_latest_reply,
+)
 from kestrel_sovereign.conversation_speakers import (
     EXTERNAL_ASSISTANT_ROLE,
     label_history_message,
