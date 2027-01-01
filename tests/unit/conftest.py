@@ -186,6 +186,27 @@ def _seed_isolated_project_config():
     """
 
 
+@pytest.fixture(autouse=True)
+def _no_inherited_model_catalog(monkeypatch):
+    """Start every unit test without a model catalog singleton (#4864, #4750).
+
+    ``get_catalog_service`` keeps one catalog for the process, and its layers
+    outlive the test that filled them. Two cases so far: a route cap that a
+    Codex turn reported (#4864), and the static caps of an integration test's
+    ``kestrel.toml`` (#4750). For an ``openai:plan/...`` model the catalog's
+    route cap outranks any per-model limit a later test pins.
+
+    Dropping the singleton here means the next lookup loads the catalog from
+    this test's own empty project. Resetting only the layer that leaked would
+    leave the others to leak the same way. ``monkeypatch`` puts the previous
+    singleton back at teardown, so a test that fills a catalog leaves nothing
+    behind it either.
+    """
+    from kestrel_sovereign.llm import model_catalog
+
+    monkeypatch.setattr(model_catalog, "_catalog_service", None)
+
+
 @pytest.fixture
 def kestrel_toml_catalog(request, monkeypatch):
     """Publish ``[llm.catalog.<section>]`` blocks into this test's project dir.

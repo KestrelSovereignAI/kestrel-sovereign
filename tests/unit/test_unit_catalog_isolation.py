@@ -52,6 +52,22 @@ LEAVES_A_CATALOG = textwrap.dedent(
 )
 
 
+#: A test outside the unit tier that runs after a unit test, and finds the
+#: catalog as a freshly loaded one would be.
+FINDS_A_FRESH_CATALOG = textwrap.dedent(
+    """
+    from kestrel_sovereign.llm.model_catalog import ModelCatalogService, get_catalog_service
+
+    MODEL = "openai:plan/gpt-5.5"
+
+
+    def test_finds_the_catalog_a_fresh_load_gives():
+        fresh = ModelCatalogService().get_route_context_cap(MODEL)
+        assert get_catalog_service().get_route_context_cap(MODEL) == fresh
+    """
+)
+
+
 def _run_in_order(tmp_path, *tests: str):
     """Run ``tests`` in the order given, in one child pytest."""
     return run_in_own_group(
@@ -97,4 +113,16 @@ def test_a_catalog_a_test_outside_the_unit_tier_left_does_not_budget_a_unit_test
 
     _assert_both_passed_in_order(
         completed, "test_leaves_a_catalog_with_a_route_cap", BUDGETED.rsplit("::", 1)[1],
+    )
+
+
+@pytest.mark.timeout(SUBPROCESS_TIMEOUT_SECONDS + 15)
+def test_a_unit_test_leaves_no_catalog_behind_it(tmp_path):
+    later = tmp_path / "test_finds_a_fresh_catalog.py"
+    later.write_text(FINDS_A_FRESH_CATALOG, encoding="utf-8")
+
+    completed = _run_in_order(tmp_path, str(PROJECT_ROOT / CODEX_TURN), str(later))
+
+    _assert_both_passed_in_order(
+        completed, CODEX_TURN.rsplit("::", 1)[1], "test_finds_the_catalog_a_fresh_load_gives",
     )
