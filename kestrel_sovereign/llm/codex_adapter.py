@@ -2020,13 +2020,13 @@ class CodexAdapter(LLMAdapter):
     def _drop_session_thread(self, session_id: Optional[str]) -> bool:
         """Drop a session's cached codex thread and its occupancy.
 
-        The adapter drops a thread for its own reasons (a changed thread
-        configuration, a poisoned or unsubmitted turn). That is not a
-        compaction, so the session's seed record keeps its reseed marker,
-        forced compaction and recorded plan (#4800). Until a turn reaches a
-        thread reset without compaction, the next thread is seeded from the
-        same whole-session read; after that, from the row window an ordinary
-        turn reads (#4852). Returns True if a thread was cached.
+        The adapter drops a thread for its own reasons (a Stop, a poisoned,
+        refused or unsubmitted turn, a changed thread configuration). That is
+        not a compaction, so the session's seed record keeps its reseed
+        marker, forced compaction and recorded plan (#4800). While a reset
+        without compaction stands, the next turn then reads the whole session
+        to seed the next thread, as the reseed turn did (#4852). Returns True
+        if a thread was cached.
         """
         if not session_id:
             return False
@@ -2057,8 +2057,9 @@ class CodexAdapter(LLMAdapter):
         ``reseeded_estimate`` marks a reset without compaction (#4800): the
         pre-turn check estimated the fresh seed at that many tokens and reset
         the thread alone. ``reseed_plan`` is the recorded plan it decided
-        with, whose history allocation bounds the history read of the turn
-        that seeds the fresh thread (#4852); the two come together. Without
+        with, whose history allocation bounds the whole-session read of the
+        turn that seeds the fresh thread until the session records a later
+        plan (#4852); the two come together. Without
         them the reset follows a compaction, which clears the session's seed
         record. Returns True if a thread was actually cached for the session.
         """

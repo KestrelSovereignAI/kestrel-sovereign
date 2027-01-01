@@ -14,21 +14,28 @@ session, beside its session-to-thread mapping:
   that left out rows the plan kept counts them as dropped;
 * the reseed marker: the estimate a reset without compaction was decided on,
   and how many turns have reached Codex since (rv-4800-1 Q4);
-* the plan that reset was decided with, until a turn reaches the fresh
-  thread: that turn reads the whole session, bounded by the plan's history
-  allocation, as the estimate did (#4852);
-* a forced compaction, set when the reseed turn's own plan did not keep every
-  loaded row or its load was cut, and acted on at the next turn at any
-  occupancy (rv-4800-2 condition 5, rv-4800-3 item 4).
+* whether the next turn reads the whole session, bounded by the history
+  allocation of the session's latest plan, as the estimate did (#4852). A
+  reset without compaction arms that read, and so does a drop of the
+  session's thread while that reset stands, since nothing was compacted and
+  the next thread is seeded from stored history. The next turn that records
+  its plan spends it, whichever provider serves that turn, since the route
+  is not predicted; a thread starting spends it too;
+* a forced compaction, set when a turn that seeds a fresh thread while such a
+  reset stands did not keep every loaded row, or its load was cut, and acted
+  on at the next turn at any occupancy (rv-4800-2 condition 5, rv-4800-3
+  item 4). The first such turn is the reseed turn; a later one seeds a thread
+  the adapter replaced.
 
-A thread the adapter drops for its own reasons (a changed thread
-configuration, a poisoned or unsubmitted turn) is not a compaction, so the
-marker and a forced compaction stay. Until a turn reaches a thread reset
-without compaction, the next thread is seeded from the same whole-session
-read; after that, from the row window an ordinary turn reads. A recorded plan
-stays too, naming the thread it reached, so the pre-turn check can see it
-belongs to another thread. Only ``reset`` (the pre-turn check's own reset,
-after a compaction or in its place) replaces them.
+A thread the adapter drops for its own reasons (a Stop, a poisoned,
+refused or unsubmitted turn, a changed thread configuration) is not a
+compaction, so the marker and a forced compaction stay. A drop between turns
+arms the whole-session read for the next one. A changed configuration drops
+the thread during a turn that has already read the row window, and the
+fresh thread that turn seeds is checked like any other. A recorded plan stays
+too, naming the thread it reached, so the pre-turn check can see it belongs
+to another thread. Only ``reset`` (the pre-turn check's own reset, after a
+compaction or in its place) replaces them.
 
 Design rulings: rv-4800-1, rv-4800-2 and rv-4800-3 on #4800; the reseed's
 whole-session read is #4852.
@@ -67,9 +74,9 @@ class CodexSeedState:
     reseed_turns: int
     #: Why the next pre-turn check must compact, at any occupancy.
     forced_compaction: Optional[str]
-    #: The plan that reset was decided with, while no turn has reached the
-    #: fresh thread: the turn that seeds it reads its history bounded by this
-    #: plan's allocation (#4852). None for every other turn.
+    #: While the whole-session read is armed, the plan that bounds it: the
+    #: session's latest recorded plan, or before any the plan the reset was
+    #: decided with (#4852). None when the next turn reads the row window.
     reseed_history_plan: Any
 
 
@@ -88,6 +95,10 @@ class _SessionSeed:
     reseed_plan: Any = None
     reseed_turns: int = 0
     forced_compaction: Optional[str] = None
+    #: The next turn reads the whole session (#4852).
+    seed_whole_session: bool = False
+    #: The current thread has accepted no turn yet: the next turn it accepts seeds it.
+    thread_unseeded: bool = False
 
 
 class CodexSeedLedger:
@@ -109,6 +120,8 @@ class CodexSeedLedger:
         if not session_id:
             return
         record = self._record(session_id)
+        if not served:
+            record.seed_whole_session = False
         if not served or record.pending_plan is not _NOT_NOTED:
             record.pending_plan = plan
 
@@ -129,13 +142,18 @@ class CodexSeedLedger:
         record.first_input_tokens = first_input_tokens
         record.measured_fixed_tokens = None
         record.awaiting_first_usage = True
+        record.seed_whole_session = False
+        record.thread_unseeded = True
 
     def turn_submitted(self, session_id: Optional[str], thread_id: str) -> None:
         """Codex accepted a turn: bind the plan noted for it to ``thread_id``."""
         if not session_id:
             return
         record = self._sessions.get(session_id)
-        if record is None or record.pending_plan is _NOT_NOTED:
+        if record is None:
+            return
+        seeds_thread, record.thread_unseeded = record.thread_unseeded, False
+        if record.pending_plan is _NOT_NOTED:
             return
         plan, record.pending_plan = record.pending_plan, _NOT_NOTED
         record.plan_recorded = True
@@ -144,7 +162,7 @@ class CodexSeedLedger:
         if record.reseeded_estimate is None:
             return
         record.reseed_turns += 1
-        if record.reseed_turns != 1:
+        if not seeds_thread:
             return
         if plan is None:
             reason = "the reseed turn's plan recorded no history signal"
@@ -190,7 +208,12 @@ class CodexSeedLedger:
             )
 
     def thread_dropped(self, session_id: Optional[str]) -> None:
-        """The adapter dropped the session's thread without a compaction."""
+        """The adapter dropped the session's thread without a compaction.
+
+        While a reset without compaction stands, the next thread is seeded from
+        stored history that was never compacted, so the next turn reads all of
+        it (#4852).
+        """
         record = self._sessions.get(session_id) if session_id else None
         if record is None:
             return
@@ -199,6 +222,8 @@ class CodexSeedLedger:
         record.first_input_tokens = None
         record.measured_fixed_tokens = None
         record.awaiting_first_usage = False
+        if record.reseeded_estimate is not None:
+            record.seed_whole_session = True
 
     def reset(
         self, session_id: Optional[str], *, reseeded_estimate: Optional[int],
@@ -218,7 +243,8 @@ class CodexSeedLedger:
         self._sessions.pop(session_id, None)
         if reseeded_estimate is not None:
             self._sessions[session_id] = _SessionSeed(
-                reseeded_estimate=reseeded_estimate, reseed_plan=reseed_plan)
+                reseeded_estimate=reseeded_estimate, reseed_plan=reseed_plan,
+                seed_whole_session=True)
 
     def state(self, session_id: str, thread_id: Optional[str]) -> CodexSeedState:
         record = self._sessions.get(session_id) or _SessionSeed()
@@ -233,5 +259,7 @@ class CodexSeedLedger:
             reseeded_estimate=record.reseeded_estimate,
             reseed_turns=record.reseed_turns,
             forced_compaction=record.forced_compaction,
-            reseed_history_plan=record.reseed_plan if record.reseed_turns == 0 else None,
+            reseed_history_plan=(
+                (record.history_plan if record.plan_recorded else record.reseed_plan)
+                if record.seed_whole_session else None),
         )

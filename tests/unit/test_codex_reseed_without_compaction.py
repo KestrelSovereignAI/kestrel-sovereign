@@ -599,29 +599,26 @@ BUDGET_FIGURES = dict(pinned_summary_from_history=30, message_count=6,
 
 def test_a_plan_that_sends_every_row_whole_keeps_them_all():
     loaded = [stored(n) for n in range(1, 7)]
-    signal = history_plan_signal(loaded, [sent(r) for r in loaded], omitted_at_load=0, load_cut=False,
+    signal = history_plan_signal(loaded, [sent(r) for r in loaded], load_cut=False,
                                  history_tokens=60, history_allocation=100, **BUDGET_FIGURES)
     assert signal == HistoryPlanSignal(0, 60, 100, 30, 6, 40, 20, "gpt-5.5")
     assert signal.kept_every_row and signal.allocation_before_pin == 130
 
 
 @pytest.mark.parametrize("case, dropped", [
-    ("older rows left out", 2), ("rows left out at load", 3),
-    ("a row shortened", 1), ("the opening question clipped", 1),
+    ("older rows left out", 2), ("a row shortened", 1), ("the opening question clipped", 1),
 ])
 def test_a_plan_that_leaves_out_or_cuts_rows_records_how_many(case, dropped):
+    """Rows the load's cut settled away are its ``load_cut``, not dropped rows (#4852)."""
     loaded = [stored(n) for n in range(1, 7)]
     formatted = [sent(r) for r in loaded]
-    omitted = 0
     if case == "older rows left out":
         formatted = formatted[2:]
-    elif case == "rows left out at load":
-        omitted = 3
     elif case == "a row shortened":
         formatted[3] = sent(loaded[3], whole=False)
     else:
         formatted[0] = sent(loaded[0], cls=ClippedQuestion)
-    signal = history_plan_signal(loaded, formatted, omitted_at_load=omitted, load_cut=False,
+    signal = history_plan_signal(loaded, formatted, load_cut=False,
                                  history_tokens=50, history_allocation=100, **BUDGET_FIGURES)
     assert signal.dropped_rows == dropped and not signal.kept_every_row
 
@@ -629,7 +626,7 @@ def test_a_plan_that_leaves_out_or_cuts_rows_records_how_many(case, dropped):
 def test_a_tool_result_cleared_on_every_thread_is_not_a_dropped_row():
     loaded = [stored(1), {"id": 2, "role": "tool", "content": '{"cleared": true}'}, stored(3)]
     formatted = [sent(loaded[0]), sent(loaded[1], whole=False), sent(loaded[2])]
-    signal = history_plan_signal(loaded, formatted, omitted_at_load=0, load_cut=False,
+    signal = history_plan_signal(loaded, formatted, load_cut=False,
                                  history_tokens=10, history_allocation=100, **BUDGET_FIGURES)
     assert signal.kept_every_row
 
@@ -749,6 +746,8 @@ async def test_a_reseed_turn_whose_prompt_left_out_rows_compacts_at_the_next_tur
     codex = CodexAdapter()
     codex.reset_thread(SESSION, reseeded_estimate=FITS_TOKENS, reseed_plan=FITTING_PLAN)
     _, unsent = await prepared_for(monkeypatch, codex, 700)
+    # The reset dropped the thread, so the adapter starts a fresh one for this turn.
+    codex._seeds.thread_started(SESSION, "t1", instructions_tools_tokens=1, first_input_tokens=1)
     codex._seeds.turn_submitted(SESSION, "t1")
     assert unsent > 0
     [warning] = lines(caplog, "compacts at any occupancy")

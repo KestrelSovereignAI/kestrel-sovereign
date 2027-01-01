@@ -1332,7 +1332,7 @@ class ContextManager:
         # thread gets it all.
         window_known = not window_is_estimated and self.counter.resolved_context_limit() is not None
         history_plan = None if not window_known else history_plan_signal(
-            history, assembly.formatted_history, omitted_at_load=omitted_at_load,
+            history, assembly.formatted_history,
             load_cut=load_cut,
             history_tokens=history_tokens, history_allocation=budget.history,
             pinned_summary_from_history=(

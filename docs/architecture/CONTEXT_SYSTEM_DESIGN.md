@@ -525,16 +525,20 @@ its last compaction summary or to its start, bounded by the recorded plan's
 history allocation in tokens rather than by the 50-row window ordinary turns
 read (#4852): it widens until it holds the session and stops when the rows
 read spend that allocation, and a read that stops there is cut. The turn that
-seeds the fresh thread reads the same way, through the same bound, which the
-adapter keeps with the reseed marker until a turn reaches that thread; every
-other turn reads the row window.
+seeds the fresh thread reads the same way, through the same bound. Nothing was
+compacted, so while that reset stands a drop of the session's thread between
+turns (a Stop, a poisoned or refused turn) makes the next turn read the same
+way too, bounded by the session's latest plan. Kestrel does not predict a
+turn's route, so that turn reads this way whichever provider serves it, and
+recording its plan spends the read; every other turn reads the row window.
 When the seed fits under the threshold and would hold the whole session
 history, Kestrel resets the thread alone and stores nothing. The history is
 whole only when the read was not cut at the allocation, no row is over the
 per-message cap, the planner's recorded plan for the thread's latest turn
 ([`HistoryPlanSignal`](../../kestrel_sovereign/agent/context_stages.py)) kept
-every row as that turn's prompt was sent, and the whole history, the pinned
-summary and the incoming message fit the smaller of that plan's history
+every row it loaded as that turn's prompt was sent (a row settled away where a
+cut read opens belongs to the cut, not to the plan), and the whole history,
+the pinned summary and the incoming message fit the smaller of that plan's history
 allocation and the one the reseed turn will plan with. The second is sized by
 the planner's own budget at the current row count, because the history share
 steps down at 10 and 30 rows; a check that fails only against it is logged as
@@ -550,12 +554,12 @@ Two rules stop a reset without compaction from repeating: a thread that is
 back at the threshold within four turns of one compacts without a new
 estimate, and a reseed turn whose read was cut, or that did not send every
 loaded row whole (in its plan or in the prompt prepared for Codex), compacts
-at the next turn at any occupancy. The adapter keeps these facts per
-session in
+at the next turn at any occupancy. The second rule holds for every fresh
+thread seeded while the reset stands, not only the first. A changed thread
+configuration replaces the thread during a turn that has already read the row
+window; if that window left out part of the session, the next turn compacts.
+The adapter keeps these facts per session in
 [`llm/codex_thread_seed.py`](../../kestrel_sovereign/llm/codex_thread_seed.py).
-A thread the adapter itself replaces after the reseed turn (a changed thread
-configuration, a poisoned turn) is seeded by an ordinary turn, from the row
-window.
 
 See the adapter modules in [`kestrel_sovereign/llm/`](../../kestrel_sovereign/llm/)
 and the routing contract in

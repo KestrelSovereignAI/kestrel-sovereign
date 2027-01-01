@@ -564,12 +564,14 @@ class HistoryPlanSignal:
     reserve it was built with, so a later check can size another count's
     allocation with the same budget (rv-4800-4).
 
-    ``load_cut`` says the load itself left out older rows of the session. It
-    is not a dropped row: an ordinary turn reads only its newest rows, and
-    ``dropped_rows`` and ``kept_every_row`` speak for the rows it loaded. A
-    turn that seeds a thread reset without compaction reads the whole session
-    back to its last compaction summary, and a cut there means the fresh
-    thread lacks part of it (#4852).
+    ``load_cut`` says the load itself left out older rows of the session,
+    including any it settled away where the history opens after the cut
+    (``settle_opening``). Those are not dropped rows: an ordinary turn reads
+    only its newest rows, and ``dropped_rows`` and ``kept_every_row`` speak for
+    the rows the plan left out of what the load kept. A turn that seeds a
+    thread reset without compaction reads the whole session back to its last
+    compaction summary, and a cut there means the fresh thread lacks part of
+    it (#4852).
     """
 
     dropped_rows: int
@@ -625,7 +627,6 @@ def history_plan_signal(
     loaded: List[Dict[str, Any]],
     formatted: List[Dict[str, Any]],
     *,
-    omitted_at_load: int,
     load_cut: bool,
     history_tokens: int,
     history_allocation: int,
@@ -635,9 +636,13 @@ def history_plan_signal(
     tools_tokens: int,
     budget_model: str,
 ) -> HistoryPlanSignal:
-    """The signal for a plan that fitted ``loaded`` into ``formatted``."""
+    """The signal for a plan that fitted ``loaded`` into ``formatted``.
+
+    ``loaded`` is the history once its opening is settled: a row settled away
+    there went with the cut the load made, and ``load_cut`` records it.
+    """
     return HistoryPlanSignal(
-        dropped_rows=omitted_at_load + rows_not_sent_whole(loaded, formatted),
+        dropped_rows=rows_not_sent_whole(loaded, formatted),
         history_tokens=history_tokens,
         history_allocation=history_allocation,
         pinned_summary_from_history=pinned_summary_from_history,

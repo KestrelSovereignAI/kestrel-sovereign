@@ -8993,7 +8993,9 @@ Expected Duration: {expected_duration}
         history and fit under the threshold (#4800, ``agent/codex_reseed``):
 
         * a reseed turn whose plan did not keep every loaded row compacts at
-          the next turn, at any occupancy and without an estimate;
+          the next turn, at any occupancy and without an estimate, and so does
+          a later turn that seeds a thread the adapter replaced while the
+          reset stands (#4852);
         * a thread that is back at the threshold within
           ``RESEED_GUARD_TURNS`` turns of a reset without compaction
           compacts without an estimate, so the two cannot alternate;
@@ -9156,7 +9158,11 @@ Expected Duration: {expected_duration}
         thread reads the whole session back to its last compaction summary,
         bounded by the allocation of the plan the reset was decided with, as
         the pre-turn estimate read it: one loader and one counter (rv-4800-1
-        Q1.1). Every other turn reads the ordinary row window, and gets None.
+        Q1.1). While that reset stands, so does the turn after a drop of the
+        session's thread, bounded by the session's latest plan. The route is
+        not predicted, so the turn reads this way whichever provider serves
+        it, and recording its plan spends the read. Every other turn reads the
+        ordinary row window, and gets None.
         """
         if not session_id:
             return None

@@ -120,23 +120,32 @@ async def test_the_bound_is_the_plans_allocation_before_the_pin_counted_for_its_
 # --- What the issue asks for, on the real planner and storage -------------------
 
 
+@pytest.mark.parametrize("length, opening", [(LONG_SESSION, "user"),
+                                              (LONG_SESSION + 1, "assistant")])
 async def test_a_session_longer_than_the_row_window_that_fits_resets_alone(
-    tmp_path, monkeypatch, caplog,
+    tmp_path, monkeypatch, caplog, length, opening,
 ):
-    """More than 50 short rows, no compaction summary, tokens inside the allocation."""
+    """More than 50 short rows, no compaction summary, tokens inside the allocation.
+
+    Whatever row the ordinary turn's window opens on: a reply it settles away
+    there is where its load was cut, not a row the allocation dropped.
+    """
     caplog.set_level(logging.INFO)
     async with booted(tmp_path / "kestrel.db", SESSION) as chat:
         planner_window(monkeypatch, chat, SMALL_BUDGET)
-        await store_rows(chat, LONG_SESSION, SHORT_ROW)
+        await store_rows(chat, length, SHORT_ROW)
+        window = await load_context_history(
+            chat.privacy_agent.get_conversation_history, session_id=SESSION)
         await chat.plan(FOLLOW_UP)
         plan = chat.built.history_plan
         compactions, logged = await reseed_check(chat, plan, caplog)
+    assert window[0]["role"] == opening, "control: where the row window opens"
     assert plan.message_count == CONTEXT_HISTORY_LIMIT and plan.load_cut, (
         "control: the ordinary turn read the row window")
     assert plan.kept_every_row
     assert compactions == [], logged
     [line] = [text for text in logged if "reset the thread without compacting" in text]
-    assert f"in {LONG_SESSION} rows" in line
+    assert f"in {length} rows" in line
     assert line.endswith("reason: the reseed fits under the threshold")
 
 
@@ -247,7 +256,14 @@ async def test_the_turn_that_seeds_the_reset_thread_sends_the_whole_session(
         fresh, seeded = await codex_turn(chat, agent, codex, FOLLOW_UP)
         state = codex.thread_seed_state(SESSION)
         later = KestrelAgent._codex_reseed_history_bound(agent, SESSION)
+        # A Stop after Codex accepted the seeding turn drops that thread (review P1).
+        codex._drop_session_thread(SESSION)
+        codex._client._events = usage_turn(25_000)
+        after_stop, _ = await codex_turn(chat, agent, codex, "Synthetic depot question three.")
+        after_state = codex.thread_seed_state(SESSION)
     opening = "\n0: synthetic"  # the oldest stored row, as a fresh thread is sent it
+    assert opening in after_stop, "the thread after the Stop is seeded whole too"
+    assert after_state.forced_compaction is None and after_state.reseed_history_plan is None
     assert "Synthetic depot question one." in first and opening not in first, (
         "control: an ordinary fresh thread is seeded from the row window")
     assert f"in {LONG_SESSION + 4} rows" in line
@@ -265,24 +281,90 @@ def reset_alone() -> CodexAdapter:
     return codex
 
 
-def test_the_seeding_read_lasts_until_a_turn_reaches_the_fresh_thread():
+def test_the_seeding_read_is_spent_by_the_next_turn_and_armed_again_by_a_drop():
     codex = reset_alone()
     assert codex.thread_seed_state(SESSION).reseed_history_plan is FITTING_PLAN
-    # A thread started and dropped before Codex accepted its turn is still unseeded.
+    codex.note_history_plan(SESSION, FITTING_PLAN)  # the seeding turn has read
+    assert codex.thread_seed_state(SESSION).reseed_history_plan is None
+    # Codex refused the turn's first submission: its fresh thread holds nothing.
     codex._session_threads[SESSION] = ("t2", "fp")
     codex._seeds.thread_started(
         SESSION, "t2", instructions_tools_tokens=1, first_input_tokens=1)
     codex._drop_session_thread(SESSION)
     assert codex.thread_seed_state(SESSION).reseed_history_plan is FITTING_PLAN
-    codex._session_threads[SESSION] = ("t3", "fp")
-    codex.note_history_plan(SESSION, FITTING_PLAN)
-    codex._seeds.turn_submitted(SESSION, "t3")
+    seeding_turn(codex, "t3", FITTING_PLAN)
     assert codex.thread_seed_state(SESSION).reseed_history_plan is None
+
+
+def seeding_turn(codex: CodexAdapter, thread_id: str, plan) -> None:
+    """A turn that starts thread ``thread_id`` and that Codex accepts, as the adapter records it."""
+    codex.note_history_plan(SESSION, plan)
+    codex._session_threads[SESSION] = (thread_id, "fp")
+    codex._seeds.thread_started(
+        SESSION, thread_id, instructions_tools_tokens=1, first_input_tokens=1)
+    codex._seeds.turn_submitted(SESSION, thread_id)
+
+
+LATER_PLAN = plan_signal(history_allocation=50_000, message_count=74)
+
+
+def test_a_thread_dropped_after_its_seeding_turn_is_seeded_whole_again():
+    """A Stop or an idle timeout after Codex accepted the seeding turn (review P1).
+
+    Nothing was compacted, so the next fresh thread needs the whole session
+    too, bounded by the latest plan the session recorded.
+    """
+    codex = reset_alone()
+    seeding_turn(codex, "t2", LATER_PLAN)
+    assert codex.thread_seed_state(SESSION).reseed_history_plan is None
+    codex._drop_session_thread(SESSION)
+    assert codex.thread_seed_state(SESSION).reseed_history_plan is LATER_PLAN
+
+
+def test_a_turn_served_by_another_provider_spends_the_seeding_read():
+    """The route is not predicted, so the turn after the reset reads whole
+    whatever serves it, and only that turn (review P2)."""
+    codex = reset_alone()
+    codex.note_history_plan(SESSION, FITTING_PLAN)  # noted, never sent to Codex
+    assert codex.thread_seed_state(SESSION).reseed_history_plan is None
+    codex.note_history_plan(SESSION, FITTING_PLAN)
+    assert codex.thread_seed_state(SESSION).reseed_history_plan is None
+
+
+def test_an_ordinary_session_whose_thread_drops_keeps_the_row_window():
+    codex = codex_at(50)
+    codex._drop_session_thread(SESSION)
+    assert codex.thread_seed_state(SESSION).reseed_history_plan is None
+
+
+def test_a_thread_replaced_during_a_later_turn_compacts_when_its_seed_was_cut(caplog):
+    """A changed thread configuration replaces the thread after the turn read
+    its history, so that turn seeds it from the row window. Until a compaction,
+    a fresh thread that lacks part of the session is caught as the first one is."""
+    codex = reset_alone()
+    seeding_turn(codex, "t2", FITTING_PLAN)
+    codex.note_history_plan(SESSION, plan_signal(load_cut=True))
+    codex._seeds.turn_submitted(SESSION, "t2")  # the same thread: it seeds nothing
+    assert codex.thread_seed_state(SESSION).forced_compaction is None
+    # The next turn reads the row window; then _ensure_thread replaces the thread.
+    assert codex.thread_seed_state(SESSION).reseed_history_plan is None
+    codex.note_history_plan(SESSION, plan_signal(load_cut=True))
+    codex._drop_session_thread(SESSION)
+    codex._session_threads[SESSION] = ("t3", "fp2")
+    codex._seeds.thread_started(SESSION, "t3", instructions_tools_tokens=1, first_input_tokens=1)
+    assert codex.thread_seed_state(SESSION).reseed_history_plan is None, (
+        "the thread this turn started is the one it seeds")
+    codex._seeds.turn_submitted(SESSION, "t3")
+    state = codex.thread_seed_state(SESSION)
+    assert state.reseed_turns == 3
+    assert state.forced_compaction == "the reseed turn's history load was cut"
 
 
 def test_a_reset_after_compaction_leaves_the_row_window():
     codex = reset_alone()
     codex.reset_thread(SESSION)
+    assert codex.thread_seed_state(SESSION).reseed_history_plan is None
+    codex._drop_session_thread(SESSION)
     assert codex.thread_seed_state(SESSION).reseed_history_plan is None
 
 
