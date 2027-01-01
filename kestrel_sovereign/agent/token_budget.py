@@ -442,6 +442,9 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
         if self._estimated_payload_floor:
             self.context_limit = max(self.context_limit, self._estimated_payload_floor + self.response_reserve)
         super()._compute_allocations()
+        # Each section's share before the floor and the external reserve
+        # trim it. ``restore_share`` gives a section back what they took.
+        self._shares = {name: alloc.budget for name, alloc in self.allocations.items()}
         available = self.total_budget
         if self._mandatory_system_tokens > available:
             raise DegradedModeError(
@@ -688,6 +691,39 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
         self.allocations[target].budget -= tokens
         self.allocations[source].budget += from_source
         self._elastic_pool += tokens - from_source
+
+    def restore_share(self, target: str, spare: int, *, source: str) -> int:
+        """Give ``target`` back what the floor and the external reserve took from its share.
+
+        The mandatory floor and the tool reserve trim the lowest-priority
+        sections first, whatever the higher ones need (#4802). ``spare`` is
+        what the caller measured that ``source`` will not use: released slack
+        and the unneeded part of ``source``'s own budget. :meth:`fund` pays
+        from it, slack first. ``target`` never gets more than its share.
+
+        Returns the part ``source`` paid, which a record of ``source``'s
+        allocation before the loan needs.
+
+        Raises:
+            ValueError: If the part of ``spare`` that ``target`` takes is
+                more than released slack and ``source``'s remaining budget
+                hold together (caller bug).
+        """
+        missing = max(0, self._shares[target] - self.allocations[target].remaining)
+        tokens = min(missing, max(0, spare))
+        if not tokens:
+            return 0
+        from_source = self.fund(target, tokens, source=source)
+        if from_source is None:
+            raise ValueError(
+                f"{spare} spare tokens exceed the elastic pool ({self._elastic_pool}) "
+                f"and {source}'s remaining budget ({self.allocations[source].remaining})"
+            )
+        logger.debug(
+            "%s restored %d tokens of its share (%d from %s, pool now %d)",
+            target, tokens, from_source, source, self._elastic_pool,
+        )
+        return from_source
 
     def effective_budget(self, source: str) -> int:
         """Spend-ceiling for ``source`` including the elastic pool.

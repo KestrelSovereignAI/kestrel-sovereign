@@ -41,7 +41,7 @@ from kestrel_sovereign.agent.pinned_summary import (
 )
 from kestrel_sovereign.agent.streaming import TurnPrompt
 from kestrel_sovereign.agent.system_prompt_assembler import PromptPreamble
-from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE, create_budget
+from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE, ElasticTokenBudget, create_budget
 from kestrel_sovereign.agent.token_counter import _discovered_context_limits, get_token_counter
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.features.memory.feature import MemoryFeature
@@ -750,8 +750,8 @@ async def add_messages(chat, texts) -> None:
 async def test_a_full_slot_takes_nothing_from_live_recall(chat, monkeypatch, system_share, messages):
     """Recall is offered the same tokens with the slot as without it.
 
-    From a system share of 0.35 on that is little or nothing in both cases.
-    The slot is not the cause, and must not make it worse.
+    That is its whole share: what the system text took from it, the history
+    and the slot give back out of what they do not use (#4802).
     """
     offered = []
     real = chat.manager.memory_manager.retrieve_memories
@@ -773,7 +773,7 @@ async def test_a_full_slot_takes_nothing_from_live_recall(chat, monkeypatch, sys
     monkeypatch.setattr(planner, "PINNED_SUMMARY_SHARE", 0.0)
     assert (await chat.plan(question(1))).pinned_summary is None
     assert beside == offered[0]
-    assert beside > 1_500 or system_share >= 0.35
+    assert beside == create_budget(chat.manager.model, messages, elastic=True).memories
 
 
 async def test_a_fact_the_cut_removed_is_found_by_search(chat):
@@ -893,7 +893,19 @@ async def test_the_latest_exchange_is_never_pruned_to_pay_for_the_slot(
         return
     assert "The pinned summary did not fit the context budget" in assembly.warnings
     assert assembly.messages == without
-    assert planned.budget_summary == chat.built.budget_summary
+    assert planned.history_plan == chat.built.history_plan
+    # Recall runs while the slot still holds its budget, so it is lent only
+    # what the history and the slot leave (#4802). Lent nothing, the plan that
+    # gave the slot back is the plan without one.
+    lent = planned.budget_summary["allocations"]["memories"]["budget"]
+    assert lent <= chat.built.budget_summary["allocations"]["memories"]["budget"]
+    monkeypatch.setattr(ElasticTokenBudget, "restore_share", lambda *_args, **_kwargs: 0)
+    budgets = []
+    for share in (PINNED_SUMMARY_SHARE, 0.0):
+        monkeypatch.setattr(planner, "PINNED_SUMMARY_SHARE", share)
+        await chat.plan(FOLLOW_UP)
+        budgets.append(chat.built.budget_summary)
+    assert budgets[0] == budgets[1]
 
 
 #: What is planned of a large latest exchange: the summary (S), the question (q) and

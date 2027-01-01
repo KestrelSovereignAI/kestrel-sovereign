@@ -8,6 +8,7 @@ Tests the memory manager's orchestration of:
 - Hierarchical compaction
 """
 import html
+import logging
 import re
 
 import pytest
@@ -15,7 +16,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from typing import List, Dict, Any
 
-from kestrel_sovereign.agent.memory_manager import MemoryManager
+from kestrel_sovereign.agent.memory_manager import MemoryManager, RetrievedMemoryBlock
 from kestrel_sovereign.storage.memory_retriever import EXTRA_PLACE
 
 
@@ -637,6 +638,43 @@ class TestRetrieveMemories:
             limit=5,
             read_only=True,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_tokens", [0, 100])
+    async def test_rows_found_that_none_fit_are_counted(self, caplog, max_tokens):
+        """#4802: rows that are too large are not "no relevant memories"."""
+        memory_retriever = AsyncMock()
+        memory_retriever.retrieve.return_value = [
+            {"id": 31, "content": "x" * 200, "metadata": {}, "created_at": "unknown"},
+            {"id": 32, "content": "y" * 200, "metadata": {}, "created_at": "unknown"},
+        ]
+        counter = MagicMock()
+        counter.count.side_effect = len
+        mm = MemoryManager(MagicMock(), memory_retriever=memory_retriever)
+
+        with caplog.at_level(logging.WARNING, logger="kestrel_sovereign.agent.memory_manager"):
+            details = await mm.retrieve_memories(
+                "query", max_tokens, counter, read_only=True, return_details=True)
+
+        assert details == RetrievedMemoryBlock(text="", message_ids=(), left_out=2)
+        assert f"found 2 rows, and none fit its {max_tokens}-token budget" in caplog.text
+        assert await mm.retrieve_memories("query", max_tokens, counter) is None
+        memory_retriever.record_accesses.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_rows_left_out_beside_shown_ones_are_counted(self):
+        memory_retriever = AsyncMock()
+        memory_retriever.retrieve.return_value = [
+            {"id": 41, "content": "fits", "metadata": {}, "created_at": "unknown"},
+            {"id": 42, "content": "x" * 200, "metadata": {}, "created_at": "unknown"},
+        ]
+        counter = MagicMock()
+        counter.count.side_effect = len
+
+        details = await MemoryManager(MagicMock(), memory_retriever=memory_retriever).retrieve_memories(
+            "query", 220, counter, read_only=True, return_details=True)
+
+        assert (details.message_ids, details.left_out) == ((41,), 1)
 
     @pytest.mark.asyncio
     async def test_default_path_records_only_ids_that_fit(self):
@@ -1382,7 +1420,8 @@ class TestOrdinaryMemoriesBesideASummary:
         budget = await self._room_for({**self._summary(), "metadata": {}})
 
         assert (await self._block(budget, self._summary())).message_ids == (self.SUMMARY_ID,)
-        assert await self._block(budget - 1, self._summary()) is None
+        assert await self._block(budget - 1, self._summary()) == RetrievedMemoryBlock(
+            text="", message_ids=(), left_out=1)
 
     @pytest.mark.asyncio
     async def test_the_clip_of_a_pinned_summary_is_no_ordinary_memory(self):

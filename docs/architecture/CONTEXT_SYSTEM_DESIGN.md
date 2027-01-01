@@ -133,6 +133,20 @@ finalized below its allocation, its slack becomes available to later sections.
 In the current production order, history is finalized after retrieval and can
 use the slack left by all earlier sections.
 
+The reductions that fund the mandatory floor and the tool schemas take the
+memories slice before the history slice, whatever the history needs. So
+before memory retrieval runs, the planner gives recall back what they took
+from its share, out of what the history and the pinned summary will not use:
+released slack first, then the rest of the history slice. It measures the
+history as the history stage sends it. A history that fits its slice can
+lend down to its own size, which keeps the lumpy anchor at the start. A
+history the anchor cuts lends none of its slice, so the anchor does not
+move. Either way the amount does not depend on what retrieval returns, and
+the history plan reports the history allocation from before the loan.
+Recall never gets more than its share, so a large memories block cannot push
+history out. Room for the `<retrieved_context>` wrapper stays unspent. RAG
+and episodes get nothing back.
+
 The separately configured system-prompt byte budget applies while bootstrap,
 state/doctrine, per-turn addendum, reflection, and episode material is
 assembled. Priority-aware truncation and append guards keep lower-priority
@@ -233,7 +247,10 @@ Production applies these gates:
   (`0.3` and `0.2` by default).
 - RAG chunks must satisfy the configured RAG score floor (`0.5` by default).
 - The elastic section must still have capacity. A section is omitted when its
-  formatted insertion cannot fit.
+  formatted insertion cannot fit. When recall found rows and none fit what it
+  was offered, the memories section says how many it found and what it was
+  offered, and the memory manager logs a warning. "No relevant memories" means
+  that it found none.
 - Retrieval failures are recorded as warnings and do not replace canonical
   history.
 

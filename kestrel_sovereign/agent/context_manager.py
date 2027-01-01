@@ -55,6 +55,7 @@ from .context_stages import (
     history_plan_signal,
     latest_exchange,
     loaded_without_user,
+    lumpy_history_tokens,
     microcompact_tool_results,
     opens_exchange,
     partial_tool_exchange,
@@ -64,7 +65,7 @@ from .context_stages import (
     warn_history_without_user_dropped,
 )
 from .token_counter import _MODEL_FOR_BUDGET, TokenCounter, get_token_counter
-from .token_budget import TokenBudget, create_budget, DegradedModeError
+from .token_budget import ElasticTokenBudget, TokenBudget, create_budget, DegradedModeError
 from .system_prompt_assembler import (
     MandatorySystemPromptBudgetError,
     PromptPreamble,
@@ -1018,8 +1019,7 @@ class ContextManager:
 
         # The summary pinned for this session, on every turn that has one. It
         # is paid from slack that earlier sections released, then from the
-        # history slice, so recall has the same slice as without it.
-        recall_slice = budget.memories
+        # history slice, so recall keeps the same slice as without it.
         pin_session, recorded_pin = await self._recorded_pin(
             session_id, assembly, include_memories=include_memories)
         pinned_id = await self._load_pinned_summary(
@@ -1044,10 +1044,24 @@ class ContextManager:
         )
         memory_result: Optional[SectionResult] = None
         estimated_rows = assembly.sent_row_ids  # Only the pinned one so far.
+        recall_beside_history = measure_expensive_sections and bool(
+            include_memories and self.memory_retriever
+            and not (trivial_turn or defer_history_budget))
+        # A large floor or tool reserve trims recall before history, whatever
+        # history needs. Recall gets that part of its share back out of what
+        # the history and the slot leave, and never more than its share
+        # (#4802). The wrapper stays unspent, so a full block cannot push
+        # history out at the end. The history plan reports the slice before
+        # this loan.
+        lent_by_history = budget.restore_share(
+            "memories",
+            self._history_spare(budget, history) - self.RECALL_WRAPPER_TOKENS,
+            source="history",
+        ) if recall_beside_history else 0
+        # What is left, not the slice: the pin's cost is in both.
+        recall_slice = budget.allocations["memories"].remaining
         if measure_expensive_sections:
-            if include_memories and self.memory_retriever and not (
-                trivial_turn or defer_history_budget
-            ):
+            if recall_beside_history:
                 estimated_rows = self._estimate_sent_rows(
                     assembly, budget, history, query=query,
                     reserved_tokens=tools_tokens + recall_slice + budget.rag)
@@ -1274,7 +1288,7 @@ class ContextManager:
         window_known = not window_is_estimated and self.counter.resolved_context_limit() is not None
         history_plan = None if not window_known else history_plan_signal(
             history, assembly.formatted_history, omitted_at_load=omitted_at_load,
-            history_tokens=history_tokens, history_allocation=budget.history,
+            history_tokens=history_tokens, history_allocation=budget.history + lent_by_history,
             pinned_summary_from_history=(
                 assembly.pinned_summary.from_history
                 if assembly.pinned_summary is not None else 0),
@@ -2095,6 +2109,7 @@ class ContextManager:
         measure_expensive_sections: bool,
     ) -> ContextSectionPlan:
         """The plan's record of what became of the memories block."""
+        wired = {"wired": self.memory_retriever is not None}
         if result is not None and result.committed:
             return ContextSectionPlan(
                 name="memories",
@@ -2109,7 +2124,7 @@ class ContextManager:
                     "elastic_budget_gate",
                 ),
                 raw_tokens=result.tokens,
-                details={"wired": self.memory_retriever is not None},
+                details={**wired, **result.metadata},
             )
         if not include_memories or trivial_turn:
             return ContextSectionPlan(
@@ -2125,7 +2140,7 @@ class ContextManager:
                     if trivial_turn
                     else "memory inclusion disabled"
                 ),
-                details={"wired": self.memory_retriever is not None},
+                details=wired,
             )
         if not measure_expensive_sections:
             return ContextSectionPlan(
@@ -2137,7 +2152,24 @@ class ContextManager:
                 items=None,
                 provenance=("measurement_policy",),
                 reason="not acquired on the cheap status path",
-                details={"wired": self.memory_retriever is not None},
+                details=wired,
+            )
+        if result is not None and not result.warning and result.dynamic_block is None:
+            left_out, offered = (
+                result.metadata["left_out_for_size"], result.metadata["offered_tokens"])
+            return ContextSectionPlan(
+                name="memories",
+                destination=SectionDestination.DYNAMIC,
+                status=SectionStatus.EXCLUDED,
+                tokens=0,
+                budget=budget.memories,
+                items=0,
+                provenance=("memory_retriever", "elastic_budget_gate"),
+                reason=(
+                    f"{left_out} relevant {'memory' if left_out == 1 else 'memories'} "
+                    f"found, and none fit the {offered}-token recall budget"
+                ),
+                details={**wired, **result.metadata},
             )
         if result is not None and not result.warning:
             return ContextSectionPlan(
@@ -2150,7 +2182,7 @@ class ContextManager:
                 provenance=("memory_retriever", "elastic_budget_gate"),
                 reason="memory block did not fit the elastic budget",
                 raw_tokens=result.tokens,
-                details={"wired": self.memory_retriever is not None},
+                details=wired,
             )
         if result is not None and result.warning:
             return ContextSectionPlan(
@@ -2162,7 +2194,7 @@ class ContextManager:
                 items=None,
                 provenance=("memory_retriever",),
                 reason=result.warning,
-                details={"wired": self.memory_retriever is not None},
+                details=wired,
             )
         return ContextSectionPlan(
             name="memories",
@@ -2177,7 +2209,7 @@ class ContextManager:
                 if self.memory_retriever is None
                 else "no relevant memories"
             ),
-            details={"wired": self.memory_retriever is not None},
+            details=wired,
         )
 
     async def _produce_memories(
@@ -2232,15 +2264,25 @@ class ContextManager:
         from kestrel_sovereign.agent.memory_manager import RetrievedMemoryBlock
 
         is_block = isinstance(memories, RetrievedMemoryBlock)
+        if is_block and not memories.text:
+            # Rows were found, and none fit: nothing to insert, and a reason
+            # that is not "no relevant memories" (#4802).
+            return SectionResult(
+                name="memories", destination=SectionDestination.DYNAMIC,
+                metadata={"left_out_for_size": memories.left_out, "offered_tokens": max_tokens},
+            )
         memory_text = memories.text if is_block else memories
         # Canonical typed result for memory bytes/counting/provenance.
-        return build_memory_section(
+        result = build_memory_section(
             memory_text,
             self.counter.count,
             message_ids=tuple(memories.message_ids) if is_block else (),
             summary_rows=memories.summary_rows if is_block else (),
             is_memory_block=is_block,
         )
+        if is_block and memories.left_out:
+            result.metadata = {"left_out_for_size": memories.left_out}
+        return result
 
     async def _produce_rag(
         self,
@@ -2303,6 +2345,8 @@ class ContextManager:
         if result.warning:
             assembly.warnings.append(result.warning)
             return
+        if result.dynamic_block is None:
+            return  # Found, but nothing fit what it was offered.
         if budget.can_fit(result.name, result.tokens):
             budget.use(result.name, result.tokens)
             assembly.dynamic_blocks.append(result.dynamic_block)
@@ -2555,12 +2599,14 @@ class ContextManager:
             return again
         # Check the proposed wrapped block before changing the recorded
         # allocation. The live message and fitted pair still need their room.
+        # Rows that were found and did not fit leave no block to insert.
+        shown = again if again is not None and again.dynamic_block is not None else None
         trial = copy(assembly)
         trial.dynamic_blocks = list(assembly.dynamic_blocks)
         if replaces:
             trial.dynamic_blocks.remove(first.dynamic_block)
-        if again is not None:
-            trial.dynamic_blocks.insert(0, again.dynamic_block)
+        if shown is not None:
+            trial.dynamic_blocks.insert(0, shown.dynamic_block)
             if measure is not None and measure(trial) > budget.total_budget:
                 return first
 
@@ -2570,11 +2616,11 @@ class ContextManager:
             assembly.memory_count = 0
             allocation.used -= first.tokens
             allocation.items -= 1
-        if again is not None:
-            assembly.memory_count = again.items
-            allocation.used += again.tokens
+        if shown is not None:
+            assembly.memory_count = shown.items
+            allocation.used += shown.tokens
             allocation.items += 1
-            again.committed = True
+            shown.committed = True
         return again
 
     def _final_prune_to_payload_budget(
@@ -3245,10 +3291,35 @@ class ContextManager:
             history,
             max_tokens,
             prune_target_frac=self.PRUNE_TARGET_FRAC,
-            count_msg_tokens=lambda m: self.counter.count(
-                self._emit_content_for_msg(m)
-            ),
+            count_msg_tokens=self._anchor_count,
         )
+
+    def _anchor_count(self, message: Dict[str, Any]) -> int:
+        """One message as :meth:`_lumpy_anchor` counts it, overhead aside."""
+        return self.counter.count(self._emit_content_for_msg(message))
+
+    def _history_spare(self, budget: ElasticTokenBudget, history: List[Dict[str, Any]]) -> int:
+        """The history slice and released slack that the history stage will not use (#4802).
+
+        Measured as :meth:`_apply_history` sends ``history``: anchored against
+        ``budget.history``, then formatted. A history the anchor cuts keeps its
+        whole slice, since a smaller one would move the anchor; only the slack
+        it does not need is spare. One it sends whole can spare the rest of its
+        slice as well, down to what the anchor counts, so the anchor stays at 0.
+        Nothing here depends on what recall returns.
+        """
+        ceiling = budget.history
+        anchor = self._lumpy_anchor(history, ceiling)
+        kept = history[anchor:]
+        need = max(
+            self.counter.count_messages(
+                self.context_builder.format_conversation_history(history=kept, max_tokens=None)),
+            lumpy_history_tokens(kept, count_msg_tokens=self._anchor_count),
+        )
+        slice_left = ceiling - need
+        if anchor:
+            slice_left = min(0, slice_left)
+        return max(0, budget.elastic_pool + slice_left)
 
     def _drop_oldest(
         self, history: List[Dict[str, Any]], enough: Callable[[int], bool], *, after_slot: bool,

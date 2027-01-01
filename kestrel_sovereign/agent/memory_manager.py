@@ -157,12 +157,17 @@ class _RecalledRow:
 
 @dataclass(frozen=True)
 class RetrievedMemoryBlock:
-    """Rendered memories plus the rows that were actually rendered."""
+    """Rendered memories plus the rows that were actually rendered.
+
+    An empty ``text`` means rows were found and none of them fit.
+    """
 
     text: str
     message_ids: tuple[int, ...]
     #: ``(row id, session id)`` of each rendered row that is a summary.
     summary_rows: tuple[tuple[int, Optional[str]], ...] = ()
+    #: Rows the retrieval found that did not fit the token budget.
+    left_out: int = 0
 
 
 class MemoryManager:
@@ -284,7 +289,9 @@ class MemoryManager:
                 without scheduling access-count updates.
             return_details: Return the rendered block together with the IDs of
                 rows that fit the token budget. Context assembly uses this to
-                apply rehearsal accounting only after insertion succeeds.
+                apply rehearsal accounting only after insertion succeeds. When
+                rows were found and none fit, the block is empty and counts
+                them, where the plain return is ``None``.
             session_id: Chat session of the turn this retrieval serves, for
                 span attribution only (#2940) — the retriever's answerability
                 judge makes an LLM call, and without a session that call
@@ -462,6 +469,7 @@ class MemoryManager:
                 return kept
 
             rows = [described(mem) for mem in memories]
+            shown_rows: list[_RecalledRow] = []
             kept = kept_beside_a_summary(rows) if any(row.unbounded for row in rows) else []
             for index, row in enumerate(rows, start=1):
                 place = len(parts) - len(header) + 1
@@ -494,13 +502,28 @@ class MemoryManager:
                 if rendered is None:
                     continue
                 parts.append(rendered)
+                shown_rows.append(row)
                 if isinstance(row.message_id, int):
                     rendered_ids.append(row.message_id)
                     if row.summary:
                         summary_rows.append((row.message_id, row.session_id))
 
+            # A clip that does not fit loses nothing: its row has a message
+            # of its own.
+            left_out = sum(1 for row in rows if not row.clip) - sum(
+                1 for row in shown_rows if not row.clip)
             if len(parts) == len(header):
-                return None
+                if not left_out:
+                    return None
+                # Found, not absent: say so, or recall that gets too little
+                # budget passes for recall that has nothing to show (#4802).
+                logger.warning(
+                    "Memory recall found %d rows, and none fit its %d-token budget",
+                    left_out, max_tokens,
+                )
+                return RetrievedMemoryBlock(
+                    text="", message_ids=(), left_out=left_out,
+                ) if return_details else None
 
             parts.append(footer)
             text = "\n".join(parts)
@@ -513,7 +536,7 @@ class MemoryManager:
             if return_details:
                 return RetrievedMemoryBlock(
                     text=text, message_ids=tuple(rendered_ids),
-                    summary_rows=tuple(summary_rows),
+                    summary_rows=tuple(summary_rows), left_out=left_out,
                 )
             return text
 

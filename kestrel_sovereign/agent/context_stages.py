@@ -558,7 +558,9 @@ class HistoryPlanSignal:
     whether a fresh thread seeded from that history would hold all of it, and
     against what allocation. ``history_allocation`` is the ceiling the lumpy
     anchor applied (``budget.history``), after the pinned summary took
-    ``pinned_summary_from_history`` of it. ``message_count`` is the row count
+    ``pinned_summary_from_history`` of it. What recall borrowed of it is
+    counted in: the history did not need that part, and the anchor is where
+    the whole ceiling puts it (#4802). ``message_count`` is the row count
     the budget was sized for, ``budget_model`` the model it was sized for, and
     ``mandatory_system_tokens`` and ``tools_tokens`` the floor and tool
     reserve it was built with, so a later check can size another count's
@@ -876,6 +878,25 @@ def emit_content_for_msg(
     return project_conversation_message(msg, wrap_user_input)[1]
 
 
+def _anchor_message_tokens(
+    history: List[Dict[str, Any]],
+    count_msg_tokens: Callable[[Dict[str, Any]], int],
+) -> List[int]:
+    return [count_msg_tokens(m) + _MESSAGE_OVERHEAD for m in history]
+
+
+def lumpy_history_tokens(
+    history: List[Dict[str, Any]],
+    *,
+    count_msg_tokens: Callable[[Dict[str, Any]], int],
+) -> int:
+    """What :func:`compute_lumpy_anchor` counts ``history`` as.
+
+    A ceiling of at least this keeps the anchor at 0.
+    """
+    return sum(_anchor_message_tokens(history, count_msg_tokens))
+
+
 def compute_lumpy_anchor(
     history: List[Dict[str, Any]],
     max_tokens: int,
@@ -899,7 +920,7 @@ def compute_lumpy_anchor(
     """
     if not history or max_tokens <= 0:
         return 0
-    msg_tokens = [count_msg_tokens(m) + _MESSAGE_OVERHEAD for m in history]
+    msg_tokens = _anchor_message_tokens(history, count_msg_tokens)
     total = sum(msg_tokens)
     if total <= max_tokens:
         return 0
