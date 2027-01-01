@@ -515,6 +515,40 @@ over time, Talon/MCP) uses one substrate:
   (e.g. WhatsApp linked-device credentials) under the standalone agent data
   directory or the explicit hosted runtime namespace described above.
 
+#### Channel capability
+
+The service can include a `channel` object in the initialize response's
+`capabilities`. Core registers the channel in `ChannelFeature` and routes
+`channel.inbound` notifications through the normal inbound path.
+
+| Field | Meaning |
+|---|---|
+| `channel_type` | Required channel name used for registration and routing. |
+| `send_tool` | Tool that accepts `to` and `message` arguments. Required for channels that send. Omit this field for receive-only channels. |
+| `receive_only` | JSON boolean `true` enables receive-only mode. A missing flag, `false`, or a non-boolean value leaves `send_tool` required. |
+| `status_tool` | Optional service status tool name. |
+| `link_tool` | Optional pairing tool name. Defaults to `<channel_type>_link`. |
+
+A receive-only channel appears in `channels_list` and processes inbound
+notifications normally. A send attempt returns a `receive-only channel` error
+without invoking a service tool. Core warns and skips registration when
+`receive_only` is `true` and the `send_tool` field is present, or when neither
+a send tool nor `receive_only: true` is supplied.
+
+This initialize response fragment shows a receive-only email channel.
+
+```json
+{
+  "capabilities": {
+    "channel": {
+      "channel_type": "email",
+      "receive_only": true,
+      "status_tool": "email_status"
+    }
+  }
+}
+```
+
 #### External-ingress transition fence
 
 Some isolated services acknowledge input at an external producer before their

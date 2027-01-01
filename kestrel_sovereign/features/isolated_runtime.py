@@ -52,7 +52,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, NoReturn, Opti
 from uuid import uuid4
 
 import psutil
-from kestrel_sdk.channels import ChannelAdapter
+from kestrel_sdk.channels import ChannelAdapter, DeliveryReceipt, DeliveryStatus
 from kestrel_sdk.isolated_feature import (
     CONFIG_TRANSITION_APPLIED,
     INBOUND_PRODUCER_CAPABILITY,
@@ -13189,16 +13189,21 @@ class ProxyFeature(Feature):
     def _register_channel_bridge(
         self, config: Optional[Dict[str, Any]] = None
     ) -> None:
-        """If the service advertises a channel capability, register a forwarding
-        ``ChannelAdapter`` so the generic channels API works against this
-        isolated feature (otherwise only the feature's own tools + inbound
-        events work, not ``channels_send``/``channels_list``)."""
+        """Register the adapter used for channel discovery, inbound events and sends."""
         channel = self._client_capabilities().get("channel")
         if not isinstance(channel, dict):
             return
         channel_type = channel.get("channel_type")
         send_tool = channel.get("send_tool")
-        if not channel_type or not send_tool:
+        receive_only = channel.get("receive_only") is True
+        if receive_only and "send_tool" in channel:
+            logger.warning(
+                "Isolated feature %s advertised a contradictory channel capability: "
+                "receive_only=true requires omitting send_tool",
+                self.name,
+            )
+            return
+        if not channel_type or (not send_tool and not receive_only):
             logger.warning(
                 "Isolated feature %s advertised an incomplete channel capability: %r",
                 self.name,
@@ -13220,7 +13225,7 @@ class ProxyFeature(Feature):
         adapter = ProxyChannelAdapter(
             self,
             channel_type=str(channel_type),
-            send_tool=str(send_tool),
+            send_tool=None if receive_only else str(send_tool),
             status_tool=channel.get("status_tool"),
             config=self._channel_config(str(channel_type), config),
         )
@@ -17352,8 +17357,6 @@ def _send_outcome(envelope: Dict[str, Any], transport_ok: bool):
     An explicit error/non-OK envelope must NOT be reported as a successful
     delivery just because the JSON-RPC transport itself succeeded.
     """
-    from kestrel_sdk.channels import DeliveryStatus
-
     if not transport_ok:
         return DeliveryStatus.FAILURE
     if "ok" in envelope:
@@ -17381,10 +17384,6 @@ def _delivery_receipt_from_result(channel_type: str, result: Dict[str, Any]):
     The envelope IS the result; a legacy raw return still arrives wrapped as
     ``{success, result}`` and is tolerated below.
     """
-    import uuid as _uuid
-
-    from kestrel_sdk.channels import DeliveryReceipt, DeliveryStatus
-
     result = result if isinstance(result, dict) else {}
     transport_ok = bool(result.get("success", True))
     # Flat envelope (status top-level) is the result itself; tolerate a legacy
@@ -17401,7 +17400,7 @@ def _delivery_receipt_from_result(channel_type: str, result: Dict[str, Any]):
         or data.get("message_id")
         or data.get("id")
         or receipt.get("message_id")
-        or _uuid.uuid4()
+        or uuid4()
     )
     status = _send_outcome(envelope, transport_ok)
     if status is DeliveryStatus.FAILURE:
@@ -17420,9 +17419,10 @@ class ProxyChannelAdapter(ChannelAdapter):
 
     Registered into ``ChannelFeature.registry`` for isolated features that
     advertise a channel capability, so the generic channels API routes through
-    the out-of-venv service. Sends forward to the service's ``send_tool``;
-    inbound flows independently via ``channel.inbound`` events (handled by the
-    proxy's event handler), so ``on_message`` is a no-op here.
+    the out-of-venv service. Outbound sends use the service's ``send_tool``
+    when one is configured. Receive-only adapters return a failed receipt.
+    The proxy handles inbound ``channel.inbound`` events independently of
+    sends, so ``on_message`` is a no-op here.
     """
 
     def __init__(
@@ -17430,7 +17430,7 @@ class ProxyChannelAdapter(ChannelAdapter):
         proxy: "ProxyFeature",
         *,
         channel_type: str,
-        send_tool: str,
+        send_tool: str | None,
         status_tool: Optional[str] = None,
         config: Any = None,
     ):
@@ -17462,8 +17462,15 @@ class ProxyChannelAdapter(ChannelAdapter):
         # event handler, not through an adapter-held callback.
         return None
 
-    async def send_message(self, to: str, content: str, **kwargs):
+    async def send_message(self, to: str, content: str, **kwargs) -> DeliveryReceipt:
         try:
+            if self._send_tool is None:
+                return DeliveryReceipt(
+                    message_id=str(uuid4()),
+                    status=DeliveryStatus.FAILURE,
+                    channel_type=self._channel_type,
+                    error=f"'{self._channel_type}' is a receive-only channel",
+                )
             result = await self._proxy.call_isolated_tool(
                 self._send_tool, {"to": to, "message": content}
             )

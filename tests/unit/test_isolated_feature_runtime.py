@@ -5399,6 +5399,150 @@ async def test_proxy_bridges_channel_capability_into_registry(monkeypatch, tmp_p
     assert "whatsapp" not in channel_feature.registry.adapters
 
 
+@pytest.fixture
+def isolated_email_channel(monkeypatch, tmp_path):
+    from kestrel_sovereign.features.channels.feature import ChannelFeature
+
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+
+    @contextlib.asynccontextmanager
+    async def start(**channel_fields):
+        class EmailClient(FakeIsolatedClient):
+            capabilities = {
+                "channel": {
+                    "channel_type": "email",
+                    "status_tool": "email_status",
+                    **channel_fields,
+                }
+            }
+
+        backend = SQLiteBackend(str(tmp_path / "history.db"))
+        await backend.connect()
+        db = AsyncDatabase(backend)
+        storage = _FakeStorage()
+        storage.db = db
+        agent = SimpleNamespace(
+            did=_TEST_AGENT_DID,
+            storage=storage,
+            storage_path=str(tmp_path / "history.db"),
+            signal_registry=SourceRegistry(),
+            dispatcher=None,
+            features={},
+        )
+        channel = ChannelFeature(agent)
+        agent.features["ChannelFeature"] = channel
+        proxy = ProxyFeature(agent, _cfg_runtime(), client_factory=EmailClient)
+        async with contextlib.AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(db.close)
+            await channel.initialize()
+            cleanup.push_async_callback(channel.shutdown)
+            cleanup.push_async_callback(proxy.shutdown)
+            await proxy.initialize()
+            yield channel, proxy
+
+    return start
+
+
+@pytest.mark.asyncio
+async def test_receive_only_channel_registers_and_lists(isolated_email_channel):
+    async with isolated_email_channel(receive_only=True) as (channel, proxy):
+        registered = channel.registry.get("email")
+        assert registered is not None, "receive-only email adapter was not registered"
+        assert registered is proxy._channel_adapter
+        tool = next(tool for tool in channel.get_tools() if tool.name == "channels_list")
+        assert tool.schema.command_prefix == "!channels list"
+        result = await tool.execute()
+        assert result["status"] == "ok"
+        assert result["data"]["channels"] == [
+            {"channel_type": "email", "is_connected": True, "enabled": True}
+        ]
+    assert channel.registry.get("email") is None
+
+
+@pytest.mark.asyncio
+async def test_receive_only_channel_notification_reaches_history(isolated_email_channel):
+    async with isolated_email_channel(receive_only=True) as (channel, proxy):
+        client = proxy._client
+        await client.event_handler({
+            "type": "channel.inbound",
+            "payload": {
+                "id": "incoming-email-1",
+                "channel_type": "email",
+                "direction": "inbound",
+                "sender": "sender@example.test",
+                "recipient": "mailbox@example.test",
+                "content": "Inbox message",
+            },
+        })
+        # Notification handling queues ingress separately from the SDK callback.
+        await asyncio.wait_for(
+            asyncio.gather(*proxy._event_ingress_tasks), timeout=_HANG_GUARD_SECONDS
+        )
+        history = await channel.channels_history(channel="email")
+        assert history.status is ToolResultStatus.OK, history.error
+        assert history.data["count"] == 1
+        message, = history.data["messages"]
+        assert message["id"] == "incoming-email-1"
+        assert message["direction"] == "inbound"
+        assert message["content"] == "Inbox message"
+        assert message["status"] == "received"
+
+
+@pytest.mark.asyncio
+async def test_receive_only_channel_adapter_returns_failure_without_calling_tool(
+    isolated_email_channel,
+):
+    async with isolated_email_channel(receive_only=True) as (channel, proxy):
+        adapter = channel.registry.get("email")
+        assert adapter is not None, "receive-only email adapter was not registered"
+        receipt = await adapter.send_message(to="sender@example.test", content="hello")
+        assert receipt.status.value == "failure"
+        assert "receive-only channel" in receipt.error
+        assert proxy._client.calls == []
+
+
+@pytest.mark.asyncio
+# All core callers of ChannelAdapter.send_message on a registry adapter.
+@pytest.mark.parametrize("send_caller", ["channels_send"])
+async def test_receive_only_channel_send_caller_surfaces_refusal(
+    isolated_email_channel, send_caller,
+):
+    async with isolated_email_channel(receive_only=True) as (channel, proxy):
+        tool = next(tool for tool in channel.get_tools() if tool.name == send_caller)
+        result = await tool.execute(channel="email", to="sender@example.test", message="hello")
+        assert result["status"] == "error"
+        assert "receive-only channel" in result["error"]
+        assert result["data"]["receipt"]["status"] == "failure"
+        assert proxy._client.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "channel_fields",
+    [{}, {"receive_only": False}, {"receive_only": "true"}, {"receive_only": 1}],
+    ids=["missing", "false", "string", "integer"],
+)
+async def test_channel_without_send_tool_requires_explicit_receive_only(
+    isolated_email_channel, caplog, channel_fields,
+):
+    async with isolated_email_channel(**channel_fields) as (channel, _):
+        assert channel.registry.get("email") is None
+        assert "advertised an incomplete channel capability" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_tool", ["email_send", None], ids=["tool", "null"])
+async def test_receive_only_channel_rejects_send_tool_field(
+    isolated_email_channel, caplog, send_tool,
+):
+    async with isolated_email_channel(receive_only=True, send_tool=send_tool) as (channel, _):
+        assert channel.registry.get("email") is None
+        assert any(
+            "contradictory" in message and "receive_only" in message and "send_tool" in message
+            for message in caplog.messages
+        )
+
+
 @pytest.mark.asyncio
 async def test_replacement_bridge_uses_effective_config_for_outbound_and_inbound_authorization(
     monkeypatch, tmp_path
