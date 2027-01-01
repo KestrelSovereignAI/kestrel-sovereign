@@ -754,9 +754,10 @@ def _pr_checks_cleanup(command: list[str], failure: str, *, run, **kwargs) -> No
 def _pr_checks_worktree(cwd: Path, tree: Path, head_sha: str):
     added = None
     try:
-        # Local post-checkout hooks can repopulate ignored files in a new worktree.
+        # Worktrees can inherit sparse checkout and run local post-checkout hooks.
+        # Materialize every committed path without running those hooks.
         added = _pr_checks_git(
-            cwd, "-c", f"core.hooksPath={tree.parent / 'no-hooks'}",
+            cwd, "-c", "core.sparseCheckout=false", "-c", f"core.hooksPath={tree.parent / 'no-hooks'}",
             "worktree", "add", "--detach", str(tree), head_sha,
         )
         if added.returncode != 0:

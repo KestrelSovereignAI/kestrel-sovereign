@@ -511,6 +511,29 @@ def test_checks_and_tracked_status_use_a_detached_checkout(
         assert ran == [check.command for check in run_tests.PR_CHECKS]
 
 
+def test_a_sparse_caller_gets_a_full_checkout(branch_repo, monkeypatch):
+    repo, _ = branch_repo
+    (repo / "included").mkdir()
+    (repo / "included" / "file.py").write_text("VALUE = 1\n")
+    (repo / "omitted").mkdir()
+    (repo / "omitted" / "file.py").write_text("VALUE = 2\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "add paths for sparse checkout")
+    _git(repo, "sparse-checkout", "set", "included")
+    assert not (repo / "omitted").exists()
+
+    def check(base_sha, runner_temp, postgres, *, cwd):
+        assert (cwd / "included" / "file.py").read_text() == "VALUE = 1\n"
+        assert (cwd / "omitted" / "file.py").read_text() == "VALUE = 2\n"
+        return 0
+
+    monkeypatch.setattr(run_tests, "throwaway_postgres", _fake_postgres)
+    monkeypatch.setattr(run_tests, "run_pr_checks", check)
+    assert run_tests.pr_checks_main(["--pr-checks", "--base", "main"], cwd=repo) == 0
+    assert not (repo / "omitted").exists()
+    assert _git(repo, "sparse-checkout", "list") == "included"
+
+
 def test_a_failed_checkout_leaves_no_registered_worktree(branch_repo, monkeypatch, capsys):
     repo, _ = branch_repo
     original = _git(repo, "worktree", "list", "--porcelain")
