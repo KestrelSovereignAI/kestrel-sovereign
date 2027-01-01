@@ -386,7 +386,9 @@ def _is_holding(
         if image != maintenance:
             raise DeployManagerError(
                 f"revision {revision} runs {image or 'no digest-pinned image'}, not "
-                f"maintenance_image {maintenance}; it is not used as the holding revision"
+                f"maintenance_image {maintenance}; it is not used as the holding revision. "
+                "Container Apps never frees a revision name, so deactivate it and set a "
+                "maintenance_image with another digest, which names another holding revision"
             )
         return True
     if traffic:

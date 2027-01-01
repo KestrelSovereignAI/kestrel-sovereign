@@ -442,7 +442,12 @@ Revisions cannot be deleted in Container Apps, so changing
 still serves (an app never released since, or left held), releases are
 refused as above, so change `maintenance_image` only while an application
 revision serves. Once it is inactive, quiesce treats it like any other
-revision.
+revision. On an app never released, it also means the app is no longer a
+first install: the next release is an upgrade from held, which refuses
+`database = none:first_install` and never runs the first-install migrate.
+A revision with the holding revision's name on another image can only be
+left behind: deactivate it and use a `maintenance_image` with another
+digest.
 
 **Jobs.** `check_job` makes every check `run_job` makes before its intent
 (the job, the image, the pinned secrets, the timeout) and nothing else: no
