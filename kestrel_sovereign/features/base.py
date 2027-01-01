@@ -3106,7 +3106,9 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         the request as its ``cancel_token`` (#4842). The subagent runs as one
         call in its turn's tool batch, which Stop joins rather than cancels,
         so a request that stalls would otherwise hold the stopped turn open
-        until it ended by itself. When the token cancels the request, this
+        until it ended by itself. The adapter is what honours the token; every
+        built-in adapter does, and a request on one that does not runs on
+        until it ends. When the token cancels the request, this
         raises :class:`_SubagentRequestStopped` in place of the
         ``CancelledError``, carrying the calls the request ran inline: those
         ``tool_executor`` answered while it was in flight
