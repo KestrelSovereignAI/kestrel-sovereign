@@ -438,6 +438,37 @@ async def test_a_refusal_before_start_that_raises_settles_not_executed_not_uncon
 
 
 @pytest.mark.asyncio
+async def test_a_refusal_before_start_is_asked_only_once_the_registration_checks_pass(owner):
+    """The check is asked at the last moment before the call starts, after
+    the registration checks: a call whose registration changed is refused
+    for that, and the check is never asked."""
+    turn = await admit(owner)
+    asked, ran = [], []
+
+    def registration_changed():
+        raise ResourceConflict("Original dispatcher registration changed")
+
+    def refusal():
+        asked.append(True)
+        return {"success": False, "error": "Stopped: refused before it started"}
+
+    async def effect():
+        ran.append(True)
+
+    with (
+        bind_tool_effect_turn((turn, None)),
+        pytest.raises(ResourceConflict, match="registration changed"),
+    ):
+        await execute_tool_effect(owner, registration="dispatcher", arguments={},
+            execute=effect, validate_registration=registration_changed,
+            refusal_before_start=refusal)
+    await turn.close()
+    assert asked == [] and ran == []
+    assert await owner.tool_effect_store.database.fetchall(
+        "SELECT state FROM tool_effect_claims") == [("NOT_EXECUTED",)]
+
+
+@pytest.mark.asyncio
 async def test_a_call_its_refusal_before_start_lets_through_runs(owner):
     """A check that refuses nothing (``None``) leaves the call to run and
     settle as it returns."""
