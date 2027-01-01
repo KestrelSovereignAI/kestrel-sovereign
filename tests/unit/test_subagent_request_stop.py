@@ -23,6 +23,7 @@ import contextvars
 import pytest
 import pytest_asyncio
 from kestrel_sdk.llm.adapter import LLMResponse
+from kestrel_sdk.resources import ResourceOutcomeUnknown
 from kestrel_sdk.tools.base import ToolCategory, ToolSchema
 
 from kestrel_sovereign._async_ownership import raise_owned_outcome
@@ -32,6 +33,7 @@ from kestrel_sovereign.features.base import Feature
 from kestrel_sovereign.llm.cancellation import await_or_cancelled
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient
+from kestrel_sovereign.tools.effect_journal import requires_tool_effect_reconciliation
 from tests.utils.native_tool_effects import drive_native
 
 
@@ -130,18 +132,19 @@ async def _until_or_ended(run, condition):
     assert condition(), "the turn ended before its subagent's request stalled"
 
 
-async def _ends_after_stop(run, release):
-    """Assert ``run``, a stopped turn, ends as stopped within 5 s.
+async def _ends_after_stop(run, release, expected=InvocationCancelledError):
+    """Assert ``run``, a stopped turn, ends within 5 s, raising ``expected``.
 
     Waited on with ``asyncio.wait``, which does not cancel ``run``: a turn
     that stays stalled is reported as such, and ``release()`` then ends the
-    stalled request so the test still cleans up.
+    stalled request so the test still cleans up. Returns what ``run`` raised.
     """
     try:
         await asyncio.wait({run}, timeout=5)
         assert run.done(), "the turn was still running 5 s after Stop"
-        with pytest.raises(InvocationCancelledError):
+        with pytest.raises(expected) as raised:
             run.result()
+        return raised.value
     finally:
         release()
         if not run.done():
@@ -415,7 +418,12 @@ class _StalledCodexApp:
                 lambda: handler(params), name="codex-inline-tool-callback",
                 context=contextvars.Context(),
             )
-            self.inline_reply = await callback
+            try:
+                self.inline_reply = await callback
+            except Exception as error:
+                # The real reader answers with a protocol error and returns;
+                # the turn's owner keeps the error as evidence.
+                self.inline_reply = {"protocol_error": repr(error)}
             return {"turn": {"id": "turn-4842"}}
         return {}
 
@@ -431,24 +439,18 @@ class _StalledCodexApp:
         pass
 
 
-@pytest.mark.asyncio
-@pytest.mark.timeout(60)
-async def test_a_stopped_codex_request_lists_the_calls_it_ran_inline(subagent):
-    """On Codex the subagent's tools run inside its model request. When Stop
-    cancels that request, the calls it already ran are in no response; the
-    adapter hands them to the executor as it unwinds, and the Stopped result
-    lists them."""
-    agent, feature = subagent
+async def _stop_a_codex_subagent(agent, feature, invocation_id, results, expected=InvocationCancelledError):
+    """Dispatch ``feature`` on the real Codex adapter, and Stop the turn once
+    its request has run its inline call and gone silent. Returns the app and
+    what the turn raised."""
     adapter = CodexAdapter()
     app = _StalledCodexApp("list_files")
     adapter._client = app
-    invocation_id, results = "turn-4842-codex-inline", {}
-    stalled, tokens = asyncio.Event(), []
+    tokens = []
 
     class _CodexRoute:
         async def generate(self, **kwargs):
             tokens.append(kwargs.get("cancel_token"))
-            stalled.set()
             return await adapter.get_response(
                 client="x", model="auto",
                 messages=[{"role": "user", "content": kwargs["user_prompt"]}],
@@ -461,15 +463,53 @@ async def test_a_stopped_codex_request_lists_the_calls_it_ran_inline(subagent):
         agent, _dispatch_in_tool_batch(agent, feature, results), invocation_id=invocation_id,
     ))
     try:
-        await _until_or_ended(run, lambda: stalled.is_set() and app.inline_reply is not None)
+        await _until_or_ended(run, lambda: app.inline_reply is not None)
         assert agent.cancel_current_request(request_id=invocation_id)
     finally:
-        await _ends_after_stop(run, app.complete_turn)
+        raised = await _ends_after_stop(run, app.complete_turn, expected)
+    assert tokens[0] is not None, "the request carried no cancel token"
+    return app, raised
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_stopped_codex_request_lists_the_calls_it_ran_inline(subagent):
+    """On Codex the subagent's tools run inside its model request. When Stop
+    cancels that request, no response reports the calls it already ran; the
+    inline executor that answered them kept them, and the Stopped result
+    lists them."""
+    agent, feature = subagent
+    results = {}
+
+    app, _ = await _stop_a_codex_subagent(agent, feature, "turn-4842-codex-inline", results)
 
     assert app.inline_reply["success"] is True, app.inline_reply
-    assert tokens[0] is not None, "the request carried no cancel token"
     assert feature._tools[0].ran == 1
     _assert_stopped(
         results["envelope"],
         "The 1 tool call(s) it made, each with what it returned: list_files: returned success.",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_an_unknown_outcome_in_a_stopped_codex_request_is_not_reported_as_a_result(subagent):
+    """Review of #4842: the Codex adapter folds an inline call's unknown
+    outcome into the cancellation it raises when Stop cancels its turn. That
+    cancellation carries reconciliation debt and must propagate; a Stopped
+    result would report the call as an ordinary failure and drop the debt."""
+    agent, feature = subagent
+    results = {}
+
+    async def may_have_committed(**_kwargs):
+        raise ResourceOutcomeUnknown("the listing may have been written")
+
+    feature._tools[0].execute = may_have_committed
+
+    app, raised = await _stop_a_codex_subagent(
+        agent, feature, "turn-4842-codex-unknown", results, expected=BaseException,
+    )
+
+    assert "ResourceOutcomeUnknown" in app.inline_reply.get("protocol_error", ""), app.inline_reply
+    assert "envelope" not in results, results
+    assert requires_tool_effect_reconciliation(raised), repr(raised)

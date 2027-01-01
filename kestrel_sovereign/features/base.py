@@ -2412,7 +2412,17 @@ class Feature(_SdkFeature):
                     answered.append({"name": name, "result": {"success": False, "error": str(error)}})
                     raise
                 require_execution_work(host)
-                answered.append({"name": name, "result": result[1]})
+                # The return passes through unchanged, so read it the way the
+                # adapter that consumes it does: ``(effective_args, result)``,
+                # or the bare result a simpler executor gives.
+                answered.append({
+                    "name": name,
+                    "result": (
+                        result[1]
+                        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], dict)
+                        else result
+                    ),
+                })
                 return result
 
         _exec.answered_calls = answered
@@ -3102,7 +3112,9 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         ``tool_executor`` answered while it was in flight
         (``_make_feature_inline_tool_executor``). A route joins the calls it
         started before its cancellation propagates, so none is missed. The
-        caller returns the Stopped result. Any other cancellation propagates.
+        caller returns the Stopped result. Any other cancellation propagates,
+        and so does one carrying terminal evidence, such as an inline call's
+        unknown outcome: it owes reconciliation a Stopped result would drop.
 
         ``LLMError`` is the base both service failures share. A failed first
         ``generate`` raises ``LLMAllProvidersFailedError`` when every route
@@ -3124,8 +3136,11 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         answered_before = len(answered) if answered is not None else 0
         try:
             response = await send()
-        except asyncio.CancelledError:
-            if not _cancelled_by_turn_stop(stop_requested):
+        except asyncio.CancelledError as cancellation:
+            # A cancellation carrying terminal evidence (an inline call's
+            # unknown outcome, folded in by the Codex route) owes
+            # reconciliation; a Stopped result would drop it.
+            if is_tool_execution_terminal_error(cancellation) or not _cancelled_by_turn_stop(stop_requested):
                 raise
             raise _SubagentRequestStopped(
                 _executed_call_outcomes((answered or [])[answered_before:]),
