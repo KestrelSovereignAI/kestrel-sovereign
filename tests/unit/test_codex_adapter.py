@@ -1100,7 +1100,9 @@ class TestAdapterTextPath:
         opened = [params for method, params in adapter._client.requests if method == "thread/start"]
         assert opened[-1]["dynamicTools"] == adapter.prompt_budget_tools(tools)
         assert "optional feature" in opened[-1]["developerInstructions"]
-        current["content"] += " more" * 129
+        # 32 tokens short of what the budget leaves beside the system prompt,
+        # whose security addendum grew 88 tokens with the history time note (#4801).
+        current["content"] += " more" * 41
         replay = {"role": "user", "content": "Earlier context " * 1000}
         reply = await send("warm-with-tools", [replay], extension_prefix=extension, tools=tools)
         assert reply.content == "Hello"

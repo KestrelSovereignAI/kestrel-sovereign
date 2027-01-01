@@ -17,7 +17,10 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
-from kestrel_sovereign.conversation_speakers import project_conversation_message
+from kestrel_sovereign.conversation_speakers import (
+    history_message_labels,
+    project_conversation_message,
+)
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.logging_config import content_log_summary
 from kestrel_sovereign.security.input_guardrails import strip_user_input_wrapper, wrap_user_input
@@ -775,7 +778,8 @@ Use `!constitution book <I-IV>`, `!constitution chapter <N>`, `!constitution ame
                         size = len(raw) // 4
                         replayed.question_ends = QuestionEnds(
                             replayed.row_id, content_tokens, len(raw),
-                            raw[:size], raw[-size:] if size else "")
+                            raw[:size], raw[-size:] if size else "",
+                            labels=history_message_labels(msg, role))
             formatted.append(replayed)
             total_tokens += msg_tokens
 
