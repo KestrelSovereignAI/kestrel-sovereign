@@ -3878,6 +3878,20 @@ class TestStreamingMandatePreference:
         assert mock_adapter.get_response.await_args.kwargs["cancel_token"] is token
 
     @pytest.mark.asyncio
+    async def test_generate_passes_cancel_token(self, llm_service, mock_adapter):
+        """A feature subagent's first request goes through ``generate``, and
+        Stop reaches it only through this token (#4842)."""
+        token = Mock(return_value=False)
+
+        await llm_service.generate(
+            system_prompt="You are a feature subagent.",
+            user_prompt="Test",
+            cancel_token=token,
+        )
+
+        assert mock_adapter.get_response.await_args.kwargs["cancel_token"] is token
+
+    @pytest.mark.asyncio
     async def test_stream_with_tool_detection_passes_cancel_token(self, llm_service, mock_adapter):
         """Request cancellation token is forwarded to tool-aware streams."""
         async def mock_streaming(*args, **kwargs):

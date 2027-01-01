@@ -348,13 +348,62 @@ def _call_outcome(name: Any, result: Any) -> str:
     return f"{name}: returned {kind} ({reason})"
 
 
-def _inline_call_outcomes(response: Any) -> list[str]:
-    """The calls a route ran inside the model call that returned ``response``."""
+def _executed_call_outcomes(entries: Any) -> list[str]:
+    """Each call in a route's inline-call log (``executed_tool_calls``), as a stopped subagent reports it."""
     outcomes = []
-    for entry in getattr(response, "executed_tool_calls", None) or ():
+    for entry in entries or ():
         record = entry if isinstance(entry, dict) else {}
         outcomes.append(_call_outcome(record.get("name") or "an inline call", record.get("result")))
     return outcomes
+
+
+def _inline_call_outcomes(response: Any) -> list[str]:
+    """The calls a route ran inside the model call that returned ``response``."""
+    return _executed_call_outcomes(getattr(response, "executed_tool_calls", None))
+
+
+class _SubagentStoppedText(str):
+    """What a feature subagent run returns when it ended because its turn was stopped.
+
+    ``Feature._subagent_stopped_result`` builds it. Every reader of the loop's
+    text reads it as plain text; its type tells ``execute_as_subagent`` that
+    the run stopped rather than finished, so the dispatch returns it as a
+    failure, as a dispatch stopped before it started does (#4842). A stopped
+    subagent did not do its task, and a dispatch that worked mounts its
+    feature's tools.
+    """
+
+
+def _stopped_dispatch_result(text: str) -> dict[str, Any]:
+    """The result of a feature dispatch that its turn's Stop ended (#4821, #4842)."""
+    return {"success": False, "error": str(text)}
+
+
+class _SubagentRequestStopped(Exception):
+    """A subagent model request that its turn's Stop cancelled (#4842).
+
+    ``calls`` are the calls the route ran inside that request, each as
+    :func:`_call_outcome` reports it. No response carries them; the inline
+    executor that answered them kept them (``_make_feature_inline_tool_executor``).
+    """
+
+    def __init__(self, calls: Sequence[str]):
+        super().__init__("the turn was stopped during a subagent model request")
+        self.calls = list(calls)
+
+
+def _cancelled_by_turn_stop(stop_requested: Optional[Callable[[], bool]]) -> bool:
+    """Whether a ``CancelledError`` from a subagent's model request is its turn's Stop.
+
+    A route honours a request's ``cancel_token`` by raising ``CancelledError``
+    in the task awaiting the request, a task nobody cancelled. A task that was
+    cancelled must see that cancellation propagate, never a result in its
+    place: outside a tool batch, Stop cancels the invocation's own task too.
+    """
+    if stop_requested is None or not stop_requested():
+        return False
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() == 0
 
 
 def serialized_result_len(result: Any, *, tool_name: str = "") -> int:
@@ -635,7 +684,7 @@ def stopped_before_dispatch(feature: Any, host: Any) -> dict[str, Any] | None:
     if stop_requested is None or not stop_requested():
         return None
     require_execution_work(host)
-    return {"success": False, "error": Feature._subagent_stopped_result(feature, ())}
+    return _stopped_dispatch_result(Feature._subagent_stopped_result(feature, ()))
 
 
 class Feature(_SdkFeature):
@@ -806,17 +855,25 @@ class Feature(_SdkFeature):
             system=None, route=budget_route, _dispatch_host=host,
         )
         require_execution_work(host)
-        repaired = await self._subagent_measured_send(
-            check,
-            lambda: host.llm_service.generate_with_messages(
-                messages=repair_messages,
-                tools=repair_tools,
+        try:
+            repaired = await self._subagent_measured_send(
+                check,
+                lambda: host.llm_service.generate_with_messages(
+                    messages=repair_messages,
+                    tools=repair_tools,
+                    tool_executor=tool_executor,
+                    model_override=model_override,
+                    invocation_context=_subagent_turn_identity(session_id),
+                    cancel_token=stop_requested,
+                ),
+                stop_requested=stop_requested,
                 tool_executor=tool_executor,
-                model_override=model_override,
-                invocation_context=_subagent_turn_identity(session_id),
-            ),
-            _dispatch_host=host,
-        )
+                _dispatch_host=host,
+            )
+        except _SubagentRequestStopped as stopped_request:
+            return self._subagent_stopped_result(
+                [*calls_made, *stopped_request.calls], last_message=content,
+            )
         require_execution_work(host)
         # A repair that neither calls a tool nor ran one inline either confirms
         # the message was the subagent's answer (keep it, followed by anything
@@ -2100,6 +2157,11 @@ class Feature(_SdkFeature):
             stopped = stopped_before_dispatch(self, host)
             if stopped is not None:
                 return stopped
+            # Stop cancels each model request this subagent makes while it is
+            # in flight (#4842); see ``_subagent_measured_send``.
+            from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
+
+            stop_requested = current_turn_cancel_token(host)
             # The first request is gated like every later one (#4068): its
             # system prompt travels beside the user prompt, and the only model
             # known before a response is ``model_override``.
@@ -2113,25 +2175,33 @@ class Feature(_SdkFeature):
                 _dispatch_host=host,
             )
             require_execution_work(host)
-            response = await self._subagent_measured_send(
-                first_check,
-                lambda: host.llm_service.generate(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    tools=first_tools,
+            try:
+                response = await self._subagent_measured_send(
+                    first_check,
+                    lambda: host.llm_service.generate(
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        tools=first_tools,
+                        tool_executor=tool_executor,
+                        model_override=model_override,
+                        # Safe as the plain parameter here, unlike on the continuation
+                        # calls below: ``generate`` never forwards ``session_id`` to an
+                        # adapter (it feeds only the invocation context and the span),
+                        # so it carries no provider-continuation meaning to collide with.
+                        session_id=turn_session_id,
+                        # The response that carries the provider's input count, so
+                        # a text-only request feeds the token bound too (#4068).
+                        return_response=True,
+                        cancel_token=stop_requested,
+                    ),
+                    stop_requested=stop_requested,
                     tool_executor=tool_executor,
-                    model_override=model_override,
-                    # Safe as the plain parameter here, unlike on the continuation
-                    # calls below: ``generate`` never forwards ``session_id`` to an
-                    # adapter (it feeds only the invocation context and the span),
-                    # so it carries no provider-continuation meaning to collide with.
-                    session_id=turn_session_id,
-                    # The response that carries the provider's input count, so
-                    # a text-only request feeds the token bound too (#4068).
-                    return_response=True,
-                ),
-                _dispatch_host=host,
-            )
+                    _dispatch_host=host,
+                )
+            except _SubagentRequestStopped as stopped_request:
+                # No response exists. The loop returns a text response as it
+                # is, and a Stopped text is returned below as a failure.
+                response = self._subagent_stopped_result(stopped_request.calls)
             if first_tools is None:
                 from kestrel_sdk.llm import LLMResponse
 
@@ -2181,7 +2251,13 @@ class Feature(_SdkFeature):
                 content_log_summary(str(result)) if result else "None",
             )
 
-            envelope: Dict[str, Any] = {"success": True, "result": result}
+            # A run its turn's Stop ended is a failure, wherever the loop saw
+            # the Stop, as a dispatch stopped before it started is (#4842).
+            envelope: Dict[str, Any] = (
+                _stopped_dispatch_result(result)
+                if isinstance(result, _SubagentStoppedText)
+                else {"success": True, "result": result}
+            )
             if subagent_parts:
                 envelope["parts"] = subagent_parts
             require_execution_work(host)
@@ -2295,15 +2371,22 @@ class Feature(_SdkFeature):
         from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
 
         stop_requested = current_turn_cancel_token(host)
+        # Each call this executor answered, in the ``{"name", "result"}``
+        # shape of a route's ``executed_tool_calls``. When Stop cancels a
+        # provider turn, no response reports the calls it ran; the Stopped
+        # result lists them from here (``_subagent_measured_send``, #4842).
+        answered: List[Dict[str, Any]] = []
 
         async def _exec(name: str, args: Dict[str, Any]):
             with turn_scope.bind():
                 require_execution_work(host)
-                # The provider turn that calls this is not interrupted by Stop;
-                # each call it asks for after the Stop is refused unrun
-                # (#4821).
+                # Stop cancels the provider turn that calls this (#4842), but
+                # not at once: each call it asks for after the Stop is refused
+                # unrun (#4821).
                 if stop_requested is not None and stop_requested():
-                    return args or {}, {"success": False, "error": _STOPPED_CALL_REFUSAL}
+                    refused = {"success": False, "error": _STOPPED_CALL_REFUSAL}
+                    answered.append({"name": name, "result": refused})
+                    return args or {}, refused
                 try:
                     result = await self._execute_subagent_tool(
                         tool_name=name,
@@ -2326,9 +2409,13 @@ class Feature(_SdkFeature):
                     # inline handler), so report an unknown outcome it carries
                     # first (#3946). Any error propagates unchanged.
                     report_flattened_outcome_unknown(error)
+                    answered.append({"name": name, "result": {"success": False, "error": str(error)}})
                     raise
                 require_execution_work(host)
+                answered.append({"name": name, "result": result[1]})
                 return result
+
+        _exec.answered_calls = answered
         return _exec
 
     @host_approval_scope()
@@ -2994,6 +3081,8 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         check: _SubagentSendCheck,
         send: Callable[[], Awaitable[Any]],
         *,
+        stop_requested: Optional[Callable[[], bool]] = None,
+        tool_executor: Optional[Any] = None,
         _dispatch_host: Optional[Any] = None,
     ) -> Any:
         """Await one gated send and feed its count to the ratchet.
@@ -3002,6 +3091,18 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         response's total input count, or with the count inside a ``prompt is
         too long`` rejection. A failed send raises the service's own error,
         unchanged, after its counts are fed.
+
+        ``stop_requested`` is the turn's Stop token, which ``send`` passes to
+        the request as its ``cancel_token`` (#4842). The subagent runs as one
+        call in its turn's tool batch, which Stop joins rather than cancels,
+        so a request that stalls would otherwise hold the stopped turn open
+        until it ended by itself. When the token cancels the request, this
+        raises :class:`_SubagentRequestStopped` in place of the
+        ``CancelledError``, carrying the calls the request ran inline: those
+        ``tool_executor`` answered while it was in flight
+        (``_make_feature_inline_tool_executor``). A route joins the calls it
+        started before its cancellation propagates, so none is missed. The
+        caller returns the Stopped result. Any other cancellation propagates.
 
         ``LLMError`` is the base both service failures share. A failed first
         ``generate`` raises ``LLMAllProvidersFailedError`` when every route
@@ -3019,8 +3120,16 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         from kestrel_sovereign.llm.error_handling import LLMError
 
         host = _dispatch_host if _dispatch_host is not None else self.agent
+        answered = getattr(tool_executor, "answered_calls", None)
+        answered_before = len(answered) if answered is not None else 0
         try:
             response = await send()
+        except asyncio.CancelledError:
+            if not _cancelled_by_turn_stop(stop_requested):
+                raise
+            raise _SubagentRequestStopped(
+                _executed_call_outcomes((answered or [])[answered_before:]),
+            ) from None
         except LLMError as error:
             if check.bound is not None:
                 from kestrel_sovereign.agent.token_counter import (
@@ -3211,9 +3320,10 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         # between its own calls, or a Stop waits out every model round-trip
         # and tool call it has left -- up to MAX_TOOL_ITERATIONS of them
         # (#4821). Checked before each tool call and each provider send, the
-        # same points at which the orchestrator checks. The Codex inline
-        # executor (``_make_feature_inline_tool_executor``) runs tools outside
-        # this loop and refuses each one asked for after the Stop.
+        # same points at which the orchestrator checks. Each send carries the
+        # token too, so Stop cancels a request in flight (#4842). The Codex
+        # inline executor (``_make_feature_inline_tool_executor``) runs tools
+        # outside this loop and refuses each one asked for after the Stop.
         from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
 
         stop_requested = current_turn_cancel_token(host)
@@ -3337,20 +3447,26 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             # provider error the initial subagent call avoided
             # (codex round 1 P2 on #1461 follow-up).
             require_execution_work(host)
-            response = await self._subagent_measured_send(
-                check,
-                lambda: host.llm_service.generate_with_messages(
-                    messages=messages,
-                    tools=continuation_tools,
+            try:
+                response = await self._subagent_measured_send(
+                    check,
+                    lambda: host.llm_service.generate_with_messages(
+                        messages=messages,
+                        tools=continuation_tools,
+                        tool_executor=tool_executor,
+                        model_override=model_override,
+                        # Turn session as invocation identity, not as the wire session:
+                        # the subagent shares the turn's Timeline band but must NOT
+                        # share its provider thread (:func:`_subagent_turn_identity`).
+                        invocation_context=_subagent_turn_identity(session_id),
+                        cancel_token=stop_requested,
+                    ),
+                    stop_requested=stop_requested,
                     tool_executor=tool_executor,
-                    model_override=model_override,
-                    # Turn session as invocation identity, not as the wire session:
-                    # the subagent shares the turn's Timeline band but must NOT
-                    # share its provider thread (:func:`_subagent_turn_identity`).
-                    invocation_context=_subagent_turn_identity(session_id),
-                ),
-                _dispatch_host=host,
-            )
+                    _dispatch_host=host,
+                )
+            except _SubagentRequestStopped as stopped_request:
+                return self._subagent_stopped_result([*calls_made, *stopped_request.calls])
             require_execution_work(host)
             calls_made += _inline_call_outcomes(response)
 
@@ -3406,16 +3522,17 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
 
     def _subagent_stopped_result(
         self, calls_made: Sequence[str], *, last_message: str = "",
-    ) -> str:
+    ) -> "_SubagentStoppedText":
         """What a subagent loop returns when it observes its turn's Stop.
 
         The loop checks Stop before each call and model request it makes, so
-        it makes none after this. It cannot see Stop during a request: on a
-        route that runs tools inside the request (Codex), calls asked for
-        after the Stop are refused unrun by the inline executor and listed
-        with that refusal. The text is the dispatch's tool result, which the
-        turn persists before Stop unwinds it, so a resumed turn can see what
-        the subagent did. It lists each
+        it makes none after this, and a request in flight is cancelled
+        (#4842). On a route that runs tools inside the request (Codex), a call
+        asked for between the Stop and the cancellation is refused unrun by
+        the inline executor and listed with that refusal. The text is the
+        dispatch's tool result, which the turn persists before Stop unwinds
+        it, so a resumed turn can see what the subagent did; its type makes
+        the dispatch a failure (:class:`_SubagentStoppedText`). It lists each
         call with what that call returned (:func:`_call_outcome`) rather than
         a count of "completed" calls: the loop cannot see effects, and a count
         miscounted inline calls one way and refused calls the other (#4821).
@@ -3443,7 +3560,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             )
         if last_message:
             text = f"{text} Its last message, which may be unfinished: {last_message}"
-        return text
+        return _SubagentStoppedText(text)
 
     # =========================================================================
     # Tool Discovery
