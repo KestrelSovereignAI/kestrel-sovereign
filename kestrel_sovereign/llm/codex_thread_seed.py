@@ -16,9 +16,9 @@ session, beside its session-to-thread mapping:
   and how many turns have reached Codex since (rv-4800-1 Q4);
 * whether the next turn reads the whole session, bounded by the history
   allocation of the session's latest plan, as the estimate did (#4852). A
-  reset without compaction arms that read, and so does a drop of the
-  session's thread while that reset stands, since nothing was compacted and
-  the next thread is seeded from stored history. The next turn that records
+  drop of the session's thread while a reset without compaction stands arms
+  that read, the reset's own drop first, since nothing was compacted and the
+  next thread is seeded from stored history. The next turn that records
   its plan spends it, whichever provider serves that turn, since the route
   is not predicted; a thread starting spends it too;
 * a forced compaction, set when a turn that seeds a fresh thread while such a
@@ -243,8 +243,7 @@ class CodexSeedLedger:
         self._sessions.pop(session_id, None)
         if reseeded_estimate is not None:
             self._sessions[session_id] = _SessionSeed(
-                reseeded_estimate=reseeded_estimate, reseed_plan=reseed_plan,
-                seed_whole_session=True)
+                reseeded_estimate=reseeded_estimate, reseed_plan=reseed_plan)
 
     def state(self, session_id: str, thread_id: Optional[str]) -> CodexSeedState:
         record = self._sessions.get(session_id) or _SessionSeed()
