@@ -961,7 +961,7 @@ def named(messages) -> str:
         else "a" if m["content"].endswith("newest reply") else "?" for m in messages)
 
 
-async def served(monkeypatch, planned, live, *, history=None, after=(), security=False):
+async def served(monkeypatch, planned, live, *, history=None, after=(), security=False, prefix=""):
     """The prompt sent of a plan, or of ``history`` in its place, and what the reply records.
 
     ``after`` follows the live message: the calls and results of this turn's tools.
@@ -978,7 +978,7 @@ async def served(monkeypatch, planned, live, *, history=None, after=(), security
     agent = serving_agent()
     if security:
         agent._assemble_post_build_system_prompt = lambda base, *a, **kw: append_security_addendum(base)
-    prompt = TurnPrompt.for_context(agent, context, "", "synthetic")
+    prompt = TurnPrompt.for_context(agent, context, prefix, "synthetic")
     prepared = await prompt.prepare(
         attempt, {"name": attempt.route, "adapter": object()},
         [{"role": "system", "content": text}, *context.messages, live, *after], None)

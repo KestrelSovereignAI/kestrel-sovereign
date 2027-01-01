@@ -763,7 +763,7 @@ class ContextManager:
         # concurrent COGNITION dispatches cannot cross-contaminate counters
         # or results. Per-task injection tracking is published via the
         # ContextVar only after a live plan commits successfully.
-        assembly = ContextAssembly()
+        assembly = ContextAssembly(extension_prefix=extension_prefix, live_suffix=live_suffix)
         sections: Dict[str, ContextSectionPlan] = {}
 
         # Resolve constitutional awareness once. Prompt adaptation is stable
@@ -1092,9 +1092,7 @@ class ContextManager:
         # checked once it is final. While the serving model's window is
         # unknown, so is what will be sent, and nothing is excluded.
         durable_salvage_enabled = is_durable_salvage_enabled()
-        if durable_salvage_enabled:
-            assembly.extension_prefix = extension_prefix
-            assembly.live_suffix = live_suffix
+        assembly.durable_salvage_enabled = durable_salvage_enabled
         defer_history_budget = window_is_estimated and not durable_salvage_enabled
         recall = partial(
             self._produce_memories, budget, query, emotional_context, retrieval_cfg,
@@ -1116,9 +1114,10 @@ class ContextManager:
             self._recall_loan_room(
                 assembly, budget, history, query=query, tools_tokens=tools_tokens),
             source="history",
-        ) if recall_beside_history else 0
+        ) if recall_beside_history and budget.share_deficit("memories") else 0
         # What is left, not the slice: the pin's cost is in both.
-        recall_slice = budget.allocations["memories"].remaining
+        memory_allocation = budget.allocations["memories"]
+        recall_slice = memory_allocation.remaining
         if measure_expensive_sections:
             if recall_beside_history:
                 estimated_rows = self._estimate_sent_rows(
@@ -1138,6 +1137,11 @@ class ContextManager:
             or not include_memories
             or trivial_turn
         ):
+            # Recall spends its own slice first. Return the unused loan to
+            # history before RAG can draw on the ordinary memory slack.
+            unused_loan = min(lent_by_history, memory_allocation.remaining)
+            budget.refund("memories", unused_loan, source="history", from_source=unused_loan)
+            lent_by_history -= unused_loan
             finalize_section(budget, "memories")
 
         # 4. RAG documents (into dynamic user context, not system).
@@ -2564,7 +2568,8 @@ class ContextManager:
         trial = ContextAssembly(
             system_prompt=assembly.system_prompt, pinned_summary=assembly.pinned_summary,
             dynamic_blocks=list(assembly.dynamic_blocks),
-            extension_prefix=assembly.extension_prefix, live_suffix=assembly.live_suffix)
+            extension_prefix=assembly.extension_prefix, live_suffix=assembly.live_suffix,
+            durable_salvage_enabled=assembly.durable_salvage_enabled)
         trial_budget = deepcopy(budget)
         tokens, _ = self._fit_history(
             trial, trial_budget, history, query=query, extra_tokens=extra_tokens)
@@ -2572,23 +2577,25 @@ class ContextManager:
 
     def _pair_measurement(
         self, assembly: ContextAssembly, query: str, extra_tokens: int, *,
-        security_addendum: bool = False,
+        include_serving_additions: bool = False,
     ) -> Callable[[List[Dict]], int]:
         """Measure a replay between the mandatory prompt and the actual live turn.
 
         A durable commit cannot release more history later. Include the same
         security blocks, extension and attachment hint as the admitted turn.
         These are wire costs only. Do not append them to stored prompt text.
-        ``security_addendum`` counts the security blocks for a turn that is
-        not durable too, as the serving step appends them to every prompt.
+        Recall loan sizing also measures the serving additions on turns
+        where the serving attempt can still prune history.
         """
         base = assembly.system_prompt
-        if assembly.extension_prefix is not None or security_addendum:
-            base = (assembly.extension_prefix or "") + append_security_addendum(base)
+        live_suffix = ""
+        if assembly.durable_salvage_enabled or include_serving_additions:
+            base = assembly.extension_prefix + append_security_addendum(base)
+            live_suffix = assembly.live_suffix
         system = {"role": "system", "content": base}
         live = {"role": "user", "content": user_prompt_template().format(
             context=assembly.dynamic_user_context,
-            query=wrap_user_input(query)) + assembly.live_suffix}
+            query=wrap_user_input(query)) + live_suffix}
         return lambda messages: extra_tokens + self.counter.count_rendered_messages(
             [system, *messages, live])
 
@@ -3411,20 +3418,20 @@ class ContextManager:
         it after recall, as they did before.
 
         The loan also leaves the payload the room the serving step needs
-        beside the sections: the live message and the security addendum, the
+        beside the sections: the live message, the serving additions, the
         wrapper of the recalled block, released slack, and what recall and RAG
         may still fill of their own slices. Nothing here depends on what
         recall returns.
         """
         ceiling = budget.history
+        anchor_tokens = lumpy_history_tokens(history, count_msg_tokens=self._anchor_count)
+        if anchor_tokens >= ceiling:
+            return 0
         whole = self.context_builder.format_conversation_history(history=history, max_tokens=None)
-        need = max(
-            self.counter.count_messages(whole),
-            lumpy_history_tokens(history, count_msg_tokens=self._anchor_count),
-        )
+        need = max(self.counter.count_messages(whole), anchor_tokens)
         slot = [] if assembly.pinned_summary is None else [assembly.pinned_summary]
         served = self._pair_measurement(
-            assembly, query, tools_tokens, security_addendum=True)([*slot, *whole])
+            assembly, query, tools_tokens, include_serving_additions=True)([*slot, *whole])
         unsent = budget.elastic_pool + sum(
             budget.allocations[name].remaining for name in ("memories", "rag"))
         room = budget.total_budget - served - unsent - self.RECALL_WRAPPER_TOKENS

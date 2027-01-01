@@ -143,13 +143,15 @@ anchor counts it, so the anchor stays at the start. A history the anchor
 cuts lends nothing. Released slack is never lent: RAG, and a latest exchange
 larger than the history slice, draw on it after recall as before. The loan
 also leaves the room the serving step needs beside the sections, measured on
-the payload it sends: the live message, the security addendum, the
-`<retrieved_context>` wrapper, released slack, and what recall and RAG may
-still fill of their own slices. The amount does not depend on what
-retrieval returns, recall never gets more than its share, and the history
-plan reports the history allocation from before the loan. RAG and episodes
-get nothing back. An optional addition that the serving step makes only
-when it fits, such as the features prompt, can find less room than before.
+the payload it sends: the live message, the security addendum, the extension
+prefix, the attachment hint, the `<retrieved_context>` wrapper, released
+slack, and what recall and RAG may still fill of their own slices. The loan
+size is decided before retrieval. Recall's slice stays within its starting
+share. Any unused part goes back to history before the planner releases
+ordinary memory slack for RAG. The history plan reports the history
+allocation from before the loan. An optional addition that the serving
+step makes only when it fits, such as the features prompt, can find less
+room than before.
 
 The separately configured system-prompt byte budget applies while bootstrap,
 state/doctrine, per-turn addendum, reflection, and episode material is

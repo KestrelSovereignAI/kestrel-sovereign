@@ -499,10 +499,10 @@ class ContextAssembly:
     rag_chunks: int = 0
     injected_clauses: Optional[List[str]] = None
     dropped_clauses: Optional[List[str]] = None
-    # Before durable salvage, reserve the required wire additions around a
-    # fitted question. None means the serving attempt may still prune history.
-    extension_prefix: Optional[str] = field(default=None, repr=False)
+    # Snapshotted by serving before planning. These are wire costs only.
+    extension_prefix: str = field(default="", repr=False)
     live_suffix: str = field(default="", repr=False)
+    durable_salvage_enabled: bool = False
 
     @property
     def dynamic_user_context(self) -> str:

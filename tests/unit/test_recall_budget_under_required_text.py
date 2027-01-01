@@ -486,6 +486,44 @@ async def test_a_full_recall_leaves_the_served_prompt_its_history(
     assert lent > before_the_loan, "recall must borrow some of it"
 
 
+@pytest.mark.parametrize("addition", ["extension_prefix", "live_suffix"])
+async def test_recall_leaves_room_for_the_serving_snapshot(chat, monkeypatch, addition):  # noqa: F811
+    monkeypatch.setattr("kestrel_sovereign.agent.context_manager.is_durable_salvage_enabled",
+                        lambda: False)
+    known_window(chat, monkeypatch)
+    rows = stored_history(chat, monkeypatch)
+    rows.extend(short_rows(8))
+    chat.constitution = words(chat, 0.5)
+    query = FOLLOW_UP_QUESTION + " word" * 300
+    await chat.plan(query)
+    manager = chat.manager
+    count = manager.counter.count_messages
+    rows[-1]["content"] += " word" * (
+        chat.built.history_plan.history_allocation - 1_200
+        - count(manager.context_builder.format_conversation_history(rows)))
+    filled = fill_recall(chat, monkeypatch)
+    filled["share"] = 1.0
+    snapshot = {addition: "\nServing addition" + " word" * 150 + "\n"}
+
+    async def prompt():
+        assembly = await chat.plan(query, **snapshot)
+        live = live_message(query, assembly.dynamic_user_context)
+        live["content"] += snapshot.get("live_suffix", "")
+        prepared, _ = await served(
+            monkeypatch, chat.built, live, security=True,
+            prefix=snapshot.get("extension_prefix", ""))
+        return prepared.messages
+
+    with monkeypatch.context() as before:
+        without_the_loan(before)
+        baseline = await prompt()
+    assert len(baseline[1:-1]) == 8, "the serving additions fit before the loan"
+    sent = await prompt()
+
+    assert filled["offered"][-1] > filled["offered"][0], "recall should still borrow"
+    assert sent[1:-1] == baseline[1:-1], f"{addition} displaced history after recall borrowed"
+
+
 async def test_a_full_recall_beside_a_pinned_summary_leaves_the_served_prompt_whole(
     chat, monkeypatch,  # noqa: F811
 ):
@@ -540,6 +578,69 @@ async def test_documents_keep_the_slack_recall_does_not_need(chat, monkeypatch):
 
     assert chat.built.sections["rag"].included, chat.built.assembly.warnings
     assert filled["offered"][-1] == create_budget(chat.manager.model, 8, elastic=True).memories
+
+
+@pytest.mark.parametrize("recall_share", [0.0, 0.5], ids=["empty", "partial"])
+async def test_unused_recall_loan_goes_back_to_history_before_rag(chat, monkeypatch, recall_share):  # noqa: F811
+    known_window(chat, monkeypatch)
+    rows = short_rows(8)
+    chat.constitution = words(chat, 0.5)
+    filled = fill_recall(chat, monkeypatch)
+    filled["share"] = recall_share
+    offered_to_rag = []
+
+    async def documents(_query, *, max_tokens, **_options):
+        offered_to_rag.append(max_tokens)
+        # Legacy retrieval can return more than its slice. The elastic gate
+        # decides whether the whole block fits.
+        return " a" * (max_tokens + 100)
+
+    monkeypatch.setattr(chat.manager.context_builder, "retrieve_context", documents)
+
+    async def plan():
+        return await chat.manager.build_context_plan(
+            query=FOLLOW_UP_QUESTION, constitution=chat.constitution,
+            conversation_history=rows, session_id=chat.session_id)
+
+    with monkeypatch.context() as before:
+        without_the_loan(before)
+        baseline = await plan()
+    assert baseline.sections["rag"].status is SectionStatus.EXCLUDED
+    assert offered_to_rag[0] < create_budget(chat.manager.model, 8, elastic=True).rag
+    lent = await plan()
+
+    assert filled["offered"][-1] > 200, "recall should have enough unused loan to fit the block"
+    assert offered_to_rag[1] == offered_to_rag[0]
+    assert lent.sections["rag"].status is SectionStatus.EXCLUDED, "RAG spent the unused recall loan"
+    memory = lent.budget_summary["allocations"]["memories"]
+    assert memory["budget"] == memory["used"], "only the spent part of the loan stays with recall"
+    assert lent.history_plan == baseline.history_plan
+
+
+@pytest.mark.parametrize("reason", ["no-share-deficit", "anchor-cuts-history"])
+async def test_no_loan_skips_full_history_formatting(chat, monkeypatch, reason):  # noqa: F811
+    known_window(chat, monkeypatch)
+    rows = stored_history(chat, monkeypatch)
+    rows.extend(short_rows(8))
+    if reason == "anchor-cuts-history":
+        chat.constitution = words(chat, 0.5)
+        for row in rows:
+            row["content"] += words(chat, 0.1)
+    fill_recall(chat, monkeypatch)
+    builder = chat.manager.context_builder
+    format_history = builder.format_conversation_history
+    full_formats = []
+
+    def track_full_formats(history, **options):
+        if len(history) == len(rows) and options.get("max_tokens") is None:
+            full_formats.append(len(history))
+        return format_history(history, **options)
+
+    monkeypatch.setattr(builder, "format_conversation_history", track_full_formats)
+    assembly = await chat.plan(FOLLOW_UP_QUESTION)
+
+    assert (len(assembly.formatted_history) < len(rows)) is (reason == "anchor-cuts-history")
+    assert not full_formats, f"unneeded whole-history formatting when {reason}"
 
 
 FOLLOW_UP_QUESTION = "Please describe the synthetic logistics plan in detail."

@@ -693,6 +693,10 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
         self.allocations[source].budget += from_source
         self._elastic_pool += tokens - from_source
 
+    def share_deficit(self, target: str) -> int:
+        """How far the section's remaining budget is below its starting share."""
+        return max(0, self._shares[target] - self.allocations[target].remaining)
+
     def restore_share(self, target: str, spare: int, *, source: str) -> int:
         """Give ``target`` back what the floor and the external reserve took from its share.
 
@@ -709,8 +713,7 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
             ValueError: If the part of ``spare`` that ``target`` takes is
                 more than ``source``'s remaining budget (caller bug).
         """
-        missing = max(0, self._shares[target] - self.allocations[target].remaining)
-        tokens = min(missing, max(0, spare))
+        tokens = min(self.share_deficit(target), max(0, spare))
         if not tokens:
             return 0
         if self.fund(target, tokens, source=source, slack=False) is None:
