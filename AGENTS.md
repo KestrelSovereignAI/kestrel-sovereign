@@ -292,6 +292,33 @@ If a gate is not met, say which one and what you need. Do not sit silently on a
 finished branch: record a blocker AND say so out loud in your turn output,
 because a blocker nobody reads is a blocker nobody acts on.
 
+### 5. End every turn takeover-ready
+
+Jason, 2027-01-01: every Talon run and every scaffolding or builder session
+ends in a state where any agent can take over. What lives only in a session's
+context dies with the session; the ticket does not.
+
+When a turn leaves work open, post a **STATE** comment on the lane's ticket or
+PR before the turn ends. Post it also when the run failed, timed out or stopped
+early, because that is when a successor needs it most. A STATE says:
+
+- **Done**, with links: PRs, merge SHAs, comments.
+- **Left**, in order.
+- **Owner and blocker** for each item left: who acts next, and what they wait on.
+- **Where the work is**: clone or worktree path, branch, head SHA, pushed or not.
+- **The exact next step**, written so a fresh session can run it.
+- **Monitors** the lane relies on (a session cron, a background watch), with
+  the prompt or command quoted, since they die with the session.
+
+A new STATE supersedes the last one; link the previous one rather than
+scattering partial notes. A STATE kept only in session context, a local file
+or turn output is not a STATE.
+
+Two places it must not go. Where a gate refuses without writing (Talon's
+author gate on an unverified thread), the STATE goes to the operator's own
+tracking ticket, never to the refused thread. A fix under private disclosure
+posts its STATE on the private tracking issue, never on a public one.
+
 ### What you already have
 
 Unrestricted `shell` (arbitrary `timeout`, no upper clamp), `git`, `gh`, and
