@@ -16,6 +16,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, Union, AsyncIterator
 
 from .adapter import LLMAdapter, LLMResponse
+from .cancellation import await_or_cancelled
 from kestrel_sdk.llm import LLMProtocolError, ToolCallStarted
 
 from kestrel_sdk.llm import (
@@ -407,16 +408,25 @@ class GoogleAdapter(LLMAdapter):
         try:
             # OpenAI-format messages become Gemini contents (#3608)
             system_instruction, contents = to_gemini_contents(messages)
-            config, model_ceiling = await self._generation_config(
-                client, model, tools, kwargs, system_instruction,
+            # Stop reaches a request in flight only through its cancel token
+            # (#4842), here and in the model lookup the first call makes.
+            cancel_token = kwargs.get("cancel_token")
+            config, model_ceiling = await await_or_cancelled(
+                self._generation_config(
+                    client, model, tools, kwargs, system_instruction,
+                ),
+                cancel_token,
             )
 
             # Generate content via the maintained google-genai async client,
             # honoring the routed model (mirrors VertexAIAdapter).
-            response = await client.aio.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config,
+            response = await await_or_cancelled(
+                client.aio.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=config,
+                ),
+                cancel_token,
             )
 
             # Parse response

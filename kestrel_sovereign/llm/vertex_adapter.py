@@ -31,6 +31,7 @@ from kestrel_sdk.llm import (
     VisionInputMode,
 )
 from .model_metadata import ModelInfo, ModelCategory
+from .cancellation import await_or_cancelled
 from .retry import with_retry
 from .image_utils import process_images
 from .genai_custody import close_genai_client, genai_operation, genai_stream, joined_iterator, prepare_genai_client
@@ -424,12 +425,16 @@ class VertexAIAdapter(LLMAdapter):
                 system_prompt, tools, response_format, kwargs,
             )
 
-            # Generate content using the async client with retry
-            response = await with_retry(
-                genai_client.aio.models.generate_content,
-                model=model,
-                contents=contents,
-                config=config,
+            # Generate content using the async client with retry. Stop reaches
+            # a request in flight only through its cancel token (#4842).
+            response = await await_or_cancelled(
+                with_retry(
+                    genai_client.aio.models.generate_content,
+                    model=model,
+                    contents=contents,
+                    config=config,
+                ),
+                kwargs.get("cancel_token"),
             )
 
             # Parse response
