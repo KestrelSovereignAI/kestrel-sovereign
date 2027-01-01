@@ -326,9 +326,11 @@ writes. It never relaxes them:
   through Talon's own publication gate, which decides per write whether the
   run is restricted. Restriction can come from a linked PR as well as from the
   ticket's label. Nobody posts a Talon run's STATE with `gh` or any other path
-  around that gate. When the gate's decision is not available (the run died,
-  or you are not the engine), the STATE goes to a private (kestrel-internal)
-  tracking issue, and the public ticket gets at most a pointer to it.
+  around that gate. When the gate restricts the run, or its decision is not
+  available (the run died, or you are not the engine), the full STATE goes to a
+  private (kestrel-internal) tracking issue. A local report or job log does not
+  count. Any public notice is left to the gate, and the public ticket gets at
+  most a pointer to the private issue.
 - **Private disclosure.** A fix under private disclosure posts its STATE on the
   private tracking issue, never on a public one.
 - **Refused threads.** Where a gate refuses without writing (Talon's author
