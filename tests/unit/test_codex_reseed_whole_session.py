@@ -33,8 +33,8 @@ from kestrel_sovereign.security.input_guardrails import wrap_user_input
 from tests.unit.test_codex_adapter import _adapter_with
 from tests.unit.test_codex_reseed_without_compaction import (
     _UNSET, FITS_TOKENS, FITTING_PLAN, FOLLOW_UP, SESSION, SMALL_BUDGET, SYNTHETIC_MODEL,
-    CannedSummarizer, Planner, Reader, agent_for, booted, check, codex_at, lines, plan_signal,
-    planner_window, reseed_check, send, store_rows, usage_turn,
+    CannedSummarizer, Planner, Reader, agent_for, booted, check, codex_at, estimate, lines,
+    plan_signal, planner_window, reseed_check, send, store_rows, usage_turn,
 )
 
 #: More rows than one history window holds.
@@ -308,12 +308,19 @@ async def test_the_pre_turn_check_hands_the_adapter_the_plan_it_decided_with():
 
 
 async def test_without_a_recorded_plan_the_estimate_reads_the_row_window(caplog):
+    """The row window of a longer session is cut, but the missing plan is named first.
+
+    The estimate reports the cut of the read it was given, as the real planner's
+    does, so the reason is decided with both causes present.
+    """
     caplog.set_level(logging.INFO)
-    codex, planner = codex_at(85, plan=_UNSET), Planner()
+    codex, planner = codex_at(85, plan=_UNSET), Planner(estimate(load_cut=True))
     agent = agent_for(codex, planner, rows=rows_of(CONTEXT_HISTORY_LIMIT + 5))
     await check(agent)
     reader = agent.privacy_agent.get_conversation_history
     assert [limit for limit, _ in reader.calls] == [CONTEXT_HISTORY_LIMIT, CONTEXT_HISTORY_LIMIT + 1]
+    [seen] = planner.estimates
+    assert seen.history.load_cut and len(seen.history) == CONTEXT_HISTORY_LIMIT
     assert planner.bounds == [] and planner.compactions == 1
     [line] = lines(caplog, "cannot be reset without compacting")
     assert line.endswith(f"history cut: {CUT_SIGNAL_MISSING} (no turn recorded a plan)")
