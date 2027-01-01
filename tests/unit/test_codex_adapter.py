@@ -166,6 +166,7 @@ class TestOpenAIPlanListModels:
         app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
         adapter._client = app
         app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+        app._thread_cwd = Path("/kestrel/codex-home-first/thread-cwd")
         app._initialized = True
         restart_on_config = False
 
@@ -177,7 +178,7 @@ class TestOpenAIPlanListModels:
                         app._runtime_home.name = "second"
                     else:
                         app._initialized = False
-                return {"config": {}}
+                return {"config": {}, "origins": {}, "layers": []}
             model = f"model-{app.thread_runtime}"
             return {"data": [{"model": model}], "nextCursor": None}
 
@@ -205,7 +206,7 @@ class TestOpenAIPlanListModels:
                 pass
             async def request(self, method, params, *, timeout):
                 if method == "config/read":
-                    return {"config": {}}
+                    return {"config": {}, "origins": {}, "layers": []}
                 assert method == "model/list"
                 return {"data": [
                     {"model": "gpt-6.2-sol", "displayName": "GPT-6.2 Sol", "hidden": False},
@@ -302,7 +303,7 @@ class TestOpenAIPlanListModels:
 
         async def with_stale_config(method, params=None, *, timeout=120):
             if method == "config/read":
-                return {"config": {"model": "stale-model"}}
+                return {"config": {"model": "stale-model"}, "origins": {}, "layers": []}
             return await request(method, params, timeout=timeout)
 
         app.request = with_stale_config
@@ -877,6 +878,8 @@ class _FakeAppServer:
             return {"turn": {"id": "turn-1"}}
         if method == "model/list":
             return {"data": [{"model": "gpt-5.5", "displayName": "GPT-5.5", "hidden": False}], "nextCursor": None}
+        if method == "config/read":
+            return {"config": {}, "origins": {}, "layers": []}
         return {}
 
     def register_server_request_handler(self, method, handler, *, thread_id=None):
@@ -1139,7 +1142,7 @@ class TestAdapterTextPath:
         app._runtime_home = SimpleNamespace(name="new-process", cleanup=lambda: None)
         app._initialized = True
         app.request = AsyncMock()
-        settings = _CodexTurnSettings("gpt-5.5", "gpt-5.5", None, None, "/workspace")
+        settings = _CodexTurnSettings("gpt-5.5", "gpt-5.5", None, None)
         cached = ("new-thread", "fingerprint-for-new-process")
         adapter._session_threads["session"] = cached
         try:
@@ -1163,6 +1166,7 @@ class TestAdapterTextPath:
         app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
         adapter._client = app
         app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+        app._thread_cwd = tmp_path / "thread-cwd"
         app._initialized = True
         original_request = app.request
         transport = _FakeAppServer(_TEXT_TURN)
@@ -1188,7 +1192,7 @@ class TestAdapterTextPath:
                 if app.thread_runtime == "second":
                     result["thread"]["id"] = "thr-2"
                 result["thread"]["environments"] = []
-                result.update(model="gpt-5.5", modelProvider="openai")
+                result.update(model="gpt-5.5", modelProvider="openai", cwd=params["cwd"])
             return result
 
         monkeypatch.setattr(app, "request", request)
@@ -1223,6 +1227,7 @@ class TestAdapterTextPath:
         ]
         assert "Original context" in turns[-1][1]["input"][0]["text"]
         assert turns[-1][1]["environments"] == []
+        assert turns[-1][1]["cwd"] == str(app._thread_cwd)
 
     @pytest.mark.asyncio
     async def test_get_response_text_and_usage(self):
@@ -1555,14 +1560,13 @@ class TestAdapterTextPath:
         a = _adapter_with(_TEXT_TURN)
         # Pre-seed with the fingerprint that matches this call (model="auto"
         # → None, no instructions, no tools) so the cache hits. #1734
-        # folds cwd/sandbox/policy into the fingerprint, so we compute
-        # using the same resolver the live code will use.
+        # folds sandbox/policy into the fingerprint, so we compute
+        # with the same values the live code will use.
         from kestrel_sovereign.llm.codex_adapter import (
             _CODEX_SANDBOX, _CODEX_APPROVAL_POLICY,
         )
         fp = CodexAdapter._thread_fingerprint(
             None, None, None,
-            cwd=a._resolve_thread_cwd(),
             sandbox=_CODEX_SANDBOX,
             approval_policy=_CODEX_APPROVAL_POLICY,
         )
@@ -1586,7 +1590,6 @@ class TestAdapterTextPath:
         a._session_threads["s1"] = (
             "thr-old", CodexAdapter._thread_fingerprint(
                 None, None, None,
-                cwd=a._resolve_thread_cwd(),
                 sandbox=_CODEX_SANDBOX,
                 approval_policy=_CODEX_APPROVAL_POLICY,
             ),
@@ -1744,31 +1747,6 @@ class TestThreadStartParams:
     """Thread-level half of the Codex native-tool boundary (#1965)."""
 
     @pytest.mark.asyncio
-    async def test_thread_start_carries_cwd(self):
-        """Without ``cwd``, codex's native shell tool runs relative paths
-        against wherever the kestrel process started — not the user's
-        working directory. ``pwd`` returned the install prefix in
-        Nellie's session; that's the symptom."""
-        a = _adapter_with(_TEXT_TURN)
-        await a.get_response(
-            client="x", model="auto",
-            messages=[{"role": "user", "content": "hi"}], session_id="s",
-        )
-        ts = [p for m, p in a._client.requests if m == "thread/start"][0]
-        assert isinstance(ts.get("cwd"), str) and ts["cwd"]
-
-    @pytest.mark.asyncio
-    async def test_thread_start_cwd_honors_env_override(self, monkeypatch):
-        monkeypatch.setenv("KESTREL_CODEX_CWD", "/agents/nellie/workspace")
-        a = _adapter_with(_TEXT_TURN)
-        await a.get_response(
-            client="x", model="auto",
-            messages=[{"role": "user", "content": "hi"}], session_id="s",
-        )
-        ts = [p for m, p in a._client.requests if m == "thread/start"][0]
-        assert ts["cwd"] == "/agents/nellie/workspace"
-
-    @pytest.mark.asyncio
     async def test_thread_start_disables_native_approval(self):
         """Native writes never elevate; Kestrel tools own approvals."""
         a = _adapter_with(_TEXT_TURN)
@@ -1866,222 +1844,40 @@ class TestThreadStartParams:
                 messages=[{"role": "user", "content": "hi"}], session_id="feature-guard",
             )
 
-    @pytest.mark.asyncio
-    async def test_thread_start_cwd_defaults_to_agent_workspace(self, tmp_path):
-        """#1734: when an agent is attached, the default cwd is
-        ``<storage_path>.parent/workspace/`` (auto-created), NOT
-        ``Path.cwd()``. This scopes ``workspace-write`` to a safe
-        per-agent scratch area so the agent can't silently edit her
-        own host source / kestrel.toml / bootstrap files.
-
-        Pure unit test — drives ``_resolve_agent_workspace_dir``
-        directly via a SimpleNamespace stub with a ``storage_path``.
-        """
-        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
-
-        storage = tmp_path / "emma_prime.db"
-        storage.touch()  # only the path matters, not the contents
-        agent = SimpleNamespace(storage_path=str(storage))
-
-        a = CodexAdapter()
-        a.attach_agent_for_audit(agent)
-        resolved = a._resolve_agent_workspace_dir()
-
-        assert resolved == str(tmp_path / "workspace")
-        assert (tmp_path / "workspace").is_dir(), (
-            "workspace dir must be auto-created so codex thread/start "
-            "doesn't fail on a missing path"
-        )
-
-    @pytest.mark.asyncio
-    async def test_thread_start_cwd_falls_back_when_no_agent(self):
-        """No attached agent → ``_resolve_agent_workspace_dir`` returns
-        None → ``_resolve_thread_cwd`` falls back to ``Path.cwd()``
-        (legacy behavior preserved for tests + headless callers)."""
-        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
-        a = CodexAdapter()
-        # No attach_agent_for_audit call.
-        assert a._resolve_agent_workspace_dir() is None
-
-    @pytest.mark.asyncio
-    async def test_thread_start_cwd_env_override_wins_over_workspace(
-        self, monkeypatch, tmp_path,
-    ):
-        """``KESTREL_CODEX_CWD`` takes precedence over the per-agent
-        workspace default — operators/daemons can scope codex's
-        workspace explicitly."""
-        monkeypatch.setenv("KESTREL_CODEX_CWD", "/override/explicit")
-
-        storage = tmp_path / "emma_prime.db"
-        storage.touch()
-        agent = SimpleNamespace(storage_path=str(storage))
-
-        a = _adapter_with(_TEXT_TURN)
-        a.attach_agent_for_audit(agent)
-        await a.get_response(
-            client="x", model="auto",
-            messages=[{"role": "user", "content": "hi"}], session_id="s",
-        )
-        ts = [p for m, p in a._client.requests if m == "thread/start"][0]
-        assert ts["cwd"] == "/override/explicit"
-
-    def test_workspace_dir_rejects_symlink(self, tmp_path):
-        """#1734 codex review P0: ``mkdir(exist_ok=True)`` accepts a
-        pre-existing symlink to a dir. An attacker with write access
-        to ``<agent_data>`` could plant
-        ``workspace -> /Volumes/.../kestrel-sovereign`` and gain a
-        workspace-write boundary on the host repo. The resolver MUST
-        refuse symlinks (return None so the caller falls back to a
-        safe tempdir path, not the process cwd)."""
-        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
-
-        storage = tmp_path / "emma_prime.db"
-        storage.touch()
-        # Plant a symlink at the would-be workspace path pointing
-        # somewhere outside agent_data.
-        attacker_target = tmp_path / "external_target"
-        attacker_target.mkdir()
-        symlink = tmp_path / "workspace"
-        symlink.symlink_to(attacker_target)
-
-        agent = SimpleNamespace(storage_path=str(storage))
-        a = CodexAdapter()
-        a.attach_agent_for_audit(agent)
-        # Symlink must be rejected.
-        assert a._resolve_agent_workspace_dir() is None
-
-    def test_thread_cwd_attached_agent_never_falls_back_to_process_cwd(
-        self, tmp_path, monkeypatch,
-    ):
-        """#1734 codex review P0: when an agent is attached but
-        ``_resolve_agent_workspace_dir`` returns None (no
-        storage_path, mkdir failure, symlink refused), the fallback
-        MUST NOT be ``Path.cwd()`` — that would put codex's
-        workspace-write sandbox on the host repo root."""
-        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
-        from pathlib import Path
-        import tempfile
-
-        # Attached agent with NO storage_path → workspace dir
-        # resolution returns None, but fallback must still be safe.
-        agent = SimpleNamespace(
-            storage_path=None,
-            _agent_name="emma",
-            did="did:test:emma",
-        )
-        a = CodexAdapter()
-        a.attach_agent_for_audit(agent)
-        # Sanity: monkeypatch the process cwd to something we can
-        # detect.
-        monkeypatch.chdir(tmp_path)
-        process_cwd = str(tmp_path)
-        resolved = a._resolve_thread_cwd()
-        assert resolved != process_cwd, (
-            "attached agent with broken workspace must NOT inherit "
-            "Path.cwd() — codex would put workspace-write sandbox on "
-            "the host repo"
-        )
-        # Must be under the system tempdir so workspace-write still
-        # allows in-workspace writes via codex's tempdir whitelist.
-        tempdir_root = str(Path(tempfile.gettempdir()).resolve())
-        assert resolved.startswith(tempdir_root), (
-            f"safe fallback must live under tempdir, got {resolved!r}"
-        )
-
-    def test_tempdir_fallback_rejects_parent_symlink(self, tmp_path, monkeypatch):
-        """#1734 codex review round 2 P0: leaf-only ``is_symlink`` missed
-        a pre-planted parent symlink (e.g. ``/tmp/kestrel-codex ->
-        /attacker/path``). After mkdir the leaf isn't a symlink but
-        the resolved real path escapes the tempdir. The fallback now
-        verifies the resolved real path is under ``tempfile.gettempdir()``
-        and rejects if not.
-        """
-        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
-        import tempfile
-
-        # Redirect tempdir to a tmp_path subdir we control, so we can
-        # plant the parent symlink.
-        fake_temp = tmp_path / "fake_tmp"
-        fake_temp.mkdir()
-        outside_target = tmp_path / "outside_target"
-        outside_target.mkdir()
-        # Plant: ``<fake_temp>/kestrel-codex -> outside_target``
-        (fake_temp / "kestrel-codex").symlink_to(outside_target)
-
-        monkeypatch.setenv("TMPDIR", str(fake_temp))
-        # Restore tempfile's process-global cache as well as TMPDIR at teardown.
-        # Otherwise later Unix-socket tests inherit this deeply nested path.
-        monkeypatch.setattr(tempfile, "tempdir", None)
-        # tempfile.gettempdir caches; force re-read for this test by
-        # importing fresh.
-        import importlib
-        importlib.reload(tempfile)
-        assert tempfile.gettempdir() == str(fake_temp), (
-            "test setup: TMPDIR override must reach tempfile.gettempdir"
-        )
-
-        # Attached agent with broken workspace (no storage_path).
-        agent = SimpleNamespace(
-            storage_path=None,
-            _agent_name="emma",
-            did="did:test:emma",
-        )
-        a = CodexAdapter()
-        a.attach_agent_for_audit(agent)
-        resolved = a._resolve_thread_cwd()
-
-        # Resolved path must NOT escape into outside_target.
-        outside_real = str(outside_target.resolve())
-        assert not resolved.startswith(outside_real), (
-            f"fallback must reject parent-symlink escape; got {resolved!r} "
-            f"which is under attacker's {outside_real!r}"
-        )
-
-    def test_thread_fingerprint_includes_cwd_sandbox_policy(self):
-        """#1734 codex review concern: cwd + sandbox + approval_policy
-        are thread-scoped settings codex only consumes at
-        ``thread/start``. They MUST be in the fingerprint so a
-        session that started with a different boundary is forced to
-        start a fresh thread when the boundary changes (e.g. agent
-        attaches later, env var override changes)."""
+    def test_thread_fingerprint_includes_sandbox_policy(self):
+        """#1734 codex review concern: sandbox + approval_policy are
+        thread-scoped settings codex only consumes at ``thread/start``.
+        They MUST be in the fingerprint so a session that started with a
+        different boundary is forced to start a fresh thread when the
+        boundary changes. The thread's directory is not an input: the
+        client pins it per runtime, and the runtime is (#4867)."""
         from kestrel_sovereign.llm.codex_adapter import CodexAdapter
         base = CodexAdapter._thread_fingerprint(
             "gpt-5.5", "be helpful", [],
-            cwd="/agents/emma/workspace",
-            sandbox="workspace-write",
-            approval_policy="on-request",
-        )
-        diff_cwd = CodexAdapter._thread_fingerprint(
-            "gpt-5.5", "be helpful", [],
-            cwd="/different/path",
             sandbox="workspace-write",
             approval_policy="on-request",
         )
         diff_sandbox = CodexAdapter._thread_fingerprint(
             "gpt-5.5", "be helpful", [],
-            cwd="/agents/emma/workspace",
             sandbox="read-only",
             approval_policy="on-request",
         )
         diff_policy = CodexAdapter._thread_fingerprint(
             "gpt-5.5", "be helpful", [],
-            cwd="/agents/emma/workspace",
             sandbox="workspace-write",
             approval_policy="never",
         )
         # Every dimension must distinguish.
-        assert base != diff_cwd
         assert base != diff_sandbox
         assert base != diff_policy
         assert base != CodexAdapter._thread_fingerprint(
             "gpt-5.5", "be helpful", [],
-            cwd="/agents/emma/workspace", sandbox="workspace-write",
+            sandbox="workspace-write",
             approval_policy="on-request", runtime="replacement-server",
         )
         # And: same inputs → same fingerprint (deterministic).
         again = CodexAdapter._thread_fingerprint(
             "gpt-5.5", "be helpful", [],
-            cwd="/agents/emma/workspace",
             sandbox="workspace-write",
             approval_policy="on-request",
         )
@@ -2732,6 +2528,8 @@ class TestToolExecutorBridge:
                         "arguments": '{"city": "SF"}',
                     })
                     return {"turn": {"id": "turn-x"}}
+                if method == "config/read":
+                    return {"config": {}, "origins": {}, "layers": []}
                 return {}
 
             def register_server_request_handler(self, m, h, *, thread_id=None):
@@ -2828,6 +2626,8 @@ class TestToolExecutorBridge:
                     )
                     await tool_started.wait()
                     return {"turn": {"id": "turn-stop-boundary"}}
+                if method == "config/read":
+                    return {"config": {}, "origins": {}, "layers": []}
                 return {}
 
             def register_server_request_handler(self, method, handler, *, thread_id=None):
@@ -2935,6 +2735,8 @@ class TestToolExecutorBridge:
                     )
                     await tool_started.wait()
                     return {"turn": {"id": "turn-checkpoint-failure"}}
+                if method == "config/read":
+                    return {"config": {}, "origins": {}, "layers": []}
                 return {}
 
             def register_server_request_handler(

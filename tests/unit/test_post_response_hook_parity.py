@@ -382,6 +382,8 @@ class _CodexInlineFailedToolApp:
                 "arguments": json.dumps(_INLINE_TOOL_ARGS),
             })
             return {"turn": {"id": "turn-inline"}}
+        if method == "config/read":
+            return {"config": {}, "origins": {}, "layers": []}
         return {}
 
     def register_server_request_handler(self, m, h, *, thread_id=None):

@@ -220,7 +220,9 @@ class TestDirectToolCatalog:
         client = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
         client._runtime_home = tempfile.TemporaryDirectory(dir=tmp_path)
         client._codex_home = Path(client._runtime_home.name)
+        client._thread_cwd = client._codex_home / "thread-cwd"
         client._initialized = True
+        thread_cwd = str(client._thread_cwd)
         requests = []
         catalogs = []
         environments = []
@@ -234,14 +236,16 @@ class TestDirectToolCatalog:
                 catalogs.append(json.loads(Path(catalog_path).read_text(encoding="utf-8")))
             return {
                 "thread": {"id": "thread", "environments": environments},
-                "model": acknowledged_model, "modelProvider": provider,
+                "model": acknowledged_model, "modelProvider": provider, "cwd": thread_cwd,
             }
 
         monkeypatch.setattr(client, "_request_unguarded", record_request)
         try:
             text_params = {"model": "gpt-6.2-sol"}
             await client.request("thread/start", text_params)
-            assert requests[-1] == ("thread/start", {**text_params, "environments": [], "modelProvider": "openai"})
+            assert requests[-1] == ("thread/start", {
+                **text_params, "cwd": thread_cwd, "environments": [], "modelProvider": "openai",
+            })
             assert not catalogs
 
             params = {**text_params, "config": {"features.code_mode_host": False},
@@ -266,7 +270,7 @@ class TestDirectToolCatalog:
             for _ in range(2):
                 turn = {"threadId": "thread", "cwd": str(tmp_path)}
                 await client.request("turn/start", turn)
-                assert requests[-1] == ("turn/start", {**turn, "environments": []})
+                assert requests[-1] == ("turn/start", {**turn, "cwd": thread_cwd, "environments": []})
                 assert catalog_path.is_file()
             with pytest.raises(CodexAppServerError, match="No unique authenticated direct-tool metadata"):
                 await client.request("thread/start", {**params, "model": "unknown-model"})

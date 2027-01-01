@@ -89,6 +89,16 @@ _CODEX_INFERENCE_FEATURE_ALLOWLIST = {
     "unified_image_budget": "Limits images sent for remote inference.",
 }
 
+# Codex applies project configuration (``.codex/config.toml``) from a trusted
+# project on the thread's path, and some of its settings make Codex itself
+# read a named file into the thread. A plan thread therefore runs in this
+# empty directory Kestrel creates inside each runtime home and removes with
+# it, never the host's cwd, and the isolated home names it as its only
+# project, explicitly untrusted (#4867).
+_KESTREL_THREAD_DIR_NAME = "thread-cwd"
+# Request methods whose ``cwd`` selects the project configuration in effect.
+_THREAD_CWD_METHODS = frozenset({"config/read", "thread/start", "turn/start"})
+
 # Codex app-server frames are newline-delimited JSON, but a completed item can
 # include a full reasoning snapshot.  Keep an explicit ceiling so a malformed
 # peer cannot make the bridge retain unbounded stdout, while leaving enough
@@ -415,6 +425,9 @@ class CodexAppServerClient:
         # without recomputing the path resolution.
         self._codex_home: Optional[Path] = None
         self._runtime_home: tempfile.TemporaryDirectory[str] | None = None
+        # The dedicated directory inside ``_runtime_home`` (#4867). Set by
+        # ``_spawn`` and cleared with the runtime home.
+        self._thread_cwd: Optional[Path] = None
         self._chatgpt_account_id: str | None = None
         self._closed_error: Optional[BaseException] = None
         self._start_lock = asyncio.Lock()
@@ -505,6 +518,13 @@ class CodexAppServerClient:
         # Capture for diagnostic accessors (#1410). Read on error paths
         # to surface the codex-rs internal log alongside our stderr tail.
         self._codex_home = kestrel_codex_home
+        # A fresh runtime home makes this directory new and empty. Resolve it
+        # so the project entry, the spawn cwd and every pinned request name
+        # the same path Codex echoes back (#4867).
+        thread_dir = kestrel_codex_home / _KESTREL_THREAD_DIR_NAME
+        thread_dir.mkdir(mode=0o700)
+        thread_cwd = thread_dir.resolve()
+        self._thread_cwd = thread_cwd
         # Source the user's REAL codex home from the environment when set
         # (e.g. operator overrode ``CODEX_HOME``), not the default
         # ``~/.codex``. Without this an operator on a non-default codex
@@ -557,21 +577,8 @@ class CodexAppServerClient:
                     bridged_file.symlink_to(user_file)
                 except OSError:
                     pass
-        # Minimal config.toml — trust the kestrel workspace + cwd so Codex
-        # doesn't refuse to run, but inherit only inference-only defaults.
-        # Kestrel, not Codex, owns every local tool surface (#1965).
-        # Rewrite every spawn so a cwd change (different KESTREL_CODEX_CWD
-        # or process cwd) is reflected in the trusted-projects list —
-        # otherwise codex rejects/blocks the workspace until the user
-        # manually deletes the stale config. Codex review #1394 P2.
-        cwd_for_codex = os.environ.get("KESTREL_CODEX_CWD") or str(Path.cwd())
-        # Escape TOML basic-string special characters in the cwd before
-        # interpolating into the ``[projects."..."]`` table key. A
-        # workspace with ``"`` or ``\`` in the path would otherwise
-        # produce invalid TOML and codex would either refuse to parse
-        # the config or trust a different project than intended. Codex
-        # review #1394 P2.
-        cwd_escaped = cwd_for_codex.replace("\\", "\\\\").replace('"', '\\"')
+        # Minimal config.toml: inherit only inference-only defaults. Kestrel,
+        # not Codex, owns every local tool surface (#1965).
         bridged_config = kestrel_codex_home / "config.toml"
         feature_names = await self._read_codex_features()
         disabled_features = tuple(sorted(
@@ -587,6 +594,9 @@ class CodexAppServerClient:
         # future refactor drops one. Web search is provider-native network IO.
         native_boundary_block = (
             'web_search = "disabled"\n'
+            # The thread directory is its own project root: Codex consults no
+            # directory above it for project configuration (#4867).
+            'project_root_markers = []\n'
             '\n'
             '[features]\n'
             + "".join(
@@ -595,9 +605,14 @@ class CodexAppServerClient:
             )
             + '\n[agents]\nenabled = false\n'
         )
-        trusted_block = (
-            f'\n[projects."{cwd_escaped}"]\n'
-            f'trust_level = "trusted"\n'
+        # The only project entry marks the thread directory explicitly
+        # untrusted, so Codex applies no project configuration from it even
+        # if a file appears there. A read-only, approval-never thread runs
+        # untrusted; the adapter refuses a thread/start that reports any
+        # other approval policy or sandbox (#4867).
+        project_block = (
+            f'\n[projects.{json.dumps(str(thread_cwd))}]\n'
+            'trust_level = "untrusted"\n'
         )
         user_config_path = user_codex_home / "config.toml"
         sanitized_body = ""
@@ -612,7 +627,7 @@ class CodexAppServerClient:
             if bridged_config.is_symlink():
                 bridged_config.unlink()
             bridged_config.write_text(
-                sanitized_body + native_boundary_block + trusted_block,
+                sanitized_body + native_boundary_block + project_block,
                 encoding="utf-8",
             )
         except OSError as exc:
@@ -649,12 +664,15 @@ class CodexAppServerClient:
             for feature in disabled_features:
                 codex_args.extend(("--disable", feature))
             codex_args.extend(("app-server", "--listen", "stdio://"))
+            # Start in the thread directory so a request that names no
+            # directory cannot fall back to the host's cwd (#4867).
             self._proc = await asyncio.create_subprocess_exec(
                 *codex_args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=spawn_env,
+                cwd=str(thread_cwd),
                 limit=CODEX_APP_SERVER_MAX_FRAME_BYTES,
             )
         except OSError as e:
@@ -1125,6 +1143,7 @@ class CodexAppServerClient:
                 logger.warning("Could not remove the isolated Codex runtime home", exc_info=True)
             self._runtime_home = None
             self._codex_home = None
+            self._thread_cwd = None
 
     @property
     def replaceable_after_failed_startup(self) -> bool:
@@ -1952,11 +1971,20 @@ class CodexAppServerClient:
             raise self._closed_error
         if self._require_chatgpt_account and method == "model/list":
             params = {**(params or {}), "modelProvider": "openai"}
-        if not self._require_chatgpt_account or method not in {"thread/start", "turn/start"}:
+        if not self._require_chatgpt_account or method not in _THREAD_CWD_METHODS:
             return await self._request_unguarded(method, params, timeout=timeout, on_write=on_write)
+        # The directory decides which project configuration is in effect, so
+        # no caller chooses it: read the configuration, start the thread and
+        # run every turn in this runtime's dedicated directory (#4867).
+        # Nothing between ensure_started and the send yields, so a respawn
+        # cannot separate a request from its runtime's directory.
+        thread_cwd = self.thread_cwd
+        pinned = {**(params or {}), "cwd": thread_cwd}
+        if method == "config/read":
+            return await self._request_unguarded(method, pinned, timeout=timeout, on_write=on_write)
         # A turn-level cwd can select the default environment again. Pin the
         # empty selection on every turn, including reused threads.
-        isolated = {**(params or {}), "environments": []}
+        isolated = {**pinned, "environments": []}
         if method == "turn/start":
             return await self._request_unguarded(method, isolated, timeout=timeout, on_write=on_write)
         isolated["modelProvider"] = "openai"
@@ -1975,7 +2003,30 @@ class CodexAppServerClient:
             if isinstance(thread.get("id"), str):
                 self._release_thread_start(thread["id"])
             raise CodexAppServerError("Codex did not confirm the requested OpenAI Plan provider and model")
+        # The protocol defaults ``instructionSources`` to empty: a thread that
+        # loaded an instruction file from disk is not one Kestrel configured.
+        if result.get("cwd") != thread_cwd or result.get("instructionSources", []) != []:
+            if isinstance(thread.get("id"), str):
+                self._release_thread_start(thread["id"])
+            raise CodexAppServerError(
+                "Codex did not confirm a thread in the dedicated Kestrel thread "
+                "directory with no instruction files loaded from disk"
+            )
         return result
+
+    @property
+    def thread_cwd(self) -> str:
+        """The dedicated, empty directory every plan request runs in (#4867).
+
+        Created inside the current runtime home and removed with it. It is
+        never the host's cwd or a directory the caller chooses.
+        """
+        if self._thread_cwd is None:
+            raise CodexAppServerError(
+                "Codex has no Kestrel thread directory; refusing to run a plan "
+                "request anywhere else."
+            )
+        return str(self._thread_cwd)
 
     @property
     def thread_runtime(self) -> str | None:

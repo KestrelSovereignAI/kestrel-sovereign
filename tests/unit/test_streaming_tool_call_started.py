@@ -546,6 +546,8 @@ class TestCodexAdapterEmissionLogic:
                     return {"data": [{"model": "gpt-6.2-sol", "hidden": False}], "nextCursor": None}
                 if method == "thread/start":
                     return {"thread": {"id": "t1"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
+                if method == "config/read":
+                    return {"config": {}, "origins": {}, "layers": []}
                 return {}
 
             def register_server_request_handler(self, m, h, *, thread_id=None):

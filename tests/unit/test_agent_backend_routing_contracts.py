@@ -522,7 +522,7 @@ class TestCodexAdapterContract:
 
             async def request(self, method, params, *, timeout):
                 if method == "config/read":
-                    return {"config": {}}
+                    return {"config": {}, "origins": {}, "layers": []}
                 assert method == "model/list"
                 return {"data": [
                     {"model": "gpt-5.5", "displayName": "GPT-5.5", "hidden": False},

@@ -4,12 +4,10 @@ import argparse
 import asyncio
 import hashlib
 import json
-import os
 import sys
 from importlib.metadata import distribution
 from importlib.util import find_spec
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from uuid import uuid4
 from zipfile import ZipFile
@@ -123,17 +121,16 @@ async def check_codex(model, tools, palette):
     async def execute(name, arguments):
         return InlineToolOutcome(arguments, await check.execute(name, arguments))
 
-    with TemporaryDirectory(prefix="kestrel-release-codex-") as cwd:
-        os.environ["KESTREL_CODEX_CWD"] = cwd
-        adapter = CodexAdapter()
-        try:
-            response = await adapter.get_response(
-                None, model, [{"role": "user", "content": _PROMPT}], tools=palette,
-                session_id=uuid4().hex, tool_executor=execute,
-            )
-            return check.finish(response)
-        finally:
-            await adapter.aclose()
+    # The adapter's client runs the thread in its own empty directory (#4867).
+    adapter = CodexAdapter()
+    try:
+        response = await adapter.get_response(
+            None, model, [{"role": "user", "content": _PROMPT}], tools=palette,
+            session_id=uuid4().hex, tool_executor=execute,
+        )
+        return check.finish(response)
+    finally:
+        await adapter.aclose()
 
 
 async def main(args):
