@@ -692,10 +692,14 @@ def test_termination_cleans_up_and_restores_handlers(
     postgres = run_tests.throwaway_postgres
 
     def git_and_node(command, **kwargs):
-        result = subprocess.run(command, **kwargs)
         if stage == "checkout" and command[-5:-3] == ["worktree", "add"]:
+            # git can still hold the initialization lock when interrupted.
+            locked_checkout = [*command[:-2], "--lock", "--reason", "initializing", *command[-2:]]
+            result = subprocess.run(locked_checkout, **kwargs)
+            assert result.returncode == 0, result.stderr
             signal.raise_signal(signum)
-        return result
+            return result
+        return subprocess.run(command, **kwargs)
 
     def docker(command, **kwargs):
         result = docker_run(command, **kwargs)

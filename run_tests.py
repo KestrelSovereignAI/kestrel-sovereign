@@ -697,7 +697,7 @@ def resolve_pr_checks_base(ref: str, *, cwd: Path = PROJECT_ROOT) -> str:
     if proc.returncode != 0:
         raise PullRequestCheckError(
             f"base {ref!r} is not a commit in this clone. Run `git fetch origin main`, "
-            "or pass --base with the commit your change starts from."
+            "or pass --base with the base commit your branch contains."
         )
     return proc.stdout.strip()
 
@@ -767,8 +767,9 @@ def _pr_checks_worktree(cwd: Path, tree: Path, head_sha: str):
         # A signal can interrupt git before it reports a successful checkout.
         # A failed checkout can also leave a registered worktree on disk.
         if added is None or added.returncode == 0 or tree.exists():
+            # Git's initialization lock needs a second --force after interruption.
             _pr_checks_cleanup(
-                ["git", "worktree", "remove", "--force", str(tree)],
+                ["git", "worktree", "remove", "--force", "--force", str(tree)],
                 f"could not remove worktree {tree}. Run `git worktree prune` to clean up",
                 run=_run, cwd=cwd, env=_pr_checks_host_env(),
             )
