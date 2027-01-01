@@ -292,6 +292,55 @@ If a gate is not met, say which one and what you need. Do not sit silently on a
 finished branch: record a blocker AND say so out loud in your turn output,
 because a blocker nobody reads is a blocker nobody acts on.
 
+### 5. End every turn takeover-ready
+
+Jason, 2027-01-01: every Talon run and every scaffolding or builder session
+ends in a state where any agent can take over. What lives only in a session's
+context dies with the session; the ticket does not.
+
+When a turn leaves work open, post a **STATE** comment on the lane's ticket or
+PR before the turn ends. Work with no ticket or PR, such as a local PRD batch,
+names its STATE destination (a tracking issue) before it is dispatched;
+without one, it is not dispatched. Post the STATE also when the run failed,
+timed out or stopped early, because that is when a successor needs it most. When the worker cannot
+post because it was killed (a hard timeout returns no worker output), whoever
+dispatched it posts the STATE from the last durable checkpoint, saying which
+fields it could not verify. A STATE says:
+
+- **Done**, with links: PRs, merge SHAs, comments.
+- **Left**, in order.
+- **Owner and blocker** for each item left: who acts next, and what they wait on.
+- **Where the work is**: clone or worktree path, branch, head SHA, pushed or not.
+- **The exact next step**, written so a fresh session can run it.
+- **Monitors** the lane relies on (a session cron, a background watch), with
+  the command to recreate them, since they die with the session.
+
+A new STATE supersedes the last one; link the previous one rather than
+scattering partial notes. A STATE kept only in session context, a local file
+or turn output is not a STATE.
+
+A STATE follows the same publication rules as everything else the lane
+writes. It never relaxes them:
+
+- **Talon runs.** A STATE about a Talon run is published on GitHub only
+  through Talon's own publication gate, which decides per write whether the
+  run is restricted. Restriction can come from a linked PR as well as from the
+  ticket's label. Nobody posts a Talon run's STATE with `gh` or any other path
+  around that gate. When the gate restricts the run, or its decision is not
+  available (the run died, or you are not the engine), the full STATE goes to a
+  private (kestrel-internal) tracking issue. A local report or job log does not
+  count. Any public notice is left to the gate, and the public ticket gets at
+  most a pointer to the private issue.
+- **Private disclosure.** A fix under private disclosure posts its STATE on the
+  private tracking issue, never on a public one.
+- **Refused threads.** Where a gate refuses without writing (Talon's author
+  gate on an unverified thread), the STATE goes to the operator's own tracking
+  ticket, never to the refused thread.
+- **Sensitive inputs.** Commands and monitor prompts are quoted with
+  placeholders for credentials, private test inputs and prompts that a
+  runbook keeps private. The originals stay in an access-controlled location
+  that the STATE names.
+
 ### What you already have
 
 Unrestricted `shell` (arbitrary `timeout`, no upper clamp), `git`, `gh`, and
