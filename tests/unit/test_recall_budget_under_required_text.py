@@ -22,8 +22,9 @@ import pytest
 from kestrel_sovereign.agent.context_builder import ContextBuilder, _count_tool_schema_tokens
 from kestrel_sovereign.agent.context_manager import ContextManager, load_context_history
 from kestrel_sovereign.agent.context_stages import (
-    ContextAssembly, SectionStatus, build_memory_section,
+    ContextAssembly, SectionDestination, SectionResult, SectionStatus, build_memory_section,
 )
+from kestrel_sovereign.agent.memory_manager import RetrievedMemoryBlock
 from kestrel_sovereign.agent.token_budget import ElasticTokenBudget, create_budget
 from kestrel_sovereign.agent.token_counter import _discovered_context_limits
 from kestrel_sovereign.security.input_guardrails import wrap_user_input
@@ -255,6 +256,64 @@ async def test_rows_found_that_do_not_fit_are_reported_as_that(chat, monkeypatch
     assert memories.details["left_out_for_size"] >= 1
     assert memories.details["offered_tokens"] == 0
     assert "none fit its 0-token budget" in caplog.text
+
+
+@pytest.mark.parametrize("shown, left_out", [
+    ("", 1), ("", 3), (f"--- RELEVANT MEMORIES ---\nUser: {STATED}\n---", 2),
+], ids=["one-found-none-fit", "three-found-none-fit", "some-left-out-beside-shown"])
+async def test_the_plan_counts_what_recall_left_out_for_size(
+    chat, monkeypatch, shown, left_out,  # noqa: F811
+):
+    """Rows left out for size are counted in the plan, whether or not any showed."""
+    await add_messages(chat, [f"Synthetic filler item {n}." for n in range(8)])
+    offered = []
+
+    async def retrieve(**kwargs):
+        offered.append(kwargs["max_tokens"])
+        return RetrievedMemoryBlock(text=shown, message_ids=(), left_out=left_out)
+
+    monkeypatch.setattr(chat.manager.memory_manager, "retrieve_memories", retrieve)
+    assembly = await chat.plan(asks_for("amber"))
+
+    memories = chat.built.sections["memories"]
+    assert memories.details["left_out_for_size"] == left_out
+    if shown:
+        assert memories.status is SectionStatus.INCLUDED
+        assert CODE in assembly.dynamic_user_context
+        return
+    noun = "memory" if left_out == 1 else "memories"
+    assert memories.status is SectionStatus.EXCLUDED
+    assert memories.reason == (
+        f"{left_out} relevant {noun} found, and none fit the {offered[0]}-token recall budget")
+    assert memories.details["offered_tokens"] == offered[0] > 0
+    assert "RELEVANT MEMORIES" not in assembly.dynamic_user_context
+    assert chat.built.budget_summary["allocations"]["memories"]["used"] == 0
+
+
+@pytest.mark.parametrize("first_tokens", [None, 50], ids=["nothing-shown", "block-shown"])
+async def test_a_corrected_recall_whose_rows_do_not_fit_inserts_nothing(
+    chat, first_tokens,  # noqa: F811
+):
+    """Found rows that fit nothing leave no block behind, and no charge."""
+    budget = create_budget("gpt-4", elastic=True)
+    assembly, first = ContextAssembly(), None
+    if first_tokens:
+        first = build_memory_section("first", lambda _text: first_tokens)
+        chat.manager._commit_dynamic_section(assembly, budget, first)
+    too_big = SectionResult(
+        name="memories", destination=SectionDestination.DYNAMIC,
+        metadata={"left_out_for_size": 2, "offered_tokens": first_tokens or 0})
+
+    async def recall(**_kwargs):
+        return too_big
+
+    again = await chat.manager._recall_again(
+        recall, assembly, budget, first, frozenset({7}),
+        slice_tokens=budget.memories, spare_tokens=0)
+
+    assert again is too_big and not again.committed
+    assert assembly.dynamic_blocks == [] and assembly.memory_count == 0
+    assert budget.allocations["memories"].used == 0
 
 
 @pytest.mark.parametrize("oversized", [False, True], ids=["ordinary", "over-the-message-cap"])
