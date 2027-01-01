@@ -300,7 +300,10 @@ context dies with the session; the ticket does not.
 
 When a turn leaves work open, post a **STATE** comment on the lane's ticket or
 PR before the turn ends. Post it also when the run failed, timed out or stopped
-early, because that is when a successor needs it most. A STATE says:
+early, because that is when a successor needs it most. When the worker cannot
+post because it was killed (a hard timeout returns no worker output), whoever
+dispatched it posts the STATE from the last durable checkpoint, saying which
+fields it could not verify. A STATE says:
 
 - **Done**, with links: PRs, merge SHAs, comments.
 - **Left**, in order.
@@ -308,16 +311,28 @@ early, because that is when a successor needs it most. A STATE says:
 - **Where the work is**: clone or worktree path, branch, head SHA, pushed or not.
 - **The exact next step**, written so a fresh session can run it.
 - **Monitors** the lane relies on (a session cron, a background watch), with
-  the prompt or command quoted, since they die with the session.
+  the command to recreate them, since they die with the session.
 
 A new STATE supersedes the last one; link the previous one rather than
 scattering partial notes. A STATE kept only in session context, a local file
 or turn output is not a STATE.
 
-Two places it must not go. Where a gate refuses without writing (Talon's
-author gate on an unverified thread), the STATE goes to the operator's own
-tracking ticket, never to the refused thread. A fix under private disclosure
-posts its STATE on the private tracking issue, never on a public one.
+A STATE follows the same publication rules as everything else the lane
+writes. It never relaxes them:
+
+- **Restricted runs.** On a Talon ticket labelled `restricted`, or when that
+  label cannot be read, the STATE goes through Talon's publication gate like
+  any other run text. The full STATE goes only to the run's private record or
+  to a private (kestrel-internal) tracking issue.
+- **Private disclosure.** A fix under private disclosure posts its STATE on the
+  private tracking issue, never on a public one.
+- **Refused threads.** Where a gate refuses without writing (Talon's author
+  gate on an unverified thread), the STATE goes to the operator's own tracking
+  ticket, never to the refused thread.
+- **Sensitive inputs.** Commands and monitor prompts are quoted with
+  placeholders for credentials, private test inputs and prompts that a
+  runbook keeps private. The originals stay in an access-controlled location
+  that the STATE names.
 
 ### What you already have
 
