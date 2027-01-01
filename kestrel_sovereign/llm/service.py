@@ -2195,7 +2195,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return
         if not self._is_permanent_auth_error(exc):
             return
-        reason = type(exc).__name__ if redact_content else str(exc)[:200]
+        reason = provider_error_text(exc, redact=redact_content)[:200]
         self._disabled_routes[name] = reason
         logger.warning(
             "Route %s disabled for the rest of this session after permanent "

@@ -52,7 +52,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Tuple
 
-from .error_handling import LLMError
+from .error_handling import LLMError, provider_error_text
 from .output_ceiling import (
     IncompleteGenerationError,
     OutputCapReachedError,
@@ -206,11 +206,19 @@ class UnfinishedAfterInlineToolsError(IncompleteGenerationError, LLMError):
 
     def __init__(self, provider: str, verdict: BaseException, *, executed_tool_calls: Iterable[dict] = ()) -> None:
         self.provider = provider
+        self.verdict = verdict
         self.summary = failure_summary(verdict)
         self.executed_tool_calls = tuple(executed_tool_calls)
-        super().__init__(
-            f"Route {provider} ran tools inside its call and then did not "
-            f"finish its response; not falling back to another route: {verdict}"
+        super().__init__(self.describe(redact=False))
+
+    def describe(self, *, redact: bool) -> str:
+        """The message, saying the verdict as :func:`provider_error_text`
+        does: a Codex verdict can carry the app-server's own error text, so a
+        redacted turn names only its type (#4784)."""
+        return (
+            f"Route {self.provider} ran tools inside its call and then did not "
+            f"finish its response; not falling back to another route: "
+            f"{provider_error_text(self.verdict, redact=redact)}"
         )
 
 

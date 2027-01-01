@@ -24,8 +24,9 @@ import pytest
 
 from kestrel_sovereign.llm import service as service_module
 from kestrel_sovereign.llm import streaming as streaming_module
-from kestrel_sovereign.llm.codex_app_server import CodexAppServerTransportError
+from kestrel_sovereign.llm.codex_app_server import CodexAppServerError, CodexAppServerTransportError
 from kestrel_sovereign.llm.error_handling import LLMProviderError
+from kestrel_sovereign.llm.generation_gate import UnfinishedAfterInlineToolsError
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
 from kestrel_sovereign.llm.remote_backend import BackendType
 from kestrel_sovereign.llm.service import LLMService
@@ -193,6 +194,28 @@ async def test_a_route_disabled_on_a_redacted_walk_records_only_the_type(caplog,
     assert (SENTINEL in _logged(caplog)) is not redact
 
 
+@pytest.mark.parametrize("redact", [True, False], ids=["redacted", "unredacted"])
+@pytest.mark.asyncio
+async def test_the_inline_tools_exit_says_only_the_verdicts_type(caplog, redact):
+    """A Codex turn that ran tools and then failed to start carries the
+    app-server's own error text as its verdict; the tool walk's no-fallback
+    exit raised it whole (review of #4784, P2)."""
+    caplog.set_level(logging.DEBUG)
+    verdict = CodexAppServerError(f"turn/start refused: {SENTINEL} (code=-32000)")
+    unfinished = UnfinishedAfterInlineToolsError(
+        "openai:plan", verdict, executed_tool_calls=[{"name": "t"}])
+    unfinished.__cause__ = verdict
+    host = _host(("openai:plan", _RaisingAdapter, unfinished), ("anthropic:api", _OkAdapter, None))
+    raised = await _walk(host, "stream_with_tool_detection", redact=redact)
+    assert host.attempted == ["openai:plan"]
+    assert raised.underlying is unfinished
+    assert "ran tools inside its call" in str(raised)
+    assert (SENTINEL in str(raised)) is not redact
+    assert (SENTINEL in _logged(caplog)) is not redact
+    if redact:
+        assert "CodexAppServerError" in str(raised)
+
+
 # ------------------------------------------------------------ the audit walk
 
 
@@ -293,43 +316,60 @@ def _caught_names(handler: ast.ExceptHandler) -> set:
             for element in elements}
 
 
+#: What a handler may do to its error without saying its text.
+SAFE_READERS = {"provider_error_text", "type"}
+#: Attributes of an error that are not its text. ``original_error``,
+#: ``message``, ``args``, ``verdict`` and the chain are.
+SAFE_ATTRIBUTES = {"provider", "model", "status_code"}
+#: The only ``exc_info`` a walk may pass: on an unredacted turn.
+REDACT_FLAGS = {"redact", "_redact"}
+
+
+def _says(expression: ast.AST, name: str) -> bool:
+    """Whether ``expression`` reads the error ``name`` other than through a
+    safe reader or a safe attribute."""
+    allowed = set()
+    for inner in ast.walk(expression):
+        if (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+                and inner.func.id in SAFE_READERS and inner.args):
+            allowed.add(id(inner.args[0]))
+        if isinstance(inner, ast.Attribute) and inner.attr in SAFE_ATTRIBUTES:
+            allowed.add(id(inner.value))
+    return any(isinstance(inner, ast.Name) and inner.id == name and id(inner) not in allowed
+               for inner in ast.walk(expression))
+
+
 def _formats(node: ast.AST, name: str):
-    """Where ``node`` says the error ``name`` as text: inside an f-string, as a
-    logger argument, or through ``str()``."""
+    """Where ``node`` says the error ``name`` as text: in an f-string, a
+    ``%`` or ``.format`` template, ``str()`` or ``repr()``, or a logger
+    argument; and where it logs a traceback other than on an unredacted turn."""
     for inner in ast.walk(node):
-        if isinstance(inner, ast.FormattedValue):
-            if any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(inner.value)
-                   if not _is_allowed_read(inner.value, n)):
-                yield inner.lineno, "f-string"
+        if isinstance(inner, ast.FormattedValue) and _says(inner.value, name):
+            yield inner.lineno, "f-string"
+        elif isinstance(inner, ast.BinOp) and isinstance(inner.op, ast.Mod) and _says(inner.right, name):
+            yield inner.lineno, "% template"
         elif isinstance(inner, ast.Call):
             func = inner.func
-            if isinstance(func, ast.Name) and func.id == "str" and any(
-                    isinstance(a, ast.Name) and a.id == name for a in inner.args):
-                yield inner.lineno, "str()"
+            arguments = [*inner.args, *(keyword.value for keyword in inner.keywords)]
+            if isinstance(func, ast.Name) and func.id in ("str", "repr") and any(
+                    _says(argument, name) for argument in inner.args):
+                yield inner.lineno, f"{func.id}()"
+            if isinstance(func, ast.Attribute) and func.attr == "format" and any(
+                    _says(argument, name) for argument in arguments):
+                yield inner.lineno, ".format()"
             if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
                     and func.value.id == "logger"):
-                for argument in inner.args[1:]:
-                    if isinstance(argument, ast.Name) and argument.id == name:
-                        yield inner.lineno, "logger argument"
+                if any(_says(argument, name) for argument in inner.args[1:]):
+                    yield inner.lineno, "logger argument"
                 for keyword in inner.keywords:
                     if keyword.arg == "exc_info" and not (
                             isinstance(keyword.value, ast.UnaryOp)
-                            and isinstance(keyword.value.op, ast.Not)):
+                            and isinstance(keyword.value.op, ast.Not)
+                            and isinstance(keyword.value.operand, ast.Name)
+                            and keyword.value.operand.id in REDACT_FLAGS):
                         yield inner.lineno, "exc_info"
                 if func.attr == "exception":
                     yield inner.lineno, "logger.exception"
-
-
-def _is_allowed_read(root: ast.AST, name_node: ast.Name) -> bool:
-    """``provider_error_text(e, ...)``, ``type(e).__name__`` and an attribute of
-    ``e`` (``e.model``) read the error without saying its text."""
-    for inner in ast.walk(root):
-        if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id in (
-                "provider_error_text", "type") and inner.args and inner.args[0] is name_node:
-            return True
-        if isinstance(inner, ast.Attribute) and inner.value is name_node:
-            return True
-    return False
 
 
 def _function_node(function) -> ast.AST:
@@ -350,13 +390,16 @@ def _function_node(function) -> ast.AST:
 def test_no_route_walk_handler_says_a_provider_error_itself(owner, method):
     """Every handler of every route walk reads a provider's error only through
     ``provider_error_text`` (or its type): the property #4729 and #4784 hold at
-    each site, held here for any line added later."""
+    each site, held here for any line added later. It cannot see an error
+    copied to another name, or formatted inside a helper the walk calls; the
+    behavioural tests above hold those exits."""
     tree = _function_node(getattr(owner, method))
     handlers = [node for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler)
-                and node.name and not _caught_names(node) <= KESTREL_OWN]
+                and not _caught_names(node) <= KESTREL_OWN]
     assert handlers
+    # A handler with no name says no text, but may still log a traceback.
     found = [(line, how) for handler in handlers for statement in handler.body
-             for line, how in _formats(statement, handler.name)]
+             for line, how in _formats(statement, handler.name or "<unnamed>")]
     # The walk's last error outlives its handler: the lines after the loop
     # say it too.
     found += [(line, f"last_error: {how}") for line, how in _formats(tree, "last_error")

@@ -449,15 +449,16 @@ def _failed_after_output(provider: str, error: Exception, *, redact: bool) -> LL
 
 
 def _failed_after_inline_tools(
-    provider: str, error: UnfinishedAfterInlineToolsError,
+    provider: str, error: UnfinishedAfterInlineToolsError, *, redact: bool,
 ) -> LLMStreamingError:
     """What a route loop raises when the gate rejected ``provider``'s response
     after its call ran tools inside it, before sending any output.
 
-    See "No fallback after an inline tool" in the module docstring.
+    See "No fallback after an inline tool" in the module docstring. On a
+    redacted turn its message names the verdict's type only (#4784).
     """
     return LLMStreamingError(
-        str(error), provider=provider, underlying=error,
+        error.describe(redact=redact), provider=provider, underlying=error,
     )
 
 
@@ -2777,7 +2778,7 @@ class StreamingMixin:
                 if route_emitted:
                     raise _failed_after_output(provider["name"], e, redact=redact)
                 if isinstance(e, UnfinishedAfterInlineToolsError):
-                    raise _failed_after_inline_tools(provider["name"], e)
+                    raise _failed_after_inline_tools(provider["name"], e, redact=redact)
                 if explicit_selection:
                     raise LLMStreamingError(
                         f"Selected route {provider['name']} failed: {diagnostic}",
