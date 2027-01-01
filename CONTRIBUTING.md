@@ -49,6 +49,9 @@ uv run kestrel doctor
 ## Running tests
 
 ```bash
+# Every check CI runs on a pull request, in CI's order (commit your change first)
+./run_tests.py --pr-checks
+
 # Unit tests (fast, no external provider required)
 ./run_tests.py --unit --skip-check
 
@@ -121,7 +124,10 @@ Keep the subject line under 72 characters. Use the body for "why", not "what".
 
 1. Fork the repo and create your branch from `main`.
 2. Make your changes with tests.
-3. Run the test suite locally — all unit tests must pass.
+3. Commit your change and run `./run_tests.py --pr-checks`. It runs the checks
+   CI runs on a pull request, with the same commands and in the same order,
+   and stops at the first failure. It needs `uv`, Node.js and npm. If your
+   branch doesn't start from `origin/main`, pass `--base <commit>`.
 4. Open a PR with a clear description: what changed, why, and how to verify it.
 5. Reference any related issues (`Closes #123`).
 

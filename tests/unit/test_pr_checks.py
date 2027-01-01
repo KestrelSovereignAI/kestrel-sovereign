@@ -182,3 +182,56 @@ def test_a_base_this_clone_lacks_is_refused_by_name(branch_repo):
 def test_the_base_resolves_to_a_commit(branch_repo):
     repo, base = branch_repo
     assert run_tests.resolve_pr_checks_base("main", cwd=repo) == base
+
+
+def test_uncommitted_changes_to_tracked_files_are_refused(branch_repo):
+    """CI checks a commit; the gate reads only committed files."""
+    repo, _ = branch_repo
+    (repo / "changed.py").write_text("def b():\n    return 3\n")
+    with pytest.raises(run_tests.PullRequestCheckError, match="changed.py"):
+        run_tests.require_committed_change(cwd=repo)
+
+
+def test_a_committed_change_with_untracked_files_may_run(branch_repo):
+    repo, _ = branch_repo
+    (repo / "scratch.txt").write_text("not part of the change\n")
+    run_tests.require_committed_change(cwd=repo)
+
+
+def test_the_command_refuses_an_uncommitted_change_before_any_check_runs(
+    branch_repo, monkeypatch, capsys
+):
+    repo, _ = branch_repo
+    (repo / "changed.py").write_text("def b():\n    return 3\n")
+    ran = []
+    monkeypatch.setattr(run_tests, "run_pr_checks", lambda *a, **k: ran.append(a) or 0)
+    assert run_tests.pr_checks_main(["--pr-checks", "--base", "main"], cwd=repo) == 2
+    assert ran == []
+    assert "uncommitted changes" in capsys.readouterr().err
+
+
+def test_the_command_runs_the_checks_against_the_resolved_base(branch_repo, monkeypatch):
+    repo, base = branch_repo
+    ran = []
+    monkeypatch.setattr(
+        run_tests, "run_pr_checks",
+        lambda base_sha, runner_temp, *, cwd: ran.append((base_sha, cwd)) or 0,
+    )
+    assert run_tests.pr_checks_main(["--pr-checks", "--base", "main"], cwd=repo) == 0
+    assert ran == [(base, repo)]
+
+
+def test_contributing_tells_contributors_to_run_the_command():
+    contributing = (Path(run_tests.__file__).resolve().parent / "CONTRIBUTING.md").read_text()
+    assert "./run_tests.py --pr-checks" in contributing
+
+
+def test_the_script_dispatches_the_flag_to_the_pr_checks_command():
+    """Through the real entry point: the flag reaches pr_checks_main."""
+    root = Path(run_tests.__file__).resolve().parent
+    proc = subprocess.run(
+        ["python3", str(root / "run_tests.py"), "--pr-checks", "--base", "no-such-ref-4838"],
+        cwd=root, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 2
+    assert "run_tests.py --pr-checks:" in proc.stderr, proc.stdout + proc.stderr

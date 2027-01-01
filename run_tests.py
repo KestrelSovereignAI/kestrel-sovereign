@@ -630,6 +630,25 @@ def resolve_pr_checks_base(ref: str, *, cwd: Path = PROJECT_ROOT) -> str:
     return proc.stdout.strip()
 
 
+def require_committed_change(*, cwd: Path = PROJECT_ROOT) -> None:
+    """Raise unless every tracked file is committed.
+
+    CI checks a commit, and the redefinition gate reads only committed files.
+    With uncommitted edits the local run would check a tree CI never sees.
+    """
+    proc = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=no"],
+        cwd=cwd, capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        raise PullRequestCheckError(f"`git status` failed: {proc.stderr.strip()}")
+    if proc.stdout.strip():
+        raise PullRequestCheckError(
+            "tracked files have uncommitted changes. CI checks a commit, so commit "
+            "your change first:\n" + proc.stdout.rstrip()
+        )
+
+
 def f811_gate_environment(base_sha: str, runner_temp: Path) -> dict[str, str]:
     """The gate's inputs for a local change: a pull request onto ``base_sha``."""
     return {
@@ -658,7 +677,7 @@ def run_pr_checks(base_sha: str, runner_temp: Path, *, run=subprocess.run, cwd: 
     return 0
 
 
-def pr_checks_main(argv: list[str]) -> int:
+def pr_checks_main(argv: list[str], *, cwd: Path = PROJECT_ROOT) -> int:
     """``run_tests.py --pr-checks [--base REF]``: the checks CI runs on a pull request."""
     parser = argparse.ArgumentParser(
         prog="run_tests.py --pr-checks",
@@ -671,12 +690,13 @@ def pr_checks_main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        base_sha = resolve_pr_checks_base(args.base)
+        require_committed_change(cwd=cwd)
+        base_sha = resolve_pr_checks_base(args.base, cwd=cwd)
     except PullRequestCheckError as exc:
         print(f"run_tests.py --pr-checks: {exc}", file=sys.stderr)
         return 2
     with tempfile.TemporaryDirectory(prefix="kestrel-pr-checks-") as runner_temp:
-        return run_pr_checks(base_sha, Path(runner_temp))
+        return run_pr_checks(base_sha, Path(runner_temp), cwd=cwd)
 
 
 def main():
