@@ -18,7 +18,7 @@ from uuid import uuid4
 from copy import deepcopy
 from kestrel_sdk.tools import NativeActionContext
 from kestrel_sovereign.turn_scope import turn_scoped
-from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence
+from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence, DispatchApproval
 from kestrel_sovereign.tools.native_action import snapshot_action_context
 
 from kestrel_sovereign.execution_custody import (
@@ -74,6 +74,10 @@ class ApprovalStatus(Enum):
     # persists the scope rule for future calls, but the in-flight call is
     # orphaned — see submit_decision / request_approval. (#2558)
     AWAITER_GONE = "awaiter_gone"
+    # The turn that raised the request was stopped while it was pending
+    # (#4821). Like TIMEOUT, the awaiter itself removes it and withdraws the
+    # modal: there is no call left for an answer to release.
+    STOPPED = "stopped"
 
 
 @dataclass
@@ -126,6 +130,14 @@ class ApprovalRequest:
     decision_deadline: float | None = None
     channel_retirement: str | None = None
     audit_evidence: ApprovalAuditEvidence | None = field(default=None, repr=False)
+    # The raising turn's Stop flag (#4821). Never serialized. A listener that
+    # holds the wait while it prompts (a private channel) reads it through
+    # ``turn_stopped`` and returns, so Stop ends the wait it holds too.
+    stop_requested: Optional[Callable[[], bool]] = field(default=None, repr=False, compare=False)
+
+    def turn_stopped(self) -> bool:
+        """Whether the turn that raised this request was stopped."""
+        return self.stop_requested is not None and self.stop_requested()
 
     def to_dict(self) -> Dict:
         """Convert to dictionary for JSON serialization."""
@@ -184,6 +196,33 @@ class DenialClassification:
     is_user_denial: bool
     reason: str        # machine category, suitable for audit/metadata
     description: str   # human-readable phrase for messages
+    #: Nobody answered: the request timed out, or an earlier one in the same
+    #: turn did and this one was never raised. Asking again in the turn
+    #: reaches nobody, so a consumer's message says not to (#4821).
+    unanswered: bool = False
+
+    @property
+    def undecided(self) -> bool:
+        """The request ended before anybody decided it (``_UNDECIDED_SCOPES``).
+        A consumer that records a lasting verdict, such as a rejected script,
+        must not record one for it (#4821)."""
+        return self.scope in _UNDECIDED_SCOPES
+
+    def refusal(self, subject: str) -> str:
+        """The model-facing sentence for a call this denial refused.
+
+        An unanswered request says plainly that the call did not run and must
+        not be asked for again in the turn. ``approval request timed out``
+        alone read as a transient error, and the model retried it into a
+        fresh wait each time (#4821).
+        """
+        text = f"{subject} not approved — {self.description}."
+        if self.unanswered:
+            text += (
+                " It was not run. Do not request it again in this turn; tell "
+                "whoever asked that it needs operator approval."
+            )
+        return text
 
 
 # Non-user-denial provenance scopes → (audit reason, human description). Any
@@ -197,6 +236,15 @@ _NON_USER_DENIAL_SCOPES: Dict[str, tuple] = {
         "no interactive approver is available (headless/test instance)",
     ),
     "timeout": ("timeout", "the approval request timed out"),
+    "unanswered": (
+        "unanswered",
+        "an earlier approval request in this turn, for the same approver, "
+        "timed out with no answer, so this request was not queued",
+    ),
+    "stopped": (
+        "stopped",
+        "the turn was stopped, so the approval request was withdrawn",
+    ),
     "unverified_turn": (
         "unverified_turn",
         "this turn's message was relayed or its sender is not verified, so it "
@@ -206,6 +254,14 @@ _NON_USER_DENIAL_SCOPES: Dict[str, tuple] = {
     "cancelled": ("cancelled", "the approval request was cancelled"),
     "cancelled_all": ("cancelled", "the approval request was cancelled"),
 }
+
+
+# Scopes that mean nobody answered the request (#4821).
+_UNANSWERED_SCOPES = frozenset({"timeout", "unanswered"})
+# Scopes with which a request ended before anybody decided it: nobody
+# answered, its turn was stopped, or it was cancelled (a channel prompt that
+# failed or expired, a torn-down task) (#4821).
+_UNDECIDED_SCOPES = _UNANSWERED_SCOPES | frozenset({"stopped", "cancelled", "cancelled_all"})
 
 
 def classify_denial(scope: Optional[str]) -> DenialClassification:
@@ -224,6 +280,7 @@ def classify_denial(scope: Optional[str]) -> DenialClassification:
             is_user_denial=False,
             reason=reason,
             description=description,
+            unanswered=key in _UNANSWERED_SCOPES,
         )
     return DenialClassification(
         scope=key or "user_denied",
@@ -467,6 +524,7 @@ class ApprovalQueue:
         audit_evidence: ApprovalAuditEvidence | None = None,
         sovereign_once: bool = False,
         on_behalf_of: tuple[object, str] | None = None,
+        approved_at_dispatch: DispatchApproval | None = None,
     ) -> tuple[bool, str]:
         """
         Queue a request and wait for user decision.
@@ -509,6 +567,17 @@ class ApprovalQueue:
                 row naming that row. A declaration that does not bind grants
                 nothing and asks. Combining it with ``sovereign_once`` or a
                 ``native_action`` raises ``ValueError``.
+            approved_at_dispatch: the ``once`` approval a person gave this
+                very call at its feature dispatch's PRE_SUBAGENT_CALL gate
+                (#4821). Every check below runs as for any request: the
+                Sovereign check, the sponsor policy, an explicit DENY, the
+                auto paths and the no-approver guard. Only raising a second
+                request and waiting on a person is skipped; the call is then
+                approved ``once``, after a ``user_approved`` audit row whose
+                choice is ``approved_at_dispatch``, and the dispatch runs it
+                only with the approved arguments. It answers only an
+                ordinary ``tool_execution`` request for its own call on this
+                queue; anything else raises ``ValueError``.
 
         Returns:
             Tuple of (approved: bool, scope: str)
@@ -531,6 +600,17 @@ class ApprovalQueue:
             raise ValueError(
                 "on_behalf_of cannot be combined with sovereign_once or native_action: "
                 "a tool's grant never resolves a Sovereign decision or a native action"
+            )
+        if approved_at_dispatch is not None and (
+            sovereign_once
+            or on_behalf_of is not None
+            or native_action is not None
+            or audit_action != "tool_execution"
+            or not approved_at_dispatch.answers(self, feature_name, tool_name, tool_args)
+        ):
+            raise ValueError(
+                "approved_at_dispatch answers only the ordinary tool_execution "
+                "request for the call it was given for, on the queue that asked"
             )
 
         # Only a turn its caller wrote may put a decision before the
@@ -810,7 +890,60 @@ class ApprovalQueue:
             )
             return (False, "no_approver")
 
-        from kestrel_sovereign.agent.invocation import current_invocation_id
+        from kestrel_sovereign.agent.request_lifecycle import current_turn_cancel_token
+
+        if approved_at_dispatch is not None:
+            # A person approved this very call at its dispatch gate a moment
+            # ago (#4821). Every check above ran as for any request; only a
+            # second request, and the wait on that person, are skipped, and
+            # so is the ``unanswered`` refusal below: the person just
+            # answered. A turn stopped since then is refused as a request
+            # raised after Stop is: not every feature's own
+            # ``execute_as_subagent`` checks Stop before it acts. The row is
+            # written before returning, so the call never runs unaudited.
+            stop_requested = current_turn_cancel_token(self._agent)
+            if stop_requested is not None and stop_requested():
+                logger.info(
+                    "ApprovalQueue: %s.%s was approved at its dispatch gate, but its "
+                    "turn was stopped since; not running it",
+                    feature_name,
+                    tool_name,
+                )
+                await self._persist_decision(
+                    feature_name=feature_name,
+                    tool_name=tool_name,
+                    tool_args=tool_args,
+                    approved=False,
+                    scope="stopped",
+                    audit_action=audit_action,
+                )
+                return (False, "stopped")
+            if self._permission_store is not None:
+                row_id = await self._permission_store.log_decision(
+                    feature_name=feature_name,
+                    tool_name=tool_name,
+                    action=audit_action,
+                    decision="user_approved",
+                    user_choice="approved_at_dispatch",
+                    args_summary=summarize_args(tool_args, audit_action=audit_action),
+                )
+                if audit_evidence is not None:
+                    audit_evidence.row_id = row_id
+            logger.info(
+                "ApprovalQueue: %s.%s was approved at its dispatch gate; not asking again",
+                feature_name,
+                tool_name,
+            )
+            return (True, "once")
+
+        from kestrel_sovereign.agent.invocation import (
+            approval_answered_since,
+            current_invocation_id,
+            current_unanswered_approval,
+            record_approval_answered,
+            record_unanswered_approval,
+        )
+        from kestrel_sovereign.llm.cancellation import wait_event_or_cancelled
 
         once_only = kite_prepared or sovereign_once
         channel = self._live_channel()
@@ -828,20 +961,64 @@ class ApprovalQueue:
             once_only=once_only,
             sovereign_once=sovereign_once,
         )
+        offered = channel is not None and (channel.offers is None or channel.offers(request))
         # A channel must never reserve the interactive turn indefinitely. Keep
         # an existing finite native deadline for actions restricted to the UI.
         if channel is not None:
             if timeout is None or not math.isfinite(timeout):
                 timeout = channel.lifetime_seconds
-            elif channel.offers is None or channel.offers(request):
+            elif offered:
                 timeout = min(timeout, channel.lifetime_seconds)
             request.timeout_seconds = timeout
+
+        # Who can answer this request. A timeout shows only that THEY are not
+        # answering: a Sovereign-only request is hidden from every other
+        # operator's pending list, and a request offered on a private channel
+        # has that channel's shorter window (#4821 review).
+        answerer = (
+            "sovereign" if sovereign_once else "channel" if offered else "console"
+        )
+        # A request this approver could answer already waited its whole
+        # window in this turn with no answer. Raising another would hold the
+        # turn (and its conversation lock) for one more window that ends the
+        # same way: a model that retries the refused call, or reaches for the
+        # next gated one, did that 7 times in a row in #4821. Refused like
+        # ``no_approver``: before queuing, audited, and not a user denial.
+        unanswered = current_unanswered_approval(answerer)
+        if unanswered is not None:
+            await self._persist_decision(
+                feature_name=feature_name,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                approved=False,
+                scope="unanswered",
+                audit_action=audit_action,
+                native_action=native_action,
+            )
+            logger.warning(
+                "ApprovalQueue: %s.%s requires approval, but approval request %s, "
+                "which the same approver (%s) could answer, timed out earlier in "
+                "this turn with no answer; not queuing another.",
+                feature_name,
+                tool_name,
+                unanswered[:8],
+                answerer,
+            )
+            return (False, "unanswered")
+
+        # A request raised after its turn was stopped is not shown at all: it
+        # would flash up and be withdrawn at the first poll.
+        stop_requested = current_turn_cancel_token(self._agent)
+        request.stop_requested = stop_requested
+        if request.turn_stopped():
+            return await self._withdraw_for_stop(request)
         deadline = (
             asyncio.get_running_loop().time() + timeout
             if timeout is not None and (once_only or channel is not None) else None
         )
         request.decision_deadline = deadline
 
+        waited_from = asyncio.get_running_loop().time()
         self._pending[request.id] = request
         logger.info(
             f"Approval request queued: {request.id[:8]} "
@@ -864,25 +1041,54 @@ class ApprovalQueue:
         # outcome whenever the click finally lands. Stale entries are
         # reaped by ``sweep_stale`` (called from a periodic
         # background task or directly by tests).
+        #
+        # Stop is observed through the turn's token, not only through task
+        # cancellation (#4821). A request raised inside a side-effecting tool
+        # batch -- every model tool call, and every call a feature subagent
+        # makes -- waits in a task Stop never cancels: the batch is joined to
+        # completion first. Without the token the wait ran its full window
+        # after a Stop, and so did every request the turn raised next.
         timed_out = False
+        stopped = False
         local_error: BaseException | None = None
         try:
             try:
                 if deadline is None:
                     await self._notify_request_added(request)
-                    await asyncio.wait_for(request.resume_event.wait(), timeout=timeout)
+                    stopped = await asyncio.wait_for(
+                        wait_event_or_cancelled(request.resume_event, stop_requested),
+                        timeout=timeout,
+                    )
                 else:
                     # Time spent notifying a listener also consumes the approval
                     # window. An unresponsive SSE callback cannot extend it.
                     async with asyncio.timeout_at(deadline):
                         await self._notify_request_added(request)
-                        await request.resume_event.wait()
+                        stopped = await wait_event_or_cancelled(
+                            request.resume_event, stop_requested
+                        )
+
+                # A decision can land after Stop and before the next poll,
+                # this wait's or a private-channel prompt's. Stop wins; the
+                # call does not run after its turn was stopped.
+                if stop_requested is not None and stop_requested():
+                    stopped = True
+                if stopped:
+                    return await self._withdraw_for_stop(request)
 
                 if request.awaiter_error is not None:
                     raise request.awaiter_error
 
                 approved = request.status == ApprovalStatus.APPROVED
                 scope = request.user_decision or "once"
+                # Only a person's decision shows the approver is answering. A
+                # cancellation (a channel prompt that failed to send or
+                # expired, a torn-down task) is no answer (#4821).
+                if approved or (
+                    request.status == ApprovalStatus.DENIED
+                    and classify_denial(request.user_decision).is_user_denial
+                ):
+                    record_approval_answered(answerer, asyncio.get_running_loop().time())
 
                 logger.info(
                     f"Approval request {request.id[:8]} resolved: "
@@ -895,8 +1101,14 @@ class ApprovalQueue:
                 if is_execution_control_error(error):
                     request.status = ApprovalStatus.AWAITER_GONE
                     raise
+                # A decision still being written when the window closed, or
+                # one this approver gave another request meanwhile, shows they
+                # are answering: only silence marks them unanswered.
+                decided = request.status in (ApprovalStatus.APPROVED, ApprovalStatus.DENIED)
                 request.status = ApprovalStatus.TIMEOUT
                 timed_out = True
+                if not decided and not approval_answered_since(answerer, waited_from):
+                    record_unanswered_approval(answerer, request.id)
                 logger.warning(
                     f"Approval request {request.id[:8]} timed out after {timeout}s"
                 )
@@ -912,6 +1124,14 @@ class ApprovalQueue:
                 return (False, "timeout")
 
             except asyncio.CancelledError:
+                if (stop_requested is not None and stop_requested()
+                        and not request.resume_event.is_set()):
+                    # Cancelled BY Stop: the turn is over, so the modal is
+                    # withdrawn rather than left open for a call that can no
+                    # longer run (#4821). Recorded, then re-raised.
+                    stopped = True
+                    await self._withdraw_for_stop(request)
+                    raise
                 # Calling task cancelled (HTTP stream dropped, browser
                 # closed, user switched to a different agent in the
                 # multi_agent). The user has not yet decided. Leave the
@@ -949,20 +1169,23 @@ class ApprovalQueue:
                 # Ordinary requests remain visible after cancellation; the
                 # isolated consent is meaningful only to its original waiter.
                 withdrawn = request.once_only and request.status is ApprovalStatus.AWAITER_GONE
-                if request.resume_event.is_set() or timed_out or withdrawn:
+                if request.resume_event.is_set() or timed_out or withdrawn or stopped:
                     popped = self._pending.pop(request.id, None)
                 else:
                     popped = None
                 # Successful user-submit closes its own modal.
                 # A successful channel decision already removed the queue entry.
                 retired = request if request.channel_retirement else popped
-                if (retired is not None and (timed_out or withdrawn or request.channel_retirement)
+                if (retired is not None and (timed_out or withdrawn or stopped or request.channel_retirement)
                         and self._on_request_withdrawn):
                     try:
                         # Dismissal is a separate UI notification after the decision.
                         async with asyncio.timeout(channel.lifetime_seconds if channel else None):
                             await self._on_request_withdrawn(
-                                retired, request.channel_retirement or ("timeout" if timed_out else "cancelled")
+                                retired,
+                                request.channel_retirement or (
+                                    "timeout" if timed_out else "stopped" if stopped else "cancelled"
+                                ),
                             )
                     except (ConnectionError, TimeoutError) as e:
                         if is_execution_control_error(e):
@@ -1075,6 +1298,36 @@ class ApprovalQueue:
         )
         return _DeclaredGate(denies=False, asks=False, grant=grant)
 
+    async def _withdraw_for_stop(self, request: ApprovalRequest) -> tuple[bool, str]:
+        """Settle a pending request whose turn was stopped (#4821).
+
+        The request is no longer answerable -- an approval would release a
+        call that cannot run -- so it is marked STOPPED and audited here; the
+        caller's ``finally`` removes it from the queue and withdraws the modal.
+        A request whose turn was stopped before it was queued is settled here
+        too, and never shown. So is one a decision reached after Stop: the
+        decision's own audit row stays, and this one records that the call
+        did not run.
+        """
+        request.status = ApprovalStatus.STOPPED
+        request.user_decision = "stopped"
+        logger.info(
+            "Approval request %s (%s.%s) withdrawn: its turn was stopped",
+            request.id[:8],
+            request.feature_name,
+            request.tool_name,
+        )
+        await self._persist_decision(
+            feature_name=request.feature_name,
+            tool_name=request.tool_name,
+            tool_args=request.tool_args,
+            approved=False,
+            scope="stopped",
+            audit_action=request.audit_action,
+            native_action=request.native_action,
+        )
+        return (False, "stopped")
+
     async def _persist_decision(
         self,
         *,
@@ -1142,6 +1395,11 @@ class ApprovalQueue:
                 # user denial. Audited distinctly so operators (and the Talon
                 # verifier's classify_denial) never mislabel it as one.
                 decision = "no_approver"
+            elif scope in ("unanswered", "stopped"):
+                # Neither is a decision anyone made (#4821): a request the
+                # turn never raised, because an earlier one went unanswered,
+                # and a request withdrawn because its turn was stopped.
+                decision = scope
             else:
                 decision = "user_denied"
 
@@ -1355,8 +1613,11 @@ class ApprovalQueue:
         # late-approve-then-cancel race left ``awaiter_gone=False`` for
         # the caller (frontend never prompts a retry) and the request
         # stranded in ``_pending`` because the AWAITER_GONE pop branch
-        # was skipped.
-        if not awaiter_gone and request.status in (ApprovalStatus.AWAITER_GONE, ApprovalStatus.TIMEOUT):
+        # was skipped. A turn stopped meanwhile (#4821) withdrew the request
+        # the same way: its call will never run.
+        if not awaiter_gone and request.status in (
+            ApprovalStatus.AWAITER_GONE, ApprovalStatus.TIMEOUT, ApprovalStatus.STOPPED,
+        ):
             awaiter_gone = True
 
         if not awaiter_gone:

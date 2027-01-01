@@ -17,10 +17,10 @@ import logging
 import time
 from contextvars import ContextVar
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 from weakref import ReferenceType, ref
 
-from kestrel_sovereign.agent.invocation import invocation_log_correlation
+from kestrel_sovereign.agent.invocation import current_invocation_id, invocation_log_correlation
 
 
 _PENDING_REQUEST_CANCELLATION_TTL_SECONDS = 30.0
@@ -77,6 +77,33 @@ def capture_request_stream_binding_if_supported(agent: object, request_id: str):
         publish(producer, cancel_via=iterator.owner_task)
 
     return owner_started
+
+
+def current_turn_cancel_token(agent: object) -> Optional[Callable[[], bool]]:
+    """Whether Stop has been requested for the turn this code runs in.
+
+    A side-effecting tool batch is joined to completion before Stop unwinds
+    the turn (``_execute_tool_batch_at_stop_boundary``), so the batch's own
+    task is never cancelled. Work inside it that can wait or loop -- a pending
+    approval, a feature subagent's model/tool loop -- must read the turn's
+    Stop flag through this token, or it runs on until it ends by itself
+    (#4821). The token is the same predicate the orchestrator's own
+    checkpoints read: ``is_request_cancelled`` for the bound invocation.
+
+    ``None`` when no invocation is bound, or ``agent`` has no request
+    lifecycle; the caller then has no Stop to observe.
+    """
+    invocation_id = current_invocation_id()
+    if invocation_id is None:
+        return None
+    try:
+        inspect.getattr_static(agent, "is_request_cancelled")
+    except AttributeError:
+        return None
+    is_cancelled = getattr(agent, "is_request_cancelled")
+    if not callable(is_cancelled):
+        return None
+    return lambda: is_cancelled(invocation_id) is True
 
 
 class RequestLifecycleMixin:

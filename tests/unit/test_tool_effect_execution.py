@@ -13,6 +13,7 @@ import pytest_asyncio
 from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown
 from kestrel_sovereign._async_ownership import create_owned_task
 from kestrel_sovereign.a2a.scope import NativeRecipientScope
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.features.privacy.feature import PrivacyAgent
 from kestrel_sovereign.privacy import PrivacyMode
 from kestrel_sovereign.storage.db.interface import TransactionError
@@ -383,6 +384,106 @@ async def test_root_exit_after_privacy_flip_writes_no_journal_metadata(owner):
     # No durable closure is permitted after the privacy flip. The untouched
     # OPEN operation therefore requires reconciliation before any redelivery.
     assert await owner.tool_effect_store.database.fetchone("SELECT state FROM tool_effect_operations") == ("OPEN",)
+
+
+@pytest.mark.asyncio
+async def test_a_call_refused_before_it_starts_returns_the_refusal_and_settles_not_executed(owner):
+    """#4821: a call refused at the last moment before it starts, such as a
+    custom dispatcher whose turn was stopped, returns the refusal as its
+    result and never runs. It settles NOT_EXECUTED, not RETURNED_ERROR: it
+    started nothing, so it fences nothing."""
+    turn = await admit(owner)
+    ran = []
+
+    async def effect():
+        ran.append(True)
+        return {"success": True}
+
+    refusal = {"success": False, "error": "Stopped: refused before it started"}
+    with bind_tool_effect_turn((turn, None)):
+        result = await execute_tool_effect(owner, registration="dispatcher", arguments={},
+            execute=effect, refusal_before_start=lambda: refusal)
+    assert turn.unconfirmed == []
+    await turn.close()
+    assert result is refusal and ran == []
+    assert await owner.tool_effect_store.database.fetchall(
+        "SELECT state FROM tool_effect_claims") == [("NOT_EXECUTED",)]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_before_start_that_raises_settles_not_executed_not_unconfirmed(owner):
+    """The same check raising, as a turn's custody refusal does: the call
+    never started, so the claim settles NOT_EXECUTED and nothing is recorded
+    as an effect whose outcome is unknown."""
+    turn = await admit(owner)
+    ran = []
+
+    async def effect():
+        ran.append(True)
+
+    def cleanup_only():
+        raise ExecutionAuthorityError("execution is cleanup-only; ordinary work is denied")
+
+    with (
+        bind_tool_effect_turn((turn, None)),
+        pytest.raises(ExecutionAuthorityError, match="cleanup-only"),
+    ):
+        await execute_tool_effect(owner, registration="dispatcher", arguments={},
+            execute=effect, refusal_before_start=cleanup_only)
+    assert turn.unconfirmed == []
+    await turn.close()
+    assert ran == []
+    assert await owner.tool_effect_store.database.fetchall(
+        "SELECT state FROM tool_effect_claims") == [("NOT_EXECUTED",)]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_before_start_is_asked_only_once_the_registration_checks_pass(owner):
+    """The check is asked at the last moment before the call starts, after
+    the registration checks: a call whose registration changed is refused
+    for that, and the check is never asked."""
+    turn = await admit(owner)
+    asked, ran = [], []
+
+    def registration_changed():
+        raise ResourceConflict("Original dispatcher registration changed")
+
+    def refusal():
+        asked.append(True)
+        return {"success": False, "error": "Stopped: refused before it started"}
+
+    async def effect():
+        ran.append(True)
+
+    with (
+        bind_tool_effect_turn((turn, None)),
+        pytest.raises(ResourceConflict, match="registration changed"),
+    ):
+        await execute_tool_effect(owner, registration="dispatcher", arguments={},
+            execute=effect, validate_registration=registration_changed,
+            refusal_before_start=refusal)
+    await turn.close()
+    assert asked == [] and ran == []
+    assert await owner.tool_effect_store.database.fetchall(
+        "SELECT state FROM tool_effect_claims") == [("NOT_EXECUTED",)]
+
+
+@pytest.mark.asyncio
+async def test_a_call_its_refusal_before_start_lets_through_runs(owner):
+    """A check that refuses nothing (``None``) leaves the call to run and
+    settle as it returns."""
+    turn = await admit(owner)
+
+    async def effect():
+        return {"success": True}
+
+    with bind_tool_effect_turn((turn, None)):
+        result = await execute_tool_effect(owner, registration="dispatcher", arguments={},
+            execute=effect, refusal_before_start=lambda: None)
+    await turn.close()
+    assert result == {"success": True}
+    assert await owner.tool_effect_store.database.fetchall(
+        "SELECT state FROM tool_effect_claims") == [("RETURNED_OK",)]
 
 
 @pytest.mark.asyncio

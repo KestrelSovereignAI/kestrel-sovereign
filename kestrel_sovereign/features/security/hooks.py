@@ -6,10 +6,15 @@ and enforces permission policies.
 """
 
 import logging
+from copy import deepcopy
 from typing import Optional
 
 from kestrel_sdk.hooks.base import Hook, HookEvent, HookInput, HookOutput
-from kestrel_sovereign.hooks.decision_gate import begin_host_approval
+from kestrel_sovereign.hooks.decision_gate import (
+    begin_host_approval,
+    grant_dispatch_approval,
+    take_dispatch_approval,
+)
 from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
 from kestrel_sovereign.features.security.permissions import (
     SUBAGENT_DISPATCH_ACTION,
@@ -153,6 +158,18 @@ class SecurityHook(Hook):
             else "tool_execution"
         )
 
+        # A dispatch's PRE_TOOL_USE pass repeats the question its
+        # PRE_SUBAGENT_CALL pass asked. Taken by this pass whatever the level,
+        # so a grant never outlives the pass it was made for, and matched on
+        # the identity the hooks manager pinned on this view, never on the
+        # names above: a call with no feature or tool name is asked about
+        # again (#4821).
+        approved_at_dispatch = (
+            take_dispatch_approval(self.approval_queue, input)
+            if input.hook_event_name == HookEvent.PRE_TOOL_USE.value
+            else None
+        )
+
         audit_evidence = None
         if input.hook_event_name == HookEvent.PRE_TOOL_USE.value:
             from kestrel_sovereign.features.computer_use import ComputerUseFeature
@@ -235,10 +252,19 @@ class SecurityHook(Hook):
                     self.approval_queue, input.session_id
                 ))
             )
+            # What a dispatch gate's person is shown, and what their ``once``
+            # then approves, is the call as it stood when they were asked: a
+            # change made to the arguments in place while they decide is not
+            # approved by their answer (#4821).
+            asked_args = (
+                deepcopy(input.tool_input or {})
+                if input.hook_event_name == HookEvent.PRE_SUBAGENT_CALL.value
+                else input.tool_input or {}
+            )
             approved, scope = await self.approval_queue.request_approval(
                 feature_name=feature_name,
                 tool_name=tool_name,
-                tool_args=input.tool_input or {},
+                tool_args=asked_args,
                 allow_blocking=allow_blocking,
                 **({"audit_evidence": audit_evidence} if audit_evidence is not None else {}),
                 # The queue writes audit rows on paths this hook never
@@ -249,6 +275,10 @@ class SecurityHook(Hook):
                 # added for (#3107 review round 2 fixed one door, not both).
                 audit_action=audit_action,
                 **({'native_action': input.native_action} if input.native_action is not None else {}),
+                # A person approved this very call at its dispatch gate a
+                # moment ago (#4821). The queue still applies every check it
+                # applies to any request, and skips only asking them again.
+                **({"approved_at_dispatch": approved_at_dispatch} if approved_at_dispatch is not None else {}),
             )
 
             if not approved:
@@ -305,12 +335,15 @@ class SecurityHook(Hook):
                     feature_name,
                     tool_name,
                 )
-                return HookOutput.deny(
-                    f"{feature_name}.{tool_name} not approved — "
-                    f"{denial.description}."
-                )
+                return HookOutput.deny(denial.refusal(f"{feature_name}.{tool_name}"))
 
             logger.info(f"User approved ({scope}): {feature_name}.{tool_name}")
+            # Only a person's ``once`` answers the dispatch's second pass. An
+            # auto-approval asks nobody, and the second pass resolves it again
+            # with its own audit row; "session" and "always" were saved as
+            # ALLOW before the answer was released (#4821).
+            if input.hook_event_name == HookEvent.PRE_SUBAGENT_CALL.value and scope == "once":
+                grant_dispatch_approval(self.approval_queue, input, asked_args)
             return HookOutput.allow(f"User approved: {scope}")
 
         # Fallback: allow

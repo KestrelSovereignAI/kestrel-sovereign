@@ -274,3 +274,62 @@ async def test_compute_capabilities_shares_off_loop_availability_snapshot(
     }
     assert uv.calls == 1
     assert docker.calls == 1
+
+
+def _queue_answering(*scopes):
+    """A SecurityFeature whose approval queue refuses with ``scopes`` in turn."""
+    security_feature = MagicMock()
+    security_feature.approval_queue.request_approval = AsyncMock(
+        side_effect=[(False, scope) for scope in scopes]
+    )
+    return security_feature
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "state"),
+    [
+        # #4821 review round 6: nobody decided against these, so the script
+        # stays pending rather than rejected for good.
+        ("unanswered", ScriptState.PENDING_REVIEW),
+        ("stopped", ScriptState.PENDING_REVIEW),
+        ("timeout", ScriptState.PENDING_REVIEW),
+        # Review round 7: a cancellation is no decision either (a channel
+        # prompt that failed or expired, a torn-down task).
+        ("cancelled", ScriptState.PENDING_REVIEW),
+        ("cancelled_all", ScriptState.PENDING_REVIEW),
+        # A decision rejects it, as before.
+        ("user_denied", ScriptState.REJECTED),
+        ("denied", ScriptState.REJECTED),
+        ("no_approver", ScriptState.REJECTED),
+    ],
+)
+async def test_only_a_decided_refusal_rejects_the_script(temp_db, signer_with_ecdsa_keys, scope, state):
+    feature, store, executor = await _make_feature(temp_db, signer_with_ecdsa_keys)
+    feature.agent.features = {"SecurityFeature": _queue_answering(scope)}
+    script = await _make_signed_script(store, signer_with_ecdsa_keys)
+
+    result = await feature.run_script(script.id, executor="uv")
+
+    assert result.status is ToolResultStatus.ERROR
+    assert result.data["state"] == state.value
+    executor.execute.assert_not_called()
+    assert (await store.get(script.id)).state == state
+
+
+@pytest.mark.asyncio
+async def test_a_script_nobody_answered_is_asked_about_again(temp_db, signer_with_ecdsa_keys):
+    """The next turn's run reaches the approval queue again instead of being
+    refused as rejected "for the blocked patterns" it never had."""
+    feature, store, executor = await _make_feature(temp_db, signer_with_ecdsa_keys)
+    security_feature = _queue_answering("unanswered", "user_denied")
+    feature.agent.features = {"SecurityFeature": security_feature}
+    script = await _make_signed_script(store, signer_with_ecdsa_keys)
+
+    await feature.run_script(script.id, executor="uv")
+    result = await feature.run_script(script.id, executor="uv")
+
+    assert security_feature.approval_queue.request_approval.await_count == 2
+    assert "denied by user" in result.error
+    assert (await store.get(script.id)).state == ScriptState.REJECTED
+    executor.execute.assert_not_called()

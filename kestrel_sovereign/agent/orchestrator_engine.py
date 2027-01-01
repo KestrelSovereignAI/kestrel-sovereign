@@ -42,7 +42,7 @@ from kestrel_sdk.llm import ToolCallStarted
 from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown, ResourceUnsupported, observed_outcome_unknown
 from kestrel_sdk.tools import DeferredToolResult
 from kestrel_sdk.tools.base import ToolSchema
-from kestrel_sovereign.hooks.decision_gate import host_approval_scope
+from kestrel_sovereign.hooks.decision_gate import feature_dispatch_scope, host_approval_scope
 from kestrel_sovereign.tools.native_action import (
     NativeActionInvocation, action_audit, action_parameter_audit, snapshot_action_context,
 )
@@ -133,7 +133,10 @@ from kestrel_sovereign.execution_custody import (
     require_execution_work,
 )
 from kestrel_sovereign.hooks.decision_gate import (
+    arguments_refusal,
+    call_check_scope,
     decided_tool_input,
+    dispatch_approval_refusal,
     evaluate_blocking_decision,
 )
 from kestrel_sovereign.logging_config import (
@@ -1158,7 +1161,7 @@ async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
     Only the actual canonical bound implementation qualifies for leaf ownership.
     """
     from types import MethodType
-    from kestrel_sovereign.features.base import Feature
+    from kestrel_sovereign.features.base import Feature, stopped_before_dispatch
     from kestrel_sovereign.tools.effect_journal import execute_tool_effect
 
     native_loop = (type(dispatch) is MethodType
@@ -1189,10 +1192,15 @@ async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
                 _dispatch_execution=execution, _dispatch_host=host)
             validate()
             return result
+        # A custom dispatcher need not check Stop, and the turn may have been
+        # stopped during any await on the way here, an approval's audit write
+        # included. The journal asks at the last moment before the dispatcher
+        # starts; a refusal starts nothing and settles NOT_EXECUTED (#4821).
         return await execute_tool_effect(host,
             registration=["feature_subagent", feature.name, feature.tool_name],
             arguments=audit_args, execute=execute,
-            expected_generation=selected_generation, validate_registration=validate)
+            expected_generation=selected_generation, validate_registration=validate,
+            refusal_before_start=lambda: stopped_before_dispatch(feature, host))
 
     async def failed(error, unknown):
         raise error
@@ -1630,16 +1638,29 @@ class OrchestratorEngineMixin:
                 if execution_witness is not None and execution_witness.native_action is not None else None),
         )
 
-        hook_output = await self.hooks_manager.execute_hooks(
-            HookEvent.PRE_TOOL_USE,
-            hook_input,
-        )
+        # A dispatch approval this chain takes is this call's to check, and
+        # no other call's, and the check ends with the scope (#4821).
+        with call_check_scope(hook_input) as approval_check:
+            hook_output = await self.hooks_manager.execute_hooks(
+                HookEvent.PRE_TOOL_USE,
+                hook_input,
+            )
 
-        # DENY and ASK are BOTH blocking (F038): an ASK routes the call
-        # to the approval queue and the tool MUST NOT run until approval
-        # lands. The shared gate keeps this contract identical to
-        # ``execute_named_tool`` and the subagent/scheduler paths.
-        blocked = evaluate_blocking_decision(hook_output)
+            # DENY and ASK are BOTH blocking (F038): an ASK routes the call
+            # to the approval queue and the tool MUST NOT run until approval
+            # lands. The shared gate keeps this contract identical to
+            # ``execute_named_tool`` and the subagent/scheduler paths. A
+            # dispatch a person's approval answered runs only as the call
+            # they approved, with the arguments they approved, whatever a
+            # later hook rewrote (#4821). One snapshot of the decided
+            # arguments is checked, run and recorded, and only a JSON object
+            # runs: nothing earlier stands in for it.
+            decided = decided_tool_input(hook_input, hook_output)
+            blocked = (
+                evaluate_blocking_decision(hook_output)
+                or dispatch_approval_refusal(approval_check, hook_input, decided)
+                or arguments_refusal(decided)
+            )
         if blocked is not None:
             logging.info(
                 "[HOOKS] Tool blocked (%s): %s.%s - reason %s",
@@ -1647,10 +1668,10 @@ class OrchestratorEngineMixin:
                 content_log_summary(str(blocked.reason)),
             )
             if on_refused is not None:
-                on_refused(decided_tool_input(hook_input, hook_output))
+                on_refused(decided)
             return blocked.envelope
 
-        args = decided_tool_input(hook_input, hook_output)
+        args = decided
         if prepare_args is not None:
             args = prepare_args(args)
 
@@ -2412,8 +2433,10 @@ class OrchestratorEngineMixin:
         # run until that approval lands.  Surfaced to the caller as a
         # tool-shaped error so the realtime model can self-correct
         # rather than wedge the session waiting on a side channel. The
-        # shared gate keeps this identical across every dispatch surface.
-        blocked = evaluate_blocking_decision(pre_output)
+        # shared gate keeps this identical across every dispatch surface,
+        # and refuses a call whose hooks decided on arguments that are not a
+        # JSON object: it could only fail once started (#4821).
+        blocked = evaluate_blocking_decision(pre_output) or arguments_refusal(post_hook_args)
         if blocked is not None:
             logging.info(
                 "[GOVERNED-DISPATCH] blocked (%s) source=%s tool=%s reason %s",
@@ -2561,6 +2584,7 @@ class OrchestratorEngineMixin:
         return visible.get(tool_name)
 
     @host_approval_scope()
+    @feature_dispatch_scope()
     async def _execute_named_subagent(
         self,
         feature: Any,
@@ -2702,7 +2726,10 @@ class OrchestratorEngineMixin:
         if _capture is not None:
             _capture["effective_args"] = post_hook_args
 
-        blocked = evaluate_blocking_decision(pre_output)
+        # The call carries on with exactly what this chain decided, and only
+        # a JSON object: the call as it stood before the chain does not stand
+        # in for anything else (#4821).
+        blocked = evaluate_blocking_decision(pre_output) or arguments_refusal(post_hook_args)
         if blocked is not None:
             logging.info(
                 "[GOVERNED-DISPATCH] subagent blocked (%s) source=%s feature=%s reason %s",
@@ -2717,9 +2744,7 @@ class OrchestratorEngineMixin:
                 error_message=blocked.reason,
             )
 
-        effective_args = post_hook_args if isinstance(post_hook_args, dict) else args
-        task = effective_args.get("task", "")
-        context = effective_args.get("context")
+        effective_args = post_hook_args
         denied_tools = await self._get_denied_tools(feature_name)
         if denied_tools:
             logging.info(
@@ -2743,18 +2768,28 @@ class OrchestratorEngineMixin:
             tool_input=effective_args,
             feature_name=feature_name,
         )
-        inner_pre_output = await self.hooks_manager.execute_hooks(
-            HookEvent.PRE_TOOL_USE, inner_pre,
-        )
-        # PRE_TOOL_USE can also DENY/ASK (e.g. SecurityHook enforcing
-        # a deny-list per-tool); honor that even though the outer
-        # PRE_SUBAGENT_CALL already passed.
-        inner_blocked = evaluate_blocking_decision(inner_pre_output)
+        with call_check_scope(inner_pre) as approval_check:
+            inner_pre_output = await self.hooks_manager.execute_hooks(
+                HookEvent.PRE_TOOL_USE, inner_pre,
+            )
+            # PRE_TOOL_USE can also DENY/ASK (e.g. SecurityHook enforcing
+            # a deny-list per-tool); honor that even though the outer
+            # PRE_SUBAGENT_CALL already passed. A dispatch a person's
+            # approval answered runs only as the call they approved, with
+            # the arguments they approved; the check ends with the scope
+            # (#4821). One snapshot of the decided arguments is checked, run
+            # and recorded, and only a JSON object runs.
+            inner_decided = decided_tool_input(inner_pre, inner_pre_output)
+            inner_blocked = (
+                evaluate_blocking_decision(inner_pre_output)
+                or dispatch_approval_refusal(approval_check, inner_pre, inner_decided)
+                or arguments_refusal(inner_decided)
+            )
         if inner_blocked is not None:
             # The breadcrumb and the completion hook both report what this
             # chain refused, not what the outer PRE_SUBAGENT_CALL chain
             # allowed: a redaction made before the refusal stays made (#3953).
-            refused_args = decided_tool_input(inner_pre, inner_pre_output)
+            refused_args = inner_decided
             if _capture is not None:
                 _capture["effective_args"] = refused_args
             await self._fire_post_subagent_hook(
@@ -2772,17 +2807,18 @@ class OrchestratorEngineMixin:
             )
         # Honor inner-MODIFY rewrites for the same reason the outer
         # hook does — a PRE_TOOL_USE redactor on subagent args must
-        # apply to the call that actually runs.
-        inner_effective = decided_tool_input(inner_pre, inner_pre_output)
-        if isinstance(inner_effective, dict):
-            task = inner_effective.get("task", task)
-            context = inner_effective.get("context", context)
-            # The completion hooks, the envelope's row and the inline caller
-            # all report the binding that ran, not one a redactor rewrote
-            # before it ran (#3778).
-            effective_args = inner_effective
-            if _capture is not None:
-                _capture["effective_args"] = effective_args
+        # apply to the call that actually runs. The call runs with the
+        # snapshot the check above read, a JSON object, and only with it:
+        # neither the call nor an argument a hook removed from it is restored
+        # from an earlier view of the call, so it does not run and is not
+        # recorded (#4821). The completion hooks, the envelope's row and the
+        # inline caller all report the binding that ran, not one a redactor
+        # rewrote before it ran (#3778).
+        effective_args = inner_decided
+        if _capture is not None:
+            _capture["effective_args"] = effective_args
+        task = effective_args.get("task", "")
+        context = effective_args.get("context")
 
         exec_start = time.time()
         # Codex P2 on PR #1385: chat-path ``_dispatch_feature_tool``
@@ -3510,6 +3546,9 @@ class OrchestratorEngineMixin:
 
         refused: Dict[str, Any] = {}
 
+        # One dispatch, one question: the PRE_TOOL_USE pass below does not
+        # ask again about a call a person approved at PRE_SUBAGENT_CALL.
+        @feature_dispatch_scope()
         async def operation():
             # --- PRE_SUBAGENT_CALL hooks ---
             subagent_hook_input = HookInput(

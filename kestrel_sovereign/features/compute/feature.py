@@ -625,7 +625,14 @@ class ComputeFeature(Feature):
                     )
 
                     denial = classify_denial(scope)
-                    script.state = ScriptState.REJECTED
+                    # Only a refusal somebody decided records REJECTED: a
+                    # request nobody answered, one withdrawn because its
+                    # turn was stopped, or one cancelled leaves the script
+                    # PENDING_REVIEW, to be asked about again (#4821).
+                    # REJECTED is not final on the hook path today:
+                    # ComputeSecurityHook resets it on the next run (#4845).
+                    if not denial.undecided:
+                        script.state = ScriptState.REJECTED
                     if denial.is_user_denial:
                         script.review_notes = f"User denied execution (scope: {scope})"
                         message = f"❌ Script execution denied by user ({scope})"
@@ -643,7 +650,7 @@ class ComputeFeature(Feature):
                         message,
                         data={
                             "script_id": script.id,
-                            "state": ScriptState.REJECTED.value,
+                            "state": script.state.value,
                             "denied_by_user": denial.is_user_denial,
                             "denial_reason": denial.reason,
                             "scope": scope,

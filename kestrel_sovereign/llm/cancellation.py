@@ -121,6 +121,37 @@ async def await_or_cancelled(
         raise execution_terminal_error(original, outcome.error, outcome.cancellation)
 
 
+async def wait_event_or_cancelled(
+    event: asyncio.Event,
+    cancel_token: Optional[CancelToken],
+    *,
+    poll_interval: float = _POLL_INTERVAL_SECONDS,
+) -> bool:
+    """Wait for ``event``; return ``True`` if ``cancel_token`` fired first.
+
+    Unlike :func:`await_or_cancelled` this raises nothing when the token
+    fires. Work inside a side-effecting tool batch is never task-cancelled by
+    Stop: the batch is joined to completion and Stop unwinds the turn after
+    it (``_execute_tool_batch_at_stop_boundary``). A waiter there that must
+    observe Stop -- a pending approval -- reads the turn's token instead and
+    settles its own state, so it returns rather than raising a
+    ``CancelledError`` nobody requested. Task cancellation and any enclosing
+    ``asyncio.timeout`` still propagate unchanged.
+    """
+    if cancel_token is None:
+        await event.wait()
+        return False
+    while not event.is_set():
+        if cancel_token():
+            return True
+        try:
+            async with asyncio.timeout(poll_interval):
+                await event.wait()
+        except TimeoutError:
+            continue
+    return False
+
+
 async def await_or_auth_cancelled(
     awaitable: Awaitable[_T],
     cancellation_token: Optional[AuthCancellationToken],
@@ -172,4 +203,5 @@ __all__ = [
     "await_or_auth_cancelled",
     "await_or_cancelled",
     "raise_if_cancelled",
+    "wait_event_or_cancelled",
 ]

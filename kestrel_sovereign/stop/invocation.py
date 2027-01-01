@@ -1724,6 +1724,9 @@ class DistributedInvocationRegistry:
         self._owner_lease_seconds = float(owner_lease_seconds)
         self._clock = clock
         self._active: dict[str, _LocalGeneration] = {}
+        # Generations whose relayed Stop mark has cancelled their request
+        # (#4821). Retired with the generation.
+        self._stop_delivered: set[str] = set()
         self._by_local_generation: dict[tuple[int, str, int], str] = {}
         self._registration_lock = asyncio.Lock()
         self._registration_tasks: set[asyncio.Task[bool]] = set()
@@ -1976,7 +1979,12 @@ class DistributedInvocationRegistry:
         a renewal already observed: a generation whose admission was waiting
         for its insert's reply when that renewal was folded in is published
         afterwards, and the renewal still renewed its row. Only the renewal's
-        Stop marks are delivered once.
+        Stop marks are delivered once, and each generation's mark is delivered
+        once across renewals: once its cancellation has landed, the request
+        stays marked cancelled, so a later renewal carrying the same mark
+        delivers nothing. Re-delivering it on every renewal (every poll) logged
+        and re-cancelled a turn ten times a second for as long as it ran
+        (#4821); a mark whose cancellation found no live request is retried.
 
         Every run records when it ended, whatever it found, so a fence names
         how long the registry had gone without observing the heartbeat: a
@@ -2030,15 +2038,17 @@ class DistributedInvocationRegistry:
                 for generation_id in (
                     renewal.poll.stop_generation_ids if unobserved else ()
                 ):
+                    if generation_id in self._stop_delivered:
+                        continue
                     target = self._active.get(generation_id)
                     if target is None or target.owner_id != owner_id:
                         continue
                     cancel = getattr(target.agent, "cancel_current_request", None)
-                    if callable(cancel):
-                        cancel(
-                            request_id=target.turn_id,
-                            generation=target.generation,
-                        )
+                    if callable(cancel) and cancel(
+                        request_id=target.turn_id,
+                        generation=target.generation,
+                    ):
+                        self._stop_delivered.add(generation_id)
             now = self._now()
             oldest = self._oldest_lease_renewal()
             if oldest is not None and now - oldest >= self._owner_lease_seconds:
@@ -2746,6 +2756,7 @@ class DistributedInvocationRegistry:
                         continue
                     self._by_local_generation.pop(key, None)
                     self._active.pop(generation_id, None)
+                    self._stop_delivered.discard(generation_id)
                     self._renewed_at.pop(generation_id, None)
                     self._completing_generation_ids.discard(generation_id)
                     return
@@ -3216,6 +3227,7 @@ class DistributedInvocationRegistry:
         )
         if pending is None and unretired_heartbeat is None and failure is None:
             self._active.clear()
+            self._stop_delivered.clear()
             self._by_local_generation.clear()
             self._renewed_at.clear()
             self._cleanup_keys.clear()

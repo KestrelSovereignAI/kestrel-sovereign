@@ -57,7 +57,7 @@ _current_invocation_id: ContextVar[str | None] = ContextVar(
 
 @dataclass(slots=True)
 class InvocationEffectCheckpoint:
-    """Mutable durability state shared by every task owned by one turn."""
+    """Mutable state shared by every task owned by one turn."""
 
     completed: bool = False
     checkpointed: bool = False
@@ -65,6 +65,15 @@ class InvocationEffectCheckpoint:
     #: The turn's ``ContextResult``, once it is planned. Each row the turn then
     #: stores for the assistant says what the calls made from it were sent.
     context: Any = None
+    #: For each kind of approver, the id of this turn's first approval
+    #: request they could answer that timed out with no answer. Once one has,
+    #: that approver is not answering this turn, and the approval queue raises
+    #: no further request in it that only they could answer (#4821).
+    unanswered_approvals: dict[str, str] = dataclass_field(default_factory=dict)
+    #: For each kind of approver, when (event-loop time) they last answered
+    #: one of this turn's requests. A request that timed out while its
+    #: approver was answering another does not mark them unanswered.
+    approval_answered_at: dict[str, float] = dataclass_field(default_factory=dict)
 
 
 _current_effect_checkpoint: ContextVar[InvocationEffectCheckpoint | None] = (
@@ -455,6 +464,45 @@ def set_current_invocation_context(context: Any) -> None:
     state = _current_effect_checkpoint.get()
     if state is not None:
         state.context = context
+
+
+def record_unanswered_approval(answerer: str, request_id: str) -> None:
+    """Record that a request ``answerer`` could answer went unanswered.
+
+    Only the first per answerer is kept: it is the one a later refusal names.
+    """
+
+    state = _current_effect_checkpoint.get()
+    if state is not None:
+        state.unanswered_approvals.setdefault(answerer, request_id)
+
+
+def current_unanswered_approval(answerer: str) -> str | None:
+    """The current turn's first unanswered request ``answerer`` could answer."""
+
+    state = _current_effect_checkpoint.get()
+    return None if state is None else state.unanswered_approvals.get(answerer)
+
+
+def record_approval_answered(answerer: str, at: float) -> None:
+    """Record that ``answerer`` decided one of the current turn's requests at ``at``.
+
+    They are answering, so an earlier mark that they were not is dropped.
+    """
+
+    state = _current_effect_checkpoint.get()
+    if state is not None:
+        state.approval_answered_at[answerer] = at
+        state.unanswered_approvals.pop(answerer, None)
+
+
+def approval_answered_since(answerer: str, since: float) -> bool:
+    """Whether ``answerer`` decided one of the current turn's requests at or after ``since``."""
+
+    state = _current_effect_checkpoint.get()
+    if state is None or answerer not in state.approval_answered_at:
+        return False
+    return state.approval_answered_at[answerer] >= since
 
 
 def mark_current_invocation_effect_checkpointed() -> None:

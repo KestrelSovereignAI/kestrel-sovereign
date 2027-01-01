@@ -2506,6 +2506,83 @@ async def test_distributed_relay_cancels_only_ticketed_local_generation(tmp_path
         await db.close()
 
 
+async def _observe_renewals(registry, count: int) -> None:
+    """Wait until the relay has observed ``count`` more owner renewals."""
+
+    seen = {id(registry._observed_renewal)}
+    for _ in range(500):
+        current = registry._observed_renewal
+        if current is not None:
+            seen.add(id(current))
+        if len(seen) > count:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"the relay observed {len(seen) - 1} of {count} renewals")
+
+
+@pytest.mark.asyncio
+async def test_a_relayed_stop_mark_cancels_its_request_once_not_every_renewal(tmp_path):
+    """#4821: the same mark re-cancelled a turn on every renewal.
+
+    A stopped turn that kept running (its approval wait never saw the Stop)
+    was cancelled and logged ten times a second, 12,552 times, because every
+    renewal carries the mark again. Once a cancellation has landed the
+    request stays marked cancelled, so later renewals deliver nothing.
+    """
+
+    db, store = await _open_sqlite_stop_store(tmp_path / "relay-once.db")
+    registry = DistributedInvocationRegistry(store, poll_seconds=0.01)
+    registry.start()
+    agent = _ReplicaAgent("did:test:relay-once")
+    agent.cancel_current_request = MagicMock(return_value=True)
+    try:
+        assert await registry.register(agent, "long-turn", 1)
+        assert await registry.bind_public_turn(agent, "public-long-turn", "long-turn", 1)
+        await store.mark_public_turn(agent.agent_id, "public-long-turn")
+        await _wait_for(lambda: agent.cancel_current_request.called)
+
+        await _observe_renewals(registry, 10)
+
+        agent.cancel_current_request.assert_called_once_with(
+            request_id="long-turn", generation=1,
+        )
+        assert registry._stop_delivered
+
+        # The record of delivery goes with its generation.
+        registry.complete_soon(agent, "long-turn", 1)
+        await _wait_for(lambda: not registry._active)
+        assert registry._stop_delivered == set()
+    finally:
+        await registry.close()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_relayed_stop_mark_that_found_no_live_request_is_delivered_again(tmp_path):
+    """Control for the test above: only a cancellation that landed counts."""
+
+    db, store = await _open_sqlite_stop_store(tmp_path / "relay-retry.db")
+    registry = DistributedInvocationRegistry(store, poll_seconds=0.01)
+    registry.start()
+    agent = _ReplicaAgent("did:test:relay-retry")
+    agent.cancel_current_request = MagicMock(side_effect=[False, False, True])
+    try:
+        assert await registry.register(agent, "late-turn", 1)
+        assert await registry.bind_public_turn(agent, "public-late-turn", "late-turn", 1)
+        await store.mark_public_turn(agent.agent_id, "public-late-turn")
+        await _wait_for(lambda: agent.cancel_current_request.call_count >= 3)
+
+        await _observe_renewals(registry, 10)
+
+        assert agent.cancel_current_request.call_count == 3
+        assert registry._stop_delivered
+    finally:
+        await registry.close()
+        await db.close()
+    # Close forgets the delivery records of generations it did not complete.
+    assert registry._stop_delivered == set()
+
+
 @pytest.mark.asyncio
 async def test_acknowledged_receipt_fences_direct_non_http_invocation(tmp_path):
     first_db, second_db, _store, replica_a, replica_b = await _shared_registries(

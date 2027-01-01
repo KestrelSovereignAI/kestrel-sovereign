@@ -33,8 +33,10 @@ class FrictionCalculator:
     should not.
     """
 
-    # Decisions considered "friction" (denied, timed out, etc.)
-    FRICTION_DECISIONS = {"auto_denied", "user_denied", "timeout", "denied", "blocked"}
+    # Decisions considered "friction" (denied, timed out, etc.). "unanswered"
+    # is a request refused unqueued because an earlier one in its turn timed
+    # out (#4821); before that refusal existed it was queued and timed out.
+    FRICTION_DECISIONS = {"auto_denied", "user_denied", "timeout", "unanswered", "denied", "blocked"}
 
     async def measure(self, permission_store, lookback_hours: int = 24) -> dict[str, Any]:
         """Measure friction in this owner's audit log over the UTC lookback."""

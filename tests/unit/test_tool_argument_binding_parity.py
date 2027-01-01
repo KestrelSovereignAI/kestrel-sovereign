@@ -25,6 +25,7 @@ a rewrite the tool's wrapper would still coerce does not run.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from uuid import uuid4
 from tests.utils.native_tool_effects import drive_native
 from kestrel_sdk.resources import ResourceOutcomeUnknown
@@ -291,7 +292,10 @@ class _SkillPath(_CommandPath):
             recognized, value = embedded_json_value(artifact.parts[0])
             assert recognized
             return value
-        assert task.status.state == TaskState.TASK_STATE_FAILED, task.status
+        # A hook's refusal rejects the task; a call that could not run fails it.
+        assert task.status.state in (
+            TaskState.TASK_STATE_FAILED, TaskState.TASK_STATE_REJECTED), task.status
+        self.final_state = task.status.state
         return {"success": False, "error": task.status.message.parts[0].text}
 
 
@@ -594,6 +598,75 @@ async def test_a_hook_rewrite_in_the_declared_types_runs_as_authorized(
 
     assert result == _success_envelope(7, False)
     await _assert_one_binding(probe, [_typed(rewrite)], ran=True)
+
+
+class _NotAnObject(dict):
+    """A mapping that is not exactly ``dict``, so not a JSON object."""
+
+
+class _DecidesOn(Hook):
+    """A PRE_TOOL_USE hook that decides the call's arguments are ``value``."""
+
+    def __init__(self, value):
+        super().__init__(name="decides-on", events=[HookEvent.PRE_TOOL_USE], priority=10)
+        self.value = value
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        return HookOutput.modify(deepcopy(self.value))
+
+
+class _SeesAnything(Hook):
+    """Records exactly what each later hook was handed, object or not."""
+
+    def __init__(self):
+        super().__init__(
+            name="sees-anything", events=[HookEvent.PRE_TOOL_USE, HookEvent.POST_TOOL_USE],
+        )
+        self.authorized: list = []
+        self.reported: list = []
+
+    async def execute(self, input: HookInput) -> HookOutput:
+        seen = self.authorized
+        if input.hook_event_name == HookEvent.POST_TOOL_USE.value:
+            seen = self.reported
+        seen.append(deepcopy(input.tool_input))
+        return HookOutput.allow()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", sorted(KINDS))
+@pytest.mark.parametrize("path", sorted(PATHS))
+@pytest.mark.parametrize(
+    "value", [["limit", 7], "limit=7", _NotAnObject(limit=7)],
+    ids=["list", "str", "dict-subclass"],
+)
+async def test_arguments_its_hooks_decide_are_not_a_json_object_are_refused_before_a_claim(
+    make_path, path, kind, value,
+):
+    """A tool takes keyword arguments, so arguments the hooks decided on that
+    are not a JSON object could only fail once the tool started, an outcome
+    the journal can only call unknown. Every path refuses them before the
+    call is claimed, fail closed, and runs nothing in their place (#4821)."""
+    probe = make_path(path, kind)
+    spy = _SeesAnything()
+
+    def hooks():
+        manager = HooksManager()
+        manager.register(_DecidesOn(value))
+        manager.register(spy)
+        return manager, spy
+
+    with patch(f"{__name__}._hooks", hooks):
+        result = await probe.call("probe", {"limit": "30", "exact": "true"}, "!probe 30 true")
+
+    assert "The call was not run: the arguments its hooks decided on are not a JSON object" in (
+        _refusal_text(result))
+    assert probe.feature.calls == [] and spy.reported == []
+    assert spy.authorized == [value] and type(spy.authorized[0]) is type(value)
+    assert await probe.host.tool_effect_store.database.fetchall(
+        "SELECT state FROM tool_effect_claims") == []
+    if path == "skill":
+        assert probe.final_state == TaskState.TASK_STATE_REJECTED
 
 
 @pytest.mark.asyncio

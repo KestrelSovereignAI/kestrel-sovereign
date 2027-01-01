@@ -119,6 +119,9 @@ class TestFrictionCalculator:
             (["auto_allowed", "user_approved", "auto_allowed"], 0, 0.0),
             (["auto_allowed", "auto_denied", "user_approved", "user_denied", "timeout"], 3, 0.6),
             (["auto_denied", "user_denied"], 2, 1.0),
+            # #4821: a request refused unqueued after an earlier one timed out
+            # is friction, as its timeout was; a Stop is the user's own choice.
+            (["timeout", "unanswered", "stopped", "user_approved"], 2, 0.5),
         ],
     )
     async def test_decisions(self, permission_store, decisions, denied, rate):

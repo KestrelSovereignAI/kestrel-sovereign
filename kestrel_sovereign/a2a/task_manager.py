@@ -796,7 +796,7 @@ class TaskManager:
             if self.hooks_manager and argument_error is None:
                 from kestrel_sdk.hooks.base import HookEvent, HookInput
                 from kestrel_sovereign.hooks.decision_gate import (
-                    decided_tool_input, evaluate_blocking_decision,
+                    arguments_refusal, decided_tool_input, evaluate_blocking_decision,
                 )
 
                 hook_input = HookInput(
@@ -809,9 +809,11 @@ class TaskManager:
                 hook_output = await self.hooks_manager.execute_hooks(
                     HookEvent.PRE_TOOL_USE, hook_input
                 )
-                # Retain post-hook redaction even when the decision blocks.
+                # Retain post-hook redaction even when the decision blocks,
+                # and refuse arguments that are not a JSON object as every
+                # dispatch site does (#4821).
                 args = decided_tool_input(hook_input, hook_output)
-                blocked = evaluate_blocking_decision(hook_output)
+                blocked = evaluate_blocking_decision(hook_output) or arguments_refusal(args)
                 if blocked is not None:
                     denied_reason = blocked.error
                 else:

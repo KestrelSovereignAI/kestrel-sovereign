@@ -384,3 +384,37 @@ def test_external_feature_gets_a_subagent_context_budget():
 
     assert budget == int(200_000 * SUBAGENT_CONTEXT_FRACTION)
     assert 0 < SUBAGENT_CONTEXT_FRACTION < 1
+
+
+@pytest.mark.asyncio
+async def test_an_external_feature_subagent_reports_a_stop(native_tool_effect_agent):
+    """#4821 review round 8, P1: Stop builds its result with a helper the
+    cluster must borrow too. A dispatch to an external feature that starts
+    after Stop returns that result, not an AttributeError."""
+    from kestrel_sovereign._async_ownership import raise_owned_outcome
+    from kestrel_sovereign.agent.invocation import InvocationCancelledError
+
+    cls = ensure_subagent_dispatch(_ExternalFeature)
+    agent = await native_tool_effect_agent(did="did:test:external-stop")
+    agent.llm_service = SimpleNamespace(generate=AsyncMock(return_value="all done"))
+    feature = cls(agent=agent)
+    agent.features[feature.name] = feature
+    invocation_id = "turn-4821-external-stop"
+    results = {}
+
+    async def dispatch():
+        assert agent.cancel_current_request(request_id=invocation_id)
+        results["envelope"] = await feature.execute_as_subagent(task="say something")
+
+    async def turn():
+        outcome = await agent._execute_tool_operation_at_stop_boundary(
+            dispatch, name="orchestrator-tool-batch",
+        )
+        return raise_owned_outcome(outcome, operation="test tool batch")
+
+    with pytest.raises(InvocationCancelledError):
+        await drive_native(agent, turn, invocation_id=invocation_id)
+
+    assert results["envelope"]["success"] is False
+    assert results["envelope"]["error"].startswith("Stopped: the turn was stopped"), results
+    agent.llm_service.generate.assert_not_awaited()
