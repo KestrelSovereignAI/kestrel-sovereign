@@ -136,16 +136,20 @@ use the slack left by all earlier sections.
 The reductions that fund the mandatory floor and the tool schemas take the
 memories slice before the history slice, whatever the history needs. So
 before memory retrieval runs, the planner gives recall back what they took
-from its share, out of what the history and the pinned summary will not use:
-released slack first, then the rest of the history slice. It measures the
-history as the history stage sends it. A history that fits its slice can
-lend down to its own size, which keeps the lumpy anchor at the start. A
-history the anchor cuts lends none of its slice, so the anchor does not
-move. Either way the amount does not depend on what retrieval returns, and
-the history plan reports the history allocation from before the loan.
-Recall never gets more than its share, so a large memories block cannot push
-history out. Room for the `<retrieved_context>` wrapper stays unspent. RAG
-and episodes get nothing back.
+from its share, out of the part of the history slice that the history and
+the pinned summary will not use. Only a history the lumpy anchor keeps whole
+lends, and only down to its own size as the formatter sends it and as the
+anchor counts it, so the anchor stays at the start. A history the anchor
+cuts lends nothing. Released slack is never lent: RAG, and a latest exchange
+larger than the history slice, draw on it after recall as before. The loan
+also leaves the room the serving step needs beside the sections, measured on
+the payload it sends: the live message, the security addendum, the
+`<retrieved_context>` wrapper, released slack, and what recall and RAG may
+still fill of their own slices. The amount does not depend on what
+retrieval returns, recall never gets more than its share, and the history
+plan reports the history allocation from before the loan. RAG and episodes
+get nothing back. An optional addition that the serving step makes only
+when it fits, such as the features prompt, can find less room than before.
 
 The separately configured system-prompt byte budget applies while bootstrap,
 state/doctrine, per-turn addendum, reflection, and episode material is

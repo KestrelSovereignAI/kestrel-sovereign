@@ -23,6 +23,7 @@ from kestrel_sovereign.agent.context_builder import ContextBuilder, _count_tool_
 from kestrel_sovereign.agent.context_manager import ContextManager, load_context_history
 from kestrel_sovereign.agent.context_stages import (
     ContextAssembly, SectionDestination, SectionResult, SectionStatus, build_memory_section,
+    build_rag_section,
 )
 from kestrel_sovereign.agent.memory_manager import RetrievedMemoryBlock
 from kestrel_sovereign.agent.token_budget import ElasticTokenBudget, create_budget
@@ -30,7 +31,7 @@ from kestrel_sovereign.agent.token_counter import _discovered_context_limits
 from kestrel_sovereign.security.input_guardrails import wrap_user_input
 from tests.unit.test_continuity_sent_form_follow_ups import asks_for
 from tests.unit.test_pinned_summary_slot import (  # noqa: F401 (fixture)
-    add_messages, chat, stored_history, words,
+    add_messages, chat, live_message, served, stored_history, words,
 )
 from tests.unit.test_replay_without_retrieved_context import question
 
@@ -209,7 +210,10 @@ async def test_a_history_that_fills_the_window_keeps_what_it_kept(
 async def test_what_recall_returns_never_moves_the_history(
     chat, monkeypatch, messages, older,  # noqa: F811
 ):
-    """Over several turns. Recall is offered the same, and the history is what it was."""
+    """Over several turns. Recall is offered the same, and the history is what it was.
+
+    A history the anchor cuts needs its whole slice, and lends recall nothing.
+    """
     known_window(chat, monkeypatch)
     await add_messages(chat, [f"older {n} " + words(chat, older) for n in range(messages)])
     chat.constitution = words(chat, 0.5)
@@ -224,11 +228,14 @@ async def test_what_recall_returns_never_moves_the_history(
         with monkeypatch.context() as before:
             without_the_loan(before)
             old = await chat.plan(question(turn))
-        old_plan = chat.built
+        old_plan, offered_before = chat.built, filled["offered"]
         (assembly, offered, planned), *others = plans
         assert planned.history_plan is not None
         assert planned.history_plan == old_plan.history_plan
-        assert offered and offered[0] > 1_500, "recall must be offered its share back"
+        if messages == 8:
+            assert offered and offered[0] > 1_500, "recall must be offered its share back"
+        else:
+            assert offered == offered_before, "a history the anchor cuts lends nothing"
         for other, other_offered, other_plan in others:
             assert other_offered == offered
             assert other.messages == assembly.messages
@@ -349,9 +356,10 @@ async def test_all_that_history_spares_can_go_and_it_is_still_sent_whole(
         len(history), mandatory_system_tokens=int(total * 0.5), tools_tokens=0)
     assert budget.elastic_pool == 0
 
-    spare = manager._history_spare(budget, history)
+    spare = manager._recall_loan_room(
+        ContextAssembly(), budget, history, query=FOLLOW_UP_QUESTION, tools_tokens=0)
     assert 0 < spare < budget.history
-    assert budget.fund("memories", spare, source="history") == spare
+    assert budget.fund("memories", spare, source="history", slack=False) == spare
     assembly = ContextAssembly()
     manager._apply_history(assembly, budget, history)
 
@@ -361,16 +369,31 @@ async def test_all_that_history_spares_can_go_and_it_is_still_sent_whole(
     assert not assembly.warnings
 
 
-@pytest.mark.parametrize("left", [150, 700, 1_400])
+@pytest.mark.parametrize("system, left, documents", [
+    (0.5, 800, False), (0.5, 1_400, False), (0.5, 2_000, False),
+    (0.32, 1_000, False), (0.35, 1_200, True),
+], ids=["800-left", "1400-left", "2000-left", "recall-keeps-part-of-its-slice",
+        "documents-fill-the-slack"])
 async def test_a_block_that_fills_the_loan_never_pushes_history_out(
-    chat, monkeypatch, left,  # noqa: F811
+    chat, monkeypatch, system, left, documents,  # noqa: F811
 ):
-    """History is left this much short of its slice, and recall fills all it is lent."""
+    """History is left this much short of its slice, and recall fills all it is lent.
+
+    Not from the plan, and not from the prompt the serving step sends. What
+    recall still has of its slice, and documents that fill all of the released
+    slack, are beside the loan, not paid from it.
+    """
     known_window(chat, monkeypatch)
     rows = stored_history(chat, monkeypatch)
     rows.extend({"role": ("user", "assistant")[n % 2], "content": f"Synthetic item {n}."}
                 for n in range(8))
-    chat.constitution = words(chat, 0.5)
+    chat.constitution = words(chat, system)
+    if documents:
+        async def fill_the_slack(budget, *_args, **_options):
+            return build_rag_section(
+                " a" * budget.effective_budget("rag"), chat.manager.counter.count)
+
+        monkeypatch.setattr(chat.manager, "_produce_rag", fill_the_slack)
     await chat.plan(FOLLOW_UP_QUESTION)
     ceiling = chat.built.history_plan.history_allocation
     count = chat.manager.counter.count_messages
@@ -385,9 +408,104 @@ async def test_a_block_that_fills_the_loan_never_pushes_history_out(
     (offered,) = filled["offered"]
     assert 0 < offered < create_budget(chat.manager.model, 8, elastic=True).memories
     assert planned.sections["memories"].included
+    assert planned.sections["rag"].included is documents
     assert len(assembly.formatted_history) == 8
     assert planned.total_tokens <= planned.total_budget
     assert not any("pruning" in warning or "pre-trimmed" in warning for warning in assembly.warnings)
+    live = live_message(FOLLOW_UP_QUESTION, assembly.dynamic_user_context)
+    prepared, _ = await served(monkeypatch, planned, live, security=True)
+    assert len(prepared.messages) == 2 + 8, "the serving step dropped history"
+
+
+def short_rows(count: int) -> list:
+    return [{"role": ("user", "assistant")[n % 2], "content": f"Synthetic item {n}.", "id": 1000 + n}
+            for n in range(count)]
+
+
+async def test_a_latest_exchange_over_the_slice_keeps_the_slack_it_needs(chat, monkeypatch):  # noqa: F811
+    """The anchor cuts the question, and the clip and reply need released slack (#4802 review)."""
+    known_window(chat, monkeypatch)
+    rows = stored_history(chat, monkeypatch)
+    rows.extend(short_rows(40))
+    chat.constitution = words(chat, 0.35)
+
+    async def episodes(**_options):
+        return [{"id": 1}]
+
+    builder = chat.manager.context_builder
+    monkeypatch.setattr(builder, "get_episodes_for_context", episodes)
+    monkeypatch.setattr(builder, "format_episodes_for_context", lambda _rows: words(chat, 0.30))
+    filled = fill_recall(chat, monkeypatch)
+    filled["share"] = 1.0
+    with monkeypatch.context() as before:
+        without_the_loan(before)
+        await chat.plan(FOLLOW_UP_QUESTION)
+        rows[-1]["content"] = "reply" + " word" * (chat.built.history_plan.history_allocation + 370)
+        old = await chat.plan(FOLLOW_UP_QUESTION)
+    assert [m["role"] for m in old.messages] == ["user", "assistant"], "the clip and the reply"
+
+    new = await chat.plan(FOLLOW_UP_QUESTION)
+
+    assert new.messages == old.messages, f"recall was offered {filled['offered']}"
+
+
+@pytest.mark.parametrize("security, left", [(False, 1_000), (True, 1_200)],
+                         ids=["live-message", "and-security-addendum"])
+async def test_a_full_recall_leaves_the_served_prompt_its_history(
+    chat, monkeypatch, security, left,  # noqa: F811
+):
+    """The serving step adds what no section budget holds (#4802 review).
+
+    History is left room for that and a small loan.
+    """
+    known_window(chat, monkeypatch)
+    rows = stored_history(chat, monkeypatch)
+    rows.extend(short_rows(8))
+    chat.constitution = words(chat, 0.5)
+    query = FOLLOW_UP_QUESTION + " word" * 300
+    await chat.plan(query)
+    count = chat.manager.counter.count_messages
+    rows[-1]["content"] += " word" * (
+        chat.built.history_plan.history_allocation - left
+        - count(chat.manager.context_builder.format_conversation_history(rows)))
+    filled = fill_recall(chat, monkeypatch)
+    filled["share"] = 1.0
+
+    async def sent_of_the_history() -> int:
+        assembly = await chat.plan(query)
+        assert len(assembly.formatted_history) == 8, "the plan keeps all of it"
+        live = live_message(query, assembly.dynamic_user_context)
+        prepared, _ = await served(monkeypatch, chat.built, live, security=security)
+        return len(prepared.messages) - 2
+
+    with monkeypatch.context() as before:
+        without_the_loan(before)
+        assert await sent_of_the_history() == 8, "it was all sent before the loan"
+    assert await sent_of_the_history() == 8
+    before_the_loan, lent = filled["offered"]
+    assert lent > before_the_loan, "recall must borrow some of it"
+
+
+async def test_documents_keep_the_slack_recall_does_not_need(chat, monkeypatch):  # noqa: F811
+    """Recall borrows the history slice it does not use, not RAG's slack (#4802 review)."""
+    known_window(chat, monkeypatch)
+    stored_history(chat, monkeypatch).extend(short_rows(8))
+    chat.constitution = words(chat, 0.35)
+    filled = fill_recall(chat, monkeypatch)
+    filled["share"] = 1.0
+
+    async def documents(_budget, *_args, **_options):
+        return build_rag_section(" a" * 1_200, chat.manager.counter.count)
+
+    monkeypatch.setattr(chat.manager, "_produce_rag", documents)
+    with monkeypatch.context() as before:
+        without_the_loan(before)
+        await chat.plan(FOLLOW_UP_QUESTION)
+        assert chat.built.sections["rag"].included, "the documents fit before the loan"
+    await chat.plan(FOLLOW_UP_QUESTION)
+
+    assert chat.built.sections["rag"].included, chat.built.assembly.warnings
+    assert filled["offered"][-1] == create_budget(chat.manager.model, 8, elastic=True).memories
 
 
 FOLLOW_UP_QUESTION = "Please describe the synthetic logistics plan in detail."

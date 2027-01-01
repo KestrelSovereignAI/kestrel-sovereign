@@ -664,24 +664,25 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
             )
         return slack
 
-    def fund(self, target: str, tokens: int, *, source: str) -> Optional[int]:
+    def fund(self, target: str, tokens: int, *, source: str, slack: bool = True) -> Optional[int]:
         """Give ``target`` more budget: released slack first, then ``source``'s.
 
         For a cost that must not come out of what ``target`` already has.
         Returns the part ``source`` paid, which :meth:`refund` needs. Returns
         None, and moves nothing, when slack and the unused budget of
-        ``source`` cannot cover ``tokens`` together.
+        ``source`` cannot cover ``tokens`` together. With ``slack`` false,
+        ``source`` pays it all and the released slack stays where it is.
 
         Raises:
             ValueError: If ``tokens`` is negative (caller bug).
         """
         if tokens < 0:
             raise ValueError(f"tokens must be non-negative (got {tokens})")
-        slack = min(tokens, self._elastic_pool)
-        from_source = tokens - slack
+        from_pool = min(tokens, self._elastic_pool) if slack else 0
+        from_source = tokens - from_pool
         if from_source > self.allocations[source].remaining:
             return None
-        self._elastic_pool -= slack
+        self._elastic_pool -= from_pool
         self.allocations[source].budget -= from_source
         self.allocations[target].budget += tokens
         return from_source
@@ -697,33 +698,28 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
 
         The mandatory floor and the tool reserve trim the lowest-priority
         sections first, whatever the higher ones need (#4802). ``spare`` is
-        what the caller measured that ``source`` will not use: released slack
-        and the unneeded part of ``source``'s own budget. :meth:`fund` pays
-        from it, slack first. ``target`` never gets more than its share.
+        what the caller measured that ``source`` will not use of its own
+        budget. Only ``source`` pays: released slack stays for the sections
+        that draw on it later. ``target`` never gets more than its share.
 
-        Returns the part ``source`` paid, which a record of ``source``'s
+        Returns what ``source`` paid, which a record of ``source``'s
         allocation before the loan needs.
 
         Raises:
             ValueError: If the part of ``spare`` that ``target`` takes is
-                more than released slack and ``source``'s remaining budget
-                hold together (caller bug).
+                more than ``source``'s remaining budget (caller bug).
         """
         missing = max(0, self._shares[target] - self.allocations[target].remaining)
         tokens = min(missing, max(0, spare))
         if not tokens:
             return 0
-        from_source = self.fund(target, tokens, source=source)
-        if from_source is None:
+        if self.fund(target, tokens, source=source, slack=False) is None:
             raise ValueError(
-                f"{spare} spare tokens exceed the elastic pool ({self._elastic_pool}) "
-                f"and {source}'s remaining budget ({self.allocations[source].remaining})"
+                f"{spare} spare tokens exceed {source}'s remaining budget "
+                f"({self.allocations[source].remaining})"
             )
-        logger.debug(
-            "%s restored %d tokens of its share (%d from %s, pool now %d)",
-            target, tokens, from_source, source, self._elastic_pool,
-        )
-        return from_source
+        logger.debug("%s restored %d tokens of its share from %s", target, tokens, source)
+        return tokens
 
     def effective_budget(self, source: str) -> int:
         """Spend-ceiling for ``source`` including the elastic pool.

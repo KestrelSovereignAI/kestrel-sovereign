@@ -1048,14 +1048,14 @@ class ContextManager:
             include_memories and self.memory_retriever
             and not (trivial_turn or defer_history_budget))
         # A large floor or tool reserve trims recall before history, whatever
-        # history needs. Recall gets that part of its share back out of what
-        # the history and the slot leave, and never more than its share
-        # (#4802). The wrapper stays unspent, so a full block cannot push
-        # history out at the end. The history plan reports the slice before
+        # history needs. Recall gets that part of its share back out of the
+        # history slice that the history and the slot leave, and never more
+        # than its share (#4802). The history plan reports the slice before
         # this loan.
         lent_by_history = budget.restore_share(
             "memories",
-            self._history_spare(budget, history) - self.RECALL_WRAPPER_TOKENS,
+            self._recall_loan_room(
+                assembly, budget, history, query=query, tools_tokens=tools_tokens),
             source="history",
         ) if recall_beside_history else 0
         # What is left, not the slice: the pin's cost is in both.
@@ -2511,17 +2511,20 @@ class ContextManager:
         return trial, tokens
 
     def _pair_measurement(
-        self, assembly: ContextAssembly, query: str, extra_tokens: int,
+        self, assembly: ContextAssembly, query: str, extra_tokens: int, *,
+        security_addendum: bool = False,
     ) -> Callable[[List[Dict]], int]:
         """Measure a replay between the mandatory prompt and the actual live turn.
 
         A durable commit cannot release more history later. Include the same
         security blocks, extension and attachment hint as the admitted turn.
         These are wire costs only. Do not append them to stored prompt text.
+        ``security_addendum`` counts the security blocks for a turn that is
+        not durable too, as the serving step appends them to every prompt.
         """
         base = assembly.system_prompt
-        if assembly.extension_prefix is not None:
-            base = assembly.extension_prefix + append_security_addendum(base)
+        if assembly.extension_prefix is not None or security_addendum:
+            base = (assembly.extension_prefix or "") + append_security_addendum(base)
         system = {"role": "system", "content": base}
         live = {"role": "user", "content": user_prompt_template().format(
             context=assembly.dynamic_user_context,
@@ -3298,28 +3301,45 @@ class ContextManager:
         """One message as :meth:`_lumpy_anchor` counts it, overhead aside."""
         return self.counter.count(self._emit_content_for_msg(message))
 
-    def _history_spare(self, budget: ElasticTokenBudget, history: List[Dict[str, Any]]) -> int:
-        """The history slice and released slack that the history stage will not use (#4802).
+    def _recall_loan_room(
+        self,
+        assembly: ContextAssembly,
+        budget: ElasticTokenBudget,
+        history: List[Dict[str, Any]],
+        *,
+        query: str,
+        tools_tokens: int,
+    ) -> int:
+        """What recall may borrow of the history slice (#4802).
 
-        Measured as :meth:`_apply_history` sends ``history``: anchored against
-        ``budget.history``, then formatted. A history the anchor cuts keeps its
-        whole slice, since a smaller one would move the anchor; only the slack
-        it does not need is spare. One it sends whole can spare the rest of its
-        slice as well, down to what the anchor counts, so the anchor stays at 0.
-        Nothing here depends on what recall returns.
+        Only a history the lumpy anchor keeps whole lends, and only what it
+        needs neither as the formatter sends it nor as the anchor counts it,
+        so the anchor stays at 0. A history the anchor cuts needs its whole
+        slice, and released slack for a latest exchange larger than that.
+        Released slack is never lent: RAG and the history stage draw on it
+        after recall, as they did before.
+
+        The loan also leaves the payload the room the serving step needs
+        beside the sections: the live message and the security addendum, the
+        wrapper of the recalled block, released slack, and what recall and RAG
+        may still fill of their own slices. Nothing here depends on what
+        recall returns.
         """
         ceiling = budget.history
-        anchor = self._lumpy_anchor(history, ceiling)
-        kept = history[anchor:]
+        if self._lumpy_anchor(history, ceiling):
+            return 0
+        whole = self.context_builder.format_conversation_history(history=history, max_tokens=None)
         need = max(
-            self.counter.count_messages(
-                self.context_builder.format_conversation_history(history=kept, max_tokens=None)),
-            lumpy_history_tokens(kept, count_msg_tokens=self._anchor_count),
+            self.counter.count_messages(whole),
+            lumpy_history_tokens(history, count_msg_tokens=self._anchor_count),
         )
-        slice_left = ceiling - need
-        if anchor:
-            slice_left = min(0, slice_left)
-        return max(0, budget.elastic_pool + slice_left)
+        slot = [] if assembly.pinned_summary is None else [assembly.pinned_summary]
+        served = self._pair_measurement(
+            assembly, query, tools_tokens, security_addendum=True)([*slot, *whole])
+        unsent = budget.elastic_pool + sum(
+            budget.allocations[name].remaining for name in ("memories", "rag"))
+        room = budget.total_budget - served - unsent - self.RECALL_WRAPPER_TOKENS
+        return max(0, min(ceiling - need, room))
 
     def _drop_oldest(
         self, history: List[Dict[str, Any]], enough: Callable[[int], bool], *, after_slot: bool,

@@ -312,8 +312,9 @@ class TestExternalReservation:
 
 class TestRestoreShare:
     """#4802: the floor and the tool reserve trim recall before history,
-    whatever history needs. What history will not use pays recall back, up to
-    recall's share and no further, released slack first."""
+    whatever history needs. What history will not use of its own slice pays
+    recall back, up to recall's share and no further. Released slack stays for
+    the sections that draw on it later."""
 
     @staticmethod
     def squeezed(tool_share: float = 0.18, *, floor_share: float = 0.0, messages: int = 0):
@@ -328,7 +329,7 @@ class TestRestoreShare:
     def state(budget):
         return {name: a.budget for name, a in budget.allocations.items()}, budget.elastic_pool
 
-    def test_slack_pays_first_then_the_source(self):
+    def test_only_the_source_pays_and_slack_stays(self):
         budget = self.squeezed()
         share = create_budget("gpt-4", elastic=True).memories
         missing = share - budget.memories
@@ -337,17 +338,15 @@ class TestRestoreShare:
         assert budget.mark_section_finalized("system") == 50
         history = budget.history
 
-        from_history = budget.restore_share("memories", 50 + history, source="history")
-
-        assert from_history == missing - 50
+        assert budget.restore_share("memories", history, source="history") == missing
         assert (budget.memories, budget.history, budget.elastic_pool) == (
-            share, history - from_history, 0)
+            share, history - missing, 50)
 
     def test_never_more_than_the_share(self):
         budget = self.squeezed()
         share = create_budget("gpt-4", elastic=True).memories
         budget.mark_section_finalized("episodes")
-        budget.restore_share("memories", budget.elastic_pool + budget.history, source="history")
+        budget.restore_share("memories", budget.history, source="history")
         assert budget.memories == share
         before = self.state(budget)
         assert budget.restore_share("memories", budget.history, source="history") == 0
@@ -380,7 +379,10 @@ class TestRestoreShare:
         assert budget.memories == int(budget.total_budget * share)
 
     def test_spare_that_does_not_exist_is_a_caller_bug(self):
+        """Released slack does not make it exist."""
         budget = self.squeezed()
+        budget.use("system", budget.system - 50)
+        budget.mark_section_finalized("system")
         budget.use("history", budget.history - 10)
         before = self.state(budget)
         with pytest.raises(ValueError, match="spare tokens exceed"):
@@ -394,8 +396,28 @@ class TestRestoreShare:
         budget.mark_section_finalized("episodes")
         assert budget.fund("memories", 40, source="history") is not None
         budget.use("memories", 40)
-        budget.restore_share("memories", budget.elastic_pool + budget.history, source="history")
+        budget.restore_share("memories", budget.history, source="history")
         assert budget.allocations["memories"].remaining == share
+
+    @pytest.mark.parametrize("tokens", [0, 30, 80])
+    def test_funding_without_slack_takes_it_all_from_the_source(self, tokens):
+        budget = self.squeezed()
+        budget.use("system", budget.system - 50)
+        budget.mark_section_finalized("system")
+        memories, history = budget.memories, budget.history
+
+        assert budget.fund("memories", tokens, source="history", slack=False) == tokens
+        assert (budget.memories, budget.history, budget.elastic_pool) == (
+            memories + tokens, history - tokens, 50)
+
+    def test_funding_without_slack_fails_whole_past_the_source(self):
+        budget = self.squeezed()
+        budget.use("system", budget.system - 50)
+        budget.mark_section_finalized("system")
+        budget.use("history", budget.history - 10)
+        before = self.state(budget)
+        assert budget.fund("memories", 11, source="history", slack=False) is None
+        assert self.state(budget) == before
 
 
 class TestNegativeInputRejection:
