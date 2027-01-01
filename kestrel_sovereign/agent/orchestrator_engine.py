@@ -2433,8 +2433,10 @@ class OrchestratorEngineMixin:
         # run until that approval lands.  Surfaced to the caller as a
         # tool-shaped error so the realtime model can self-correct
         # rather than wedge the session waiting on a side channel. The
-        # shared gate keeps this identical across every dispatch surface.
-        blocked = evaluate_blocking_decision(pre_output)
+        # shared gate keeps this identical across every dispatch surface,
+        # and refuses a call whose hooks decided on arguments that are not a
+        # JSON object: it could only fail once started (#4821).
+        blocked = evaluate_blocking_decision(pre_output) or arguments_refusal(post_hook_args)
         if blocked is not None:
             logging.info(
                 "[GOVERNED-DISPATCH] blocked (%s) source=%s tool=%s reason %s",

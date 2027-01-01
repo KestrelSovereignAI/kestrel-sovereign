@@ -1395,7 +1395,7 @@ class SchedulerFeature(Feature):
         if hooks_manager is not None:
             from kestrel_sdk.hooks.base import HookEvent, HookInput
             from kestrel_sovereign.hooks.decision_gate import (
-                evaluate_blocking_decision,
+                arguments_refusal, evaluate_blocking_decision,
             )
 
             pre_input = HookInput(
@@ -1457,9 +1457,14 @@ class SchedulerFeature(Feature):
                 ))
 
             # The hooks authorized ``effective_args``: a rewrite the tool's
-            # wrapper would still coerce is not what it would run with.
-            rewrite_error = hook_rewrite_argument_error(
-                agent_tool.name, agent_tool, effective_args,
+            # wrapper would still coerce is not what it would run with, and
+            # arguments that are not a JSON object could only fail once the
+            # tool started (#4821). Neither is a permission decision, so
+            # neither pauses the schedule: the tick fails and is reported.
+            not_an_object = arguments_refusal(effective_args)
+            rewrite_error = (
+                not_an_object.reason if not_an_object is not None
+                else hook_rewrite_argument_error(agent_tool.name, agent_tool, effective_args)
             )
             if rewrite_error is not None:
                 logger.warning(

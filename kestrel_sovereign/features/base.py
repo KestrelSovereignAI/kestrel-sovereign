@@ -2561,10 +2561,14 @@ class Feature(_SdkFeature):
                     effective_args = decided_tool_input(hook_input, hook_output)
 
                     # The loop and inline executors share the same DENY, ASK,
-                    # and explicit-stop rule as the orchestrator.
-                    from kestrel_sovereign.hooks.decision_gate import evaluate_blocking_decision
+                    # and explicit-stop rule as the orchestrator, and refuse
+                    # arguments that are not a JSON object as it does (#4821).
+                    from kestrel_sovereign.hooks.decision_gate import (
+                        arguments_refusal, evaluate_blocking_decision,
+                    )
 
-                    blocked = evaluate_blocking_decision(hook_output)
+                    blocked = (evaluate_blocking_decision(hook_output)
+                               or arguments_refusal(effective_args))
                     if blocked is not None:
                         reason = blocked.reason
                         decision_label = (
