@@ -299,7 +299,9 @@ ends in a state where any agent can take over. What lives only in a session's
 context dies with the session; the ticket does not.
 
 When a turn leaves work open, post a **STATE** comment on the lane's ticket or
-PR before the turn ends. Post it also when the run failed, timed out or stopped
+PR before the turn ends. Work with no ticket or PR, such as a local PRD batch,
+names its STATE destination (a tracking issue) before it is dispatched;
+without one, it is not dispatched. Post it also when the run failed, timed out or stopped
 early, because that is when a successor needs it most. When the worker cannot
 post because it was killed (a hard timeout returns no worker output), whoever
 dispatched it posts the STATE from the last durable checkpoint, saying which
@@ -320,10 +322,13 @@ or turn output is not a STATE.
 A STATE follows the same publication rules as everything else the lane
 writes. It never relaxes them:
 
-- **Restricted runs.** On a Talon ticket labelled `restricted`, or when that
-  label cannot be read, the STATE goes through Talon's publication gate like
-  any other run text. The full STATE goes only to the run's private record or
-  to a private (kestrel-internal) tracking issue.
+- **Talon runs.** A STATE about a Talon run is published on GitHub only
+  through Talon's own publication gate, which decides per write whether the
+  run is restricted. Restriction can come from a linked PR as well as from the
+  ticket's label. Nobody posts a Talon run's STATE with `gh` or any other path
+  around that gate. When the gate's decision is not available (the run died,
+  or you are not the engine), the STATE goes to a private (kestrel-internal)
+  tracking issue, and the public ticket gets at most a pointer to it.
 - **Private disclosure.** A fix under private disclosure posts its STATE on the
   private tracking issue, never on a public one.
 - **Refused threads.** Where a gate refuses without writing (Talon's author
