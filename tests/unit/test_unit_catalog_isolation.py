@@ -10,8 +10,8 @@ per-model limit a test pins. A leftover cap therefore raises the budget that a
 later test expects its prompt to overflow, and that test fails with ``DID NOT
 RAISE``.
 
-Each test here makes a child pytest run two tests in a fixed order, then
-checks that the second one passes.
+Three tests below make a child pytest run two tests in a fixed order, then
+check that both passed, in that order.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import textwrap
 
 import pytest
 
+from kestrel_sovereign.llm.model_catalog import get_catalog_service
 from tests.shared.child_pytest import PROJECT_ROOT, child_pytest_env, run_in_own_group
 
 #: A liveness bound on the child, not a measurement: it runs two tests.
@@ -52,18 +53,26 @@ LEAVES_A_CATALOG = textwrap.dedent(
 )
 
 
-#: A test outside the unit tier that runs after a unit test, and finds the
-#: catalog as a freshly loaded one would be.
-FINDS_A_FRESH_CATALOG = textwrap.dedent(
-    """
-    from kestrel_sovereign.llm.model_catalog import ModelCatalogService, get_catalog_service
+#: A route that no configuration file or environment variable names, so a cap
+#: on it can only have been put there by a test.
+PROBE_ROUTE = "catalog-isolation-probe:route"
+PROBE_MODEL = f"{PROBE_ROUTE}/model"
 
-    MODEL = "openai:plan/gpt-5.5"
+#: The unit test below that puts a cap on ``PROBE_ROUTE``.
+FILLS_THE_CATALOG = (
+    "tests/unit/test_unit_catalog_isolation.py"
+    "::test_a_unit_test_may_put_a_cap_on_the_catalog"
+)
+
+#: A test outside the unit tier that runs after that unit test, and finds no
+#: cap on the probe route.
+FINDS_NO_CAP = textwrap.dedent(
+    f"""
+    from kestrel_sovereign.llm.model_catalog import get_catalog_service
 
 
-    def test_finds_the_catalog_a_fresh_load_gives():
-        fresh = ModelCatalogService().get_route_context_cap(MODEL)
-        assert get_catalog_service().get_route_context_cap(MODEL) == fresh
+    def test_finds_no_cap_on_the_probe_route():
+        assert get_catalog_service().get_route_context_cap({PROBE_MODEL!r}) is None
     """
 )
 
@@ -75,7 +84,7 @@ def _run_in_order(tmp_path, *tests: str):
             sys.executable, "-m", "pytest",
             "-c", str(PROJECT_ROOT / "pyproject.toml"), "--rootdir", str(PROJECT_ROOT),
             "-p", "no:cacheprovider", "-p", "asyncio", "-o", "addopts=",
-            "--basetemp", str(tmp_path / "child-basetemp"), "-v",
+            "--basetemp", str(tmp_path / "child-basetemp"), "--color=no", "-v",
             *tests,
         ],
         cwd=tmp_path,
@@ -91,6 +100,14 @@ def _assert_both_passed_in_order(completed, first: str, second: str) -> None:
     first_at = output.index(f"{first} PASSED")
     second_at = output.index(f"{second} PASSED")
     assert first_at < second_at, output
+
+
+def test_a_unit_test_may_put_a_cap_on_the_catalog():
+    """The first of the last test's pair: a cap set here is one the test sees."""
+    catalog = get_catalog_service()
+    catalog.set_discovered_route_context_cap(PROBE_ROUTE, 123_456)
+
+    assert catalog.get_route_context_cap(PROBE_MODEL) == 123_456
 
 
 @pytest.mark.timeout(SUBPROCESS_TIMEOUT_SECONDS + 15)
@@ -118,11 +135,11 @@ def test_a_catalog_a_test_outside_the_unit_tier_left_does_not_budget_a_unit_test
 
 @pytest.mark.timeout(SUBPROCESS_TIMEOUT_SECONDS + 15)
 def test_a_unit_test_leaves_no_catalog_behind_it(tmp_path):
-    later = tmp_path / "test_finds_a_fresh_catalog.py"
-    later.write_text(FINDS_A_FRESH_CATALOG, encoding="utf-8")
+    later = tmp_path / "test_finds_no_cap.py"
+    later.write_text(FINDS_NO_CAP, encoding="utf-8")
 
-    completed = _run_in_order(tmp_path, str(PROJECT_ROOT / CODEX_TURN), str(later))
+    completed = _run_in_order(tmp_path, str(PROJECT_ROOT / FILLS_THE_CATALOG), str(later))
 
     _assert_both_passed_in_order(
-        completed, CODEX_TURN.rsplit("::", 1)[1], "test_finds_the_catalog_a_fresh_load_gives",
+        completed, FILLS_THE_CATALOG.rsplit("::", 1)[1], "test_finds_no_cap_on_the_probe_route",
     )

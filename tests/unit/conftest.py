@@ -200,7 +200,9 @@ def _no_inherited_model_catalog(monkeypatch):
     this test's own empty project. Resetting only the layer that leaked would
     leave the others to leak the same way. ``monkeypatch`` puts the previous
     singleton back at teardown, so a test that fills a catalog leaves nothing
-    behind it either.
+    behind it either. A test that calls ``monkeypatch.undo()`` undoes this
+    fixture too: a catalog it fills after that stays, and only the next unit
+    test's start drops it.
     """
     from kestrel_sovereign.llm import model_catalog
 
