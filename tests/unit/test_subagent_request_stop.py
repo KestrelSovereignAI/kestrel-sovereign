@@ -420,7 +420,7 @@ class _StalledCodexApp:
             )
             try:
                 self.inline_reply = await callback
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - mirrors the reader's own catch
                 # The real reader answers with a protocol error and returns;
                 # the turn's owner keeps the error as evidence.
                 self.inline_reply = {"protocol_error": repr(error)}
