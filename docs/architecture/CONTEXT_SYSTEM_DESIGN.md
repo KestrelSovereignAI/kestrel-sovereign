@@ -133,6 +133,26 @@ finalized below its allocation, its slack becomes available to later sections.
 In the current production order, history is finalized after retrieval and can
 use the slack left by all earlier sections.
 
+The reductions that fund the mandatory floor and the tool schemas take the
+memories slice before the history slice, whatever the history needs. So
+before memory retrieval runs, the planner gives recall back what they took
+from its share, out of the part of the history slice that the history and
+the pinned summary will not use. Only a history the lumpy anchor keeps whole
+lends, and only down to its own size as the formatter sends it and as the
+anchor counts it, so the anchor stays at the start. A history the anchor
+cuts lends nothing. Released slack is never lent: RAG, and a latest exchange
+larger than the history slice, draw on it after recall as before. The loan
+also leaves the room the serving step needs beside the sections, measured on
+the payload it sends: the live message, the security addendum, the extension
+prefix, the attachment hint, the `<retrieved_context>` wrapper, released
+slack, and what recall and RAG may still fill of their own slices. The loan
+size is decided before retrieval. Recall's slice stays within its starting
+share. Any unused part goes back to history before the planner releases
+ordinary memory slack for RAG. The history plan reports the history
+allocation from before the loan. An optional addition that the serving
+step makes only when it fits, such as the features prompt, can find less
+room than before.
+
 The separately configured system-prompt byte budget applies while bootstrap,
 state/doctrine, per-turn addendum, reflection, and episode material is
 assembled. Priority-aware truncation and append guards keep lower-priority
@@ -233,7 +253,10 @@ Production applies these gates:
   (`0.3` and `0.2` by default).
 - RAG chunks must satisfy the configured RAG score floor (`0.5` by default).
 - The elastic section must still have capacity. A section is omitted when its
-  formatted insertion cannot fit.
+  formatted insertion cannot fit. When recall found rows and none fit what it
+  was offered, the memories section says how many it found and what it was
+  offered, and the memory manager logs a warning. "No relevant memories" means
+  that it found none.
 - Retrieval failures are recorded as warnings and do not replace canonical
   history.
 

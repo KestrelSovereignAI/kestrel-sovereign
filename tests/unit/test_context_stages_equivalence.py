@@ -320,6 +320,8 @@ def _make_cm(
     counter.count_messages = lambda msgs: sum(
         (len(m.get("content", "")) // 4) + 4 for m in msgs
     )
+    # Text-only messages: the rendered count is the message count.
+    counter.count_rendered_messages = counter.count_messages
     cm._counter = counter
     cm._counter_model = "test-model"
 
