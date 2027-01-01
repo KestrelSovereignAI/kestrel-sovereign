@@ -14,7 +14,7 @@ from itertools import pairwise
 import pytest
 
 from kestrel_sovereign.agent.context_builder import ContextBuilder
-from kestrel_sovereign.agent.context_stages import emit_content_for_msg
+from kestrel_sovereign.agent.context_stages import emit_content_for_msg, fit_latest_reply
 from kestrel_sovereign.conversation_speakers import (
     EXTERNAL_ASSISTANT_ROLE,
     label_history_message,
@@ -157,6 +157,22 @@ def test_a_clipped_question_keeps_its_time():
         [question, {**row("assistant", "an answer"), "id": 8}])
     ends = formatted[0].question_ends
     assert ends is not None and ends.render().startswith(SHOWN)
+
+
+def test_a_clip_keeps_its_time_while_it_shrinks_to_fit():
+    question = sent("a long question " * 40)
+    exchange = ContextBuilder(None).format_conversation_history(
+        [question, {**row("assistant", "an answer"), "id": 8}])
+    tried: list[str] = []
+
+    def fits(candidate: list[dict]) -> bool:
+        if len(candidate) == 2:
+            tried.append(candidate[0]["content"])
+        return len(candidate) == 1 or len(tried) == 3
+
+    clip, _ = fit_latest_reply([], exchange, after_slot=False, fits=fits)
+    assert len(tried[0]) > len(tried[1]) > len(tried[2]) == len(clip["content"])
+    assert all(text.startswith(SHOWN) for text in tried)
 
 
 # -- the stored row, and the bytes of the cached prefix ----------------------
