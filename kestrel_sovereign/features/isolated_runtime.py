@@ -7556,6 +7556,7 @@ class ProxyFeature(Feature):
         self._event_ingress_tasks: set[asyncio.Task[None]] = set()
         self._event_ingress_clients: list[tuple[Any, object, asyncio.Task[None]]] = []
         self._event_ingress_incarnation: object | None = object()
+        self._starting_event_ingress_incarnation: object | None = None
         self._non_cursor_event_ingress_queues: list[_NonCursorIngressQueue] = []
         # Serial SDK readers normally invoke event handlers one at a time, but
         # the queue handoff must stay correct for a concurrent/custom facade as
@@ -16004,6 +16005,7 @@ class ProxyFeature(Feature):
                             self._forget_terminal_stop_completion(client)
                             started = asyncio.get_running_loop().time()
                             self._event_ingress_incarnation = object()
+                            self._starting_event_ingress_incarnation = self._event_ingress_incarnation
                             await _await_owned_facade_lifecycle_operation(
                                 client.start(),
                                 name=f"isolated-supervisor-start:{self.name}",
@@ -16070,6 +16072,8 @@ class ProxyFeature(Feature):
                                 "Isolated feature %s restart failed", self.name
                             )
                             backoff = min(backoff * 2, 30.0)
+                        finally:
+                            self._starting_event_ingress_incarnation = None
                     except asyncio.CancelledError:
                         # This must happen before the gate finalizer.  Without
                         # it, a cancellation during close-admission/recovery
@@ -16272,10 +16276,17 @@ class ProxyFeature(Feature):
             return
         data = self._inbound_event_data(detached_event)
         _, acknowledgement = self._split_inbound_event_acknowledgement(data)
+        incarnation = self._event_ingress_incarnation
         email_cursor = (
             self._is_email_runtime()
             and getattr(source_client, "_kestrel_email_cursor_offered", False) is True
-            and self._authoritative_inbound_channel_type() == "email"
+            and (
+                self._authoritative_inbound_channel_type() == "email"
+                or (
+                    incarnation is not None
+                    and incarnation is self._starting_event_ingress_incarnation
+                )
+            )
         )
         if acknowledgement is not None and self._is_email_runtime() and not email_cursor:
             logger.warning("Email feature %s sent a cursor notice without a negotiated offer", self.name)
@@ -16298,7 +16309,6 @@ class ProxyFeature(Feature):
                 return
             await self._enqueue_non_cursor_inbound_event(detached_event, source_client)
             return
-        incarnation = self._event_ingress_incarnation
         if incarnation is None:
             return
         if any(
@@ -16388,7 +16398,10 @@ class ProxyFeature(Feature):
                         ):
                             return
                         if email_cursor:
-                            if not self._supports_email_cursor_pair(route_client):
+                            if (
+                                self._authoritative_inbound_channel_type() != "email"
+                                or not self._supports_email_cursor_pair(route_client)
+                            ):
                                 return
                             retry = self._email_event_ingress_retry(route_data, acknowledgement)
                             if retry is None:
@@ -16951,6 +16964,10 @@ class ProxyFeature(Feature):
             slot.deadline.cancel()
 
         def expire() -> None:
+            if slot.incarnation is self._starting_event_ingress_incarnation:
+                # The lifecycle owns a bounded start. Let the deferred route
+                # validate the bridge and handlers once startup opens the gate.
+                return
             slot.deadline = None
             if self._is_current_event_ingress_source(slot.client, slot.incarnation):
                 _, acknowledgement = self._split_inbound_event_acknowledgement(slot.data)
@@ -17017,6 +17034,12 @@ class ProxyFeature(Feature):
     ) -> None:
         """Release a retryable provider callback without advancing its cursor."""
 
+        if self._is_email_runtime() and request.name == _EMAIL_INBOUND_RETRY and (
+            self._event_ingress_incarnation is self._starting_event_ingress_incarnation
+            or self._authoritative_inbound_channel_type() != "email"
+            or not self._supports_email_cursor_pair(source_client)
+        ):
+            return
         self._schedule_event_ingress_completion(
             source_client, request, expected_state="retrying", kind="retry"
         )

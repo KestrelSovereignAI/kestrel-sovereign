@@ -353,6 +353,42 @@ async def test_email_negotiates_ack_after_supervised_restart(cursor_email_channe
         assert await backend.fetch_val("SELECT id FROM channel_messages") == delivery.event.source_event_id
 
 
+@pytest.mark.timeout(15)
+async def test_email_defers_notice_until_failed_supervised_restart_restores_bridge(cursor_email_channel):
+    class RecoveringEmailClient(CursorEmailClient):
+        attempts = 0
+
+        async def start(self):
+            self.attempts += 1
+            if self.attempts == 2:
+                raise RuntimeError("synthetic supervised start failure")
+            await super().start()
+
+    key = "email:mailbox:bridge-recovery"
+    async with cursor_email_channel(receive_only=True, client_type=RecoveringEmailClient) as (
+        proxy, _, dispatcher,
+    ):
+        client = proxy._client
+        client.restart_notice = key
+        try:
+            await asyncio.wait_for(client.replacement_sent.wait(), timeout=10)
+            assert proxy._authoritative_inbound_channel_type() is None
+            assert proxy._traffic_gate.closed
+            assert await dispatcher.list_durable_deliveries() == []
+            assert not client.ack_attempts and not client.retry_attempts
+        finally:
+            client.finish_start.set()
+        async with asyncio.timeout(3):
+            while proxy._traffic_gate.closed:
+                await asyncio.sleep(0.01)
+        await _settle_email_ingress(proxy)
+        assert client.checkpointed == [key]
+        assert client.ack_attempts == [(2, key)]
+        assert not client.retry_attempts
+        [delivery] = await dispatcher.list_durable_deliveries()
+        assert delivery.event.payload["message_id"] == key
+
+
 async def test_email_retiring_incarnation_cannot_ack_after_in_place_restart(cursor_email_channel):
     old_key = "email:mailbox:old-process"
     new_key = "email:mailbox:new-process"
