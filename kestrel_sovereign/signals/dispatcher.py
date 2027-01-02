@@ -6987,8 +6987,11 @@ class SignalDispatcher:
         detail = (f"{failure.code}: {failure.message}" if failure is not None
             and failure.reconciliation_required else f"{type(error).__name__}: {error}")
         reason = f"execution_control_unresolved: {detail}"[:500]
-        if delivery.event.source == "channel.message" and execution_commit_outcome(error) is not None:
-            reason = CONTROL_COMMIT_OUTCOME_ERROR
+        if delivery.event.source == "channel.message":
+            if execution_commit_outcome(error) is not None:
+                reason = CONTROL_COMMIT_OUTCOME_ERROR
+            elif failure is not None and failure.reconciliation_required:
+                reason = f"execution_control_unresolved: {failure.code}"
         reason = persisted_signal_error(
             delivery.event.source, reason, outcome="execution_control_unresolved",
         )

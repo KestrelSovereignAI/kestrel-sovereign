@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 EXPIRED_INITIAL_HANDOFF_ERROR = "initial handoff expired before a worker claimed it"
 CONTROL_COMMIT_OUTCOME_ERROR = "execution_control_unresolved: ExecutionCommitOutcomeError"
+CONTROL_RECONCILIATION_REQUIRED = "execution_control_unresolved: tool_effect_reconciliation_required"
 
 
 def persisted_signal_error(
@@ -54,7 +55,10 @@ def persisted_signal_error(
     """Project channel errors to host-authored outcome metadata before storage."""
     if error is None or source != "channel.message":
         return error
-    if error in {"hold_deferred", EXPIRED_INITIAL_HANDOFF_ERROR, CONTROL_COMMIT_OUTCOME_ERROR}:
+    if error in {
+        "hold_deferred", EXPIRED_INITIAL_HANDOFF_ERROR, CONTROL_COMMIT_OUTCOME_ERROR,
+        CONTROL_RECONCILIATION_REQUIRED,
+    }:
         return error
     if error == "execution_control_unresolved" or outcome == "execution_control_unresolved":
         return "execution_control_unresolved"
