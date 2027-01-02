@@ -15,6 +15,7 @@ from googleapiclient.discovery_cache import get_static_doc
 from googleapiclient.errors import ResumableUploadError
 
 from demos.demo_video import (
+    _check_audio_review,
     DEMO_CHANNEL_ID, DemoVideoError, load_cut, record_audio_review, upload_private,
 )
 
@@ -255,6 +256,8 @@ def test_audio_review_is_required_for_the_exact_rendered_cut(cut):
             upload(cut, youtube)
     assert requests == []
     record_audio_review(cut, "Demo producer", "fail", "The product name is unclear at 00:14.")
+    manifest, digest = load_cut(cut)
+    _check_audio_review(cut, manifest, digest, expected_result="fail")
     with youtube_endpoint() as (youtube, requests):
         with pytest.raises(DemoVideoError, match="passing listening review"):
             upload(cut, youtube)

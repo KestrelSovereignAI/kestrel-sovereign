@@ -6,6 +6,8 @@ const path = require('node:path');
 
 const { assertIsolatedDemoEnv } = require('../shared/demo_safety.cjs');
 
+const narration = require('./voice-script.json');
+
 const TITLE = 'Connect Google Workspace to Kestrel';
 const DRIVE_URL = 'https://drivemcp.googleapis.com/mcp/v1';
 
@@ -59,8 +61,9 @@ async function captureDemo({ origin, apiKey, output }) {
 
   await fs.mkdir(output, { mode: 0o700 });
   const narrator = new NarrationEngine({ title: TITLE });
-  async function capture(page, name, speech) {
-    narrator.narrate(speech);
+  async function capture(page, name) {
+    assert.ok(narration[name], `Missing viewer narration for ${name}`);
+    narrator.narrate(narration[name]);
     await demoScreenshot(narrator, page, output, name);
   }
 
@@ -102,16 +105,14 @@ async function captureDemo({ origin, apiKey, output }) {
       narrator.act(1, 'Set up your Google client');
       await card(slides, TITLE,
         '<p>Start with Google Drive. Find a file from your Kestrel agent.</p><p>Use the same setup for Gmail, Docs, Slides and Sheets.</p>');
-      await capture(slides, 'start', 'Let’s connect Google Drive to Kestrel so your agent can find your files. The same process works for Gmail, Docs, Slides, and Sheets.');
+      await capture(slides, 'start');
 
       await card(slides, '1. Set up a Google OAuth client', '<ol><li>Open Google Workspace’s <strong>Personal mode</strong> setup.</li><li>Choose <strong>Web application</strong> and enable AI-powered agent use.</li><li>Add your Kestrel Console callback as the authorized redirect URI.</li></ol><p>Example <code>https://console.example.com/oauth/mcp/callback</code></p>');
-      await capture(slides, 'google-setup',
-        'If the Google client is already configured for your Console, skip to step two. Otherwise, in Google’s Personal mode setup, choose a web application, enable AI agent use, and add your Console’s exact callback URL.');
+      await capture(slides, 'google-setup');
 
       await card(slides, 'Register the client with your host',
         '<p>In your Kestrel host configuration, register the Google Client ID in <code>KESTREL_MCP_OAUTH_POLICY</code>.</p><p>Store the Client Secret in a private file and point <code>KESTREL_MCP_GOOGLE_CLIENT_SECRET_FILE</code> to it.</p><p>Set your Console origin and restart Kestrel after changing these host settings.</p>');
-      await capture(slides, 'host-config',
-        'Register the Google Client ID on your Kestrel host, point the Google secret setting at a private file, and restart Kestrel once to apply those host settings. After setup, you can add other connectors from the Console while Kestrel is running.');
+      await capture(slides, 'host-config');
 
       narrator.act(2, 'Connect Drive');
       const tab = consolePage.locator('button[data-panel=mcp-connectors]');
@@ -126,8 +127,7 @@ async function captureDemo({ origin, apiKey, output }) {
       });
       await drive.evaluate(element => element.setAttribute('data-tutorial-focus', 'drive'));
       await highlightElement(consolePage, '[data-tutorial-focus="drive"]', 'Choose Google Drive');
-      await capture(consolePage, 'drive-preset',
-        'In Kestrel, open Advanced and select MCP connectors. Under Quick setup, find Google Drive and click Use connector.');
+      await capture(consolePage, 'drive-preset');
       await clearHighlights(consolePage);
 
       await drive.getByRole('button', { name: 'Use connector' }).click();
@@ -137,8 +137,7 @@ async function captureDemo({ origin, apiKey, output }) {
       await authorize.scrollIntoViewIfNeeded();
       await authorize.evaluate(element => element.setAttribute('data-tutorial-focus', 'authorize'));
       await highlightElement(consolePage, '[data-tutorial-focus="authorize"]', 'Authorize connector');
-      await capture(consolePage, 'authorize-drive',
-        'Check that Drive asks for read-only access. Choose Authorize connector, then continue with the Google account you used to set up the client.');
+      await capture(consolePage, 'authorize-drive');
       await clearHighlights(consolePage);
 
       narrator.act(3, 'Confirm and try a read');
@@ -158,14 +157,12 @@ async function captureDemo({ origin, apiKey, output }) {
         element.style.right = '12px';
         element.style.top = '8px';
       });
-      await capture(consolePage, 'connected',
-        'Back in Kestrel, choose Connect if prompted. Once Drive shows Connected, your agent can use it within the permissions you approved.');
+      await capture(consolePage, 'connected');
       await clearHighlights(consolePage);
 
       await card(slides, '3. Find a file from Chat',
         '<p>Open <strong>Chat</strong> with the same agent and try:</p><blockquote>Use Google Drive to find my file named “Project Brief.”</blockquote><p>Repeat Quick setup for Gmail, Docs, Slides or Sheets when you need them.</p>');
-      await capture(slides, 'try-a-read',
-        'Open Chat with that same agent. Ask it to use Google Drive to find a file you know by name. To add another Google service, return to Quick setup and authorize its preset.');
+      await capture(slides, 'try-a-read');
 
       const scenes = narrator.toCutScenes('.');
       await fs.writeFile(path.join(output, 'spec.json'), JSON.stringify({
