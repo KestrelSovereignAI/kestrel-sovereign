@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from uuid import UUID
 
@@ -26,6 +26,7 @@ from kestrel_sdk.spending import CostCeiling, Expense, SpendingWindow
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from ..async_ownership import acquire_lock_keeping_cancellation
+from ..execution_custody import execution_observation_error
 from ..signals.sources.channels import build_channel_message_registration
 from .sponsor_budget import SponsorBudget
 from .sponsor_dispatch import DispatchAuthority, SponsorPolicy, sponsored_dispatch
@@ -130,6 +131,19 @@ class DeliveryEvidence:
             )
             await conn.execute("DELETE FROM kestrel_private_evidence WHERE receipt=$1", receipt)
         return confirmed
+
+
+@asynccontextmanager
+async def _poll_resources() -> AsyncIterator[AsyncExitStack]:
+    # Keep checkout, selector and poll in their original task. Only shield
+    # teardown, including the selector's own asynchronous exit and pool reset.
+    with anyio.CancelScope() as scope:
+        async with AsyncExitStack() as resources:
+            try:
+                yield resources
+            finally:
+                scope.shield = True
+    await anyio.lowlevel.checkpoint_if_cancelled()
 
 
 class PrivateInbox(DeliveryEvidence):
@@ -365,10 +379,9 @@ class PrivateInbox(DeliveryEvidence):
         cancellation propagate. The context stays entered through dispatch and
         cleanup; Core alone returns the connection.
         """
-        async with (
-            self.pool.acquire() as conn,
-            (select(conn) if select is not None else nullcontext(self)) as inbox,
-        ):
+        async with _poll_resources() as resources:
+            conn = await resources.enter_async_context(self.pool.acquire())
+            inbox = self if select is None else await resources.enter_async_context(select(conn))
             if conn.is_in_transaction():
                 raise RuntimeError("Private inbox selector left a transaction open")
             if inbox is None:
@@ -399,13 +412,12 @@ class PrivateInbox(DeliveryEvidence):
                     )
                     if row is not None:
                         work = ChannelWork(inbox, conn, row)
-                        try:
+                        async with work._poll_dispatch():
                             yield work
-                        finally:
-                            await work.finish_dispatch()
                         return
                 finally:
-                    await conn.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", session)
+                    with anyio.CancelScope(shield=True):
+                        await conn.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", session)
             yield None
 
 
@@ -415,6 +427,24 @@ class ChannelWork:
         self.turn, self.state = inbox._open(row), row["state"]
         self._dispatch_lock = asyncio.Lock()
         self._dispatch_finished = False
+
+    @asynccontextmanager
+    async def _poll_dispatch(self):
+        # Withdrawal during a turn and cancellation during its drain are
+        # independent. Keep both originals instead of relying on __context__.
+        withdrawal = None
+        try:
+            yield
+        except asyncio.CancelledError as error:
+            withdrawal = error
+            raise
+        finally:
+            try:
+                await self.finish_dispatch()
+            except asyncio.CancelledError as error:
+                if withdrawal is None:
+                    raise
+                raise execution_observation_error(withdrawal, error, prefer_cancellation=True)
 
     async def finish_dispatch(self):
         # Stop new borrowers before waiting for an in-flight transaction.

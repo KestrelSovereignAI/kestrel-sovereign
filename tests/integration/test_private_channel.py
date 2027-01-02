@@ -401,9 +401,9 @@ async def test_repeated_poll_cancellation_joins_borrower_before_unlock(
                 (work, pid, session), = dispatch
                 borrower = tasks.create_task(borrow(work))
                 await borrowed.wait()
-                poll_task.cancel()
+                poll_task.cancel("body")
                 await exiting.wait()
-                poll_task.cancel()
+                poll_task.cancel("drain")
                 await asyncio.sleep(0)
                 assert not poll_task.done()
                 await _assert_poll_fences(
@@ -412,6 +412,9 @@ async def test_repeated_poll_cancellation_joins_borrower_before_unlock(
         finally:
             release.set()
     assert borrower.done() and poll_task.cancelled()
+    with pytest.raises(asyncio.CancelledError) as raised:
+        await poll_task
+    assert {str(exc) for exc in execution_evidence_carriers(raised.value)} >= {"body", "drain"}
     async with pool.acquire(timeout=3) as conn:
         await _assert_poll_fences(
             pool, conn.get_server_pid(), session, worker_key, policy_held=False, conversation_held=False
@@ -460,6 +463,48 @@ async def test_dispatch_drain_shields_scope_and_retains_direct_cancellations(cha
         with pytest.raises(TurnRefused):
             async with work.dispatch_connection():
                 pytest.fail("Dispatch reopened after cancellation")
+
+
+async def test_cancelled_scope_finishes_selector_exit_after_drain(selected_channel):
+    original, replacement, worker_key = selected_channel
+    assert await submit(original, b"a", "one")
+    borrowed = asyncio.Event()
+    exiting = asyncio.Event()
+    released = asyncio.Event()
+    ready = asyncio.get_running_loop().create_future()
+
+    @asynccontextmanager
+    async def select(conn):
+        try:
+            async with _worker_fence(conn, worker_key):
+                yield replacement
+        finally:
+            await asyncio.sleep(0)
+            released.set()
+
+    async def poll():
+        with anyio.CancelScope() as scope:
+            async with original.next(select=select) as work:
+                await work.claim(Expense.MODEL)
+                ready.set_result((scope, work))
+                await borrowed.wait()
+                exiting.set()
+
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(poll())
+        scope, work = await ready
+        async with work.dispatch_transaction():
+            borrowed.set()
+            await exiting.wait()
+            scope.cancel()
+            task.cancel("during drain")
+            await asyncio.sleep(0)
+            assert not released.is_set() and not task.done()
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await task
+        assert released.is_set()
+        assert "during drain" in {str(exc) for exc in execution_evidence_carriers(raised.value)}
+        assert original.pool.get_idle_size() == original.pool.get_size()
 
 
 async def test_replay_restart_and_late_receipt_do_not_duplicate_agent_history(channel):
