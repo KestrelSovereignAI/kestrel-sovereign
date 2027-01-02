@@ -108,7 +108,7 @@ def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack):
 
     async def execute():
         async def dispatch(_label, payload):
-            return await proxy._call_isolated_tool_owned("telegram_send", payload)
+            return await proxy._call_isolated_tool_owned(name, payload)
 
         token = _active_dispatch.set(admission)
         try:

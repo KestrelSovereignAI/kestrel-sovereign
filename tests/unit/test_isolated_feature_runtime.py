@@ -5399,6 +5399,375 @@ async def test_proxy_bridges_channel_capability_into_registry(monkeypatch, tmp_p
     assert "whatsapp" not in channel_feature.registry.adapters
 
 
+@pytest.fixture
+def isolated_email_channel(monkeypatch, tmp_path):
+    from kestrel_sovereign.features.channels.feature import ChannelFeature
+
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+
+    @contextlib.asynccontextmanager
+    async def start(*, client_factory=None, **channel_fields):
+        class EmailClient(FakeIsolatedClient):
+            capabilities = {
+                "channel": {
+                    "channel_type": "email",
+                    "status_tool": "email_status",
+                    **channel_fields,
+                }
+            }
+
+        backend = SQLiteBackend(str(tmp_path / "history.db"))
+        await backend.connect()
+        db = AsyncDatabase(backend)
+        storage = _FakeStorage()
+        storage.db = db
+        agent = SimpleNamespace(
+            did=_TEST_AGENT_DID,
+            storage=storage,
+            storage_path=str(tmp_path / "history.db"),
+            signal_registry=SourceRegistry(),
+            dispatcher=None,
+            features={},
+        )
+        channel = ChannelFeature(agent)
+        agent.features["ChannelFeature"] = channel
+        proxy = ProxyFeature(agent, _cfg_runtime(), client_factory=client_factory or EmailClient)
+        async with contextlib.AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(db.close)
+            await channel.initialize()
+            cleanup.push_async_callback(channel.shutdown)
+            cleanup.push_async_callback(proxy.shutdown)
+            await proxy.initialize()
+            yield channel, proxy
+
+    return start
+
+
+@pytest.mark.asyncio
+async def test_receive_only_channel_registers_and_lists(isolated_email_channel):
+    async with isolated_email_channel(receive_only=True) as (channel, proxy):
+        registered = channel.registry.get("email")
+        assert registered is not None, "receive-only email adapter was not registered"
+        assert registered is proxy._channel_adapter
+        tool = next(tool for tool in channel.get_tools() if tool.name == "channels_list")
+        assert tool.schema.command_prefix == "!channels list"
+        result = await tool.execute()
+        assert result["status"] == "ok"
+        assert result["data"]["channels"] == [
+            {"channel_type": "email", "is_connected": True, "enabled": True}
+        ]
+    assert channel.registry.get("email") is None
+
+
+@pytest.mark.asyncio
+async def test_receive_only_channel_notification_reaches_history(isolated_email_channel):
+    async with isolated_email_channel(receive_only=True) as (channel, proxy):
+        client = proxy._client
+        await client.event_handler({
+            "type": "channel.inbound",
+            "payload": {
+                "id": "incoming-email-1",
+                "channel_type": "email",
+                "direction": "inbound",
+                "sender": "sender@example.test",
+                "recipient": "mailbox@example.test",
+                "content": "Inbox message",
+            },
+        })
+        # Notification handling queues ingress separately from the SDK callback.
+        await asyncio.wait_for(
+            asyncio.gather(*proxy._event_ingress_tasks), timeout=_HANG_GUARD_SECONDS
+        )
+        history = await channel.channels_history(channel="email")
+        assert history.status is ToolResultStatus.OK, history.error
+        assert history.data["count"] == 1
+        message, = history.data["messages"]
+        assert message["id"] == "incoming-email-1"
+        assert message["direction"] == "inbound"
+        assert message["content"] == "Inbox message"
+        assert message["status"] == "received"
+
+
+@pytest.mark.asyncio
+async def test_receive_only_channel_adapter_returns_failure_without_calling_tool(
+    isolated_email_channel,
+):
+    async with isolated_email_channel(receive_only=True) as (channel, proxy):
+        adapter = channel.registry.get("email")
+        assert adapter is not None, "receive-only email adapter was not registered"
+        receipt = await adapter.send_message(to="sender@example.test", content="hello")
+        assert receipt.status.value == "failure"
+        assert "receive-only channel" in receipt.error
+        assert proxy._client.calls == []
+
+
+@pytest.mark.asyncio
+# All core callers of ChannelAdapter.send_message on a registry adapter.
+@pytest.mark.parametrize("send_caller", ["channels_send"])
+async def test_receive_only_channel_send_caller_surfaces_refusal(
+    isolated_email_channel, send_caller,
+):
+    async with isolated_email_channel(receive_only=True) as (channel, proxy):
+        tool = next(tool for tool in channel.get_tools() if tool.name == send_caller)
+        result = await tool.execute(channel="email", to="sender@example.test", message="hello")
+        assert result["status"] == "error"
+        assert "receive-only channel" in result["error"]
+        assert result["data"]["receipt"]["status"] == "failure"
+        assert proxy._client.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "channel_fields",
+    [{}, {"receive_only": False}, {"receive_only": "true"}, {"receive_only": 1}],
+    ids=["missing", "false", "string", "integer"],
+)
+async def test_channel_without_send_tool_requires_explicit_receive_only(
+    isolated_email_channel, caplog, channel_fields,
+):
+    async with isolated_email_channel(**channel_fields) as (channel, _):
+        assert channel.registry.get("email") is None
+        assert "advertised an incomplete channel capability" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_tool", ["email_send", None], ids=["tool", "null"])
+async def test_receive_only_channel_rejects_send_tool_field(
+    isolated_email_channel, caplog, send_tool,
+):
+    async with isolated_email_channel(receive_only=True, send_tool=send_tool) as (channel, _):
+        assert channel.registry.get("email") is None
+        assert any(
+            "contradictory" in message and "receive_only" in message and "send_tool" in message
+            for message in caplog.messages
+        )
+
+
+@pytest.fixture
+def channel_child_handshakes():
+    """Expose each generation's capabilities only once that child starts."""
+    def prepare(first, second, *, transition=None):
+        handshakes = iter((first, second))
+        replacement_started = asyncio.Event()
+        generations = []
+
+        class ChannelClient(FakeIsolatedClient):
+            supports_config_transition = transition is not None
+            replacement_required = False
+            channel_capability = None
+            healthy = True
+
+            async def start(self):
+                if generations:
+                    replacement_started.set()
+                self.channel_capability = next(handshakes)
+                self.calls = []
+                self.healthy = True
+                generations.append(self)
+                await super().start()
+
+            @property
+            def capabilities(self):
+                # Explicit idle policy for the synthetic outbound runtime.
+                caps = {"inbound_producer": False}
+                if self.channel_capability is not None:
+                    caps["channel"] = self.channel_capability
+                return caps
+
+            async def health(self):
+                return self.healthy
+
+            async def call_tool(self, name, args):
+                self.calls.append((name, args))
+                return {"status": "ok", "message_id": "outgoing-email-1"}
+
+            async def prepare_config_transition(self, config):
+                if transition == "fenced":
+                    self.replacement_required = True
+                    raise ConfigTransitionError("fenced test child")
+                return ConfigTransitionResult.restart_required()
+
+        return SimpleNamespace(
+            factory=ChannelClient,
+            replacement_started=replacement_started,
+            generations=generations,
+        )
+
+    return prepare
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_tool", [None, "new_email_send"], ids=["receive-only", "rename-tool"])
+async def test_channel_send_queued_across_reload_uses_replacement_mode(
+    isolated_email_channel, channel_child_handshakes, send_tool,
+):
+    second = {"receive_only": True} if send_tool is None else {"send_tool": send_tool}
+    children = channel_child_handshakes(
+        {"channel_type": "email", "send_tool": "old_email_send"},
+        {"channel_type": "email", **second},
+    )
+    async with isolated_email_channel(client_factory=children.factory) as (channel, proxy):
+        original = channel.registry.get("email")
+        # Hold a pre-reload admission so the original adapter is still visible
+        # when channels_send selects it while the gate is closed.
+        async with contextlib.AsyncExitStack() as cleanup:
+            reload_task = send_task = None
+
+            async def finish_tasks():
+                tasks = [task for task in (reload_task, send_task) if task is not None]
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+            cleanup.push_async_callback(finish_tasks)
+            async with asyncio.timeout(_HANG_GUARD_SECONDS):
+                async with proxy._traffic_gate.admit():
+                    reload_task = asyncio.create_task(proxy.reload())
+                    while not proxy._traffic_gate.closed:
+                        await asyncio.sleep(0)
+                    assert channel.registry.get("email") is original
+                    send_task = asyncio.create_task(channel.channels_send("email", "to", "hello"))
+                    await asyncio.sleep(0)
+                    assert not send_task.done()
+                await reload_task
+                result = await send_task
+
+        calls = children.generations[1].calls
+        if send_tool is None:
+            assert calls == []
+            assert result.status is ToolResultStatus.ERROR
+            assert "receive-only channel" in result.error
+            assert result.data["receipt"]["status"] == "failure"
+        else:
+            assert calls == [(send_tool, {"to": "to", "message": "hello"})]
+            assert result.status is ToolResultStatus.OK, result.error
+
+
+async def _restart_channel_child_on_failed_health(proxy, children):
+    proxy._client.healthy = False
+    await asyncio.wait_for(children.replacement_started.wait(), timeout=_HANG_GUARD_SECONDS)
+    # The event fires in start(). Wait for the supervisor to finish publishing
+    # the handshake and reopen admission before inspecting the channel.
+    async with asyncio.timeout(_HANG_GUARD_SECONDS):
+        async with proxy._traffic_gate.admit():
+            assert proxy._health_restart_count == 1
+    assert children.generations[0] is children.generations[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receive_only", [False, True], ids=["enable-send", "disable-send"])
+async def test_channel_send_uses_new_handshake_after_health_restart(
+    isolated_email_channel, channel_child_handshakes, receive_only,
+):
+    sending = {"channel_type": "email", "send_tool": "email_send"}
+    receiving = {"channel_type": "email", "receive_only": True}
+    first, second = (sending, receiving) if receive_only else (receiving, sending)
+    children = channel_child_handshakes(first, second)
+    async with isolated_email_channel(client_factory=children.factory) as (channel, proxy):
+        await _restart_channel_child_on_failed_health(proxy, children)
+        result = await channel.channels_send("email", "to", "hello")
+        if receive_only:
+            assert proxy._client.calls == []
+            assert result.status is ToolResultStatus.ERROR
+            assert "receive-only channel" in result.error
+        else:
+            assert result.status is ToolResultStatus.OK, result.error
+            assert proxy._client.calls == [("email_send", {"to": "to", "message": "hello"})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [
+    "reload", "health-restart", "re-enable", "idle-wake", "legacy-config",
+    "negotiated-config", "fenced-recovery", "authoritative-reconcile",
+])
+async def test_channel_mode_refreshes_on_every_child_replacement(
+    isolated_email_channel, channel_child_handshakes, replacement,
+):
+    transition = {"negotiated-config": "restart", "fenced-recovery": "fenced"}.get(replacement)
+    children = channel_child_handshakes(
+        None if replacement == "idle-wake" else {"channel_type": "email", "receive_only": True},
+        {"channel_type": "email", "send_tool": "new_email_send"},
+        transition=transition,
+    )
+    async with isolated_email_channel(client_factory=children.factory) as (channel, proxy):
+        original = channel.registry.get("email")
+        if replacement == "idle-wake":
+            # Advertised channels stay resident. This child first exposes a
+            # channel in the handshake that follows cold wake.
+            assert original is None
+        else:
+            assert (await original.send_message("to", "first")).status.value == "failure"
+
+        if replacement == "reload":
+            await proxy.reload()
+        elif replacement == "health-restart":
+            await _restart_channel_child_on_failed_health(proxy, children)
+        elif replacement == "re-enable":
+            await proxy.shutdown()
+            await proxy.initialize()
+        elif replacement == "idle-wake":
+            proxy._idle_timeout_seconds = 1
+            proxy._last_used_monotonic = asyncio.get_running_loop().time() - 2
+            assert await proxy._retire_idle_generation(
+                expected_activity_generation=proxy._activity_generation,
+                expected_last_used=proxy._last_used_monotonic,
+            )
+            await proxy._wake_idle_runtime()
+        elif replacement == "authoritative-reconcile":
+            async with proxy._reload_lock:
+                await proxy._reconcile_client_to_authoritative_config_with_ingress_fence(
+                    {"enabled": True}, force=True,
+                )
+        elif replacement == "fenced-recovery":
+            with pytest.raises(ConfigTransitionError, match="fenced test child"):
+                await proxy.set_config({"enabled": True})
+        else:
+            await proxy.set_config({"enabled": True})
+
+        assert len(children.generations) == 2
+        assert not proxy._traffic_gate.closed
+        current = channel.registry.get("email")
+        assert current is not None
+        assert (await current.send_message("to", "current")).status.value == "success"
+        assert proxy._client.calls == [
+            ("new_email_send", {"to": "to", "message": "current"}),
+        ]
+        if original is not None:
+            assert (await original.send_message("to", "retained")).status.value == "success"
+            assert proxy._client.calls[-1] == ("new_email_send", {"to": "to", "message": "retained"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["reload", "health-restart"])
+@pytest.mark.parametrize("old_type,new_type", [
+    (None, "email"), ("email", None), ("email", "other"),
+], ids=["appears", "disappears", "changes-type"])
+async def test_channel_registry_refreshes_before_replacement_admits_traffic(
+    isolated_email_channel, channel_child_handshakes, replacement, old_type, new_type,
+):
+    children = channel_child_handshakes(
+        {"channel_type": old_type, "send_tool": "old_send"} if old_type else None,
+        {"channel_type": new_type, "receive_only": True} if new_type else None,
+    )
+    async with isolated_email_channel(client_factory=children.factory) as (channel, proxy):
+        original = channel.registry.get(old_type) if old_type else None
+        if replacement == "reload":
+            await proxy.reload()
+        else:
+            await _restart_channel_child_on_failed_health(proxy, children)
+
+        async with proxy._traffic_gate.admit():
+            assert [item["channel_type"] for item in channel.registry.list_channels()] == (
+                [new_type] if new_type else []
+            )
+        if original is not None:
+            receipt = await original.send_message("to", "obsolete channel")
+            assert receipt.status.value == "failure"
+            assert f"'{old_type}'" in receipt.error
+            assert proxy._client.calls == []
+
+
 @pytest.mark.asyncio
 async def test_replacement_bridge_uses_effective_config_for_outbound_and_inbound_authorization(
     monkeypatch, tmp_path
@@ -14585,7 +14954,7 @@ async def test_live_apply_republishes_config_dependent_tool_and_channel_inventor
         await feature.initialize()
         old_adapter = channel_feature.registry.get("whatsapp")
         assert [tool.name for tool in feature.get_tools()] == ["old_tool"]
-        assert old_adapter._send_tool == "old_send"
+        assert (await old_adapter.send_message("to", "before")).status.value == "success"
 
         await feature.set_config(next_config)
 
@@ -14593,7 +14962,13 @@ async def test_live_apply_republishes_config_dependent_tool_and_channel_inventor
         assert feature._client.stopped is False
         assert [tool.name for tool in feature.get_tools()] == ["next_tool"]
         assert new_adapter is not old_adapter
-        assert new_adapter._send_tool == "next_send"
+        assert (await new_adapter.send_message("to", "after")).status.value == "success"
+        assert (await old_adapter.send_message("to", "retained")).status.value == "success"
+        assert feature._client.calls == [
+            ("old_send", {"to": "to", "message": "before"}),
+            ("next_send", {"to": "to", "message": "after"}),
+            ("next_send", {"to": "to", "message": "retained"}),
+        ]
     finally:
         await feature.shutdown()
 
