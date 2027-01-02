@@ -16267,6 +16267,12 @@ class ProxyFeature(Feature):
                         self._record_runtime_activity()
                     self._schedule_event_ingress_acknowledgement(source_client, acknowledgement)
                     self._schedule_runtime_telemetry()
+                elif getattr(admission, "unbound_legacy", False) is True:
+                    # A legacy notice without a binding cannot be retried
+                    # into a durable receipt. Pause this producer with its
+                    # checkpoint intact for operator reconciliation.
+                    logger.warning("Pausing isolated email ingress for %s after legacy refusal", self.name)
+                    self._fence_event_ingress_ack_source(source_client)
                 elif retry is not None:
                     self._schedule_event_ingress_retry(source_client, retry)
             except asyncio.CancelledError:
@@ -17363,6 +17369,8 @@ class ProxyFeature(Feature):
             "_kestrel_cursor_owned_protocol",
             _cursor_owned_inbound_protocol.get(),
         )
+        if authoritative_channel_type == "email" and _cursor_owned_inbound_protocol.get():
+            message._kestrel_email_binding = (self._runtime_distribution_name(), self.name)
         if terminal_disposition is not None:
             terminal_arguments = {"disposition": terminal_disposition}
             if _telegram_admission_fence.get() is not None:

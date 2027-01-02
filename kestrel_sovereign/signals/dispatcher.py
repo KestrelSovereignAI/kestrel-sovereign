@@ -257,6 +257,7 @@ class DurableAdmissionDisposition(str, Enum):
     # so an external cursor still stays put; but re-admitting the same source
     # event cannot change it, so it must not read as a retryable NOT_ADMITTED.
     DELIVERY_FAILED = "delivery_failed"
+    UNBOUND_LEGACY = "unbound_legacy"
     NOT_ADMITTED = "not_admitted"
 
 
@@ -269,6 +270,10 @@ class DurableAdmissionResult:
     # Core's finite dispatch has transferred the selected lease and every
     # remaining writer to the original resident runtime before publication.
     resident_owned: bool = False
+    # The retained event that actually owns the delivery, when proved.
+    event_id: str | None = None
+    # The retained event uses a process-local copy of its input.
+    requires_terminal_delivery: bool = False
 
     @property
     def acknowledged(self) -> bool:
@@ -1286,6 +1291,7 @@ class SignalDispatcher:
         _durable_delivery_consumer_id: Optional[str] = None,
         _durable_terminal_consumer_id: Optional[str] = None,
         _durable_admission_fence: Any = None,
+        _legacy_email_event_id: str | None = None,
         _journal_completion=None,
         _private_input: Callable | None = None,
     ) -> SignalResult:
@@ -1381,6 +1387,7 @@ class SignalDispatcher:
                     durable_delivery_consumer_id=_durable_delivery_consumer_id,
                     durable_terminal_consumer_id=_durable_terminal_consumer_id,
                     durable_admission_fence=_durable_admission_fence,
+                    legacy_email_event_id=_legacy_email_event_id,
                     original_outcome_acceptance=original_acceptance,
                     registration=registration,
                     private_input=_private_input,
@@ -1527,6 +1534,7 @@ class SignalDispatcher:
         source_event_id: Optional[str],
         consumer_id: str,
         admission_fence: Any = None,
+        legacy_email_event_id: str | None = None,
     ) -> SignalDispatchHandle:
         """Enqueue cursor-owning cognition behind one durable delivery lease.
 
@@ -1548,6 +1556,7 @@ class SignalDispatcher:
             _durable_admission=durable_admission,
             _durable_delivery_consumer_id=consumer_id,
             _durable_admission_fence=admission_fence,
+            _legacy_email_event_id=legacy_email_event_id,
             _journal_completion=journal_completion,
         )
         released = False
@@ -4734,6 +4743,7 @@ class SignalDispatcher:
         durable_delivery_consumer_id: Optional[str] = None,
         durable_terminal_consumer_id: Optional[str] = None,
         durable_admission_fence: Any = None,
+        legacy_email_event_id: str | None = None,
         original_outcome_acceptance: Any = None,
         _journal_completion=None,
         registration: SourceRegistration | None,
@@ -4986,6 +4996,22 @@ class SignalDispatcher:
                 }
                 if durable_admission_fence is not None:
                     persistence_kwargs["admission_fence"] = durable_admission_fence
+                if legacy_email_event_id is not None:
+                    persistence_kwargs["require_matching_dedupe_key"] = True
+                if legacy_email_event_id is not None and (
+                    durable_projection.payload_elided or get_agent_fernet(self._durable_agent_id()) is not None
+                ):
+                    legacy = self._legacy_channel_cognition_signal(
+                        signal, consumer_id=durable_delivery_consumer_id or ""
+                    )
+                    if legacy is not None:
+                        # Legacy email used the raw Message-ID both for lookup
+                        # and for the live envelope's equality proof.
+                        legacy.dedupe_key = f"email:{legacy_email_event_id}"
+                        persistence_kwargs["unbound_legacy_email"] = (
+                            legacy_email_event_id.strip(),
+                            self._volatile_source_integrity_binding(legacy, legacy_email_event_id),
+                        )
                 if durable_projection.payload_elided:
                     # Keep a local initial claimant outside the store's
                     # uncommitted-transaction window. The synchronous
@@ -5097,6 +5123,14 @@ class SignalDispatcher:
                 error=f"Durable signal persistence failed: {type(exc).__name__}: {exc}",
                 registration=registration,
             )
+        if legacy_email_event_id is not None and persisted.unbound_legacy:
+            reason = "Legacy volatile channel notice has no verified producer binding"
+            logger.warning("%s; cursor remains pending (event=%s)", reason, persisted.event_id)
+            if durable_admission is not None and not durable_admission.done():
+                durable_admission.set_result(
+                    DurableAdmissionResult(DurableAdmissionDisposition.UNBOUND_LEGACY, signal.id)
+                )
+            return self._fail(signal, start, Status.FAILED, error=reason, registration=registration)
         if (
             durable_admission is not None
             and durable_delivery_consumer_id is None
@@ -5477,6 +5511,8 @@ class SignalDispatcher:
                                 else DurableAdmissionDisposition.TERMINAL
                             ),
                             signal.id,
+                            event_id=persisted_event_id,
+                            requires_terminal_delivery=use_live_signal,
                         )
                     )
                 return self._fail(
@@ -5517,6 +5553,8 @@ class SignalDispatcher:
                         DurableAdmissionResult(
                             DurableAdmissionDisposition.DUPLICATE,
                             signal.id,
+                            event_id=persisted_event_id,
+                            requires_terminal_delivery=use_live_signal,
                         )
                     )
                 return self._fail(
@@ -5670,6 +5708,8 @@ class SignalDispatcher:
                     ),
                     signal.id,
                     resident_owned=resident is not None,
+                    event_id=persisted_event_id,
+                    requires_terminal_delivery=use_live_signal,
                 )
             )
 

@@ -950,6 +950,7 @@ class DurableEventPersistence:
     retention_until: Optional[datetime] = None
     initial_reservations: tuple["DurableInitialDeliveryReservation", ...] = ()
     source_sequence: Optional[int] = None
+    unbound_legacy: bool = False
 
 
 @dataclass(frozen=True)
@@ -3632,6 +3633,8 @@ class DurableSignalStore(UnifiedStoreBase):
         transient_selector_payload: Any = _PERSISTED_PAYLOAD,
         initial_lease_owner: Optional[str] = None,
         integrity_binding: Optional[str] = None,
+        unbound_legacy_email: tuple[str, str] | None = None,
+        require_matching_dedupe_key: bool = False,
         caller_identity: Optional[str] = None,
         caller_identity_factory: Optional[Callable[[], str]] = None,
         before_commit: Optional[Callable[[DurableEventPersistence], None]] = None,
@@ -3678,6 +3681,10 @@ class DurableSignalStore(UnifiedStoreBase):
         ``admission_fence`` is an optional host-owned native transaction
         validator. It is applied only while this method persists the event
         and deliveries; no consumer or later cognition inherits its scope.
+
+        A scoped email admission checks its stored dedupe proof before reusing
+        an event. A verified unbound legacy match is reported under the same
+        source lock without committing a second event or granting a receipt.
         """
         if retention_days < 0:
             raise ValueError("retention_days must be >= 0")
@@ -3715,6 +3722,13 @@ class DurableSignalStore(UnifiedStoreBase):
                     agent_id, signal, source_event_id
                 )
                 if existing is not None:
+                    if require_matching_dedupe_key:
+                        stored_key = await self._backend.fetch_val(
+                            f"SELECT dedupe_key FROM {self.EVENTS} WHERE event_id = ?",
+                            (existing,),
+                        )
+                        if stored_key != signal.dedupe_key:
+                            raise ValueError("Stored channel event does not prove the producer scope")
                     existing_sequence = await self._event_source_sequence_locked(
                         event_id=existing,
                         agent_id=agent_id,
@@ -3725,6 +3739,21 @@ class DurableSignalStore(UnifiedStoreBase):
                         created=False,
                         source_sequence=existing_sequence,
                     )
+                if unbound_legacy_email is not None:
+                    legacy_id, expected_binding = unbound_legacy_email
+                    legacy = await self._backend.fetch_one(
+                        f"SELECT e.event_id, e.source_sequence, i.integrity_binding FROM {self.EVENTS} e "
+                        f"JOIN {self.EVENT_INTEGRITY} i ON i.event_id = e.event_id "
+                        "WHERE e.agent_id = ? AND e.source = ? AND e.source_event_id = ?",
+                        (agent_id, signal.source, legacy_id),
+                    )
+                    if legacy is not None and secrets.compare_digest(legacy[2], expected_binding):
+                        # Neither reuse an unscoped receipt nor create a second
+                        # event for a verified legacy redelivery.
+                        return DurableEventPersistence(
+                            event_id=legacy[0], created=False,
+                            source_sequence=legacy[1], unbound_legacy=True,
+                        )
                 # The transaction may have waited behind the cross-instance
                 # handoff lock. Start persisted event timing only after that
                 # contention has cleared, never from method entry.

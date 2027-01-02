@@ -76,21 +76,21 @@ class CursorEmailClient(FakeIsolatedClient):
         await handler({
             "type": "channel.inbound",
             "payload": {
-                "message": {
-                    "id": key,
-                    "channel_type": "email",
-                    "direction": "inbound",
-                    "sender": "sender@example.test",
-                    "recipient": "mailbox@example.test",
-                    "content": "Synthetic inbox notice",
-                    "metadata": {"dedupe_key": key},
-                },
+                "message": self.message(key),
                 "_host_ingress_ack": {
                     "name": self.ack_handler,
                     "payload": {"dedupe_key": key if ack_key is None else ack_key},
                 },
             },
         })
+
+    @staticmethod
+    def message(key):
+        return {
+            "id": key, "channel_type": "email", "direction": "inbound",
+            "sender": "sender@example.test", "recipient": "mailbox@example.test",
+            "content": "Synthetic inbox notice", "metadata": {"dedupe_key": key},
+        }
 
     async def call_host_ingress(self, name, payload):
         assert name == self.ack_handler
@@ -262,7 +262,8 @@ async def test_email_declared_ack_capability_offers_marker_and_receipt(cursor_em
         await _settle_email_ingress(proxy)
         assert client.checkpointed == [key]
         [delivery] = await dispatcher.list_durable_deliveries()
-        assert delivery.event.source_event_id == key
+        assert delivery.event.payload["message_id"] == key
+        assert delivery.event.source_event_id != key
 
 
 async def test_email_reload_releases_retired_deferred_slot(cursor_email_channel, monkeypatch):
@@ -299,8 +300,8 @@ async def test_email_reload_releases_retired_deferred_slot(cursor_email_channel,
         assert previous.pending == {old_key}
         assert previous.ack_attempts == []
         [delivery] = await dispatcher.list_durable_deliveries()
-        assert delivery.event.source_event_id == new_key
-        assert await backend.fetch_val("SELECT id FROM channel_messages") == new_key
+        assert delivery.event.payload["message_id"] == new_key
+        assert await backend.fetch_val("SELECT id FROM channel_messages") == delivery.event.source_event_id
 
         await replacement.emit(old_key)
         await _settle_email_ingress(proxy)
@@ -345,8 +346,8 @@ async def test_email_negotiates_ack_after_supervised_restart(cursor_email_channe
         assert client.checkpointed == [key]
         assert client.pending == set()
         [delivery] = await dispatcher.list_durable_deliveries()
-        assert delivery.event.source_event_id == key
-        assert await backend.fetch_val("SELECT id FROM channel_messages") == key
+        assert delivery.event.payload["message_id"] == key
+        assert await backend.fetch_val("SELECT id FROM channel_messages") == delivery.event.source_event_id
 
 
 async def test_email_retiring_incarnation_cannot_ack_after_in_place_restart(cursor_email_channel):
@@ -363,7 +364,7 @@ async def test_email_retiring_incarnation_cannot_ack_after_in_place_restart(curs
         assert client.checkpointed == [new_key]
         assert client.pending == {old_key}
         [delivery] = await dispatcher.list_durable_deliveries()
-        assert delivery.event.source_event_id == new_key
+        assert delivery.event.payload["message_id"] == new_key
 
 
 async def test_email_ack_retry_cannot_cross_supervised_incarnations(cursor_email_channel, monkeypatch):
@@ -422,9 +423,10 @@ async def test_email_refused_admission_leaves_checkpoint_pending(cursor_email_ch
     "registration", [{"receive_only": True}, {"send_tool": "email_send"}],
     ids=["receive-only", "send-enabled"],
 )
-async def test_email_replay_after_lost_ack_reuses_admission(cursor_email_channel, registration):
+@pytest.mark.parametrize("privacy", [None, "ephemeral"], ids=["normal", "ephemeral"])
+async def test_email_replay_after_lost_ack_reuses_admission(cursor_email_channel, registration, privacy, caplog):
     key = "email:mailbox:lost-ack"
-    async with cursor_email_channel(**registration) as (proxy, backend, dispatcher):
+    async with cursor_email_channel(privacy=privacy, **registration) as (proxy, backend, dispatcher):
         first = proxy._client
         first.lost_ack = True
         await first.emit(key)
@@ -448,7 +450,8 @@ async def test_email_replay_after_lost_ack_reuses_admission(cursor_email_channel
         assert replacement.checkpointed == [key]
         [replayed] = await dispatcher.list_durable_deliveries()
         assert replayed.event.event_id == original.event.event_id
-        assert await backend.fetch_val("SELECT COUNT(*) FROM channel_messages") == 1
+        assert await backend.fetch_val("SELECT COUNT(*) FROM channel_messages") == (0 if privacy else 1)
+        assert "Failed to log channel message" not in caplog.text
 
 
 async def test_ephemeral_email_waits_for_terminal_delivery_and_hides_history(cursor_email_channel):
@@ -477,3 +480,27 @@ async def test_ephemeral_email_waits_for_terminal_delivery_and_hides_history(cur
         assert client.checkpointed == [key]
         [delivery] = await dispatcher.list_durable_deliveries()
         assert delivery.status == "acknowledged"
+
+
+async def test_unbound_legacy_email_stops_producer_with_checkpoint_pending(cursor_email_channel, caplog):
+    from kestrel_sovereign.features.channels.models import ChannelMessage
+    from kestrel_sovereign.signals.sources.channels import build_signal_for_channel_message
+
+    key = "old-notice@private-mailbox.example"
+    async with cursor_email_channel(privacy="ephemeral", receive_only=True) as (proxy, backend, dispatcher):
+        client = proxy._client
+        message = ChannelMessage.from_dict(client.message(key))
+        await dispatcher.dispatch_signal(
+            build_signal_for_channel_message(message, proxy.agent.did), source_event_id=key,
+        )
+        await client.emit(key)
+        await asyncio.wait_for(
+            asyncio.gather(*proxy._event_ingress_tasks, return_exceptions=True), timeout=5,
+        )
+        assert proxy._terminal_lifecycle_latched
+        assert "Pausing isolated email ingress" in caplog.text
+        assert client.pending == {key}
+        assert client.ack_attempts == []
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+        await proxy.shutdown()
+        assert client.stopped

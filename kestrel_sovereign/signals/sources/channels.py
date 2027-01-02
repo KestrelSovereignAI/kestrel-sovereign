@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -30,6 +33,7 @@ DURABLE_COGNITION_MARKER_VALUE = "channel-v1"
 # feature-instance detail: durable redelivery recovery must be able to name
 # this exact consumer without broadening delivery to other subscriptions.
 DURABLE_COGNITION_CONSUMER_ID = "core.channel-cognition-v1"
+EMAIL_CURSOR_EVENT_PREFIX = "core:email-cursor:v1:"
 # A non-cognitive Telegram disposition (malformed transport input or an
 # authenticated care-only acknowledgement) retains its canonical bot/update
 # identity. Its selected delivery is completed as a durable terminal receipt
@@ -131,11 +135,33 @@ def _channel_sanitize(payload: dict) -> dict:
 
 def _channel_redact(payload: dict) -> str:
     channel = payload.get("channel_type", "<missing>")
+    if channel == "email" and payload.get(DURABLE_COGNITION_MARKER) == DURABLE_COGNITION_MARKER_VALUE:
+        # Cursor outcomes may be written by a resident delivery after the
+        # ingress privacy scope has ended. Keep these audits metadata-only.
+        return "channel=email"
     sender = payload.get("sender", "<missing>")
     content = payload.get("content", "") or ""
     if len(content) > 120:
         content = content[:120] + "...(truncated)"
     return f"channel={channel} sender={sender} content={content!r}"
+
+
+def email_cursor_event_id(
+    agent_id: str, binding: tuple[str, str], raw_key: str, *, require_key: bool
+) -> str:
+    """Scope the provider key to its host-owned feature slot."""
+    from kestrel_sovereign.security.encryption import MasterKeyNotConfiguredError, get_agent_key
+
+    envelope = json.dumps((agent_id, binding, raw_key), separators=(",", ":")).encode()
+    material = EMAIL_CURSOR_EVENT_PREFIX.encode() + envelope
+    try:
+        key = get_agent_key(agent_id, "conversations")
+    except MasterKeyNotConfiguredError:
+        if require_key:
+            raise
+        # Normal mode can already retain the envelope on keyless hosts.
+        return EMAIL_CURSOR_EVENT_PREFIX + hashlib.sha256(material).hexdigest()
+    return EMAIL_CURSOR_EVENT_PREFIX + hmac.new(key, material, hashlib.sha256).hexdigest()
 
 
 def build_channel_message_registration() -> SourceRegistration:
