@@ -71,7 +71,7 @@ class CursorEmailClient(FakeIsolatedClient):
             self.replacement_sent.set()
             await self.finish_start.wait()
 
-    async def emit(self, key, *, handler=None, ack_key=None, retry=False):
+    async def emit(self, key, *, handler=None, ack_key=None, retry=True):
         self.pending.add(key)
         handler = self.event_handler if handler is None else handler
         await handler({
@@ -412,6 +412,7 @@ async def test_email_refused_admission_leaves_checkpoint_pending(cursor_email_ch
         await _settle_email_ingress(proxy)
         assert client.pending == {key}
         assert not client.checkpointed
+        assert client.retry_attempts == ([key] if refusal in {"storage", "disabled"} else [])
         assert await dispatcher.list_durable_deliveries() == []
         if refusal == "storage":
             await backend.execute("DROP TRIGGER refuse_notice")
@@ -625,14 +626,15 @@ async def test_generic_ack_channel_uses_legacy_router(cursor_email_channel, monk
 
 
 @pytest.mark.timeout(10)
-@pytest.mark.parametrize("paired", [True, False], ids=["retry-handler", "ack-only"])
 async def test_email_settlement_timeout_retries_without_discarding_receipt(
-    cursor_email_channel, monkeypatch, paired
+    cursor_email_channel, monkeypatch
 ):
     from kestrel_sovereign.features.channels import feature
 
     monkeypatch.setattr(feature, "EMAIL_SETTLEMENT_TIMEOUT_SECONDS", 0.15, raising=False)
     async with cursor_email_channel(receive_only=True) as (proxy, backend, _):
+        reload = AsyncMock()
+        monkeypatch.setattr(proxy, "reload", reload)
         client = proxy._client
         key = "email:retry"
         started = asyncio.Event()
@@ -645,27 +647,22 @@ async def test_email_settlement_timeout_retries_without_discarding_receipt(
             await release.wait()
 
         proxy.agent.process_input = process
-        await client.emit(key, retry=paired)
+        await client.emit(key)
         try:
             await asyncio.wait_for(started.wait(), 5)
             await _settle_email_ingress(proxy)
-            assert client.retry_attempts == ([key] if paired else [])
+            assert client.retry_attempts == [key]
             assert client.pending == {key}
             assert not client.ack_attempts
-            if not paired:
-                async with asyncio.timeout(2):
-                    while proxy._client is None or proxy._client is client:
-                        await asyncio.sleep(0.01)
-                assert client.stopped
-            current = proxy._client
+            reload.assert_not_awaited()
         finally:
             release.set()
         async with asyncio.timeout(5):
             while await backend.fetch_val("SELECT status FROM durable_signal_deliveries") != "acknowledged":
                 await asyncio.sleep(0.01)
-        await current.emit(key, retry=paired)
+        await client.emit(key)
         await _settle_email_ingress(proxy)
-        assert current.checkpointed == [key]
+        assert client.checkpointed == [key]
         assert len(calls) == 1
 
 
@@ -783,3 +780,107 @@ async def test_pre_upgrade_unverified_legacy_email_wire_acknowledges_without_adm
         assert await backend.fetch_all(
             "SELECT disposition FROM durable_signal_email_legacy_settlements"
         ) == [("unverified_legacy_settlement",)]
+
+
+async def test_email_ack_only_child_starts_on_legacy_routing(cursor_email_channel, caplog):
+    class AckOnlyEmailClient(CursorEmailClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.host_ingress_capabilities = HostIngressCapabilities(names=(self.ack_handler,))
+
+    async with cursor_email_channel(receive_only=True, client_type=AckOnlyEmailClient) as (proxy, _, dispatcher):
+        client = proxy._client
+        handled = asyncio.Event()
+
+        async def process(_prompt):
+            handled.set()
+
+        proxy.agent.process_input = process
+        assert "_kestrel_host_runtime_capabilities" not in client.kwargs["config"]
+        assert "ACK and retry" in caplog.text
+        await client.event_handler({"type": "channel.inbound", "payload": client.message("email:ack-only")})
+        await asyncio.wait_for(handled.wait(), 1)
+        assert await dispatcher.list_durable_deliveries() == []
+
+
+async def test_email_rejects_cursor_notice_without_retry_descriptor(cursor_email_channel):
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, _):
+        await proxy._client.emit("email:missing-retry", retry=False)
+        await _settle_email_ingress(proxy)
+        assert not proxy._client.ack_attempts
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 0
+
+
+async def test_email_retryable_ingress_replies_while_the_preceding_notice_is_pending(
+    cursor_email_channel, monkeypatch
+):
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, _):
+        client = proxy._client
+        reload = AsyncMock()
+        monkeypatch.setattr(proxy, "reload", reload)
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+        finish_replies = asyncio.Event()
+
+        async def process(_prompt):
+            entered.set()
+            await finish.wait()
+
+        proxy.agent.process_input = process
+        first, second = "email:busy-first", "email:busy-second"
+        await client.emit(first, retry=True)
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            await client.emit(second, retry=True)
+            await asyncio.gather(*proxy._event_ack_tasks)
+            assert client.retry_attempts == [second]
+            assert client.pending == {first, second}
+            assert not client.ack_attempts
+            assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+            reload.assert_not_called()
+
+            call = client.call_host_ingress
+
+            async def delay_reply(name, payload):
+                await finish_replies.wait()
+                return await call(name, payload)
+
+            monkeypatch.setattr(client, "call_host_ingress", delay_reply)
+            for index in range(3):
+                await client.emit(f"email:busy-flood-{index}")
+            assert len(proxy._event_ack_tasks) == 2
+        finally:
+            finish_replies.set()
+            finish.set()
+        await _settle_email_ingress(proxy)
+
+
+@pytest.mark.parametrize("initial,target", [("normal", "isolated"), ("isolated", "normal")])
+async def test_email_rechecks_privacy_between_child_start_and_publication(
+    cursor_email_channel, monkeypatch, initial, target
+):
+    async with cursor_email_channel(privacy=initial, receive_only=True) as (proxy, _, _):
+        published = proxy._publish_client
+        started = proxy._start_detached_client
+        candidates = []
+
+        async def start(*args, **kwargs):
+            client, tools = await started(*args, **kwargs)
+            candidates.append(client)
+            return client, tools
+
+        async def register(_tools):
+            proxy.agent.privacy_config = get_privacy_preset(target)
+
+        def publish(client, tools, **kwargs):
+            assert client is not candidates[0], "Published a child configured under the previous policy"
+            published(client, tools, **kwargs)
+
+        monkeypatch.setattr(proxy, "_start_detached_client", start)
+        monkeypatch.setattr(proxy, "_register_replacement_permissions", register)
+        monkeypatch.setattr(proxy, "_publish_client", publish)
+        await proxy.reload()
+        assert candidates[0].stopped
+        assert proxy._client is candidates[-1]
+        offered = "_kestrel_host_runtime_capabilities" in proxy._client.kwargs["config"]
+        assert offered is (target == "normal")

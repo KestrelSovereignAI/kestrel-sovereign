@@ -644,6 +644,9 @@ _EVENT_INGRESS_ACK_BACKOFF = 0.1
 # guessing Core versions from an arbitrary client name.
 _HOST_RUNTIME_CAPABILITIES_FIELD = "_kestrel_host_runtime_capabilities"
 _ACKNOWLEDGED_CHANNEL_INBOUND_CAPABILITY = "channel-inbound-acknowledgement-v1"
+_EMAIL_INBOUND_ACK = "email-inbound-ack"
+_EMAIL_INBOUND_RETRY = "email-inbound-retry"
+_EMAIL_OFFER_PUBLICATION_ATTEMPTS = 3
 # A feature distribution can declare that it understands the reserved
 # initialize marker via this entry-point group and the capability as its name.
 # Core reads the declaration from the child venv without loading the target.
@@ -8358,15 +8361,27 @@ class ProxyFeature(Feature):
     def _is_email_runtime(self) -> bool:
         return self._runtime_distribution_name() == "kestrel-channel-email"
 
-    async def renegotiate_email_cursor_privacy(self) -> None:
+    def _supports_email_cursor_pair(self, client: Any) -> bool:
+        capabilities = self._host_ingress_capabilities(client)
+        return (
+            capabilities is not None
+            and _EMAIL_INBOUND_ACK in capabilities.names
+            and _EMAIL_INBOUND_RETRY in capabilities.names
+            and callable(getattr(client, "call_host_ingress", None))
+        )
+
+    def _email_offer_matches_privacy(self, client: Any) -> bool:
+        if getattr(client, "_kestrel_email_cursor_declared", False) is not True:
+            return True
         from kestrel_sovereign.features.storage_access import email_cursor_privacy_enabled
 
+        return client._kestrel_email_cursor_offered == (
+            client._kestrel_email_cursor_eligible and email_cursor_privacy_enabled(self.agent)
+        )
+
+    async def renegotiate_email_cursor_privacy(self) -> None:
         client = self._client
-        if (
-            self._is_email_runtime()
-            and getattr(client, "_kestrel_email_cursor_declared", False) is True
-            and client._kestrel_email_cursor_offered != email_cursor_privacy_enabled(self.agent)
-        ):
+        if self._is_email_runtime() and client is not None and not self._email_offer_matches_privacy(client):
             await self.reload()
 
     def _require_telegram_runtime(self) -> None:
@@ -9117,20 +9132,43 @@ class ProxyFeature(Feature):
         """
         self._assert_child_start_allowed()
         effective_config = self._host_config if config is None else config
-        client, tools = await self._start_detached_client(effective_config)
-        # A terminal cleanup can latch while a detached start awaits.  Do not
-        # publish that child behind a sealed gate; retire it before reporting
-        # the terminal lifecycle boundary to the caller.
-        try:
-            self._assert_child_start_allowed()
-            await self._register_replacement_permissions(tools)
-            self._assert_child_start_allowed()
-        except BaseException as error:
+        enable_email_offer = True
+        for _ in range(_EMAIL_OFFER_PUBLICATION_ATTEMPTS):
+            if enable_email_offer:
+                client, tools = await self._start_detached_client(effective_config)
+            else:
+                client, tools = await self._start_detached_client(
+                    effective_config, enable_email_offer=False,
+                )
             try:
-                await self._retire_detached_client(client)
-            except BaseException as cleanup_error:
-                raise execution_terminal_error(error, cleanup_error)
-            raise
+                # The initialize response is where the SDK advertises its RPC
+                # handlers. Keep an incomplete negotiation unpublished and
+                # restart it with the legacy initialize config.
+                self._assert_child_start_allowed()
+                if (
+                    getattr(client, "_kestrel_email_cursor_offered", False)
+                    and not self._supports_email_cursor_pair(client)
+                ):
+                    logger.warning(
+                        "Isolated email feature %s must advertise ACK and retry handlers; using legacy inbound routing",
+                        self.name,
+                    )
+                    enable_email_offer = False
+                else:
+                    await self._register_replacement_permissions(tools)
+                    self._assert_child_start_allowed()
+                    if self._email_offer_matches_privacy(client):
+                        break
+            except BaseException as error:
+                try:
+                    await self._retire_detached_client(client)
+                except BaseException as cleanup_error:
+                    raise execution_terminal_error(error, cleanup_error)
+                raise
+            if not await self._retire_detached_client(client):
+                raise IsolatedRuntimePreparationError("Could not retire an unpublished email child")
+        else:
+            raise IsolatedRuntimePreparationError("Email cursor offer changed during child startup")
         self._publish_client(
             client,
             tools,
@@ -9214,7 +9252,7 @@ class ProxyFeature(Feature):
             await agent._register_runtime_feature_permissions(self, tools=tools)
 
     async def _start_detached_client(
-        self, config: Optional[Dict[str, Any]] = None
+        self, config: Optional[Dict[str, Any]] = None, *, enable_email_offer: bool = True
     ) -> tuple[Any, List[AgentTool]]:
         """Start a child without making it reachable through this proxy.
 
@@ -9243,7 +9281,10 @@ class ProxyFeature(Feature):
                 )
                 distribution = await attempt.join()
                 declares_email_ack = distribution.declares_inbound_ack
-            client = self._build_client(config=child_config, declares_email_ack=declares_email_ack)
+            client = self._build_client(
+                config=child_config, declares_email_ack=declares_email_ack,
+                enable_email_offer=enable_email_offer,
+            )
         except (
             IsolatedRuntimeNamespaceError,
             IsolatedRuntimeConfigurationError,
@@ -15029,7 +15070,8 @@ class ProxyFeature(Feature):
             raise subprocess.CalledProcessError(completed.returncode, completed.argv)
 
     def _build_client(
-        self, config: Optional[Dict[str, Any]] = None, *, declares_email_ack: bool = False
+        self, config: Optional[Dict[str, Any]] = None, *, declares_email_ack: bool = False,
+        enable_email_offer: bool = True,
     ) -> Any:
         self._assert_child_start_allowed()
         factory = self._client_factory
@@ -15058,7 +15100,7 @@ class ProxyFeature(Feature):
             from kestrel_sovereign.features.storage_access import email_cursor_privacy_enabled
 
             child_config.pop(_HOST_RUNTIME_CAPABILITIES_FIELD, None)
-            if declares_email_ack and email_cursor_privacy_enabled(self.agent):
+            if declares_email_ack and enable_email_offer and email_cursor_privacy_enabled(self.agent):
                 child_config[_HOST_RUNTIME_CAPABILITIES_FIELD] = [
                     _ACKNOWLEDGED_CHANNEL_INBOUND_CAPABILITY
                 ]
@@ -15068,12 +15110,13 @@ class ProxyFeature(Feature):
                     "in its launch distribution; using legacy inbound routing",
                     self.name, _ACKNOWLEDGED_CHANNEL_INBOUND_CAPABILITY,
                 )
-            else:
+            elif enable_email_offer:
                 logger.info("Email cursor capability withheld outside NORMAL privacy for %s", self.name)
 
         def record_email_offer(client):
             if declares_email_ack:
                 client._kestrel_email_cursor_declared = True
+                client._kestrel_email_cursor_eligible = enable_email_offer
                 client._kestrel_email_cursor_offered = (
                     _HOST_RUNTIME_CAPABILITIES_FIELD in child_config
                 )
@@ -15961,7 +16004,18 @@ class ProxyFeature(Feature):
                             if not self._supervisor_owns_client_restart(client, gen):
                                 break
                             self._capture_process_identity(client)
-                            self._refresh_channel_bridge()
+                            if not self._email_offer_matches_privacy(client) or (
+                                getattr(client, "_kestrel_email_cursor_offered", False)
+                                and not self._supports_email_cursor_pair(client)
+                            ):
+                                try:
+                                    await self._replace_client()
+                                except BaseException:
+                                    terminal_unwind = True
+                                    self._latch_terminal_lifecycle()
+                                    raise
+                            else:
+                                self._refresh_channel_bridge()
                             self._last_cold_start_seconds = (
                                 asyncio.get_running_loop().time() - started
                             )
@@ -16213,6 +16267,12 @@ class ProxyFeature(Feature):
         if acknowledgement is not None and self._is_email_runtime() and not email_cursor:
             logger.warning("Email feature %s sent a cursor notice without a negotiated offer", self.name)
             return
+        email_retry = None
+        if email_cursor:
+            email_retry = self._email_event_ingress_retry(data, acknowledgement)
+            if email_retry is None:
+                logger.warning("Isolated email feature %s sent ingress without its negotiated ACK and retry pair", self.name)
+                return
         if acknowledgement is None:
             if type(data) is dict and (
                 _EVENT_HOST_INGRESS_ACK_FIELD in data
@@ -16235,6 +16295,9 @@ class ProxyFeature(Feature):
             # A cursor-owning source must retain the second update itself. Do
             # not turn a malformed/flooding notification stream into unbounded
             # host tasks or host-memory queueing.
+            if email_retry is not None:
+                self._schedule_event_ingress_retry(source_client, email_retry)
+                return
             logger.warning(
                 "Ignoring concurrent inbound ingress from isolated feature %s",
                 self.name,
@@ -16311,7 +16374,14 @@ class ProxyFeature(Feature):
                             route_client, acknowledgement
                         ):
                             return
-                        retry = self._inbound_event_retry_completion(route_data)
+                        if email_cursor:
+                            if not self._supports_email_cursor_pair(route_client):
+                                return
+                            retry = self._email_event_ingress_retry(route_data, acknowledgement)
+                            if retry is None:
+                                return
+                        else:
+                            retry = self._inbound_event_retry_completion(route_data)
                         telegram_cursor = (
                             self._is_telegram_runtime()
                             and self._authoritative_inbound_channel_type() == "telegram"
@@ -16331,14 +16401,14 @@ class ProxyFeature(Feature):
                     if not wait_for_open and self._is_current_event_ingress_source(
                         source_client, incarnation
                     ):
-                        if email_cursor:
+                        if email_retry is not None:
                             if self._deferred_email_ingress is None:
                                 slot = _DeferredEmailIngress(key, source_client, incarnation, data)
                                 self._deferred_email_ingress = slot
                                 self._arm_deferred_email_waiter(slot)
                                 self._defer_current_acknowledged_event(route, incarnation, email=True)
                             else:
-                                self._retry_email_waiter(source_client, self._inbound_event_retry_completion(data))
+                                self._schedule_event_ingress_retry(source_client, email_retry)
                         else:
                             self._defer_current_acknowledged_event(route, incarnation)
                     return
@@ -16354,8 +16424,8 @@ class ProxyFeature(Feature):
                         async with asyncio.timeout(EMAIL_SETTLEMENT_TIMEOUT_SECONDS):
                             admission = await finish_delivery()
                     except TimeoutError:
-                        if self._is_current_event_ingress_source(route_client, route_incarnation):
-                            self._retry_email_waiter(route_client, retry)
+                        if retry is not None and self._is_current_event_ingress_source(route_client, route_incarnation):
+                            self._schedule_event_ingress_retry(route_client, retry)
                         return
                     if not self._is_current_event_ingress_source(route_client, route_incarnation):
                         return
@@ -16825,6 +16895,20 @@ class ProxyFeature(Feature):
             return None
         return request
 
+    def _email_event_ingress_retry(
+        self, data: Any, acknowledgement: _HostIngressRequest | None,
+    ) -> _HostIngressRequest | None:
+        if acknowledgement is None or acknowledgement.name != _EMAIL_INBOUND_ACK:
+            return None
+        retry = self._inbound_event_retry_completion(data)
+        if (
+            retry is None
+            or retry.name != _EMAIL_INBOUND_RETRY
+            or acknowledgement.payload.get("attempt_token") != retry.payload.get("attempt_token")
+        ):
+            return None
+        return retry
+
     @staticmethod
     def _inbound_admission_is_durable(admission: Any) -> bool:
         return getattr(admission, "durably_admitted", False) is True
@@ -16856,35 +16940,16 @@ class ProxyFeature(Feature):
         def expire() -> None:
             slot.deadline = None
             if self._is_current_event_ingress_source(slot.client, slot.incarnation):
-                self._retry_email_waiter(slot.client, self._inbound_event_retry_completion(slot.data))
+                _, acknowledgement = self._split_inbound_event_acknowledgement(slot.data)
+                retry = self._email_event_ingress_retry(slot.data, acknowledgement)
+                if retry is not None:
+                    self._schedule_event_ingress_retry(slot.client, retry)
 
         slot.deadline = asyncio.get_running_loop().call_later(EMAIL_SETTLEMENT_TIMEOUT_SECONDS, expire)
 
     def _pause_unbound_legacy_email(self, source_client: Any) -> None:
         logger.warning("Pausing isolated email ingress for %s after legacy refusal", self.name)
         self._fence_event_ingress_ack_source(source_client)
-
-    def _retry_email_waiter(self, client: Any, retry: _HostIngressRequest | None) -> None:
-        if retry is not None and self._advertises_event_ingress_ack(client, retry):
-            self._schedule_event_ingress_retry(client, retry)
-            return
-
-        # The original ACK-only offer has no wire response for retry. End
-        # that connection so its provider can retry from the unchanged cursor.
-        logger.warning("Retrying email ingress for %s by reconnecting its ACK-only producer", self.name)
-
-        async def reconnect() -> None:
-            if client is self._client:
-                await self.reload()
-
-        task = asyncio.create_task(reconnect(), name=f"isolated-email-retry:{self.name}")
-        self._event_ingress_tasks.add(task)
-
-        def retire(completed: asyncio.Task[None]) -> None:
-            self._event_ingress_tasks.discard(completed)
-            self._retain_event_ingress_task_control(completed)
-
-        task.add_done_callback(retire)
 
     def _defer_current_acknowledged_event(
         self, route: Callable[[bool], Coroutine[Any, Any, None]], incarnation: object, *, email: bool = False
@@ -16977,6 +17042,16 @@ class ProxyFeature(Feature):
             for client, owner, task in self._event_ack_clients
             if client is source_client and owner is incarnation and not task.done()
         )
+        if (
+            kind == "retry"
+            and request.name == _EMAIL_INBOUND_RETRY
+            and self._is_email_runtime()
+            and len(predecessors) > 1
+        ):
+            # Leave room for the next serial notice to arrive before Core
+            # receives its preceding completion response.
+            logger.warning("Email feature %s exceeded its pending retry completions", self.name)
+            return
         captured_custody = current_execution_custody(self.agent)
 
         try:
