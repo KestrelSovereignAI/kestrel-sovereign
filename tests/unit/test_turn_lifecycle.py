@@ -284,15 +284,16 @@ async def test_external_privacy_transition_waits_for_complete_turn():
 async def test_set_privacy_mode_uses_turn_serialized_transition():
     """Production privacy-mode wiring cannot bypass CONVERSATION."""
 
-    from kestrel_sovereign.kestrel_agent import KestrelAgent
+    from kestrel_sovereign.kestrel_agent import KestrelAgent, PrivacyTransitionResult
     from kestrel_sovereign.privacy import PrivacyMode
 
     agent = KestrelAgent(did="did:test:privacy-turn", storage_path=":memory:")
     applied = asyncio.Event()
 
-    async def apply(_mode):
+    async def apply(mode):
+        agent._privacy_mode = mode
         applied.set()
-        return object()
+        return PrivacyTransitionResult("Privacy mode updated", allows_cloud_llm=False, applied=True)
 
     agent._set_privacy_mode_with_effects_locked = apply
     async with agent._turn_lifecycle():
