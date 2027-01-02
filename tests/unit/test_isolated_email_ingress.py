@@ -276,7 +276,7 @@ async def test_email_abandonment_is_an_explicit_privacy_exit(
         assert proxy._client is not first
         assert await backend.fetch_val("SELECT status FROM durable_signal_deliveries") == "abandoned"
         summary = await check_signal_audit_log(proxy.agent)
-        detail = await check_operator_signal_audit_log(proxy.agent, settlements_only=True)
+        detail = await check_operator_signal_audit_log(proxy.agent)
         assert summary["details"]["abandoned_email_delivery_count"] == 1
         assert delivery.event.event_id not in str(summary)
         assert detail["details"]["abandoned_email_deliveries"] == [

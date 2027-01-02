@@ -2063,8 +2063,9 @@ async def check_signal_audit_log(
     email_delivery_details = {}
     last = getattr(dispatcher, "last_log_write_failure", None) if dropped else None
     if callable(getattr(type(dispatcher), "email_delivery_disposition_summary", None)):
+        # Settlement-only access includes the legacy pairs and delivery counts.
         email_delivery_details = await dispatcher.email_delivery_disposition_summary(
-            include_references=include_email_references,
+            include_references=include_email_references and not settlements_only,
             diagnostic_event_id=str(last.signal_id) if last is not None else None,
         )
 

@@ -2225,7 +2225,7 @@ def settlement_health_app(monkeypatch):
     return app, fleet
 
 
-@pytest.mark.parametrize("caller", ["fleet", "jwt", "host", "other"])
+@pytest.mark.parametrize("caller", ["fleet", "jwt", "host", "other", "delegated"])
 def test_abandoned_email_references_require_agent_operator(settlement_health_app, caller):
     app, fleet = settlement_health_app
 
@@ -2239,10 +2239,11 @@ def test_abandoned_email_references_require_agent_operator(settlement_health_app
 
     fleet["mail"].dispatcher = AbandonmentDispatcher("mail")
     path = "/health/detailed" if caller == "fleet" else "/api/agents/mail/health/detailed"
-    headers = (
-        {"Authorization": "Bearer fixture-jwt"} if caller == "jwt"
-        else {"X-API-Key": "fixture-other-key" if caller == "other" else "fixture-host-key"}
-    )
+    if caller == "jwt":
+        headers = {"Authorization": "Bearer fixture-jwt"}
+    else:
+        key_owner = {"other": "other", "delegated": "mail"}.get(caller, "host")
+        headers = {"X-API-Key": f"fixture-{key_owner}-key"}
     with TestClient(app) as client:
         response = client.get(path, headers=headers)
     if caller == "other":
@@ -2253,6 +2254,11 @@ def test_abandoned_email_references_require_agent_operator(settlement_health_app
         [audit] = [check for check in report["checks"] if check["name"] == "signal_audit_log"]
         assert audit["details"]["abandoned_email_delivery_count"] == 1
         assert audit["details"]["failed_email_delivery_count"] == 1
+        if caller == "delegated":
+            assert audit["details"]["unverified_legacy_settlement_count"] == 1
+            assert audit["details"]["unverified_legacy_settlements"] == [fleet["mail"].dispatcher.pair]
+            assert "failed_email_deliveries" not in audit["details"]
+            assert "abandoned_email_deliveries" not in audit["details"]
     assert ("private-abandon-reference" in response.text) is (caller == "host")
     assert ("private-failed-reference" in response.text) is (caller == "host")
 
