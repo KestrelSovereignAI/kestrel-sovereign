@@ -169,7 +169,6 @@ from kestrel_sovereign.signals.sources.channels import (
     DURABLE_COGNITION_CONSUMER_ID,
     DURABLE_COGNITION_MARKER,
     DURABLE_COGNITION_MARKER_VALUE,
-    EMAIL_CURSOR_EVENT_PREFIX,
     DURABLE_TERMINAL_CONSUMER_ID,
     DURABLE_TERMINAL_MARKER,
     DURABLE_TERMINAL_MARKER_VALUE,
@@ -178,7 +177,11 @@ from kestrel_sovereign.signals.sources.channels import (
     channel_payload_verified_sender,
     channel_prompt_payload,
 )
-from kestrel_sovereign.signals.store import SignalLogStore
+from kestrel_sovereign.signals.store import (
+    CONTROL_COMMIT_OUTCOME_ERROR,
+    SignalLogStore,
+    persisted_signal_error,
+)
 from kestrel_sovereign.storage.db.write_audit import (
     capture_write_queries,
     requested_handler_write_audit_callback,
@@ -6554,8 +6557,6 @@ class SignalDispatcher:
             return False
         terminal = self._cognition_result_is_terminal(result)
         delivery_error = result.error or f"Cognition delivery returned {result.status.value}"
-        if (delivery.event.source_event_id or "").startswith(EMAIL_CURSOR_EVENT_PREFIX):
-            delivery_error = f"Email cognition returned {result.status.value}"
         try:
             released = await self.nack_durable_delivery(
                 consumer_id=consumer_id,
@@ -6939,6 +6940,11 @@ class SignalDispatcher:
         detail = (f"{failure.code}: {failure.message}" if failure is not None
             and failure.reconciliation_required else f"{type(error).__name__}: {error}")
         reason = f"execution_control_unresolved: {detail}"[:500]
+        if delivery.event.source == "channel.message" and execution_commit_outcome(error) is not None:
+            reason = CONTROL_COMMIT_OUTCOME_ERROR
+        reason = persisted_signal_error(
+            delivery.event.source, reason, outcome="execution_control_unresolved",
+        )
         backend = self._durable_store.backend
         if backend.backend_type == "postgres":
             # Ordinary admission is deliberately still denied. Only the fixed
@@ -7572,9 +7578,9 @@ class SignalDispatcher:
             # here so the per-dispatch forensic trail (constitution
             # hash, bundle hash, MISSING canary stamp) lands in
             # signal_log even for LLM/API failure cases.
-            email_cursor = (signal.dedupe_key or "").startswith(EMAIL_CURSOR_EVENT_PREFIX)
-            if email_cursor:
-                logger.warning("Email cognition raised for signal %s", signal.id)
+            channel_input = signal.source == "channel.message"
+            if channel_input:
+                logger.warning("Channel cognition raised for signal %s", signal.id)
             else:
                 logger.exception(
                     "COGNITION dispatch raised for signal %s "
@@ -7589,7 +7595,7 @@ class SignalDispatcher:
                 signal,
                 start,
                 Status.FAILED,
-                error="Email cognition failed" if email_cursor else f"{type(e).__name__}: {e}",
+                error=f"{type(e).__name__}: {e}",
                 registration=registration,
                 audit=audit,
             )

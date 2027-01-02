@@ -38,7 +38,12 @@ from typing import (
 from kestrel_sdk.signals import Signal
 
 from kestrel_sovereign.a2a.stores.unified.base import UnifiedStoreBase
-from kestrel_sovereign.signals.store import _json_default, _serialize_chain
+from kestrel_sovereign.signals.store import (
+    EXPIRED_INITIAL_HANDOFF_ERROR,
+    _json_default,
+    _serialize_chain,
+    persisted_signal_error,
+)
 from kestrel_sovereign.storage.db.interface import DatabaseBackend
 
 PENDING = "pending"
@@ -59,7 +64,6 @@ _DEACTIVATED_CONSUMER_ERROR = "durable consumer deactivated"
 # (or its transfer failed) before any worker claimed it. The row is released
 # to marker-only retry work rather than left leased to a live owner, which
 # ordinary claim recovery never reclaims (#3370).
-EXPIRED_INITIAL_HANDOFF_ERROR = "initial handoff expired before a worker claimed it"
 _COGNITION_ADMISSION_PENDING = "cognition admission pending"
 _SELECTOR_KEY = re.compile(r"^(?:payload\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|session_id|kind)=(.+)$")
 _PERSISTED_PAYLOAD = object()
@@ -4886,6 +4890,9 @@ class DurableSignalStore(UnifiedStoreBase):
         self._require_nonempty("owner_id", owner_id)
         self._require_nonempty("reservation_token", reservation_token)
         now = _as_utc(now or self.now_utc())
+        reason = persisted_signal_error(
+            await self._delivery_error_source(agent_id, consumer_id, delivery_id), reason,
+        )
         if self.is_postgres:
             return await self._backend.abandon_initial_reservation(
                 agent_id=agent_id, consumer_id=consumer_id, delivery_id=delivery_id,
@@ -5216,6 +5223,13 @@ class DurableSignalStore(UnifiedStoreBase):
                 raise RuntimeError("Acknowledged delivery lost its original consumer")
             return updated == 1
 
+    async def _delivery_error_source(self, agent_id: str, consumer_id: str, delivery_id: str) -> str | None:
+        return await self._backend.fetch_val(
+            f"SELECT e.source FROM {self.DELIVERIES} d JOIN {self.EVENTS} e ON e.event_id = d.event_id "
+            "WHERE d.agent_id = ? AND d.consumer_id = ? AND d.delivery_id = ?",
+            (agent_id, consumer_id, delivery_id),
+        )
+
     @_owns_retry_release_receipt
     async def nack_delivery(
         self,
@@ -5248,6 +5262,9 @@ class DurableSignalStore(UnifiedStoreBase):
             )
             if now is None:
                 return None
+            error = persisted_signal_error(
+                await self._delivery_error_source(agent_id, consumer_id, delivery_id), error,
+            )
             retry_at = now + retry_delay
             assignment, identity_params = self._retry_identity_assignment(terminal=terminal or terminal_ackable)
             timestamp = self._timestamp_placeholder()
@@ -5390,6 +5407,9 @@ class DurableSignalStore(UnifiedStoreBase):
             raise ValueError("terminal_ackable deliveries must be terminal")
         if not owner_id.startswith("dispatcher:"):
             raise ValueError("owner_id must identify a managed dispatcher")
+        error = persisted_signal_error(
+            await self._delivery_error_source(agent_id, consumer_id, delivery_id), error,
+        )
         now = _as_utc(now or self.now_utc())
         assignment, identity_params = self._retry_identity_assignment(terminal=terminal or terminal_ackable)
         timestamp = self._timestamp_placeholder()

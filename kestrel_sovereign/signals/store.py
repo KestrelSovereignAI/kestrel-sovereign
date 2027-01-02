@@ -43,6 +43,23 @@ from kestrel_sovereign.storage.retention import (
 logger = logging.getLogger(__name__)
 
 
+EXPIRED_INITIAL_HANDOFF_ERROR = "initial handoff expired before a worker claimed it"
+CONTROL_COMMIT_OUTCOME_ERROR = "execution_control_unresolved: ExecutionCommitOutcomeError"
+
+
+def persisted_signal_error(
+    source: str | None, error: str | None, *, outcome: str = "delivery_failed",
+) -> str | None:
+    """Project channel errors to host-authored outcome metadata before storage."""
+    if error is None or source != "channel.message":
+        return error
+    if error in {"hold_deferred", EXPIRED_INITIAL_HANDOFF_ERROR, CONTROL_COMMIT_OUTCOME_ERROR}:
+        return error
+    if error == "execution_control_unresolved" or outcome == "execution_control_unresolved":
+        return "execution_control_unresolved"
+    return f"Channel signal outcome: {outcome}"
+
+
 def _digest(data: Any) -> str:
     """Stable sha256 over a JSON-serializable value. Used for payload,
     artifact, action_result, and causation chain digests."""
@@ -475,15 +492,7 @@ class SignalLogStore(UnifiedStoreBase):
             json.dumps(dropped_clauses) if dropped_clauses is not None else None
         )
 
-        from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX
-
-        outcome_error = result.error
-        if (
-            outcome_error is not None
-            and signal.source == "channel.message"
-            and (signal.dedupe_key or "").startswith(EMAIL_CURSOR_EVENT_PREFIX)
-        ):
-            outcome_error = f"Email dispatch returned {result.status.value}"
+        outcome_error = persisted_signal_error(signal.source, result.error, outcome=result.status.value)
         prepared = _PreparedSignalOutcome(
             values=(
                 signal.id,

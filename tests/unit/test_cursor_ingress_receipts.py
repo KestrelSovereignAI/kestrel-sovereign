@@ -448,3 +448,50 @@ async def test_cognition_errors_cannot_persist_email_prompt(
         deliveries = await rig.db.fetch_all("SELECT last_error FROM durable_signal_deliveries")
         assert audit and (deliveries or not cursor)
         assert PRIVATE_CONTENT not in repr((audit, deliveries))
+
+
+def test_content_bearing_signal_error_writers_use_one_projection():
+    """Guard every free-form cognition error writer, including native cleanup."""
+    import ast
+    import inspect
+    import textwrap
+
+    from kestrel_sovereign.signals.dispatcher import SignalDispatcher
+    from kestrel_sovereign.signals.durable import DurableSignalStore
+    from kestrel_sovereign.signals.store import SignalLogStore
+
+    writers = (
+        SignalLogStore._prepare_outcome,
+        DurableSignalStore.abandon_initial_reservation,
+        DurableSignalStore.nack_delivery,
+        DurableSignalStore.release_managed_delivery_after_task,
+        SignalDispatcher._apply_cognition_control_terminal,
+    )
+    for writer in writers:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(writer)))
+        names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        assert "persisted_signal_error" in names, writer.__qualname__
+
+
+@pytest.mark.parametrize("privacy", ["normal", "ephemeral"])
+async def test_control_terminal_channel_error_persists_metadata_only(receipt_rig, privacy):
+    from kestrel_sovereign.signals.sources.channels import DURABLE_COGNITION_CONSUMER_ID
+
+    async with receipt_rig(privacy) as rig:
+        message = ChannelMessage.from_dict(wire("telegram"))
+        signal = build_signal_for_channel_message(message, rig.agent.did, durable_cognition=True)
+        store = rig.dispatcher._durable_store
+        await store.persist_signal(
+            signal, agent_id=rig.agent.did, source_event_id=message.id, retention_days=1,
+        )
+        delivery = await store.claim_delivery_for_event(
+            agent_id=rig.agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+            event_id=signal.id, executor_id=rig.dispatcher._durable_delivery_owner,
+        )
+        assert delivery is not None
+        error = RuntimeError(PRIVATE_CONTENT)
+        await rig.dispatcher._apply_cognition_control_terminal(delivery, error)
+        assert str(error) == PRIVATE_CONTENT
+        reason = await rig.db.fetch_val("SELECT last_error FROM durable_signal_deliveries")
+        assert reason.startswith("execution_control_unresolved")
+        assert PRIVATE_CONTENT not in reason
