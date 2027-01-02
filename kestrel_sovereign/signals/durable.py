@@ -3746,6 +3746,10 @@ class DurableSignalStore(UnifiedStoreBase):
             or re.fullmatch(r"[0-9a-f]{64}", integrity_binding) is None
         ):
             raise ValueError("integrity_binding must be a SHA-256 hex digest")
+        if caller_identity is not None and type(caller_identity) is not str:
+            raise ValueError("caller_identity must be an opaque string when set")
+        if caller_identity is not None and caller_identity_factory is not None:
+            raise ValueError("caller_identity and caller_identity_factory are mutually exclusive")
         if caller_identity_factory is not None and not callable(caller_identity_factory):
             raise ValueError("caller_identity_factory must be callable when set")
         if ingress_attestation is not None and not isinstance(

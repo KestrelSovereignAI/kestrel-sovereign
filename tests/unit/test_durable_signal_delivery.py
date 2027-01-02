@@ -9012,6 +9012,43 @@ async def test_shutdown_waits_for_admitted_email_ledger_read(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments, error",
+    [
+        ({"caller_identity": 42}, "caller_identity must be an opaque string"),
+        (
+            {"caller_identity": "explicit", "caller_identity_factory": lambda: "replacement"},
+            "mutually exclusive",
+        ),
+    ],
+    ids=["non-string", "explicit-and-factory"],
+)
+async def test_persist_signal_rejects_invalid_caller_identity_before_transaction(
+    tmp_path, monkeypatch, arguments, error,
+):
+    backend, agent, dispatcher = await _dispatcher(tmp_path / "caller-validation.db", "did:test:caller")
+    original = backend.transaction
+    transactions = []
+
+    def track_transaction(*args, **kwargs):
+        transactions.append(True)
+        return original(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as observe:
+            observe.setattr(backend, "transaction", track_transaction)
+            with pytest.raises(ValueError, match=error):
+                await dispatcher._durable_store.persist_signal(
+                    _signal(agent_id=agent.did, message="synthetic notice"),
+                    agent_id=agent.did, source_event_id="synthetic", retention_days=1, **arguments,
+                )
+            assert not transactions
+    finally:
+        await dispatcher.shutdown_durable_delivery()
+        await _close(backend, agent)
+
+
+@pytest.mark.asyncio
 async def test_shutdown_serializes_an_inflight_runtime_owner_registration(tmp_path):
     """A registration that crosses shutdown is released before close returns."""
     backend = SQLiteBackend(str(tmp_path / "shutdown-owner-registration.db"))
