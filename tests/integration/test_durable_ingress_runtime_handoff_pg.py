@@ -59,6 +59,54 @@ async def test_unverified_settlement_count_is_agent_scoped_and_uncapped(native_p
     assert all(warning["message_reference"].startswith("event-") for warning in listed)
 
 
+async def test_pg_failed_email_abandonment_is_scoped_idempotent_and_terminal(native_pg):
+    from kestrel_sovereign.signals.sources.channels import email_cursor_event_ids
+
+    backend, _, _ = native_pg
+    store = DurableSignalStore(backend)
+    await store.initialize()
+    consumer = DURABLE_COGNITION_CONSUMER_ID
+    agent_id = "did:test:email-disposition"
+    await store.register_consumer(DurableConsumerRegistration(
+        agent_id=agent_id, consumer_id=consumer, source="channel.message",
+    ))
+    key, _ = email_cursor_event_ids(agent_id, ("kestrel-channel-email", "mail"), "private@example.test")
+    original = await store.persist_signal(
+        _channel_signal(agent_id, "private@example.test"),
+        agent_id=agent_id, source_event_id=key, retention_days=14,
+    )
+    other = await store.persist_signal(
+        _channel_signal(agent_id, "telegram"),
+        agent_id=agent_id, source_event_id="telegram:update:123", retention_days=14,
+    )
+    assert not await store.abandon_failed_email_delivery(
+        agent_id=agent_id, consumer_id=consumer, event_id=original.event_id,
+    )
+    await backend.execute("UPDATE durable_signal_deliveries SET status = 'failed'")
+    assert not await store.abandon_failed_email_delivery(
+        agent_id="did:test:foreign", consumer_id=consumer, event_id=original.event_id,
+    )
+    assert not await store.abandon_failed_email_delivery(
+        agent_id=agent_id, consumer_id=consumer, event_id=other.event_id,
+    )
+    assert await store.has_unsettled_email_deliveries(agent_id=agent_id, consumer_id=consumer)
+    for _ in range(2):
+        assert await store.abandon_failed_email_delivery(
+            agent_id=agent_id, consumer_id=consumer, event_id=original.event_id,
+        )
+    assert not await store.has_unsettled_email_deliveries(agent_id=agent_id, consumer_id=consumer)
+    await store.deactivate_consumer(agent_id=agent_id, consumer_id=consumer)
+    receipt = await store.get_delivery_receipt_for_source_event(
+        agent_id=agent_id, consumer_id=consumer, source="channel.message", source_event_id=key,
+    )
+    assert receipt.status == "abandoned"
+    assert await store.email_delivery_disposition_summary(
+        agent_id=agent_id, consumer_id=consumer, include_references=True,
+    ) == {"abandoned_email_delivery_count": 1, "abandoned_email_deliveries": [
+        {"message_reference": original.event_id},
+    ]}
+
+
 @pytest.mark.parametrize("offset", [0, -5, 9])
 @pytest.mark.parametrize("nullable", [False, True])
 async def test_real_pg_sleep_episode_timestamp_binding_and_native_reader(native_pg, offset, nullable):

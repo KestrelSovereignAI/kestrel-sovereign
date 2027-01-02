@@ -1989,7 +1989,23 @@ async def check_bootstrap_state(agent, threshold_seconds: int = 3600) -> Dict[st
     }
 
 
-def without_legacy_settlement_references(result: Dict[str, Any]) -> Dict[str, Any]:
+_EMAIL_AUDIT_REFERENCE_FIELDS = (
+    "unverified_legacy_settlements", "failed_email_deliveries", "abandoned_email_deliveries",
+)
+_EMAIL_AUDIT_COUNT_FIELDS = (
+    "unverified_legacy_settlement_count", "failed_email_delivery_count", "abandoned_email_delivery_count",
+)
+
+
+def has_email_audit_counts(check: Dict[str, Any]) -> bool:
+    details = check.get("details") or {}
+    return (
+        check.get("name") == "signal_audit_log" and isinstance(details, dict)
+        and any(details.get(field) for field in _EMAIL_AUDIT_COUNT_FIELDS)
+    )
+
+
+def without_email_delivery_references(result: Dict[str, Any]) -> Dict[str, Any]:
     """Omit per-message pairs from health results saved by older code."""
     checks = result.get("checks", [])
     if not isinstance(checks, list):
@@ -1998,9 +2014,8 @@ def without_legacy_settlement_references(result: Dict[str, Any]) -> Dict[str, An
         if not isinstance(check, dict) or check.get("name") != "signal_audit_log":
             continue
         details = check.get("details") or {}
-        if isinstance(details, dict) and "unverified_legacy_settlements" in details:
-            summary = dict(details)
-            del summary["unverified_legacy_settlements"]
+        if isinstance(details, dict) and any(field in details for field in _EMAIL_AUDIT_REFERENCE_FIELDS):
+            summary = {key: value for key, value in details.items() if key not in _EMAIL_AUDIT_REFERENCE_FIELDS}
             checks = list(checks)
             checks[index] = {
                 **check,
@@ -2012,7 +2027,7 @@ def without_legacy_settlement_references(result: Dict[str, Any]) -> Dict[str, An
 
 
 async def check_signal_audit_log(
-    agent, *, include_legacy_references: bool = False, settlements_only: bool = False,
+    agent, *, include_email_references: bool = False, settlements_only: bool = False,
 ) -> Dict[str, Any]:
     """Report dropped audit rows and unverified legacy email settlements.
 
@@ -2045,7 +2060,15 @@ async def check_signal_audit_log(
     if callable(getattr(type(dispatcher), "count_unverified_legacy_email_settlements", None)):
         settlement_count = await dispatcher.count_unverified_legacy_email_settlements()
 
-    if not dropped and not settlement_count:
+    email_delivery_details = {}
+    last = getattr(dispatcher, "last_log_write_failure", None) if dropped else None
+    if callable(getattr(type(dispatcher), "email_delivery_disposition_summary", None)):
+        email_delivery_details = await dispatcher.email_delivery_disposition_summary(
+            include_references=include_email_references,
+            diagnostic_event_id=str(last.signal_id) if last is not None else None,
+        )
+
+    if not dropped and not settlement_count and not email_delivery_details:
         return {
             "name": "signal_audit_log",
             "status": "pass",
@@ -2053,20 +2076,25 @@ async def check_signal_audit_log(
             "duration_ms": _elapsed(start),
         }
 
-    details: Dict[str, Any] = {}
+    details: Dict[str, Any] = dict(email_delivery_details)
+    private_diagnostic = details.pop("private_diagnostic_event", False)
     messages = []
     if dropped:
         details["dropped"] = dropped
         messages.append(f"{dropped} signal_log audit row(s) dropped since start. The audit trail is incomplete.")
     if settlement_count:
         details["unverified_legacy_settlement_count"] = settlement_count
-        if include_legacy_references:
+        if include_email_references:
             details["unverified_legacy_settlements"] = await dispatcher.list_unverified_legacy_email_settlements()
         messages.append("Unverified legacy settlement. Check the affected mailbox inboxes for missed email notices.")
-    last = getattr(dispatcher, "last_log_write_failure", None) if dropped else None
+    if details.get("failed_email_delivery_count"):
+        messages.append("Failed email deliveries are awaiting resolution before a routing change.")
+    if details.get("abandoned_email_delivery_count"):
+        messages.append("Email deliveries were explicitly abandoned. Check the affected mailbox inboxes for missed email notices.")
     if last is not None:
-        details["last_signal_id"] = str(getattr(last, "signal_id", ""))
-        details["last_error"] = str(getattr(last, "error", ""))
+        if not private_diagnostic:
+            details["last_signal_id"] = str(getattr(last, "signal_id", ""))
+            details["last_error"] = str(getattr(last, "error", ""))
         failed_at = getattr(last, "failed_at", None)
         if isinstance(failed_at, datetime):
             details["last_failed_at"] = failed_at.isoformat()
@@ -2755,7 +2783,7 @@ async def check_operator_signal_audit_log(agent, *, settlements_only: bool = Fal
     return await _run_isolated_check(
         "signal_audit_log",
         check_signal_audit_log(
-            agent, include_legacy_references=True, settlements_only=settlements_only,
+            agent, include_email_references=True, settlements_only=settlements_only,
         ),
     )
 

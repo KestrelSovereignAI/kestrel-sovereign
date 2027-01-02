@@ -2225,6 +2225,38 @@ def settlement_health_app(monkeypatch):
     return app, fleet
 
 
+@pytest.mark.parametrize("caller", ["fleet", "jwt", "host", "other"])
+def test_abandoned_email_references_require_agent_operator(settlement_health_app, caller):
+    app, fleet = settlement_health_app
+
+    class AbandonmentDispatcher(type(fleet["mail"].dispatcher)):
+        async def email_delivery_disposition_summary(self, *, include_references=False, diagnostic_event_id=None):
+            summary = {"failed_email_delivery_count": 1, "abandoned_email_delivery_count": 1}
+            if include_references:
+                summary["failed_email_deliveries"] = [{"message_reference": "private-failed-reference"}]
+                summary["abandoned_email_deliveries"] = [{"message_reference": "private-abandon-reference"}]
+            return summary
+
+    fleet["mail"].dispatcher = AbandonmentDispatcher("mail")
+    path = "/health/detailed" if caller == "fleet" else "/api/agents/mail/health/detailed"
+    headers = (
+        {"Authorization": "Bearer fixture-jwt"} if caller == "jwt"
+        else {"X-API-Key": "fixture-other-key" if caller == "other" else "fixture-host-key"}
+    )
+    with TestClient(app) as client:
+        response = client.get(path, headers=headers)
+    if caller == "other":
+        assert response.status_code in (401, 403)
+    else:
+        assert response.status_code == 200
+        report = response.json() if caller != "fleet" else response.json()["agents"]["mail"]
+        [audit] = [check for check in report["checks"] if check["name"] == "signal_audit_log"]
+        assert audit["details"]["abandoned_email_delivery_count"] == 1
+        assert audit["details"]["failed_email_delivery_count"] == 1
+    assert ("private-abandon-reference" in response.text) is (caller == "host")
+    assert ("private-failed-reference" in response.text) is (caller == "host")
+
+
 @pytest.mark.parametrize("auth", ["jwt", "oauth", "host-key"])
 def test_fleet_health_shows_legacy_settlement_counts_only(settlement_health_app, auth):
     app, fleet = settlement_health_app

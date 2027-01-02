@@ -210,6 +210,101 @@ async def _wait_for_email_gate_to_reopen(proxy):
             await asyncio.sleep(0.01)
 
 
+@pytest.mark.parametrize("case", ["failed-blocks", "abandon-switches", "abandoned-replay", "operator-only"])
+async def test_email_abandonment_is_an_explicit_privacy_exit(
+    cursor_email_channel, native_tool_effect_agent, monkeypatch, case,
+):
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+    from kestrel_sovereign.auth import CallerContext
+    from kestrel_sovereign.endpoints.agent import set_privacy_mode
+    from kestrel_sovereign.features.health.checks import check_operator_signal_audit_log, check_signal_audit_log
+
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, dispatcher):
+        first = proxy._client
+        key = "email:abandon@private.example"
+        calls = AsyncMock()
+        proxy.agent.process_input = calls
+        assert (await proxy._route_validated_inbound(
+            first.message(key), cursor_owned_protocol=True,
+        )).durably_admitted
+        [delivery] = await dispatcher.list_durable_deliveries()
+        await backend.execute(
+            "UPDATE durable_signal_deliveries SET status = 'failed' WHERE event_id = ?",
+            (delivery.event.event_id,),
+        )
+        agent = await native_tool_effect_agent(did="did:test:email-abandon")
+        agent.dispatcher = dispatcher
+        agent.features[proxy.name] = proxy
+        monkeypatch.setattr(
+            type(proxy.agent), "privacy_config",
+            property(lambda _: get_privacy_preset(agent.privacy_mode.value)), raising=False,
+        )
+
+        def request(*, abandon=False, operator=True, scoped=True):
+            caller = CallerContext.sovereign() if operator else CallerContext.authenticated("viewer")
+            payload = {"mode": "isolated"}
+            if abandon:
+                payload["abandon_failed_email_event"] = delivery.event.event_id
+            return SimpleNamespace(
+                state=SimpleNamespace(caller=caller, agent=agent if scoped else None),
+                app=SimpleNamespace(state=SimpleNamespace(agent_manager=object(), agent=agent)),
+                json=AsyncMock(return_value=payload),
+            )
+
+        if case == "operator-only":
+            for denied in (request(abandon=True, operator=False), request(abandon=True, scoped=False)):
+                with pytest.raises(HTTPException) as rejected:
+                    await set_privacy_mode(denied)
+                assert rejected.value.status_code == 403
+            assert await backend.fetch_val("SELECT status FROM durable_signal_deliveries") == "failed"
+            return
+
+        with pytest.raises(HTTPException) as blocked:
+            await set_privacy_mode(request())
+        assert blocked.value.status_code == 409
+        assert agent.privacy_mode.value == "normal"
+        assert proxy._client is first
+        assert not first.ack_attempts
+        if case == "failed-blocks":
+            return
+
+        result = await set_privacy_mode(request(abandon=True))
+        assert result["success"] and result["mode"] == "isolated"
+        assert result["abandoned_email_event"] == delivery.event.event_id
+        assert proxy._client is not first
+        assert await backend.fetch_val("SELECT status FROM durable_signal_deliveries") == "abandoned"
+        summary = await check_signal_audit_log(proxy.agent)
+        detail = await check_operator_signal_audit_log(proxy.agent, settlements_only=True)
+        assert summary["details"]["abandoned_email_delivery_count"] == 1
+        assert delivery.event.event_id not in str(summary)
+        assert detail["details"]["abandoned_email_deliveries"] == [
+            {"message_reference": delivery.event.event_id},
+        ]
+        assert key not in str(detail) and "Synthetic inbox notice" not in str(detail)
+        if case == "abandoned-replay":
+            legacy = await proxy._route_inbound(first.message(key))
+            assert legacy.disposition.value == "abandoned"
+            assert not legacy.durably_admitted
+            replacement = proxy._client
+            result = await set_privacy_mode(SimpleNamespace(
+                state=request().state, app=request().app, json=AsyncMock(return_value={"mode": "normal"}),
+            ))
+            assert result["success"]
+            cursor = proxy._client
+            assert cursor is not replacement
+            replay = await proxy._route_validated_inbound(first.message(key), cursor_owned_protocol=True)
+            assert replay.disposition.value == "abandoned"
+            assert not replay.durably_admitted
+            await cursor.emit(key)
+            await _settle_email_ingress(proxy)
+            assert cursor.retry_attempts == [key]
+            assert not cursor.ack_attempts and cursor.pending == {key}
+        assert await backend.fetch_val("SELECT COUNT(*) FROM durable_signal_events") == 1
+        calls.assert_awaited_once()
+
+
 @pytest.mark.timeout(8)
 async def test_legacy_commit_wait_is_bounded_outside_traffic_gate(cursor_email_channel, monkeypatch, tmp_path):
     from kestrel_sovereign.features.channels import feature

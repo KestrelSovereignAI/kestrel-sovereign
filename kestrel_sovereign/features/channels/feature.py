@@ -41,6 +41,7 @@ from kestrel_sovereign.security.encryption import (
     get_fernet,
 )
 from kestrel_sovereign.signals import DurableAdmissionDisposition
+from kestrel_sovereign.signals.durable import ABANDONED
 from kestrel_sovereign.storage.timestamps import utc_timestamp_parameter
 from kestrel_sovereign.signals.sources.channels import (
     DURABLE_COGNITION_CONSUMER_ID,
@@ -132,6 +133,7 @@ class InboundAdmissionDisposition(str, Enum):
     LEGACY_ROUTED = "legacy_routed"
     REJECTED = "rejected"
     UNBOUND_LEGACY = "unbound_legacy"
+    ABANDONED = "abandoned"
 
 
 @dataclass(frozen=True)
@@ -1169,10 +1171,12 @@ class ChannelFeature(Feature):
         dispatcher = getattr(self.agent, "dispatcher", None)
         if not email_cursor and binding is not None and dispatcher is not None:
             source_id, prior_ids = email_cursor_event_ids(message.agent_id, binding, message.id)
-            if (
-                await dispatcher.get_legacy_email_settlement_event_id(source_id) is not None
-                or await dispatcher.get_email_delivery_for_source_events((source_id, *prior_ids)) is not None
-            ):
+            if await dispatcher.get_legacy_email_settlement_event_id(source_id) is not None:
+                return InboundAdmission(InboundAdmissionDisposition.LEGACY_ROUTED)
+            receipt = await dispatcher.get_email_delivery_for_source_events((source_id, *prior_ids))
+            if receipt is not None:
+                if receipt.status == ABANDONED:
+                    return InboundAdmission(InboundAdmissionDisposition.ABANDONED)
                 # An earlier NORMAL delivery owns the notice across the switch.
                 # The unnegotiated producer has no receipt callback.
                 return InboundAdmission(InboundAdmissionDisposition.LEGACY_ROUTED)
@@ -1278,6 +1282,8 @@ class ChannelFeature(Feature):
                         )
                     elif email_cursor:
                         receipt = await wait_for_durable_admission()
+                        if receipt.disposition is DurableAdmissionDisposition.ABANDONED:
+                            return InboundAdmission(InboundAdmissionDisposition.ABANDONED)
                         if receipt.disposition is DurableAdmissionDisposition.UNBOUND_LEGACY:
                             return InboundAdmission(InboundAdmissionDisposition.UNBOUND_LEGACY)
                         if receipt.disposition is DurableAdmissionDisposition.HELD:
@@ -1308,6 +1314,8 @@ class ChannelFeature(Feature):
                                     return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
                                 if delivery.status in {"acknowledged", "terminal_ackable"}:
                                     return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
+                                if delivery.status == ABANDONED:
+                                    return InboundAdmission(InboundAdmissionDisposition.ABANDONED)
                                 if delivery.status == "failed":
                                     return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
                                 await asyncio.sleep(0.05)

@@ -53,12 +53,13 @@ LEASED = "leased"
 RETRY = "retry"
 ACKNOWLEDGED = "acknowledged"
 FAILED = "failed"
+ABANDONED = "abandoned"
 # A validation/cycle refusal has no effects to retry, but an ACK-bearing
 # provider can redeliver it when its provider-side ACK was lost.  Keep that
 # fact distinct from a normal terminal worker failure: only this state is a
 # durable, idempotent receipt for a redelivery.
 TERMINAL_ACKABLE = "terminal_ackable"
-_TERMINAL_STATUSES = frozenset({ACKNOWLEDGED, FAILED, TERMINAL_ACKABLE})
+_TERMINAL_STATUSES = frozenset({ACKNOWLEDGED, FAILED, TERMINAL_ACKABLE, ABANDONED})
 _CLAIMABLE_STATUSES = frozenset({PENDING, RETRY})
 _VERIFIED_LEGACY_EMAIL = "verified_legacy_settlement"
 _UNVERIFIED_LEGACY_EMAIL = "unverified_legacy_settlement"
@@ -3665,7 +3666,7 @@ class DurableSignalStore(UnifiedStoreBase):
                     lease_expires_at = NULL, next_attempt_at = NULL,
                     last_error = ?, terminal_at = ?, updated_at = ?
                 WHERE agent_id = ? AND consumer_id = ?
-                  AND status NOT IN ('{ACKNOWLEDGED}', '{FAILED}', '{TERMINAL_ACKABLE}')
+                  AND status NOT IN ('{ACKNOWLEDGED}', '{FAILED}', '{TERMINAL_ACKABLE}', '{ABANDONED}')
                 """,
                 (
                     FAILED,
@@ -5751,10 +5752,63 @@ class DurableSignalStore(UnifiedStoreBase):
         return bool(await self._backend.fetch_val(
             f"SELECT 1 FROM {self.DELIVERIES} d JOIN {self.EVENTS} e ON e.event_id = d.event_id "
             "WHERE d.agent_id = ? AND d.consumer_id = ? AND e.source = 'channel.message' "
-            "AND e.source_event_id LIKE ? AND d.status NOT IN (?, ?) LIMIT 1",
+            "AND e.source_event_id LIKE ? AND d.status NOT IN (?, ?, ?) LIMIT 1",
             (agent_id, consumer_id, EMAIL_CURSOR_EVENT_PREFIX + "%",
-             ACKNOWLEDGED, TERMINAL_ACKABLE),
+             ACKNOWLEDGED, TERMINAL_ACKABLE, ABANDONED),
         ))
+
+    async def abandon_failed_email_delivery(self, *, agent_id: str, consumer_id: str, event_id: str) -> bool:
+        """Retain an explicit terminal refusal for an exact failed email event."""
+        from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX
+
+        now = self.to_timestamp_param(self.now_utc())
+        scope = (
+            "agent_id = ? AND consumer_id = ? AND event_id = ? AND EXISTS ("
+            f"SELECT 1 FROM {self.EVENTS} WHERE event_id = ? AND agent_id = ? "
+            "AND source = 'channel.message' AND source_event_id LIKE ?)"
+        )
+        args = (agent_id, consumer_id, event_id, event_id, agent_id, EMAIL_CURSOR_EVENT_PREFIX + "%")
+        changed = await self._backend.execute(
+            f"UPDATE {self.DELIVERIES} SET status = ?, acknowledged_at = NULL, terminal_at = ?, updated_at = ? "
+            f"WHERE {scope} AND status = ?",
+            (ABANDONED, now, now, *args, FAILED),
+        )
+        if changed:
+            return True
+        return bool(await self._backend.fetch_val(
+            f"SELECT 1 FROM {self.DELIVERIES} WHERE {scope} AND status = ?", (*args, ABANDONED),
+        ))
+
+    async def email_delivery_disposition_summary(
+        self, *, agent_id: str, consumer_id: str, include_references: bool, diagnostic_event_id: str | None = None,
+    ) -> dict[str, Any]:
+        from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX
+
+        scope = (
+            f"FROM {self.DELIVERIES} d JOIN {self.EVENTS} e ON e.event_id = d.event_id AND e.agent_id = d.agent_id "
+            "WHERE d.agent_id = ? AND d.consumer_id = ? AND e.source = 'channel.message' "
+            "AND e.source_event_id LIKE ?"
+        )
+        args = (agent_id, consumer_id, EMAIL_CURSOR_EVENT_PREFIX + "%")
+        rows = await self._backend.fetch_all(
+            f"SELECT d.status, COUNT(*), MAX(CASE WHEN d.event_id = ? THEN 1 ELSE 0 END) "
+            f"{scope} AND d.status IN (?, ?) GROUP BY d.status",
+            (diagnostic_event_id, *args, FAILED, ABANDONED),
+        )
+        summary: dict[str, Any] = {}
+        for status, count, diagnostic_matches in rows:
+            summary[f"{status}_email_delivery_count"] = count
+            if diagnostic_matches:
+                summary["private_diagnostic_event"] = True
+            if include_references:
+                references = await self._backend.fetch_all(
+                    f"SELECT d.event_id {scope} AND d.status = ? ORDER BY d.updated_at DESC, d.event_id LIMIT 20",
+                    (*args, status),
+                )
+                summary[f"{status}_email_deliveries"] = [
+                    {"message_reference": event_id} for (event_id,) in references
+                ]
+        return summary
 
     async def list_deliveries(
         self,
@@ -5907,7 +5961,7 @@ class DurableSignalStore(UnifiedStoreBase):
         where.append(
             f"NOT EXISTS (SELECT 1 FROM {self.DELIVERIES} d "
             "WHERE d.event_id = e.event_id "
-            f"AND d.status NOT IN ('{ACKNOWLEDGED}', '{FAILED}', '{TERMINAL_ACKABLE}'))"
+            f"AND d.status NOT IN ('{ACKNOWLEDGED}', '{FAILED}', '{TERMINAL_ACKABLE}', '{ABANDONED}'))"
         )
         bound = ""
         if limit is not None:
@@ -6789,6 +6843,7 @@ class DurableSignalStore(UnifiedStoreBase):
 
 
 __all__ = [
+    "ABANDONED",
     "ACKNOWLEDGED",
     "FAILED",
     "INITIAL_RESERVED",

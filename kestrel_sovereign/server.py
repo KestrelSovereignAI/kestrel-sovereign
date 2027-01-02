@@ -6065,10 +6065,10 @@ def _agent_release_health_check(manager) -> dict | None:
 
 async def _agent_detailed_health(agent) -> dict:
     """Detailed health for one agent, including any refused contributions."""
-    from kestrel_sovereign.features.health.checks import without_legacy_settlement_references
+    from kestrel_sovereign.features.health.checks import without_email_delivery_references
 
     result = _with_contribution_rejections(
-        agent, without_legacy_settlement_references(await _agent_health_result(agent))
+        agent, without_email_delivery_references(await _agent_health_result(agent))
     )
     owner_status = _distributed_invocation_owner_status(agent)
     # Fences that cancelled work are counted apart from fences of an idle
@@ -6219,7 +6219,9 @@ async def health_detailed(request: Request):
     requires an API key, JWT, or OAuth session before this handler runs.
     """
     from kestrel_sovereign.endpoints.agent_helpers import caller_is_sovereign, get_caller
-    from kestrel_sovereign.features.health.checks import check_operator_signal_audit_log, derive_overall_status
+    from kestrel_sovereign.features.health.checks import (
+        check_operator_signal_audit_log, derive_overall_status, has_email_audit_counts,
+    )
 
     scoped_agent = getattr(request.state, "agent", None)
     agent = scoped_agent or getattr(request.app.state, "agent", None)
@@ -6320,12 +6322,9 @@ async def health_detailed(request: Request):
             if caller_is_sovereign(request) and (manager is None or scoped_agent is agent):
                 checks = result.get("checks", [])
                 for index, check in enumerate(checks):
-                    if (
-                        check.get("name") == "signal_audit_log"
-                        and (check.get("details") or {}).get("unverified_legacy_settlement_count")
-                    ):
+                    if has_email_audit_counts(check):
                         audit = await check_operator_signal_audit_log(agent)
-                        if (audit.get("details") or {}).get("unverified_legacy_settlements"):
+                        if has_email_audit_counts(audit):
                             result["checks"] = [*checks[:index], audit, *checks[index + 1:]]
                         break
         if scheduler_unavailable:

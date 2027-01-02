@@ -145,6 +145,7 @@ from kestrel_sovereign.signals.constitution_metrics import (
 from kestrel_sovereign.signals.correlation import durable_correlation_values
 from kestrel_sovereign.signals.delivery import detached_from_enclosing_turn
 from kestrel_sovereign.signals.durable import (
+    ABANDONED,
     ACKNOWLEDGED,
     EXPIRED_INITIAL_HANDOFF_ERROR,
     FAILED,
@@ -262,6 +263,7 @@ class DurableAdmissionDisposition(str, Enum):
     # so an external cursor still stays put; but re-admitting the same source
     # event cannot change it, so it must not read as a retryable NOT_ADMITTED.
     DELIVERY_FAILED = "delivery_failed"
+    ABANDONED = "abandoned"
     UNBOUND_LEGACY = "unbound_legacy"
     NOT_ADMITTED = "not_admitted"
 
@@ -2660,6 +2662,25 @@ class SignalDispatcher:
                 agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
             )
 
+    async def abandon_failed_email_delivery(self, event_id: str) -> bool:
+        async with self._admit_durable_operation():
+            await self.initialize_durable_delivery()
+            async with optional_durable_persistence_gate(_resolve_durable_persistence_gate(self._agent)):
+                return await self._durable_store.abandon_failed_email_delivery(
+                    agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID, event_id=event_id,
+                )
+
+    async def email_delivery_disposition_summary(
+        self, *, include_references: bool = False, diagnostic_event_id: str | None = None,
+    ) -> dict[str, Any]:
+        async with self._admit_durable_operation():
+            if not self._durable_initialized:
+                return {}
+            return await self._durable_store.email_delivery_disposition_summary(
+                agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+                include_references=include_references, diagnostic_event_id=diagnostic_event_id,
+            )
+
     async def get_legacy_email_settlement_event_id(self, scoped_key: str) -> str | None:
         async with self._admit_durable_operation():
             await self.initialize_durable_delivery()
@@ -4870,16 +4891,21 @@ class SignalDispatcher:
 
     def _email_replay_result(self, signal, start, receipt: DurableDeliveryReceipt, admission):
         """Resolve a replay from the stored delivery without routing input."""
-        settled = receipt.status in {ACKNOWLEDGED, TERMINAL_ACKABLE}
+        if receipt.status == ABANDONED:
+            disposition = DurableAdmissionDisposition.ABANDONED
+            reason = "Email delivery explicitly abandoned"
+        elif receipt.status in {ACKNOWLEDGED, TERMINAL_ACKABLE}:
+            disposition = DurableAdmissionDisposition.TERMINAL
+            reason = "Email delivery already settled"
+        else:
+            disposition = DurableAdmissionDisposition.DUPLICATE
+            reason = "Email delivery still pending"
         if admission is not None and not admission.done():
             admission.set_result(DurableAdmissionResult(
-                DurableAdmissionDisposition.TERMINAL if settled else DurableAdmissionDisposition.DUPLICATE,
-                signal.id,
-                event_id=receipt.event_id,
+                disposition, signal.id, event_id=receipt.event_id,
             ))
         return self._failure_result(
-            signal, start, status=Status.COALESCED,
-            error="Email delivery already settled" if settled else "Email delivery still pending",
+            signal, start, status=Status.COALESCED, error=reason,
         )
 
     # ------------------------------------------------------------------
