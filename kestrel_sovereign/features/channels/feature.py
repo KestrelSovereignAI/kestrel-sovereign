@@ -743,12 +743,9 @@ class ChannelFeature(Feature):
             meta["enc"] = True
             meta["key_version"] = CHANNEL_KEY_VERSION
 
+        scoped_email = message.channel_type == "email" and message.id.startswith(EMAIL_CURSOR_EVENT_PREFIX)
+        conflict_clause = " ON CONFLICT (agent_id, id) DO NOTHING" if scoped_email else ""
         try:
-            conflict_clause = (
-                " ON CONFLICT (agent_id, id) DO NOTHING"
-                if message.channel_type == "email" and message.id.startswith(EMAIL_CURSOR_EVENT_PREFIX)
-                else ""
-            )
             await self._db.execute(
                 """INSERT INTO channel_messages
                    (id, agent_id, channel_type, direction, sender,
@@ -768,9 +765,45 @@ class ChannelFeature(Feature):
                 ),
             )
         except Exception as exc:
-            if is_execution_control_error(exc):
+            if is_execution_control_error(exc) or (
+                scoped_email and message.direction == MessageDirection.INBOUND
+            ):
                 raise
             logger.error("Failed to log channel message: %s", exc)
+
+    @staticmethod
+    async def _retained_email_history(
+        dispatcher: Any, event_id: str, scoped_ids: tuple[str, ...],
+    ) -> ChannelMessage | None:
+        """Use the admitted envelope to repair history for a scoped replay."""
+        delivery = await dispatcher.get_durable_delivery_for_event(
+            consumer_id=DURABLE_COGNITION_CONSUMER_ID, event_id=event_id,
+        )
+        if delivery is None:
+            # Legacy settlement receipts do not name a scoped delivery.
+            return None
+        event = delivery.event
+        payload = event.payload
+        if (
+            event.source_event_id not in scoped_ids
+            or event.dedupe_key != event.source_event_id
+            or event.source != "channel.message"
+            or type(payload) is not dict
+            or payload.get("channel_type") != "email"
+            or not all(isinstance(payload.get(key), str) for key in ("sender", "recipient", "content"))
+        ):
+            return None
+        return ChannelMessage(
+            id=event.source_event_id,
+            agent_id=event.agent_id,
+            channel_type="email",
+            direction=MessageDirection.INBOUND,
+            sender=payload["sender"],
+            recipient=payload["recipient"],
+            content=payload["content"],
+            metadata=payload.get("metadata") or {},
+            timestamp=event.arrived_at,
+        )
 
     async def _log_outbound(
         self,
@@ -1155,7 +1188,7 @@ class ChannelFeature(Feature):
             # must never be able to target an email binding's receipt.
             return InboundAdmission(InboundAdmissionDisposition.REJECTED)
 
-        async def log_received() -> None:
+        async def log_received(history_message: ChannelMessage) -> None:
             if admission_fence is None:
                 await self._log_message(history_message, status="received")
             else:
@@ -1169,9 +1202,9 @@ class ChannelFeature(Feature):
             if message.channel_type == "email":
                 gate = _resolve_durable_persistence_gate(self.agent)
                 async with optional_durable_persistence_gate(gate):
-                    await log_received()
+                    await log_received(history_message)
             else:
-                await log_received()
+                await log_received(history_message)
 
         durable_admission = False
         durable_cognition_attempted = False
@@ -1253,12 +1286,18 @@ class ChannelFeature(Feature):
                             # Validation and cycle refusal alone are not a
                             # recorded disposition for an email checkpoint.
                             return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
+                        gate = _resolve_durable_persistence_gate(self.agent)
+                        async with optional_durable_persistence_gate(gate):
+                            if receipt.disposition is DurableAdmissionDisposition.COMMITTED:
+                                await log_received(history_message)
+                            elif not self._persistent_content_hidden():
+                                retained_history = await self._retained_email_history(
+                                    dispatcher, receipt.event_id, (source_event_id, *prior_email_ids),
+                                )
+                                if retained_history is not None:
+                                    await log_received(retained_history)
                         if receipt.disposition is DurableAdmissionDisposition.TERMINAL:
                             return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
-                        if receipt.disposition is DurableAdmissionDisposition.COMMITTED:
-                            gate = _resolve_durable_persistence_gate(self.agent)
-                            async with optional_durable_persistence_gate(gate):
-                                await log_received()
 
                         async def finish_delivery() -> InboundAdmission:
                             while True:
@@ -1350,10 +1389,13 @@ class ChannelFeature(Feature):
             except Exception as error:
                 if is_execution_control_error(error):
                     raise
-                logger.exception(
-                    "Failed to durably admit channel.message signal for message id=%s",
-                    source_event_id,
-                )
+                if email_cursor:
+                    logger.warning("Could not complete durable email ingress for event %s", source_event_id)
+                else:
+                    logger.exception(
+                        "Failed to durably admit channel.message signal for message id=%s",
+                        source_event_id,
+                    )
 
         if durable_admission:
             return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)

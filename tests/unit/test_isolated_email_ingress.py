@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import json
 import os
 import shutil
 import sys
@@ -1007,3 +1008,53 @@ async def test_privacy_confirmation_returns_its_snapshot_during_a_later_transiti
         assert result["mode"] == "isolated"
         assert not result["allows_cloud_llm"]
         assert "isolated" in result["message"].lower()
+
+
+async def test_email_replay_repairs_missing_history_from_original_event(
+    cursor_email_channel, monkeypatch,
+):
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, dispatcher):
+        channel = proxy.agent.features["ChannelFeature"]
+        turn = AsyncMock()
+        proxy.agent.process_input = turn
+        key = "email:history-interrupted"
+        with monkeypatch.context() as crash:
+            crash.setattr(channel, "_log_message", AsyncMock())
+            client = proxy._client
+            client.lost_ack = True
+            await client.emit(key)
+            await _settle_email_ingress(proxy)
+        [original] = await dispatcher.list_durable_deliveries()
+        assert original.status == "acknowledged"
+        assert not await backend.fetch_all("SELECT id FROM channel_messages")
+
+        await proxy.shutdown()
+        await proxy.initialize()
+        replacement = proxy._client
+        replay = {**replacement.message(key), "content": "Changed replay content"}
+        monkeypatch.setattr(replacement, "message", lambda _key: replay)
+        await backend.execute(
+            "CREATE TRIGGER fail_history BEFORE INSERT ON channel_messages "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic history failure'); END"
+        )
+        await replacement.emit(key)
+        await _settle_email_ingress(proxy)
+        assert not replacement.ack_attempts
+        assert replacement.retry_attempts == [key]
+        await backend.execute("DROP TRIGGER fail_history")
+        for _ in range(2):
+            await replacement.emit(key)
+            await _settle_email_ingress(proxy)
+
+        assert replacement.checkpointed == [key, key]
+        assert len(await dispatcher.list_durable_deliveries()) == 1
+        turn.assert_awaited_once()
+        rows = await backend.fetch_all(
+            "SELECT id, content, metadata FROM channel_messages"
+        )
+        assert len(rows) == 1
+        [(row_id, content, metadata)] = rows
+        assert row_id == original.event.source_event_id
+        assert channel._decrypt_content(content, json.loads(metadata) if metadata else None) == (
+            "Synthetic inbox notice"
+        )
