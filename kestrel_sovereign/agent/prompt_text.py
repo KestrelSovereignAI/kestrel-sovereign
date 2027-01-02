@@ -46,11 +46,9 @@ def error_line(error: Any, max_len: int) -> str:
     :func:`inert_text` alone would only flatten that onto the line. Taking
     the first line drops the caret snippet.
 
-    The first line is not free of the file's text in every case. The safe
-    loader's constructor errors name the value they rejected in their first
-    line (a bad ``!!int`` quotes the literal; an unknown tag quotes the tag),
-    so up to ``max_len`` characters of the file can still appear here, made
-    inert. Quoting only the error's type and position is tracked in #4422.
+    A parser can name the rejected value on its first line. The strategy
+    readers supply a fixed diagnostic or the exception type and optional
+    problem position before this formatting step (#4422).
     """
     lines = str(error or "").strip().splitlines()
     return inert_text(lines[0] if lines else "", max_len, mark_truncation=True)

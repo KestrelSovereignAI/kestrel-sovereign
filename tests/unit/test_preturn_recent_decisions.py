@@ -694,28 +694,71 @@ async def test_an_unreadable_strategy_file_is_reported_not_hidden(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_strategy_file_is_reported_without_its_text(tmp_path):
-    """PyYAML's error quotes the line it failed on, under a caret, after its
-    first line. Flattened onto one line, that put the file's own text in
-    the always-on block (#4418 review); only the first line is shown."""
-    feature = await _feature(tmp_path, [_decision("fine at boot")])
-    (tmp_path / "STRATEGY.yaml").write_text(
-        "decisions:\n  - decision: SECRET_PLAN_TEXT keep: going\n",
-        encoding="utf-8",
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("!!int SAMPLE_TEXT", "ValueError"),
+        ("!SAMPLE_TEXT ignored", "ConstructorError at line 2, column 15"),
+        ("!!bool SAMPLE_TEXT", "KeyError"),
+        ("!!binary SAMPLE_TEXT", "ConstructorError at line 2, column 15"),
+        ("SAMPLE_TEXT keep: going", "ScannerError at line 2, column 31"),
+    ],
+)
+async def test_strategy_read_errors_in_both_prompts_are_structural(
+    tmp_path, value, expected
+):
+    """Constructor messages can quote data even before the first newline."""
+    path = tmp_path / "STRATEGY.yaml"
+    path.write_text(f"decisions:\n  - decision: {value}\n", encoding="utf-8")
+    feature = StrategicMemoryFeature(
+        SimpleNamespace(agent_id="did:test:prompt-errors", agent_data_dir=str(tmp_path))
     )
+    await feature.initialize()
 
-    block = await build_operational_state_block(_agent_with(feature))
+    bootstrap = feature.decision_index(6000)
+    preturn = await build_operational_state_block(_agent_with(feature))
+    for name, prompt in (("decision index", bootstrap), ("recent decisions", preturn)):
+        assert prompt and expected in prompt, (name, prompt)
+        assert "sampletext" not in prompt.lower().replace("_", ""), name
+        assert str(tmp_path) not in prompt, name
+    assert "Decision index unavailable" in bootstrap
+    assert "could not be read at turn start" in preturn
 
-    assert block is not None
-    assert "could not be read at turn start" in block
-    assert "mapping values are not allowed here" in block
-    assert "SECRET_PLAN_TEXT" not in block
+
+@pytest.mark.asyncio
+async def test_strategy_root_shape_is_actionable_without_the_value(tmp_path):
+    path = tmp_path / "STRATEGY.yaml"
+    path.write_text("- PRIVATEVALUE\n", encoding="utf-8")
+    feature = StrategicMemoryFeature(
+        SimpleNamespace(agent_id="did:test:shape", agent_data_dir=str(tmp_path))
+    )
+    await feature.initialize()
+    for prompt in (
+        feature.decision_index(6000),
+        await build_operational_state_block(_agent_with(feature)),
+    ):
+        assert "expected a mapping, got list" in prompt
+        assert "PRIVATEVALUE" not in prompt
+        assert str(tmp_path) not in prompt
+
+
+@pytest.mark.asyncio
+async def test_turn_read_os_error_omits_the_path(tmp_path):
+    feature = await _feature(tmp_path, [_decision("fine at boot")])
+    path = tmp_path / "STRATEGY.yaml"
+    path.unlink()
+    path.mkdir()
+    prompt = await build_operational_state_block(_agent_with(feature))
+    assert "IsADirectoryError" in prompt
+    assert str(tmp_path) not in prompt
+    assert "fine at boot" not in prompt
 
 
 def test_a_read_error_is_rendered_as_its_first_line_only():
-    """The error above names the file by its full path, so under a long
-    temporary directory the 200-character cap alone can cut the quoted line
-    off. Rendered directly, the rule is pinned whatever the path."""
+    """Exercise the line bound directly with a short synthetic path.
+
+    The strategy readers remove file text before this renderer runs.
+    """
     error = (
         "/a/STRATEGY.yaml could not be parsed as YAML: mapping values are not "
         'allowed here\n  in "<unicode string>", line 2, column 25:\n'
