@@ -6367,9 +6367,12 @@ class SignalDispatcher:
         except asyncio.CancelledError as error:
             if routing_task is None and routing_admission.task is not None:
                 from kestrel_sovereign._async_ownership import await_owned_task
-                routing_task = routing_admission.task
-                outcome = await await_owned_task(routing_task)
+                outcome = await await_owned_task(routing_admission.task)
                 error = execution_observation_error(error, outcome.error, outcome.cancellation)
+                # Publication failed and the original task has finished.
+                # Let the enclosing claim owner settle its lease before
+                # propagating cancellation.
+                raise execution_observation_error(lease_loss_error, error)
             error = execution_observation_error(lease_loss_error, error)
             if is_tool_execution_terminal_error(error):
                 error = await self._settle_cognition_control(delivery, error, routing_task)
