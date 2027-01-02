@@ -75,28 +75,6 @@ def wire(provider, key=PRIVATE_KEY, *, recipient="mailbox@example.test"):
     }
 
 
-@pytest.mark.parametrize("privacy", ["ephemeral", "isolated", "deidentified"])
-@pytest.mark.parametrize("field", ["preview", "key"])
-async def test_private_cursor_receipt_retains_no_sender_content_or_raw_key(
-    receipt_rig, provider, privacy, field
-):
-    async with receipt_rig(privacy) as rig:
-        message = wire(provider)
-        assert (await rig.bind("MailboxA")._route_validated_inbound(
-            message, cursor_owned_protocol=True,
-        )).durably_admitted
-        if field == "preview":
-            rows = await rig.db.fetch_all("SELECT payload_redacted FROM signal_log")
-            assert rows
-            assert all(f"sender={message['sender']}" not in row[0] for row in rows)
-            assert all(PRIVATE_CONTENT not in row[0] for row in rows)
-        else:
-            [row] = await rig.db.fetch_all("SELECT source_event_id, dedupe_key FROM durable_signal_events")
-            assert PRIVATE_KEY not in repr(row)
-            logs = await rig.db.fetch_all("SELECT dedupe_key FROM signal_log")
-            assert PRIVATE_KEY not in repr(logs)
-
-
 @pytest.mark.parametrize("drop", ["validation", "cycle"])
 async def test_cursor_receipt_requires_persistence_for_pre_admission_drops(
     receipt_rig, provider, monkeypatch, drop
@@ -225,91 +203,28 @@ async def test_pending_unscoped_telegram_delivery_replays_exactly_once(receipt_r
         assert len(calls) == 1
 
 
-async def test_private_cursor_replay_uses_original_acknowledged_delivery(receipt_rig, provider):
-    async with receipt_rig("ephemeral") as rig:
-        message = wire(provider)
-        assert (await rig.bind("MailboxA")._route_validated_inbound(
-            message, cursor_owned_protocol=True,
-        )).durably_admitted
-        [original] = await rig.dispatcher.list_durable_deliveries()
-        assert original.status == "acknowledged"
-        assert (await rig.bind("MailboxA")._route_validated_inbound(
-            message, cursor_owned_protocol=True,
-        )).durably_admitted
-        [replayed] = await rig.dispatcher.list_durable_deliveries()
-        assert replayed.event.event_id == original.event.event_id
-
-
-async def test_email_receipt_waits_for_elided_delivery_after_privacy_changes(receipt_rig, monkeypatch):
-    async with receipt_rig("ephemeral") as rig:
-        finish = asyncio.Event()
-        switched = asyncio.Event()
-        enqueue = rig.dispatcher.enqueue_durable_cognition
-
-        async def process(_prompt):
-            await finish.wait()
-
-        async def switch_after_admission(*args, **kwargs):
-            handle = await enqueue(*args, **kwargs)
-            await handle.wait_for_durable_admission()
-            rig.agent.privacy_config = None
-            switched.set()
-            return handle
-
-        rig.agent.process_input = process
-        monkeypatch.setattr(rig.dispatcher, "enqueue_durable_cognition", switch_after_admission)
-        route = asyncio.create_task(rig.bind("MailboxA", "email")._route_validated_inbound(
-            wire("email"), cursor_owned_protocol=True,
-        ))
-        try:
-            await asyncio.wait_for(switched.wait(), 5)
-            assert not route.done()
-        finally:
-            finish.set()
-            result = await asyncio.wait_for(route, 5)
-        assert result.durably_admitted
-
-
-async def test_private_legacy_cursor_receipt_is_explicitly_refused(receipt_rig, provider, caplog):
-    async with receipt_rig("ephemeral") as rig:
-        message = wire(provider)
-        await rig.dispatcher.dispatch_signal(
-            build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did),
-            source_event_id=message["id"],
-        )
-        result = await rig.bind("MailboxA")._route_validated_inbound(
-            message, cursor_owned_protocol=True,
-        )
-        assert not result.durably_admitted
-        assert result.disposition.value == "unbound_legacy"
-        assert "Legacy channel notice has no verified producer binding" in caplog.text
-        assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
-
-
 RECEIPT_TRANSITIONS = [
-    pytest.param(first, replay, key_change, legacy, settled,
-                 id=f"{first}-{replay}-{key_change}-"
+    pytest.param(replay, key_change, legacy, settled,
+                 id=f"{replay}-{key_change}-"
                     f"{'legacy' if legacy else 'scoped'}-{'settled' if settled else 'pending'}")
-    for first in ("normal", "ephemeral", "isolated")
     for replay in ("normal", "ephemeral", "isolated")
     for legacy in (False, True)
     for key_change in ("stable-key", "disable-key", "enable-key", "enable-after-v1")
-    # A keyless volatile host cannot create its original integrity proof.
-    if key_change in {"stable-key", "disable-key"} or (
-        first == "normal" and (key_change == "enable-key" or not legacy)
-    )
+    if key_change != "enable-after-v1" or not legacy
     for settled in (False, True)
+    # An unsettled delivery can't cross a completed privacy switch.
+    if replay == "normal" or settled
 ]
 
 
-@pytest.mark.parametrize("first_mode,replay_mode,key_change,legacy,settled", RECEIPT_TRANSITIONS)
+@pytest.mark.parametrize("replay_mode,key_change,legacy,settled", RECEIPT_TRANSITIONS)
 async def test_email_receipt_transition_matrix(
-    receipt_rig, monkeypatch, first_mode, replay_mode, key_change, legacy, settled
+    receipt_rig, monkeypatch, replay_mode, key_change, legacy, settled
 ):
-    """Replay consults one immutable notice and never runs cognition twice."""
+    """A NORMAL notice has one owner across key changes, restart and privacy."""
     if key_change.startswith("enable"):
         monkeypatch.delenv("KESTREL_DATA_KEY", raising=False)
-    async with receipt_rig(first_mode) as rig:
+    async with receipt_rig("normal") as rig:
         calls = []
         started = asyncio.Event()
         finish = asyncio.Event()
@@ -330,8 +245,8 @@ async def test_email_receipt_transition_matrix(
             from kestrel_sovereign.features.channels import feature
 
             with monkeypatch.context() as original_scope:
-                current_ids = getattr(feature, "email_cursor_event_ids", None)
-                if key_change == "enable-after-v1" and current_ids is not None:
+                current_ids = feature.email_cursor_event_ids
+                if key_change == "enable-after-v1":
                     def old_keyless_id(*args):
                         _, (keyless,) = current_ids(*args)
                         return keyless, ()
@@ -348,8 +263,10 @@ async def test_email_receipt_transition_matrix(
                 await asyncio.wait_for(original, 5)
                 if not legacy:
                     async with asyncio.timeout(5):
-                        while await rig.db.fetch_val("SELECT status FROM durable_signal_deliveries") != "acknowledged":
-                            await asyncio.sleep(0.005)
+                        while await rig.db.fetch_val(
+                            "SELECT status FROM durable_signal_deliveries"
+                        ) != "acknowledged":
+                            await asyncio.sleep(0.01)
 
             rig.agent.privacy_config = get_privacy_preset(replay_mode)
             if key_change.startswith("enable"):
@@ -359,25 +276,18 @@ async def test_email_receipt_transition_matrix(
             replay = asyncio.create_task(rig.bind("MailboxA")._route_validated_inbound(
                 message, cursor_owned_protocol=True,
             ))
-            done, _ = await asyncio.wait({replay}, timeout=0.4)
+            done, _ = await asyncio.wait({replay}, timeout=0.15)
             pending_at_replay = not done
         finally:
             finish.set()
             await asyncio.wait_for(original, 5)
         result = await asyncio.wait_for(replay, 5)
-        async with asyncio.timeout(5):
-            while await rig.db.fetch_val(
-                "SELECT count(*) FROM durable_signal_deliveries WHERE status IN ('pending', 'leased', 'initial_reserved')"
-            ):
-                await asyncio.sleep(0.005)
         assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
         assert len(calls) == 1
-        assert not pending_at_replay, "receipt lookup waited for a running turn"
-        assert result.durably_admitted is (settled and not legacy)
+        assert pending_at_replay is (not settled and not legacy)
+        assert result.durably_admitted is not legacy
         if legacy:
             assert result.unbound_legacy
-        elif first_mode != "normal":
-            assert await rig.db.fetch_val("SELECT count(*) FROM channel_messages") == 0
 
 
 PRIVACY_PATHS = (
@@ -428,7 +338,7 @@ async def test_history_commit_serializes_with_privacy_transition(
 async def test_cognition_errors_cannot_persist_email_prompt(
     receipt_rig, channel_type, cursor
 ):
-    async with receipt_rig("ephemeral") as rig:
+    async with receipt_rig("normal") as rig:
         async def fail(prompt):
             assert PRIVATE_CONTENT in prompt
             raise RuntimeError(prompt)
@@ -445,9 +355,74 @@ async def test_cognition_errors_cannot_persist_email_prompt(
                 build_signal_for_channel_message(message, rig.agent.did), source_event_id=message.id,
             )
         audit = await rig.db.fetch_all("SELECT error FROM signal_log")
+        if cursor:
+            async with asyncio.timeout(5):
+                while not await rig.db.fetch_val("SELECT last_error FROM durable_signal_deliveries"):
+                    await asyncio.sleep(0.01)
         deliveries = await rig.db.fetch_all("SELECT last_error FROM durable_signal_deliveries")
         assert audit and (deliveries or not cursor)
         assert PRIVATE_CONTENT not in repr((audit, deliveries))
+
+
+async def test_anonymous_legacy_identity_refuses_payload_mismatch(receipt_rig, caplog):
+    async with receipt_rig("anonymous") as rig:
+        message = wire("email")
+        await rig.dispatcher.dispatch_signal(
+            build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did),
+            source_event_id=message["id"],
+        )
+        [row] = await rig.db.fetch_all("SELECT payload FROM durable_signal_events")
+        assert message["sender"] not in row[0]
+        rig.agent.privacy_config = get_privacy_preset("normal")
+        result = await rig.bind("MailboxA")._route_validated_inbound(
+            message, cursor_owned_protocol=True,
+        )
+        assert result.unbound_legacy
+        assert "cursor remains pending" in caplog.text
+        assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+
+
+@pytest.mark.parametrize("initial,target", [("normal", "isolated"), ("isolated", "normal")])
+async def test_privacy_switch_refuses_unsettled_email_delivery(
+    receipt_rig, native_tool_effect_agent, initial, target
+):
+    from kestrel_sovereign.privacy import PrivacyMode
+
+    async with receipt_rig("normal") as rig:
+        agent = await native_tool_effect_agent(did="did:test:email-switch")
+        agent._privacy_mode = PrivacyMode(initial)
+        agent.storage.set_privacy_mode(PrivacyMode(initial))
+        agent.privacy_agent.set_mode(PrivacyMode(initial))
+        agent.dispatcher = rig.dispatcher
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def process(_prompt):
+            started.set()
+            await release.wait()
+
+        rig.agent.process_input = process
+        route = asyncio.create_task(rig.bind("MailboxA")._route_validated_inbound(
+            wire("email"), cursor_owned_protocol=True,
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            result = await agent.set_privacy_mode_with_effects(PrivacyMode(target))
+            if result.requires_confirmation:
+                result = await agent.confirm_privacy_transition()
+            assert result.retryable_conflict
+            assert agent._privacy_mode is PrivacyMode(initial)
+        finally:
+            release.set()
+            await asyncio.wait_for(route, 5)
+        async with asyncio.timeout(5):
+            while await rig.db.fetch_val("SELECT status FROM durable_signal_deliveries") != "acknowledged":
+                await asyncio.sleep(0.01)
+        result = await agent.set_privacy_mode_with_effects(PrivacyMode(target))
+        if result.requires_confirmation:
+            result = await agent.confirm_privacy_transition()
+        assert result.applied
+        assert agent._privacy_mode is PrivacyMode(target)
 
 
 def test_content_bearing_signal_error_writers_use_one_projection():
@@ -532,24 +507,6 @@ async def test_control_terminal_channel_error_persists_metadata_only(receipt_rig
         reason = await rig.db.fetch_val("SELECT last_error FROM durable_signal_deliveries")
         assert reason.startswith("execution_control_unresolved")
         assert PRIVATE_CONTENT not in reason
-
-
-async def test_anonymous_legacy_identity_refuses_payload_mismatch(receipt_rig, caplog):
-    async with receipt_rig("anonymous") as rig:
-        message = wire("email")
-        await rig.dispatcher.dispatch_signal(
-            build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did),
-            source_event_id=message["id"],
-        )
-        [row] = await rig.db.fetch_all("SELECT payload FROM durable_signal_events")
-        assert message["sender"] not in row[0]
-        rig.agent.privacy_config = get_privacy_preset("normal")
-        result = await rig.bind("MailboxA")._route_validated_inbound(
-            message, cursor_owned_protocol=True,
-        )
-        assert result.unbound_legacy
-        assert "cursor remains pending" in caplog.text
-        assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
 
 
 @pytest.mark.parametrize("cognition_ran", [False, True], ids=["before-cognition", "after-cognition"])

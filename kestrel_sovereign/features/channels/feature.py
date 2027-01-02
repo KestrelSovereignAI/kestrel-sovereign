@@ -11,6 +11,7 @@ DB tables (created on initialize):
   channel_config    -- per-agent per-channel configuration
 """
 
+import asyncio
 import inspect
 import json
 import logging
@@ -117,6 +118,9 @@ def canonical_telegram_allowed_senders(value: object) -> list[str]:
     if type(value) is not list:
         return []
     return [sender for item in value if (sender := canonical_telegram_user_id(item))]
+
+
+EMAIL_SETTLEMENT_TIMEOUT_SECONDS = 5.0
 
 
 class InboundAdmissionDisposition(str, Enum):
@@ -1092,7 +1096,10 @@ class ChannelFeature(Feature):
         # The proxy sets this transient attribute after validating the child's
         # advertised acknowledgement contract. It is absent from serialization.
         cursor_owning = getattr(message, "_kestrel_cursor_owned_protocol", False) is True
-        email_cursor = cursor_owning and message.channel_type == "email"
+        binding = getattr(message, "_kestrel_email_binding", None)
+        email_cursor = cursor_owning and binding is not None
+        if cursor_owning and message.channel_type == "email" and binding is None:
+            return InboundAdmission(InboundAdmissionDisposition.REJECTED)
         canonical_sender = (
             canonical_telegram_user_id(message.sender) if is_telegram else None
         )
@@ -1126,12 +1133,22 @@ class ChannelFeature(Feature):
         # including a non-empty child-supplied value.
         message.agent_id = self._authoritative_agent_id
 
+        dispatcher = getattr(self.agent, "dispatcher", None)
+        if not email_cursor and binding is not None and dispatcher is not None:
+            source_id, prior_ids = email_cursor_event_ids(message.agent_id, binding, message.id)
+            delivery = await dispatcher.get_email_delivery_for_source_events((source_id, *prior_ids))
+            if delivery is not None:
+                # An earlier NORMAL delivery owns the notice across the switch.
+                # The unnegotiated producer has no receipt callback.
+                return InboundAdmission(InboundAdmissionDisposition.LEGACY_ROUTED)
+        if not email_cursor and message.channel_type == "email" and self._persistent_content_hidden():
+            logger.warning("Email uses legacy routing; its notification can be missed during restart")
+            await self.registry.route_message(message)
+            return InboundAdmission(InboundAdmissionDisposition.LEGACY_ROUTED)
+
         source_event_id = message.id
         history_message = message
         if email_cursor:
-            binding = getattr(message, "_kestrel_email_binding", None)
-            if binding is None:
-                return InboundAdmission(InboundAdmissionDisposition.REJECTED)
             source_event_id, prior_email_ids = email_cursor_event_ids(
                 message.agent_id, binding, message.id,
             )
@@ -1152,11 +1169,15 @@ class ChannelFeature(Feature):
                     await self._log_message(history_message, status="received")
 
         if not email_cursor:
-            await log_received()
+            if message.channel_type == "email":
+                gate = _resolve_durable_persistence_gate(self.agent)
+                async with optional_durable_persistence_gate(gate):
+                    await log_received()
+            else:
+                await log_received()
 
         durable_admission = False
         durable_cognition_attempted = False
-        dispatcher = getattr(self.agent, "dispatcher", None)
         if self._durable_cognition_registration_failed and cursor_owning:
             # A dispatcher that rejected the durable consumer contract is not
             # an older compatibility host. Falling back to ordinary enqueue
@@ -1234,31 +1255,35 @@ class ChannelFeature(Feature):
                             # Validation and cycle refusal alone are not a
                             # recorded disposition for an email checkpoint.
                             return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
-                        if not receipt.requires_terminal_delivery:
-                            if receipt.disposition is DurableAdmissionDisposition.COMMITTED:
-                                # Receipt-only replays cannot add raw input to
-                                # history. Serialize a new notice's privacy
-                                # check and commit against mode transitions.
-                                gate = _resolve_durable_persistence_gate(self.agent)
-                                async with optional_durable_persistence_gate(gate):
-                                    await log_received()
+                        if receipt.disposition is DurableAdmissionDisposition.TERMINAL:
                             return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
+                        if receipt.disposition is DurableAdmissionDisposition.COMMITTED:
+                            gate = _resolve_durable_persistence_gate(self.agent)
+                            async with optional_durable_persistence_gate(gate):
+                                await log_received()
 
                         async def finish_delivery() -> InboundAdmission:
-                            await handle.wait()
-                            delivery = await dispatcher.get_durable_delivery_for_event(
-                                consumer_id=DURABLE_COGNITION_CONSUMER_ID,
-                                event_id=receipt.event_id,
-                            )
-                            if getattr(delivery, "status", None) in {"acknowledged", "terminal_ackable"}:
-                                return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
-                            return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
+                            while True:
+                                delivery = await dispatcher.get_durable_delivery_for_event(
+                                    consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+                                    event_id=receipt.event_id,
+                                )
+                                status = getattr(delivery, "status", None)
+                                if status in {"acknowledged", "terminal_ackable"}:
+                                    return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
+                                if status in {None, "failed"}:
+                                    return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
+                                await asyncio.sleep(0.05)
 
                         if defer_email_completion:
                             return InboundAdmission(
                                 InboundAdmissionDisposition.RETRYABLE, finish_delivery,
                             )
-                        return await finish_delivery()
+                        try:
+                            async with asyncio.timeout(EMAIL_SETTLEMENT_TIMEOUT_SECONDS):
+                                return await finish_delivery()
+                        except TimeoutError:
+                            return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
                     if callable(wait_for_durable_admission) and requires_terminal:
                         # Privacy-elided durable rows intentionally retain
                         # only a marker plus a process-local handoff.  An

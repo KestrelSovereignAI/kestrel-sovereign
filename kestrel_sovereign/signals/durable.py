@@ -3637,7 +3637,6 @@ class DurableSignalStore(UnifiedStoreBase):
         transient_selector_payload: Any = _PERSISTED_PAYLOAD,
         initial_lease_owner: Optional[str] = None,
         integrity_binding: Optional[str] = None,
-        integrity_binding_factory: Optional[Callable[[], str]] = None,
         unbound_legacy_email: str | None = None,
         prior_email_event_ids: tuple[str, ...] = (),
         require_matching_dedupe_key: bool = False,
@@ -3703,16 +3702,6 @@ class DurableSignalStore(UnifiedStoreBase):
             or re.fullmatch(r"[0-9a-f]{64}", integrity_binding) is None
         ):
             raise ValueError("integrity_binding must be a SHA-256 hex digest")
-        if integrity_binding_factory is not None and (
-            integrity_binding is not None or not callable(integrity_binding_factory)
-        ):
-            raise ValueError("An integrity binding factory requires an unset binding")
-        if caller_identity is not None and type(caller_identity) is not str:
-            raise ValueError("caller_identity must be an opaque string when set")
-        if caller_identity is not None and caller_identity_factory is not None:
-            raise ValueError(
-                "caller_identity and caller_identity_factory are mutually exclusive"
-            )
         if caller_identity_factory is not None and not callable(caller_identity_factory):
             raise ValueError("caller_identity_factory must be callable when set")
         if ingress_attestation is not None and not isinstance(
@@ -3770,12 +3759,6 @@ class DurableSignalStore(UnifiedStoreBase):
                     # A v1 keyed locator cannot be resolved without its key.
                     # Refuse a new insert rather than risk processing it twice.
                     raise ValueError("Restore the data key to reconcile earlier email receipt identities")
-                if integrity_binding_factory is not None:
-                    integrity_binding = integrity_binding_factory()
-                    if type(integrity_binding) is not str or re.fullmatch(
-                        r"[0-9a-f]{64}", integrity_binding
-                    ) is None:
-                        raise ValueError("Integrity binding factory returned an invalid digest")
                 # The transaction may have waited behind the cross-instance
                 # handoff lock. Start persisted event timing only after that
                 # contention has cleared, never from method entry.
@@ -5622,6 +5605,17 @@ class DurableSignalStore(UnifiedStoreBase):
             "AND source_event_id = ? AND dedupe_key = ?",
             (agent_id, raw_key.strip(), f"email:{raw_key}"),
         )
+
+    async def has_unsettled_email_deliveries(self, *, agent_id: str, consumer_id: str) -> bool:
+        from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX
+
+        return bool(await self._backend.fetch_val(
+            f"SELECT 1 FROM {self.DELIVERIES} d JOIN {self.EVENTS} e ON e.event_id = d.event_id "
+            "WHERE d.agent_id = ? AND d.consumer_id = ? AND e.source = 'channel.message' "
+            "AND e.source_event_id LIKE ? AND d.status IN (?, ?, ?, ?) LIMIT 1",
+            (agent_id, consumer_id, EMAIL_CURSOR_EVENT_PREFIX + "%",
+             PENDING, INITIAL_RESERVED, LEASED, RETRY),
+        ))
 
     async def list_deliveries(
         self,

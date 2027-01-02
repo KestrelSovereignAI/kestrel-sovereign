@@ -5569,7 +5569,22 @@ class KestrelAgent(
         Note: Changing to a more restrictive mode does NOT delete existing data.
         """
         async with self.privacy_transition():
-            return await self._set_privacy_mode_with_effects_locked(mode)
+            previous_mode = self._privacy_mode
+            result = await self._set_privacy_mode_with_effects_locked(mode)
+        if result.applied:
+            await self._renegotiate_email_cursor_privacy(previous_mode)
+        return result
+
+    async def _renegotiate_email_cursor_privacy(self, previous_mode: PrivacyMode) -> None:
+        from kestrel_sovereign.features.isolated_runtime import ProxyFeature
+
+        if (previous_mode is PrivacyMode.NORMAL) == (self._privacy_mode is PrivacyMode.NORMAL):
+            return
+        # Reload can drain channel traffic whose admission takes the shared
+        # persistence gate. Renegotiate after releasing the exclusive gate.
+        for feature in tuple(self.features.values()):
+            if isinstance(feature, ProxyFeature):
+                await feature.renegotiate_email_cursor_privacy()
 
     async def confirm_privacy_transition(self) -> PrivacyTransitionResult:
         """Apply a privacy transition previously staged as pending confirmation.
@@ -5589,13 +5604,16 @@ class KestrelAgent(
                     allows_cloud_llm=privacy_mode_to_config(self._privacy_mode).allows_cloud_llm(),
                 )
             self._pending_privacy_transition = None
+            previous_mode = self._privacy_mode
             result = await self._apply_privacy_mode_locked(mode)
             if result.retryable_conflict:
                 # Keep the consented target staged. Retrying confirmation after
                 # the active fact finishes must apply that same target, not
                 # silently become a "nothing pending" no-op.
                 self._pending_privacy_transition = mode
-            return result
+        if result.applied:
+            await self._renegotiate_email_cursor_privacy(previous_mode)
+        return result
 
     async def cancel_privacy_transition(self) -> PrivacyTransitionResult:
         """Discard a privacy transition previously staged as pending confirmation.
@@ -5669,6 +5687,19 @@ class KestrelAgent(
         (``/api/model/set``) neither lands between the transition's writes nor
         has its own write overtaken by them.
         """
+        from kestrel_sovereign.signals.dispatcher import SignalDispatcher
+
+        dispatcher = getattr(self, "dispatcher", None)
+        if (
+            (self._privacy_mode is PrivacyMode.NORMAL) != (mode is PrivacyMode.NORMAL)
+            and isinstance(dispatcher, SignalDispatcher)
+            and await dispatcher.has_unsettled_email_deliveries()
+        ):
+            return PrivacyTransitionResult(
+                message="Email deliveries are still settling. Retry the privacy mode change.",
+                allows_cloud_llm=privacy_mode_to_config(self._privacy_mode).allows_cloud_llm(),
+                retryable_conflict=True,
+            )
         # The persistence gate is already exclusive: earlier private sends have
         # settled. Erase App associations before installing another policy. A
         # refused transition leaves them withdrawn; native tools are not replayed.

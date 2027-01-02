@@ -35,10 +35,11 @@ class CursorEmailClient(FakeIsolatedClient):
     def __init__(self, *, registration, **kwargs):
         super().__init__(**kwargs)
         self.registration = registration
-        self.host_ingress_capabilities = HostIngressCapabilities(names=(self.ack_handler,))
+        self.host_ingress_capabilities = HostIngressCapabilities(names=(self.ack_handler, "email-inbound-retry"))
         self.pending = set()
         self.checkpointed = []
         self.ack_attempts = []
+        self.retry_attempts = []
         self.lost_ack = False
         self.delayed_ack = None
         self.ack_started = asyncio.Event()
@@ -70,13 +71,16 @@ class CursorEmailClient(FakeIsolatedClient):
             self.replacement_sent.set()
             await self.finish_start.wait()
 
-    async def emit(self, key, *, handler=None, ack_key=None):
+    async def emit(self, key, *, handler=None, ack_key=None, retry=False):
         self.pending.add(key)
         handler = self.event_handler if handler is None else handler
         await handler({
             "type": "channel.inbound",
             "payload": {
                 "message": self.message(key),
+                **({"_host_ingress_retry": {
+                    "name": "email-inbound-retry", "payload": {"dedupe_key": key},
+                }} if retry else {}),
                 "_host_ingress_ack": {
                     "name": self.ack_handler,
                     "payload": {"dedupe_key": key if ack_key is None else ack_key},
@@ -93,6 +97,9 @@ class CursorEmailClient(FakeIsolatedClient):
         }
 
     async def call_host_ingress(self, name, payload):
+        if name == "email-inbound-retry":
+            self.retry_attempts.append(payload["dedupe_key"])
+            return {"status": "ok", "http_status": 200, "state": "retrying"}
         assert name == self.ack_handler
         key = payload["dedupe_key"]
         self.ack_attempts.append((self.starts, key))
@@ -266,9 +273,8 @@ async def test_email_declared_ack_capability_offers_marker_and_receipt(cursor_em
         assert delivery.event.source_event_id != key
 
 
-async def test_email_reload_releases_retired_deferred_slot(cursor_email_channel, monkeypatch):
+async def test_email_deferred_slot_survives_replacement(cursor_email_channel, monkeypatch):
     old_key = "email:mailbox:old-deferred"
-    new_key = "email:mailbox:new-deferred"
     async with cursor_email_channel(receive_only=True) as (proxy, backend, dispatcher):
         previous = proxy._client
         close_gate = proxy._close_traffic_gate
@@ -283,9 +289,10 @@ async def test_email_reload_releases_retired_deferred_slot(cursor_email_channel,
         async def notice_from_replacement(child):
             await register_handler(child)
             assert proxy._traffic_gate.closed
-            await child.emit(new_key)
+            await child.emit(old_key)
             await asyncio.gather(*proxy._event_ingress_tasks)
-            assert child.pending == {new_key}
+            assert child.pending == {old_key}
+            assert len(proxy._deferred_acknowledged_event_tasks) == 1
             assert await dispatcher.list_durable_deliveries() == []
 
         monkeypatch.setattr(proxy, "_close_traffic_gate", notice_from_old_child)
@@ -295,17 +302,13 @@ async def test_email_reload_releases_retired_deferred_slot(cursor_email_channel,
 
         replacement = proxy._client
         assert replacement is not previous
-        assert replacement.checkpointed == [new_key]
-        assert replacement.ack_attempts == [(1, new_key)]
+        assert replacement.checkpointed == [old_key]
+        assert replacement.ack_attempts == [(1, old_key)]
         assert previous.pending == {old_key}
         assert previous.ack_attempts == []
         [delivery] = await dispatcher.list_durable_deliveries()
-        assert delivery.event.payload["message_id"] == new_key
+        assert delivery.event.payload["message_id"] == old_key
         assert await backend.fetch_val("SELECT id FROM channel_messages") == delivery.event.source_event_id
-
-        await replacement.emit(old_key)
-        await _settle_email_ingress(proxy)
-        assert replacement.checkpointed == [new_key, old_key]
 
 
 async def test_email_negotiates_ack_after_supervised_restart(cursor_email_channel, monkeypatch):
@@ -423,10 +426,9 @@ async def test_email_refused_admission_leaves_checkpoint_pending(cursor_email_ch
     "registration", [{"receive_only": True}, {"send_tool": "email_send"}],
     ids=["receive-only", "send-enabled"],
 )
-@pytest.mark.parametrize("privacy", [None, "ephemeral"], ids=["normal", "ephemeral"])
-async def test_email_replay_after_lost_ack_reuses_admission(cursor_email_channel, registration, privacy, caplog):
+async def test_email_replay_after_lost_ack_reuses_admission(cursor_email_channel, registration, caplog):
     key = "email:mailbox:lost-ack"
-    async with cursor_email_channel(privacy=privacy, **registration) as (proxy, backend, dispatcher):
+    async with cursor_email_channel(**registration) as (proxy, backend, dispatcher):
         first = proxy._client
         first.lost_ack = True
         await first.emit(key)
@@ -450,36 +452,8 @@ async def test_email_replay_after_lost_ack_reuses_admission(cursor_email_channel
         assert replacement.checkpointed == [key]
         [replayed] = await dispatcher.list_durable_deliveries()
         assert replayed.event.event_id == original.event.event_id
-        assert await backend.fetch_val("SELECT COUNT(*) FROM channel_messages") == (0 if privacy else 1)
+        assert await backend.fetch_val("SELECT COUNT(*) FROM channel_messages") == 1
         assert "Failed to log channel message" not in caplog.text
-
-
-async def test_ephemeral_email_waits_for_terminal_delivery_and_hides_history(cursor_email_channel):
-    key = "email:mailbox:ephemeral"
-    async with cursor_email_channel(privacy="ephemeral", receive_only=True) as (proxy, backend, dispatcher):
-        started = asyncio.Event()
-        finish = asyncio.Event()
-
-        async def process_notice(_prompt):
-            started.set()
-            await finish.wait()
-
-        proxy.agent.process_input = process_notice
-        client = proxy._client
-        try:
-            await client.emit(key)
-            await asyncio.wait_for(started.wait(), timeout=5)
-            assert client.pending == {key}
-            assert not client.checkpointed
-            [delivery] = await dispatcher.list_durable_deliveries()
-            assert delivery.event.payload == {"_privacy_gated": "none"}
-            assert await backend.fetch_val("SELECT COUNT(*) FROM channel_messages") == 0
-        finally:
-            finish.set()
-        await _settle_email_ingress(proxy)
-        assert client.checkpointed == [key]
-        [delivery] = await dispatcher.list_durable_deliveries()
-        assert delivery.status == "acknowledged"
 
 
 async def test_unbound_legacy_email_stops_producer_with_checkpoint_pending(cursor_email_channel, caplog):
@@ -487,12 +461,14 @@ async def test_unbound_legacy_email_stops_producer_with_checkpoint_pending(curso
     from kestrel_sovereign.signals.sources.channels import build_signal_for_channel_message
 
     key = "old-notice@private-mailbox.example"
-    async with cursor_email_channel(privacy="ephemeral", receive_only=True) as (proxy, backend, dispatcher):
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, dispatcher):
         client = proxy._client
         message = ChannelMessage.from_dict(client.message(key))
-        await dispatcher.dispatch_signal(
-            build_signal_for_channel_message(message, proxy.agent.did), source_event_id=key,
+        await dispatcher._durable_store.persist_signal(
+            build_signal_for_channel_message(message, proxy.agent.did),
+            agent_id=proxy.agent.did, source_event_id=key, retention_days=1,
         )
+        assert await backend.fetch_val("SELECT count(*) FROM signal_log") == 0
         await client.emit(key)
         await asyncio.wait_for(
             asyncio.gather(*proxy._event_ingress_tasks, return_exceptions=True), timeout=5,
@@ -509,7 +485,7 @@ async def test_unbound_legacy_email_stops_producer_with_checkpoint_pending(curso
 @pytest.mark.timeout(8)
 async def test_reload_releases_gate_for_email_cognition_tool(cursor_email_channel, monkeypatch):
     key = "email:mailbox:reload-tool"
-    async with cursor_email_channel(privacy="ephemeral", receive_only=True) as (proxy, _, _):
+    async with cursor_email_channel(receive_only=True) as (proxy, _, _):
         first = proxy._client
         cognition_started = asyncio.Event()
         gate_closed = asyncio.Event()
@@ -541,8 +517,7 @@ async def test_reload_releases_gate_for_email_cognition_tool(cursor_email_channe
 @pytest.mark.timeout(12)
 async def test_supervised_email_replacement_accepts_notice_while_old_turn_runs(cursor_email_channel):
     old_key = "email:mailbox:waiting-old-turn"
-    new_key = "email:mailbox:replacement-notice"
-    async with cursor_email_channel(privacy="ephemeral", receive_only=True) as (proxy, _, _):
+    async with cursor_email_channel(receive_only=True) as (proxy, _, _):
         client = proxy._client
         old_started = asyncio.Event()
         finish_old = asyncio.Event()
@@ -556,15 +531,202 @@ async def test_supervised_email_replacement_accepts_notice_while_old_turn_runs(c
         await client.emit(old_key)
         try:
             await asyncio.wait_for(old_started.wait(), 3)
-            client.restart_notice = new_key
+            client.restart_notice = old_key
             await asyncio.wait_for(client.replacement_sent.wait(), 5)
             client.finish_start.set()
-            async with asyncio.timeout(2):
-                while client.checkpointed != [new_key]:
-                    await asyncio.sleep(0.01)
+            assert client.pending == {old_key}
+            assert client.ack_attempts == []
         finally:
             client.finish_start.set()
             finish_old.set()
         await _settle_email_ingress(proxy)
-        assert client.pending == {old_key}
-        assert client.ack_attempts == [(2, new_key)]
+        async with asyncio.timeout(3):
+            while not client.checkpointed:
+                await asyncio.sleep(0.01)
+        assert client.pending == set()
+        assert client.ack_attempts == [(2, old_key)]
+
+
+@pytest.mark.parametrize("privacy", ["ephemeral", "isolated", "deidentified"])
+async def test_volatile_email_routes_without_cursor_or_ledger(cursor_email_channel, privacy, caplog):
+    key = "email:volatile"
+    async with cursor_email_channel(privacy=privacy, receive_only=True) as (proxy, backend, _):
+        client = proxy._client
+        channel = proxy.agent.features["ChannelFeature"]
+        channel.registry.route_message = AsyncMock()
+        assert "_kestrel_host_runtime_capabilities" not in client.kwargs["config"]
+        await client.event_handler({"type": "channel.inbound", "payload": client.message(key)})
+        await _settle_email_ingress(proxy)
+        channel.registry.route_message.assert_awaited_once()
+        assert client.pending == set()
+        assert client.ack_attempts == []
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 0
+        assert await backend.fetch_val("SELECT count(*) FROM channel_messages") == 0
+        assert "notification can be missed during restart" in caplog.text
+
+
+@pytest.mark.timeout(12)
+async def test_email_pending_replay_subscribes_after_reload(cursor_email_channel):
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, _):
+        first = proxy._client
+        key = "email:pending-replay"
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = []
+
+        async def process(prompt):
+            calls.append(prompt)
+            started.set()
+            await release.wait()
+
+        proxy.agent.process_input = process
+        await first.emit(key)
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            await proxy.reload()
+            replacement = proxy._client
+            await replacement.emit(key)
+            await asyncio.sleep(0.05)
+            assert not first.ack_attempts
+            assert replacement.pending == {key}
+        finally:
+            release.set()
+        await _settle_email_ingress(proxy)
+        assert replacement.checkpointed == [key]
+        assert not first.ack_attempts
+        assert len(calls) == 1
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+
+
+async def test_generic_ack_channel_uses_legacy_router(cursor_email_channel, monkeypatch):
+    async with cursor_email_channel(receive_only=True) as (proxy, _, dispatcher):
+        monkeypatch.setattr(proxy, "_runtime_distribution_name", lambda: "example-generic-bridge")
+        channel = proxy.agent.features["ChannelFeature"]
+        channel.registry.route_message = AsyncMock()
+        await proxy._client.emit("generic-key")
+        await _settle_email_ingress(proxy)
+        channel.registry.route_message.assert_awaited_once()
+        assert await dispatcher.list_durable_deliveries() == []
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("paired", [True, False], ids=["retry-handler", "ack-only"])
+async def test_email_settlement_timeout_retries_without_discarding_receipt(
+    cursor_email_channel, monkeypatch, paired
+):
+    from kestrel_sovereign.features.channels import feature
+
+    monkeypatch.setattr(feature, "EMAIL_SETTLEMENT_TIMEOUT_SECONDS", 0.15, raising=False)
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, _):
+        client = proxy._client
+        key = "email:retry"
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = []
+
+        async def process(prompt):
+            calls.append(prompt)
+            started.set()
+            await release.wait()
+
+        proxy.agent.process_input = process
+        await client.emit(key, retry=paired)
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            await _settle_email_ingress(proxy)
+            assert client.retry_attempts == ([key] if paired else [])
+            assert client.pending == {key}
+            assert not client.ack_attempts
+            if not paired:
+                async with asyncio.timeout(2):
+                    while proxy._client is None or proxy._client is client:
+                        await asyncio.sleep(0.01)
+                assert client.stopped
+            current = proxy._client
+        finally:
+            release.set()
+        async with asyncio.timeout(5):
+            while await backend.fetch_val("SELECT status FROM durable_signal_deliveries") != "acknowledged":
+                await asyncio.sleep(0.01)
+        await current.emit(key, retry=paired)
+        await _settle_email_ingress(proxy)
+        assert current.checkpointed == [key]
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("initial,target", [("normal", "isolated"), ("isolated", "normal")])
+async def test_email_privacy_switch_renegotiates_offer(
+    cursor_email_channel, native_tool_effect_agent, monkeypatch, initial, target
+):
+    from kestrel_sovereign.privacy import PrivacyMode
+
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, _):
+        calls = []
+
+        async def process(prompt):
+            calls.append(prompt)
+
+        proxy.agent.process_input = process
+        key = "email:mode-switch-replay"
+        await proxy._client.emit(key)
+        await _settle_email_ingress(proxy)
+        assert proxy._client.checkpointed == [key]
+        agent = await native_tool_effect_agent(did="did:test:email-renegotiation")
+        agent._privacy_mode = PrivacyMode(initial)
+        agent.storage.set_privacy_mode(PrivacyMode(initial))
+        agent.privacy_agent.set_mode(PrivacyMode(initial))
+        monkeypatch.setattr(
+            type(proxy.agent), "privacy_config",
+            property(lambda _: get_privacy_preset(agent._privacy_mode.value)), raising=False,
+        )
+        await proxy.reload()
+        agent.features[proxy.name] = proxy
+        before = proxy._client
+        result = await agent.set_privacy_mode_with_effects(PrivacyMode(target))
+        if result.requires_confirmation:
+            result = await agent.confirm_privacy_transition()
+        assert result.applied
+        assert proxy._client is not before
+        offered = "_kestrel_host_runtime_capabilities" in proxy._client.kwargs["config"]
+        assert offered is (target == "normal")
+        client = proxy._client
+        if offered:
+            await client.emit(key)
+            await _settle_email_ingress(proxy)
+            assert client.checkpointed == [key]
+        else:
+            channel = proxy.agent.features["ChannelFeature"]
+            channel.registry.route_message = AsyncMock()
+            await client.event_handler({"type": "channel.inbound", "payload": client.message(key)})
+            await _settle_email_ingress(proxy)
+            channel.registry.route_message.assert_not_awaited()
+            assert not client.ack_attempts
+        assert len(calls) == 1
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+
+
+@pytest.mark.timeout(10)
+async def test_email_deferred_timeout_keeps_slot_for_replay(cursor_email_channel, monkeypatch):
+    from kestrel_sovereign.features.channels import feature
+
+    monkeypatch.setattr(feature, "EMAIL_SETTLEMENT_TIMEOUT_SECONDS", 0.15, raising=False)
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, _):
+        client = proxy._client
+        key = "email:deferred-retry"
+        await proxy._close_traffic_gate()
+        try:
+            await client.emit(key, retry=True)
+            async with asyncio.timeout(1):
+                while not client.retry_attempts:
+                    await asyncio.sleep(0.01)
+            assert client.retry_attempts == [key]
+            assert client.pending == {key}
+            assert len(proxy._deferred_acknowledged_event_tasks) == 1
+            assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 0
+            await client.emit(key, retry=True)
+            assert len(proxy._deferred_acknowledged_event_tasks) == 1
+        finally:
+            await proxy._reopen_traffic_gate()
+        await _settle_email_ingress(proxy)
+        assert client.checkpointed == [key]
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
