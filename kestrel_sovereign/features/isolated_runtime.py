@@ -3174,6 +3174,12 @@ class IsolatedRuntimeConfigGenerationChanged(IsolatedRuntimePreparationError):
     """A config ingress lease lost its exact client or gate generation."""
 
 
+class _EmailIngressTransitionPending(IsolatedRuntimePreparationError):
+    """The current email routing still owns an unresolved dispatch."""
+
+    retryable = True
+
+
 class IsolatedToolSchemaError(IsolatedRuntimePreparationError):
     """An isolated service advertised a tool schema Core will not expose.
 
@@ -8370,6 +8376,30 @@ class ProxyFeature(Feature):
     def _is_email_runtime(self) -> bool:
         return self._runtime_distribution_name() == "kestrel-channel-email"
 
+    async def _email_ack_declared(self) -> bool:
+        # An arbitrary BIN override cannot be attributed to the configured venv.
+        if self._venv_path is None or self._bin_path is not None:
+            return False
+        self._assert_child_start_allowed()
+        attempt = _ProxyLifecycleAttempt(self._terminal_lifecycle_generation)
+        attempt.start(
+            asyncio.to_thread(self._probe_feature_distribution, _venv_python(self._venv_path)),
+            name=f"isolated-email-distribution-probe:{self.name}",
+        )
+        return (await attempt.join()).declares_inbound_ack
+
+    def _wants_email_cursor(self, declares_ack: bool, *, eligible: bool = True) -> bool:
+        from kestrel_sovereign.features.storage_access import email_cursor_privacy_enabled
+
+        return declares_ack and eligible and email_cursor_privacy_enabled(self.agent)
+
+    async def _check_email_routing_change(self, *, cursor: bool) -> None:
+        from kestrel_sovereign.signals.dispatcher import SignalDispatcher
+
+        dispatcher = getattr(self.agent, "dispatcher", None)
+        if isinstance(dispatcher, SignalDispatcher) and await dispatcher.email_routing_change_blocked(cursor=cursor):
+            raise _EmailIngressTransitionPending("Resolve outstanding email dispatches before retrying the routing change.")
+
     def _supports_email_cursor_pair(self, client: Any) -> bool:
         capabilities = self._host_ingress_capabilities(client)
         return (
@@ -8382,10 +8412,8 @@ class ProxyFeature(Feature):
     def _email_offer_matches_privacy(self, client: Any) -> bool:
         if getattr(client, "_kestrel_email_cursor_declared", False) is not True:
             return True
-        from kestrel_sovereign.features.storage_access import email_cursor_privacy_enabled
-
-        return client._kestrel_email_cursor_offered == (
-            client._kestrel_email_cursor_eligible and email_cursor_privacy_enabled(self.agent)
+        return client._kestrel_email_cursor_offered == self._wants_email_cursor(
+            True, eligible=client._kestrel_email_cursor_eligible,
         )
 
     async def renegotiate_email_cursor_privacy(self) -> None:
@@ -9291,24 +9319,7 @@ class ProxyFeature(Feature):
 
         child_config = self._host_config if config is None else config
         try:
-            declares_email_ack = False
-            # An arbitrary BIN override cannot be attributed to the configured
-            # venv. Probe only when that venv supplies the launch artifact.
-            if (
-                self._is_email_runtime()
-                and self._venv_path is not None
-                and self._bin_path is None
-            ):
-                self._assert_child_start_allowed()
-                attempt = _ProxyLifecycleAttempt(self._terminal_lifecycle_generation)
-                attempt.start(
-                    asyncio.to_thread(
-                        self._probe_feature_distribution, _venv_python(self._venv_path)
-                    ),
-                    name=f"isolated-email-distribution-probe:{self.name}",
-                )
-                distribution = await attempt.join()
-                declares_email_ack = distribution.declares_inbound_ack
+            declares_email_ack = self._is_email_runtime() and await self._email_ack_declared()
             client = self._build_client(
                 config=child_config, declares_email_ack=declares_email_ack,
                 enable_email_offer=enable_email_offer,
@@ -9326,6 +9337,10 @@ class ProxyFeature(Feature):
             ) from exc
         try:
             started = asyncio.get_running_loop().time()
+            if self._is_email_runtime():
+                await self._check_email_routing_change(
+                    cursor=getattr(client, "_kestrel_email_cursor_offered", False) is True,
+                )
             self._assert_child_start_allowed()
             await _maybe_await(client.start())
             self._assert_child_start_allowed()
@@ -10020,6 +10035,7 @@ class ProxyFeature(Feature):
         doesn't treat the intentional stop as a crash and double-restart."""
         async with self._reload_lock:
             self._begin_reload()
+            previous_client = self._client
             # Set this before the await: a cancelled drain still closed the
             # gate and must take the matching final boundary below.
             gate_closed = True
@@ -10028,6 +10044,10 @@ class ProxyFeature(Feature):
                 await self._close_traffic_gate()
                 replacement_started = True
                 await self._replace_client()
+            except _EmailIngressTransitionPending:
+                if self._client is not previous_client:
+                    await self._quarantine_unreconciled_client(lifecycle_lock_held=True)
+                raise
             except BaseException:
                 # ``_replace_client`` retires the old child before starting a
                 # candidate.  If the candidate fails or this reload is
@@ -10077,6 +10097,12 @@ class ProxyFeature(Feature):
         """
 
         self._assert_child_start_allowed()
+        if self._is_email_runtime():
+            # Refuse a known boundary crossing while the current child can still
+            # receive its completion. Startup checks again against the actual offer.
+            await self._check_email_routing_change(
+                cursor=self._wants_email_cursor(await self._email_ack_declared()),
+            )
         # The old child must lose every host-visible handle before a stop that
         # can succeed while candidate startup fails.  Restoring it only on a
         # stop failure gives terminal quarantine one last best-effort retirement
@@ -15135,10 +15161,8 @@ class ProxyFeature(Feature):
                 capabilities.append(_HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY)
             child_config[_HOST_RUNTIME_CAPABILITIES_FIELD] = capabilities
         elif self._is_email_runtime():
-            from kestrel_sovereign.features.storage_access import email_cursor_privacy_enabled
-
             child_config.pop(_HOST_RUNTIME_CAPABILITIES_FIELD, None)
-            if declares_email_ack and enable_email_offer and email_cursor_privacy_enabled(self.agent):
+            if self._wants_email_cursor(declares_email_ack, eligible=enable_email_offer):
                 child_config[_HOST_RUNTIME_CAPABILITIES_FIELD] = [
                     _ACKNOWLEDGED_CHANNEL_INBOUND_CAPABILITY
                 ]
@@ -15928,9 +15952,9 @@ class ProxyFeature(Feature):
                         # terminal before we wait for gate drain.  Normal
                         # reload/config transitions deliberately retain the
                         # drain-before-retire order above.
-                        # Health recovery reuses the SDK wrapper. Revoke its
-                        # cursor ingress before retiring the old stdio reader.
-                        self._invalidate_event_ingress()
+                        email_runtime = self._is_email_runtime()
+                        if not email_runtime:
+                            self._invalidate_event_ingress()
                         await self._close_traffic_gate_admission()
                         client = self._client
                         if client is None:
@@ -15938,6 +15962,21 @@ class ProxyFeature(Feature):
                                 "isolated feature client is unavailable during "
                                 "health recovery"
                             )
+                        refresh_email_offer = False
+                        if email_runtime:
+                            declared = await self._email_ack_declared()
+                            proposed_cursor = self._wants_email_cursor(declared)
+                            try:
+                                await self._check_email_routing_change(cursor=proposed_cursor)
+                            except _EmailIngressTransitionPending:
+                                logger.warning("Email routing change for %s is still pending", self.name)
+                                continue
+                            refresh_email_offer = (
+                                declared != getattr(client, "_kestrel_email_cursor_declared", False)
+                                or proposed_cursor != getattr(client, "_kestrel_email_cursor_offered", False)
+                            )
+                            # Revoke ingress after the preflight permits retirement.
+                            self._invalidate_event_ingress()
                         try:
                             # A shutdown can seal/unpublish this same client
                             # while the unhealthy supervisor is already in its
@@ -16034,41 +16073,33 @@ class ProxyFeature(Feature):
                         if not self._supervisor_owns_client_restart(client, gen):
                             break
                         try:
-                            # A fresh start can spawn another subprocess before
-                            # it reports failure, so the prior exact-stop
-                            # completion may no longer prove terminal safety.
-                            self._forget_terminal_stop_completion(client)
                             started = asyncio.get_running_loop().time()
-                            self._event_ingress_incarnation = object()
-                            if getattr(client, "_kestrel_email_cursor_offered", False) is True:
-                                self._email_ingress_buffer = _EmailIngressBuffer(
-                                    client=client, incarnation=self._event_ingress_incarnation,
-                                )
-                            await _await_owned_facade_lifecycle_operation(
-                                client.start(),
-                                name=f"isolated-supervisor-start:{self.name}",
-                                on_timeout=lambda client=client: self._fence_terminal_retirement_timeout(
-                                    client
-                                ),
-                                on_late_task=lambda task, client=client: self._retain_terminal_lifecycle_task(
-                                    task, client
-                                ),
-                            )
-                            if not self._supervisor_owns_client_restart(client, gen):
-                                break
-                            self._capture_process_identity(client)
-                            if not self._email_offer_matches_privacy(client) or (
-                                getattr(client, "_kestrel_email_cursor_offered", False)
-                                and not self._supports_email_cursor_pair(client)
-                            ):
+                            if refresh_email_offer:
+                                self._unpublish_client(client)
+                                self._discard_terminal_stop_completion(stop_completion)
                                 try:
-                                    await self._replace_client()
+                                    await self._connect_client()
                                 except BaseException:
                                     terminal_unwind = True
                                     self._latch_terminal_lifecycle()
                                     raise
                             else:
-                                self._refresh_channel_bridge()
+                                await self._restart_supervised_facade(client)
+                                if not self._supervisor_owns_client_restart(client, gen):
+                                    break
+                                self._capture_process_identity(client)
+                                if not self._email_offer_matches_privacy(client) or (
+                                    getattr(client, "_kestrel_email_cursor_offered", False)
+                                    and not self._supports_email_cursor_pair(client)
+                                ):
+                                    try:
+                                        await self._replace_client()
+                                    except BaseException:
+                                        terminal_unwind = True
+                                        self._latch_terminal_lifecycle()
+                                        raise
+                                else:
+                                    self._refresh_channel_bridge()
                             self._last_cold_start_seconds = (
                                 asyncio.get_running_loop().time() - started
                             )
@@ -16155,6 +16186,22 @@ class ProxyFeature(Feature):
                 # → supervisor cycle. The external terminal owner continues to
                 # own that shared task; this supervisor can now finish its own
                 # cancellation path and let the join settle.
+
+    async def _restart_supervised_facade(self, client: Any) -> None:
+        # A new process can start before its handshake fails. The old stop
+        # receipt no longer proves the facade can be retired safely.
+        self._forget_terminal_stop_completion(client)
+        self._event_ingress_incarnation = object()
+        if getattr(client, "_kestrel_email_cursor_offered", False) is True:
+            self._email_ingress_buffer = _EmailIngressBuffer(
+                client=client, incarnation=self._event_ingress_incarnation,
+            )
+        await _await_owned_facade_lifecycle_operation(
+            client.start(),
+            name=f"isolated-supervisor-start:{self.name}",
+            on_timeout=lambda: self._fence_terminal_retirement_timeout(client),
+            on_late_task=lambda task: self._retain_terminal_lifecycle_task(task, client),
+        )
 
     def _supervisor_owns_client_restart(self, client: Any, generation: int) -> bool:
         """Return whether this health-recovery iteration still owns ``client``.

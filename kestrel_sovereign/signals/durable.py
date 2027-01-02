@@ -5751,9 +5751,9 @@ class DurableSignalStore(UnifiedStoreBase):
         return bool(await self._backend.fetch_val(
             f"SELECT 1 FROM {self.DELIVERIES} d JOIN {self.EVENTS} e ON e.event_id = d.event_id "
             "WHERE d.agent_id = ? AND d.consumer_id = ? AND e.source = 'channel.message' "
-            "AND e.source_event_id LIKE ? AND d.status IN (?, ?, ?, ?) LIMIT 1",
+            "AND e.source_event_id LIKE ? AND d.status NOT IN (?, ?) LIMIT 1",
             (agent_id, consumer_id, EMAIL_CURSOR_EVENT_PREFIX + "%",
-             PENDING, INITIAL_RESERVED, LEASED, RETRY),
+             ACKNOWLEDGED, TERMINAL_ACKABLE),
         ))
 
     async def list_deliveries(

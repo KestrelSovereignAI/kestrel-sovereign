@@ -210,6 +210,166 @@ async def _wait_for_email_gate_to_reopen(proxy):
             await asyncio.sleep(0.01)
 
 
+@pytest.mark.parametrize("trigger", [
+    "privacy", "declaration", "ack-only", "supervised", "supervised-declaration", "re-enable",
+])
+@pytest.mark.parametrize("initial_cursor", [False, True], ids=["legacy-to-cursor", "cursor-to-legacy"])
+@pytest.mark.timeout(20)
+async def test_email_routing_boundary_waits_for_previous_dispatches(
+    cursor_email_channel, native_tool_effect_agent, monkeypatch, tmp_path, trigger, initial_cursor,
+):
+    from kestrel_sovereign.privacy import PrivacyMode
+
+    marker = "_kestrel_host_runtime_capabilities"
+    key = "email:routing-boundary"
+    calls = AsyncMock()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    crossed = asyncio.Event()
+    health_attempted = asyncio.Event()
+    supervised = False
+    switching = False
+    pair_available = initial_cursor or trigger != "ack-only"
+
+    class BoundaryClient(CursorEmailClient):
+        async def start(self):
+            await super().start()
+            if not pair_available:
+                self.host_ingress_capabilities = HostIngressCapabilities(names=(self.ack_handler,))
+            if switching and (marker in self.kwargs["config"]) is not initial_cursor:
+                crossed.set()
+
+        async def health(self):
+            if supervised:
+                health_attempted.set()
+            return not supervised or self is not first
+
+    initial_mode = "normal" if initial_cursor or trigger not in {"privacy", "supervised"} else "isolated"
+    declared = initial_cursor or trigger in {"privacy", "supervised", "ack-only"}
+    async with cursor_email_channel(
+        privacy=initial_mode, declares_ack=declared, client_type=BoundaryClient, receive_only=True,
+    ) as (proxy, backend, dispatcher):
+        first = proxy._client
+        proxy.agent.process_input = calls
+        assert (marker in first.kwargs["config"]) is initial_cursor
+        dispatch = dispatcher.dispatch_signal
+
+        async def delay_legacy_commit(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return await dispatch(*args, **kwargs)
+
+        if initial_cursor:
+            # Set up an unresolved receipt after one turn, with no wire ACK.
+            first.pending.add(key)
+            assert (await proxy._route_validated_inbound(
+                first.message(key), cursor_owned_protocol=True,
+            )).durably_admitted
+            await backend.execute("UPDATE durable_signal_deliveries SET status = 'failed'")
+        else:
+            monkeypatch.setattr(dispatcher, "dispatch_signal", delay_legacy_commit)
+            await first.event_handler({"type": "channel.inbound", "payload": first.message(key)})
+            await asyncio.wait_for(started.wait(), 3)
+            assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 0
+
+        declaration = next(tmp_path.glob("child-venv/**/kestrel_channel_email-*.dist-info")) / "entry_points.txt"
+        next_mode = PrivacyMode.ISOLATED if initial_cursor else PrivacyMode.NORMAL
+        if trigger == "privacy":
+            agent = await native_tool_effect_agent(did="did:test:email-boundary")
+            agent._privacy_mode = PrivacyMode(initial_mode)
+            agent.storage.set_privacy_mode(agent._privacy_mode)
+            agent.privacy_agent.set_mode(agent._privacy_mode)
+            agent.dispatcher = dispatcher
+            agent.features[proxy.name] = proxy
+            monkeypatch.delattr(proxy.agent, "privacy_config")
+            monkeypatch.setattr(
+                type(proxy.agent), "privacy_config",
+                property(lambda _: get_privacy_preset(agent._privacy_mode.value)), raising=False,
+            )
+        elif trigger in {"declaration", "supervised-declaration", "re-enable"}:
+            if initial_cursor:
+                declaration.unlink()
+            else:
+                declaration.write_text(
+                    "[kestrel.host_runtime_capabilities]\n"
+                    "channel-inbound-acknowledgement-v1 = kestrel_channel_email.service:main\n"
+                )
+        elif trigger == "ack-only":
+            pair_available = not initial_cursor
+
+        async def change_routing():
+            if trigger == "privacy":
+                result = await agent.set_privacy_mode_with_effects(next_mode)
+                if result.requires_confirmation:
+                    result = await agent.confirm_privacy_transition()
+                return result
+            if trigger == "re-enable" or proxy._client is None:
+                await proxy.initialize()
+            else:
+                await proxy.reload()
+
+        switching = True
+        try:
+            if trigger == "re-enable":
+                await proxy.shutdown()
+            if trigger.startswith("supervised"):
+                if trigger == "supervised":
+                    proxy.agent.privacy_config = get_privacy_preset(next_mode.value)
+                supervised = True
+                await asyncio.wait_for(health_attempted.wait(), 3)
+                # Let this health cycle reach the proposed replacement.
+                try:
+                    await asyncio.wait_for(crossed.wait(), 1.5)
+                except TimeoutError:
+                    pass
+            else:
+                try:
+                    result = await change_routing()
+                except RuntimeError as error:
+                    assert getattr(error, "retryable", False), str(error)
+                else:
+                    if trigger == "privacy":
+                        assert result.retryable_conflict
+                        assert agent.privacy_mode is PrivacyMode(initial_mode)
+            assert not crossed.is_set(), "Opposite routing started before the old dispatch settled"
+            assert not first.checkpointed
+            if initial_cursor:
+                assert first.pending == {key}
+        finally:
+            release.set()
+
+        if initial_cursor:
+            # The test models an operator resolving the failed receipt after the refusal.
+            await backend.execute("UPDATE durable_signal_deliveries SET status = 'acknowledged'")
+        else:
+            async with asyncio.timeout(5):
+                while not calls.await_count:
+                    await asyncio.sleep(0.01)
+        if trigger.startswith("supervised"):
+            await asyncio.wait_for(crossed.wait(), 7)
+            await _wait_for_email_gate_to_reopen(proxy)
+        else:
+            result = await change_routing()
+            if trigger == "privacy":
+                assert result.applied
+        replacement = proxy._client
+        assert replacement is not first
+        assert (marker in replacement.kwargs["config"]) is not initial_cursor
+        if initial_cursor:
+            await replacement.event_handler({"type": "channel.inbound", "payload": replacement.message(key)})
+        else:
+            await replacement.emit(key)
+        await asyncio.wait_for(
+            asyncio.gather(*proxy._event_ingress_tasks, return_exceptions=True), timeout=5,
+        )
+        await _settle_email_ingress(proxy)
+        assert not replacement.checkpointed
+        if not initial_cursor:
+            assert replacement.pending == {key}
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+        calls.assert_awaited_once()
+
+
 @pytest.mark.parametrize(("lifecycle", "callback"), [
     ("initialize", "event_handler"),
     ("initialize", "notification_handler"),

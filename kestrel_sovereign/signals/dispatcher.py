@@ -991,6 +991,7 @@ class SignalDispatcher:
         # still-live task between its claim and final Hold snapshot. Values are
         # exact task owners; completed tasks are pruned before repair.
         self._pending_cognition_admissions: dict[str, asyncio.Task[Any]] = {}
+        self._uncommitted_legacy_email: set[asyncio.Future[DurableAdmissionResult]] = set()
         self._pending_cognition_admission_lock = asyncio.Lock()
         # A process may be asked to unload while a cognition turn keeps
         # suppressing cancellation.  Ordinary shutdown stays bounded, but its
@@ -1364,6 +1365,10 @@ class SignalDispatcher:
             error = staged.exception()
             if error is None:
                 receipt = staged.result()
+                if receipt.disposition in {
+                    DurableAdmissionDisposition.COMMITTED, DurableAdmissionDisposition.DUPLICATE,
+                }:
+                    self._uncommitted_legacy_email.discard(_durable_admission)
                 if receipt.resident_owned and not _durable_admission.done():
                     _durable_admission.set_result(receipt)
 
@@ -1513,21 +1518,46 @@ class SignalDispatcher:
         an agent-owned background task; exceptions are logged not swallowed,
         and the task is cancellable via the agent's shutdown path."""
         self._require_standalone_native_outcome_entry()
+        legacy_email = (
+            signal.source == "channel.message"
+            and type(signal.payload) is dict
+            and signal.payload.get("channel_type") == "email"
+        )
         durable_admission: asyncio.Future[DurableAdmissionResult] = (
             asyncio.get_running_loop().create_future()
         )
-        coro = self.dispatch_signal(
-            signal,
-            source_event_id=source_event_id,
-            _durable_admission=durable_admission,
-        )
-        options = {"admission": admission} if admission is not None else {}
-        # The dispatch is its own unit of work, never a join obligation of
-        # the turn that enqueued it (#4023).
-        with detached_from_enclosing_turn():
-            task = self._agent._track_background_task(
-                coro, name=f"signal_dispatch:{signal.source}:{signal.id}", **options,
+        gate = _resolve_durable_persistence_gate(self._agent) if legacy_email else None
+        async with optional_durable_persistence_gate(gate):
+            coro = self.dispatch_signal(
+                signal,
+                source_event_id=source_event_id,
+                _durable_admission=durable_admission,
             )
+            if legacy_email:
+                from kestrel_sovereign._async_ownership import OwnedTaskAdmission
+
+                if admission is None:
+                    admission = OwnedTaskAdmission()
+                self._uncommitted_legacy_email.add(durable_admission)
+            options = {"admission": admission} if admission is not None else {}
+            task = None
+            try:
+                # The dispatch is its own unit of work, never a join obligation of
+                # the turn that enqueued it (#4023).
+                with detached_from_enclosing_turn():
+                    task = self._agent._track_background_task(
+                        coro, name=f"signal_dispatch:{signal.source}:{signal.id}", **options,
+                    )
+            finally:
+                if legacy_email:
+                    accepted_task = task if task is not None else admission.task
+                    if accepted_task is None:
+                        self._uncommitted_legacy_email.discard(durable_admission)
+                    else:
+                        # Covers refusals and cancellation before dispatch enters.
+                        accepted_task.add_done_callback(
+                            lambda _: self._uncommitted_legacy_email.discard(durable_admission)
+                        )
         return SignalDispatchHandle(
             signal_id=signal.id,
             task=task,
@@ -2593,6 +2623,16 @@ class SignalDispatcher:
         if owner_task is None:
             raise RuntimeError("Durable cognition admission requires an asyncio task")
         self._pending_cognition_admissions[delivery.delivery_id] = owner_task
+
+    async def email_routing_change_blocked(self, *, cursor: bool | None = None) -> bool:
+        """Check incompatible email work with ingress fenced by the caller.
+
+        A privacy transition can affect both routes and checks both sides.
+        A child launch checks the work incompatible with its proposed route.
+        """
+        if cursor is not False and self._uncommitted_legacy_email:
+            return True
+        return cursor is not True and await self.has_unsettled_email_deliveries()
 
     async def has_unsettled_email_deliveries(self) -> bool:
         async with self._admit_durable_operation():

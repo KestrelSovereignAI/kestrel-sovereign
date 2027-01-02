@@ -5722,10 +5722,10 @@ class KestrelAgent(
         if (
             (self._privacy_mode is PrivacyMode.NORMAL) != (mode is PrivacyMode.NORMAL)
             and isinstance(dispatcher, SignalDispatcher)
-            and await dispatcher.has_unsettled_email_deliveries()
+            and await dispatcher.email_routing_change_blocked()
         ):
             return PrivacyTransitionResult(
-                message="Email deliveries are still settling. Retry the privacy mode change.",
+                message="Resolve outstanding email dispatches before retrying the privacy mode change.",
                 allows_cloud_llm=privacy_mode_to_config(self._privacy_mode).allows_cloud_llm(),
                 retryable_conflict=True,
             )
