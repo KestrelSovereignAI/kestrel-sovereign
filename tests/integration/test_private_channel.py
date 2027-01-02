@@ -201,31 +201,32 @@ async def selected_channel(channel, native_pg):
         os.environ["TEST_POSTGRES_URL"], min_size=0, max_size=3,
         server_settings={"search_path": schema},
     ) as pool:
-        yield channel(poll_pool=pool), channel(poll_pool=pool)
-
-
-_WORKER_FENCE = "test:private-inbox:campaign"
+        # Advisory locks span the database, even across isolated schemas.
+        worker_key = f"test:private-inbox:{schema}"
+        yield channel(poll_pool=pool), channel(poll_pool=pool), worker_key
 
 
 @asynccontextmanager
-async def _worker_fence(conn):
+async def _worker_fence(conn, worker_key):
     assert await conn.fetchval(
-        "SELECT pg_try_advisory_lock_shared(hashtextextended($1,0))", _WORKER_FENCE
+        "SELECT pg_try_advisory_lock_shared(hashtextextended($1,0))", worker_key
     )
     try:
         yield
     finally:
         assert await conn.fetchval(
-            "SELECT pg_advisory_unlock_shared(hashtextextended($1,0))", _WORKER_FENCE
+            "SELECT pg_advisory_unlock_shared(hashtextextended($1,0))", worker_key
         )
 
 
-async def _assert_poll_fences(pool, worker_pid, session, *, policy_held, conversation_held):
+async def _assert_poll_fences(
+    pool, worker_pid, session, worker_key, *, policy_held, conversation_held
+):
     # In a three-slot pool, two unrelated clients can check out concurrently.
     async with pool.acquire(timeout=3) as operator, pool.acquire(timeout=3) as other:
         assert len({worker_pid, operator.get_server_pid(), other.get_server_pid()}) == 3
         async with operator.transaction():
-            for key, held in ((_WORKER_FENCE, policy_held), (str(session), conversation_held)):
+            for key, held in ((worker_key, policy_held), (str(session), conversation_held)):
                 acquired = await operator.fetchval(
                     "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", key
                 )
@@ -233,7 +234,7 @@ async def _assert_poll_fences(pool, worker_pid, session, *, policy_held, convers
 
 
 async def test_same_connection_selection_fences_full_private_poll(selected_channel):
-    original, replacement = selected_channel
+    original, replacement, worker_key = selected_channel
     pool = original.pool
     seen = []
     assert await submit(original, b"a", "one", media=True)
@@ -244,13 +245,13 @@ async def test_same_connection_selection_fences_full_private_poll(selected_chann
 
     @asynccontextmanager
     async def select(conn):
-        async with _worker_fence(conn):
+        async with _worker_fence(conn, worker_key):
             seen.append(conn)
             assert await conn.fetchval("SELECT count(*) FROM kestrel_private_evidence") == 1
             yield replacement
             assert await conn.fetchval("SELECT state FROM kestrel_private_inbox") == "accepted"
             await _assert_poll_fences(
-                pool, conn.get_server_pid(), session, policy_held=True, conversation_held=False
+                pool, conn.get_server_pid(), session, worker_key, policy_held=True, conversation_held=False
             )
 
     async with original.next(select=select) as work:
@@ -258,15 +259,15 @@ async def test_same_connection_selection_fences_full_private_poll(selected_chann
         pid, session = work.conn.get_server_pid(), work.turn.route.session
         assert not work.conn.is_in_transaction()
         assert await work.conn.fetchval("SELECT count(*) FROM kestrel_private_evidence") == 0
-        await _assert_poll_fences(pool, pid, session, policy_held=True, conversation_held=True)
+        await _assert_poll_fences(pool, pid, session, worker_key, policy_held=True, conversation_held=True)
         await work.claim(Expense.DELIVERY)
         assert not work.conn.is_in_transaction()
-        await _assert_poll_fences(pool, pid, session, policy_held=True, conversation_held=True)
+        await _assert_poll_fences(pool, pid, session, worker_key, policy_held=True, conversation_held=True)
         await work.accepted(b"test-receipt")
-        await _assert_poll_fences(pool, pid, session, policy_held=True, conversation_held=True)
+        await _assert_poll_fences(pool, pid, session, worker_key, policy_held=True, conversation_held=True)
     async with pool.acquire(timeout=3) as conn:
         await _assert_poll_fences(
-            pool, conn.get_server_pid(), session, policy_held=False, conversation_held=False
+            pool, conn.get_server_pid(), session, worker_key, policy_held=False, conversation_held=False
         )
         async with conn.transaction():
             assert await replacement.delivered(conn, b"test-receipt")
@@ -276,7 +277,7 @@ async def test_same_connection_selection_fences_full_private_poll(selected_chann
 
 @pytest.mark.parametrize("selection", ["idle", "non-inbox", "pool", "account", "campaign", "window", "transaction"])
 async def test_selector_refusal_and_idle_never_access_queue(selected_channel, channel, selection):
-    original, replacement = selected_channel
+    original, replacement, worker_key = selected_channel
     await submit(original, b"a", "one")
     await original.pool.execute(
         "INSERT INTO kestrel_private_evidence(receipt,observed_at) "
@@ -298,7 +299,7 @@ async def test_selector_refusal_and_idle_never_access_queue(selected_channel, ch
 
     @asynccontextmanager
     async def select(conn):
-        async with _worker_fence(conn):
+        async with _worker_fence(conn, worker_key):
             if selection == "transaction":
                 async with conn.transaction():
                     yield choice
@@ -321,18 +322,18 @@ async def test_selector_refusal_and_idle_never_access_queue(selected_channel, ch
         assert await conn.fetchval("SELECT count(*) FROM kestrel_private_evidence") == 1
         assert await conn.fetchval("SELECT state FROM kestrel_private_inbox") == "queued"
         assert await conn.fetchval(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", _WORKER_FENCE
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", worker_key
         )
 
 
 async def test_cancelled_selector_entry_releases_campaign_fence(selected_channel):
-    original, replacement = selected_channel
+    original, replacement, worker_key = selected_channel
     entered = asyncio.Event()
     wait_for_exit = asyncio.Event()
 
     @asynccontextmanager
     async def select(conn):
-        async with _worker_fence(conn):
+        async with _worker_fence(conn, worker_key):
             entered.set()
             await wait_for_exit.wait()
             yield replacement
@@ -350,7 +351,7 @@ async def test_cancelled_selector_entry_releases_campaign_fence(selected_channel
     assert task.cancelled()
     async with original.pool.acquire() as conn, conn.transaction():
         assert await conn.fetchval(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", _WORKER_FENCE
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", worker_key
         )
 
 
@@ -361,7 +362,7 @@ async def test_cancelled_selector_entry_releases_campaign_fence(selected_channel
 async def test_repeated_poll_cancellation_joins_borrower_before_unlock(
     selected_channel, expense, claimed_state, held_micros
 ):
-    original, replacement = selected_channel
+    original, replacement, worker_key = selected_channel
     pool = original.pool
     assert await submit(original, b"a", "one", media=expense is Expense.DELIVERY)
     claimed = asyncio.Event()
@@ -370,7 +371,7 @@ async def test_repeated_poll_cancellation_joins_borrower_before_unlock(
 
     @asynccontextmanager
     async def select(conn):
-        async with _worker_fence(conn):
+        async with _worker_fence(conn, worker_key):
             yield replacement
             pytest.fail("Cancellation was suppressed")
 
@@ -404,14 +405,14 @@ async def test_repeated_poll_cancellation_joins_borrower_before_unlock(
                 await asyncio.sleep(0)
                 assert not poll_task.done()
                 await _assert_poll_fences(
-                    pool, pid, session, policy_held=True, conversation_held=True
+                    pool, pid, session, worker_key, policy_held=True, conversation_held=True
                 )
         finally:
             release.set()
     assert borrower.done() and poll_task.cancelled()
     async with pool.acquire(timeout=3) as conn:
         await _assert_poll_fences(
-            pool, conn.get_server_pid(), session, policy_held=False, conversation_held=False
+            pool, conn.get_server_pid(), session, worker_key, policy_held=False, conversation_held=False
         )
     async with replacement.next() as work:
         assert work.state == claimed_state
