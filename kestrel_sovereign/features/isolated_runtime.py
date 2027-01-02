@@ -7557,6 +7557,7 @@ class ProxyFeature(Feature):
         self._event_ingress_clients: list[tuple[Any, object, asyncio.Task[None]]] = []
         self._event_ingress_incarnation: object | None = object()
         self._starting_event_ingress_incarnation: object | None = None
+        self._startup_email_retry: tuple[Any, object, _HostIngressRequest] | None = None
         self._non_cursor_event_ingress_queues: list[_NonCursorIngressQueue] = []
         # Serial SDK readers normally invoke event handlers one at a time, but
         # the queue handoff must stay correct for a concurrent/custom facade as
@@ -16085,6 +16086,8 @@ class ProxyFeature(Feature):
                         raise
                     finally:
                         if gate_closed:
+                            startup_retry = self._startup_email_retry
+                            self._startup_email_retry = None
                             if (
                                 terminal_unwind
                                 or self._stopping
@@ -16093,6 +16096,10 @@ class ProxyFeature(Feature):
                                 await self._seal_traffic_gate()
                             else:
                                 await self._reopen_traffic_gate()
+                                if startup_retry is not None:
+                                    retry_client, retry_incarnation, request = startup_retry
+                                    if self._is_current_event_ingress_source(retry_client, retry_incarnation):
+                                        self._schedule_event_ingress_retry(retry_client, request)
         finally:
             # If the task is cancelled (e.g. agent shutdown cancelling tracked
             # background tasks) rather than stopped via shutdown(), make sure the
@@ -17034,12 +17041,25 @@ class ProxyFeature(Feature):
     ) -> None:
         """Release a retryable provider callback without advancing its cursor."""
 
-        if self._is_email_runtime() and request.name == _EMAIL_INBOUND_RETRY and (
-            self._event_ingress_incarnation is self._starting_event_ingress_incarnation
-            or self._authoritative_inbound_channel_type() != "email"
-            or not self._supports_email_cursor_pair(source_client)
-        ):
-            return
+        if self._is_email_runtime() and request.name == _EMAIL_INBOUND_RETRY:
+            incarnation = self._event_ingress_incarnation
+            if incarnation is None or not self._is_current_event_ingress_source(
+                source_client, incarnation,
+            ):
+                return
+            if incarnation is self._starting_event_ingress_incarnation:
+                # Reserve one completion for the callback beyond the admission
+                # slot. Startup still owns the SDK reader and bridge handshake.
+                if self._startup_email_retry is None:
+                    self._startup_email_retry = (source_client, incarnation, request)
+                elif self._startup_email_retry[2] != request:
+                    logger.warning("Email feature %s exceeded its startup retry slot", self.name)
+                return
+            if (
+                self._authoritative_inbound_channel_type() != "email"
+                or not self._supports_email_cursor_pair(source_client)
+            ):
+                return
         self._schedule_event_ingress_completion(
             source_client, request, expected_state="retrying", kind="retry"
         )

@@ -1122,3 +1122,36 @@ async def test_email_replay_across_distribution_negotiation_runs_one_turn(
             assert replacement.pending == {key}
             assert "cursor remains pending" in caplog.text
             assert await dispatcher.list_durable_deliveries() == []
+
+
+@pytest.mark.timeout(12)
+async def test_email_startup_overflow_retries_after_handlers_are_ready(cursor_email_channel):
+    first, overflow = "email:startup-first", "email:startup-overflow"
+
+    class OverflowClient(CursorEmailClient):
+        async def emit(self, key, **kwargs):
+            await super().emit(key, **kwargs)
+            if key == first:
+                await super().emit(overflow)
+
+    async with cursor_email_channel(receive_only=True, client_type=OverflowClient) as (proxy, _, dispatcher):
+        client = proxy._client
+        advertised = client.host_ingress_capabilities
+        client.host_ingress_capabilities = None
+        client.restart_notice = first
+        try:
+            await asyncio.wait_for(client.replacement_sent.wait(), 5)
+            assert proxy._traffic_gate.closed
+            assert client.pending == {first, overflow}
+            assert not client.retry_attempts and not client.ack_attempts
+            client.host_ingress_capabilities = advertised
+        finally:
+            client.finish_start.set()
+        async with asyncio.timeout(3):
+            while proxy._traffic_gate.closed:
+                await asyncio.sleep(0.01)
+        await _settle_email_ingress(proxy)
+        assert client.checkpointed == [first]
+        assert client.retry_attempts == [overflow]
+        assert client.pending == {overflow}
+        assert len(await dispatcher.list_durable_deliveries()) == 1
