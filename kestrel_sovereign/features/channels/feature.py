@@ -1069,17 +1069,9 @@ class ChannelFeature(Feature):
         # host adapter's enabled state and sender policy before logging,
         # dispatching, or issuing a cursor-advancing receipt.
         is_telegram = message.channel_type == "telegram"
-        # The channel name alone is not a cursor protocol.  The isolated
-        # proxy supplies this flag only after it has validated Telegram's
-        # paired acknowledgement/retry contract on its registered bridge.
-        # The proxy stamps this in-memory attribute only after it validates
-        # Telegram's paired ACK/NACK contract.  It is intentionally absent
-        # from ChannelMessage serialization and ordinary callers cannot turn
-        # on durable cursor semantics through persisted/user config.
-        cursor_owning = (
-            is_telegram
-            and getattr(message, "_kestrel_cursor_owned_protocol", False) is True
-        )
+        # The proxy sets this transient attribute after validating the child's
+        # advertised acknowledgement contract. It is absent from serialization.
+        cursor_owning = getattr(message, "_kestrel_cursor_owned_protocol", False) is True
         canonical_sender = (
             canonical_telegram_user_id(message.sender) if is_telegram else None
         )
@@ -1139,7 +1131,7 @@ class ChannelFeature(Feature):
                     durable_cognition=cursor_owning,
                 )
                 # Provider retries reuse the channel message ID. Only the
-                # negotiated cursor-owning Telegram path gets a dedicated
+                # negotiated cursor-owning path gets a dedicated
                 # durable cognition delivery; ordinary channels retain their
                 # historical signal/router behavior.
                 enqueue_durable_cognition = getattr(
@@ -1158,19 +1150,19 @@ class ChannelFeature(Feature):
                         **({"admission_fence": admission_fence} if admission_fence is not None else {}),
                     )
                 elif cursor_owning:
-                    # Telegram polling owns a provider cursor. It has an
-                    # explicit negotiated durable path and must never fall
-                    # through to ordinary queue persistence or legacy routing.
+                    # Cursor owners require durable cognition before the host
+                    # can issue a receipt.
                     logger.error(
-                        "Telegram inbound lacks a verified durable cognition path; "
+                        "Channel %s lacks a verified durable cognition path; "
                         "retaining provider cursor for message id=%s",
+                        message.channel_type,
                         message.id,
                     )
                     return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
                 else:
                     # Legacy channels may still enqueue their ordinary signal
                     # for the dispatcher, but they neither create nor wait on
-                    # the Telegram cursor delivery receipt. Their router path
+                    # the cursor delivery receipt. Their router path
                     # remains the compatibility contract.
                     await dispatcher.enqueue_signal(
                         signal, source_event_id=message.id
@@ -1188,7 +1180,7 @@ class ChannelFeature(Feature):
                     elif self._persistent_content_hidden():
                         # Privacy-elided durable rows intentionally retain
                         # only a marker plus a process-local handoff.  An
-                        # admission ACK at that point would let Telegram
+                        # admission ACK at that point would let the producer
                         # advance its cursor even though a restart could no
                         # longer recover caller/content.  Keep the provider
                         # cursor until cognition reaches a terminal durable
@@ -1201,7 +1193,7 @@ class ChannelFeature(Feature):
                             delivery_for_event
                         ):
                             logger.error(
-                                "Volatile Telegram cognition has no terminal durable "
+                                "Volatile channel cognition has no terminal durable "
                                 "receipt for message id=%s",
                                 message.id,
                             )
@@ -1230,7 +1222,7 @@ class ChannelFeature(Feature):
                             event_id = getattr(handle, "signal_id", None)
                             if not isinstance(event_id, str) or not event_id:
                                 logger.error(
-                                    "Volatile Telegram cognition has no durable event ID "
+                                    "Volatile channel cognition has no durable event ID "
                                     "for message id=%s",
                                     message.id,
                                 )

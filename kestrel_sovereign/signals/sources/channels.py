@@ -185,10 +185,8 @@ def build_signal_for_channel_message(
 ) -> Signal:
     """Build one normalized channel signal.
 
-    The durable-cognition marker is a negotiated cursor protocol capability,
-    not a property of the generic ``channel.message`` source.  Adding it to
-    Slack/WhatsApp/etc. would materialize a Telegram-owned delivery for an
-    event whose producer cannot retain or acknowledge a cursor.
+    The durable-cognition marker selects the delivery that backs the receipt
+    for a producer with a negotiated cursor acknowledgement contract.
 
     ``session_id`` is explicit host-owned correlation, never inferred from
     message metadata. It does not promote visibility or source trust. A host

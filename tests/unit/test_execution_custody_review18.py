@@ -20,6 +20,7 @@ def proxy_fixture(call):
     proxy.name = "original-feature"
     proxy._client = client
     proxy._terminal_lifecycle_latched = False
+    proxy._event_ingress_incarnation = object()
     proxy._event_ack_clients = []
     proxy._event_ack_tasks = set()
     proxy._fence_event_ingress_ack_source = lambda _client: None

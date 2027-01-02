@@ -48,7 +48,7 @@ from importlib import metadata as importlib_metadata
 from pathlib import Path
 from queue import Empty, Full, Queue
 from types import MappingProxyType, TracebackType
-from typing import Any, Awaitable, Callable, Dict, List, Mapping, NoReturn, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Mapping, NoReturn, Optional
 from uuid import uuid4
 
 import psutil
@@ -654,7 +654,7 @@ _HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY = "telegram-hosted-ingress-owner-v1"
 # worker owns one other item; the SDK notification reader naturally applies
 # backpressure to the producer before a third item can allocate host memory.
 _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS = 1
-# This value is set only around a host-validated Telegram polling callback.
+# This value is set only around host-validated cursor-owning ingress.
 # It is task-local rather than part of the child's JSON payload so an isolated
 # service cannot promote an arbitrary notification into the cursor-owning
 # protocol by adding a field to its message.
@@ -2720,17 +2720,6 @@ class _ExternalIngressQuiesce:
 
     client: Any = field(repr=False)
     transition_id: str = field(repr=False)
-
-
-@dataclass(frozen=True)
-class _DeferredAcknowledgedIngress:
-    """One detached, bounded polling event held behind a finite gate."""
-
-    message: dict[str, Any]
-    acknowledgement: _HostIngressRequest
-    source_client: Any = field(repr=False)
-    retry: _HostIngressRequest | None = None
-    telegram_terminal_disposition: str | None = None
 
 
 @dataclass
@@ -7528,6 +7517,7 @@ class ProxyFeature(Feature):
         # below because they have no cursor/NACK contract to prevent loss.
         self._event_ingress_tasks: set[asyncio.Task[None]] = set()
         self._event_ingress_clients: list[tuple[Any, asyncio.Task[None]]] = []
+        self._event_ingress_incarnation: object | None = object()
         self._non_cursor_event_ingress_queues: list[_NonCursorIngressQueue] = []
         # Serial SDK readers normally invoke event handlers one at a time, but
         # the queue handoff must stay correct for a concurrent/custom facade as
@@ -9258,6 +9248,7 @@ class ProxyFeature(Feature):
 
         self._assert_child_start_allowed()
         self._client = client
+        self._event_ingress_incarnation = object()
         self._tools = tools
         self._idle_ui_contributions = self._ui_contributions_from_capabilities(
             self._client_capabilities()
@@ -14981,24 +14972,29 @@ class ProxyFeature(Feature):
         child_config = self._host_config if config is None else config
         # SDK 0.35.1's subprocess wrapper does not yet expose a reverse
         # host-capability field in ``clientInfo``.  Its initialize ``config``
-        # envelope is nevertheless host-authenticated stdio input. Telegram
-        # 0.1.3 needs the acknowledged ingress protocol, so inject its reserved
-        # non-persisted marker here and let that service strip it before normal
-        # configuration. The copy also means stored user config can never forge
-        # or suppress Core's contract.
+        # envelope is host-authenticated stdio input. Opt in the distributions
+        # that understand and strip this reserved marker. At launch we do not
+        # yet have the child's channel or host-ingress advertisement.
         child_config = dict(child_config) if isinstance(child_config, dict) else {}
         runtime_distribution = re.sub(
             r"[-_.]+", "-", self.runtime.distribution.strip().lower()
         )
-        if runtime_distribution == "kestrel-channel-telegram":
+        if runtime_distribution in {"kestrel-channel-telegram", "kestrel-channel-email"}:
             capabilities = [_ACKNOWLEDGED_CHANNEL_INBOUND_CAPABILITY]
-            from kestrel_sovereign.agent.runtime_start import maintenance_boot_active
+            if runtime_distribution == "kestrel-channel-telegram":
+                from kestrel_sovereign.agent.runtime_start import maintenance_boot_active
 
-            if maintenance_boot_active(self.agent):
-                capabilities.append(_MAINTENANCE_BOOT_CAPABILITY)
-            elif self._hosted_telegram_startup_attested:
-                capabilities.append(_HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY)
+                if maintenance_boot_active(self.agent):
+                    capabilities.append(_MAINTENANCE_BOOT_CAPABILITY)
+                elif self._hosted_telegram_startup_attested:
+                    capabilities.append(_HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY)
             child_config[_HOST_RUNTIME_CAPABILITIES_FIELD] = capabilities
+        client = None
+
+        async def handle_built_client_event(event: Any) -> None:
+            if client is not None:
+                await self._handle_event(event, source_client=client)
+
         kwargs = {
             "feature_name": self.name,
             "service": (
@@ -15012,8 +15008,8 @@ class ProxyFeature(Feature):
             # Hosted execution is deliberately rooted in its tenant workspace.
             # Standalone execution retains the SDK's historical inherited cwd.
             "cwd": str(runtime_dir / "work") if hosted else None,
-            "event_handler": self._handle_event,
-            "notification_handler": self._handle_event,
+            "event_handler": handle_built_client_event,
+            "notification_handler": handle_built_client_event,
             # An empty object is an explicit effective config: the SDK sends
             # ``config`` only when this value is not ``None``, and its service
             # then calls ``configure({})``. Do not collapse it into a missing
@@ -15068,9 +15064,8 @@ class ProxyFeature(Feature):
         # accepted keyword args directly (config/event handlers/etc.).
         if "command" not in params:
             try:
-                if accepted:
-                    return factory(**accepted)
-                return factory()
+                client = factory(**accepted)
+                return client
             except (TypeError, ValueError) as exc:
                 if hosted:
                     raise IsolatedRuntimeConfigurationError(
@@ -15084,13 +15079,14 @@ class ProxyFeature(Feature):
         accepted.pop("command", None)
         command = self._service_command()
         try:
-            return factory(command, **accepted)
+            client = factory(command, **accepted)
         except (TypeError, ValueError) as exc:
             if hosted:
                 raise IsolatedRuntimeConfigurationError(
                     reason=_CONFIGURATION_HOSTED_CLIENT_FACTORY,
                 ) from exc
-            return factory(command)
+            client = factory(command)
+        return client
 
     def _service_command(self) -> List[str]:
         """Build the argv to launch the isolated service.
@@ -15750,6 +15746,9 @@ class ProxyFeature(Feature):
                         # terminal before we wait for gate drain.  Normal
                         # reload/config transitions deliberately retain the
                         # drain-before-retire order above.
+                        # Health recovery reuses the SDK wrapper. Revoke its
+                        # cursor ingress before retiring the old stdio reader.
+                        self._event_ingress_incarnation = None
                         await self._close_traffic_gate_admission()
                         client = self._client
                         if client is None:
@@ -15858,6 +15857,7 @@ class ProxyFeature(Feature):
                             # completion may no longer prove terminal safety.
                             self._forget_terminal_stop_completion(client)
                             started = asyncio.get_running_loop().time()
+                            self._event_ingress_incarnation = object()
                             await _await_owned_facade_lifecycle_operation(
                                 client.start(),
                                 name=f"isolated-supervisor-start:{self.name}",
@@ -15903,6 +15903,7 @@ class ProxyFeature(Feature):
                             )
                             break
                         except Exception as error:  # noqa: BLE001 - facade details stay private
+                            self._event_ingress_incarnation = None
                             if is_execution_control_error(error):
                                 terminal_unwind = True
                                 self._latch_terminal_lifecycle()
@@ -16007,17 +16008,10 @@ class ProxyFeature(Feature):
     async def _handle_event(self, event: Any, *, source_client: Any = None) -> None:
         # SDK event callbacks are externally visible traffic too: an inbound
         # channel message can wake the agent and trigger effects.  Keep it on
-        # the same gate as tools so a candidate hook cannot route an event
-        # before its config becomes durable. Events are normally *dropped*
-        # rather than queued during a finite close: they originated from the
-        # old child and replaying them after promotion could apply stale input
-        # under a new configuration. The exceptions below are an acknowledged
-        # event from the already-published replacement child, whose producer
-        # has retained the source cursor, and a legacy/non-cursor event, which
-        # Core holds in a bounded serial queue because dropping it is permanent
-        # loss. Terminal drops remain silent
-        # because an SDK callback has no caller to handle a deliberate shutdown
-        # result.
+        # the same gate as tools so a candidate cannot route an event before
+        # its config becomes durable. A cursor-owning producer can leave one
+        # notice pending while the gate is closed. Legacy producers get a
+        # bounded serial queue while admission is open.
         source_client = self._client if source_client is None else source_client
         # Channel ingress can run an unbounded cognition turn. The SDK invokes
         # this callback from its one serial notification reader, which is also
@@ -16047,16 +16041,7 @@ class ProxyFeature(Feature):
                 if source_client is not self._client:
                     return
                 await self._handle_event_admitted(event)
-        except _TrafficGateClosedError:
-            # A newly published replacement can begin polling while its parent
-            # transition's gate is still closed. Its canonical acknowledged
-            # event is already on the durable next config, unlike an old
-            # quiesced child event. Hold exactly that one producer update until
-            # the gate reopens; never acknowledge an old or unproven source.
-            if source_client is self._client:
-                self._defer_current_acknowledged_event(event, source_client)
-            return
-        except _TrafficGateTerminalError:
+        except (_TrafficGateClosedError, _TrafficGateTerminalError):
             return
 
     @staticmethod
@@ -16076,6 +16061,31 @@ class ProxyFeature(Feature):
         kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
         payload = _meta_get(event, "payload", event)
         return _meta_get(payload, "data", payload) if kind == "feature/event" else payload
+
+    def _is_current_event_ingress_source(
+        self, client: Any, incarnation: object | None
+    ) -> bool:
+        return (
+            not self._terminal_lifecycle_latched
+            and client is self._client
+            and incarnation is not None
+            and incarnation is self._event_ingress_incarnation
+        )
+
+    def _advertises_event_ingress_ack(
+        self, client: Any, request: _HostIngressRequest
+    ) -> bool:
+        capabilities = self._host_ingress_capabilities(client)
+        if (
+            capabilities is not None
+            and request.name in capabilities.names
+            and callable(getattr(client, "call_host_ingress", None))
+        ):
+            return True
+        logger.warning(
+            "Isolated feature %s did not advertise its inbound ACK handler", self.name
+        )
+        return False
 
     async def _schedule_event_ingress_routing(
         self, event: Any, source_client: Any
@@ -16103,29 +16113,21 @@ class ProxyFeature(Feature):
             )
             return
         data = self._inbound_event_data(detached_event)
-        _inbound, acknowledgement = self._split_inbound_event_acknowledgement(data)
-        retry = self._inbound_event_retry_completion(data)
-        # Telegram descriptors are an all-or-nothing, host-validated cursor
-        # protocol.  A malformed pair must not silently fall through to the
-        # legacy notification path (where it could bypass the paired
-        # ACK/NACK/fencing checks).  Other channels retain their established
-        # compatibility handling.
-        if (
-            self._authoritative_inbound_channel_type() == "telegram"
-            and type(data) is dict
-            and (
+        _, acknowledgement = self._split_inbound_event_acknowledgement(data)
+        if acknowledgement is None:
+            if type(data) is dict and (
                 _EVENT_HOST_INGRESS_ACK_FIELD in data
                 or _EVENT_HOST_INGRESS_RETRY_FIELD in data
-            )
-            and (acknowledgement is None or retry is None)
-        ):
-            logger.warning(
-                "Dropping malformed Telegram polling ingress from isolated feature %s",
-                self.name,
-            )
-            return
-        if acknowledgement is None and retry is None:
+            ):
+                logger.warning(
+                    "Dropping malformed acknowledged ingress from isolated feature %s",
+                    self.name,
+                )
+                return
             await self._enqueue_non_cursor_inbound_event(detached_event, source_client)
+            return
+        incarnation = self._event_ingress_incarnation
+        if incarnation is None:
             return
         if any(
             client is source_client and not task.done()
@@ -16153,19 +16155,11 @@ class ProxyFeature(Feature):
             if client is source_client and not task.done()
         )
 
-        async def route() -> None:
+        async def route(wait_for_open: bool) -> None:
             retry: _HostIngressRequest | None = None
             try:
-                kind = _meta_get(detached_event, "type") or _meta_get(detached_event, "event") or _meta_get(detached_event, "kind")
-                payload = _meta_get(detached_event, "payload", detached_event)
-                if kind == "feature/event":
-                    data = _meta_get(payload, "data", payload)
-                else:
-                    data = payload
-                inbound, acknowledgement = self._split_inbound_event_acknowledgement(data)
-                retry = self._inbound_event_retry_completion(data)
                 try:
-                    async with self._traffic_gate.admit(wait_for_open=False):
+                    async with self._traffic_gate.admit(wait_for_open=wait_for_open):
                         for predecessor in completion_predecessors:
                             from kestrel_sovereign._async_ownership import (
                                 owned_task_error,
@@ -16190,39 +16184,38 @@ class ProxyFeature(Feature):
                                     "source ownership",
                                     self.name,
                                 )
-                        if source_client is not self._client:
+                        if not self._is_current_event_ingress_source(source_client, incarnation):
                             return
-                        terminal_disposition = self._telegram_terminal_disposition(
-                            data,
-                            cursor_owned_protocol=(
-                                acknowledgement is not None
-                                and retry is not None
-                                and self._authoritative_inbound_channel_type()
-                                == "telegram"
-                            ),
-                        )
+                        # The handshake or bridge may have changed while
+                        # admission was closed. Validate under the live binding.
+                        inbound, acknowledgement = self._split_inbound_event_acknowledgement(data)
+                        if acknowledgement is None or not self._advertises_event_ingress_ack(
+                            source_client, acknowledgement
+                        ):
+                            return
+                        retry = self._inbound_event_retry_completion(data)
                         admission = await self._route_validated_inbound(
                             inbound,
-                            cursor_owned_protocol=(
-                                acknowledgement is not None
-                                and retry is not None
-                                and self._authoritative_inbound_channel_type()
-                                == "telegram"
+                            cursor_owned_protocol=True,
+                            telegram_terminal_disposition=self._telegram_terminal_disposition(
+                                data, cursor_owned_protocol=True
                             ),
-                            telegram_terminal_disposition=terminal_disposition,
                         )
                 except _TrafficGateClosedError:
-                    if source_client is self._client:
-                        self._defer_current_acknowledged_event(detached_event, source_client)
+                    if not wait_for_open and self._is_current_event_ingress_source(
+                        source_client, incarnation
+                    ):
+                        self._defer_current_acknowledged_event(route)
                     return
                 except _TrafficGateTerminalError:
                     return
+                if not self._is_current_event_ingress_source(source_client, incarnation):
+                    return
                 if self._inbound_admission_is_durable(admission):
-                    if acknowledgement is not None:
-                        self._schedule_event_ingress_acknowledgement(
-                            source_client, acknowledgement
-                        )
-                        self._schedule_runtime_telemetry()
+                    if wait_for_open:
+                        self._record_runtime_activity()
+                    self._schedule_event_ingress_acknowledgement(source_client, acknowledgement)
+                    self._schedule_runtime_telemetry()
                 elif retry is not None:
                     self._schedule_event_ingress_retry(source_client, retry)
             except asyncio.CancelledError:
@@ -16238,14 +16231,16 @@ class ProxyFeature(Feature):
                 # polling callback.  Without this terminal provider response,
                 # the update is retained correctly but its serial poll loop is
                 # stuck awaiting a completion Core will never send.
-                if retry is not None:
+                if retry is not None and self._is_current_event_ingress_source(
+                    source_client, incarnation
+                ):
                     self._schedule_event_ingress_retry(source_client, retry)
 
         tracker = getattr(self.agent, "_track_runtime_task", None)
         if not callable(getattr(type(self.agent), "_track_runtime_task", None)):
             tracker = asyncio.create_task
         task = tracker(
-            route(), name=f"isolated-event-ingress-route:{self.name}"
+            route(False), name=f"isolated-event-ingress-route:{self.name}"
         )
         self._event_ingress_tasks.add(task)
         self._event_ingress_clients.append((source_client, task))
@@ -16415,9 +16410,6 @@ class ProxyFeature(Feature):
     ) -> tuple[Any, _HostIngressRequest | None]:
         """Extract a bounded post-delivery ingress acknowledgement, if valid.
 
-        A malformed descriptor never causes Core to acknowledge an external
-        update. The inbound message can still take the normal ChannelFeature
-        path, but its producer will retry from its unchanged durable cursor.
         The acknowledgement payload must name the same stable dedupe key as
         the message itself, preventing a child from acknowledging a different
         bot/update after a successful delivery.
@@ -16489,6 +16481,7 @@ class ProxyFeature(Feature):
         )
         if (
             type(dedupe_key) is not str
+            or not dedupe_key
             or message.get("id") != dedupe_key
             or request.payload.get("dedupe_key") != dedupe_key
         ):
@@ -16691,46 +16684,11 @@ class ProxyFeature(Feature):
         _, acknowledgement = self._split_inbound_event_acknowledgement(data)
         return acknowledgement
 
-    def _defer_current_acknowledged_event(self, event: Any, source_client: Any) -> None:
-        """Hold one new-child polling event until a finite gate reopens."""
+    def _defer_current_acknowledged_event(
+        self, route: Callable[[bool], Coroutine[Any, Any, None]]
+    ) -> None:
+        """Wait for the gate using the same admission path as live ingress."""
 
-        kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
-        payload = _meta_get(event, "payload", event)
-        if kind == "feature/event":
-            event_name = _meta_get(payload, "name") or _meta_get(payload, "event")
-            payload = _meta_get(payload, "data", payload)
-        else:
-            event_name = kind
-        if event_name not in {"channel.inbound", "inbound", "message.inbound"}:
-            return
-        message, acknowledgement = self._split_inbound_event_acknowledgement(payload)
-        retry = self._inbound_event_retry_completion(payload)
-        if acknowledgement is None or type(message) is not dict:
-            return
-        try:
-            detached_message = _snapshot_host_ingress_payload(message)
-        except BaseException:  # noqa: BLE001 - producer keeps its cursor
-            logger.warning(
-                "Dropping malformed deferred acknowledged ingress from isolated feature %s",
-                self.name,
-            )
-            return
-        if type(detached_message) is not dict:
-            return
-        deferred = _DeferredAcknowledgedIngress(
-            message=detached_message,
-            acknowledgement=acknowledgement,
-            source_client=source_client,
-            retry=retry,
-            telegram_terminal_disposition=self._telegram_terminal_disposition(
-                payload,
-                cursor_owned_protocol=(
-                    acknowledgement is not None
-                    and retry is not None
-                    and self._authoritative_inbound_channel_type() == "telegram"
-                ),
-            ),
-        )
         if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
             logger.warning(
                 "Dropping excess deferred acknowledged ingress from isolated feature %s",
@@ -16738,61 +16696,8 @@ class ProxyFeature(Feature):
             )
             return
 
-        async def deliver_after_reopen() -> None:
-            try:
-                emit_telemetry = False
-                async with self._traffic_gate.admit():
-                    # A second transition can replace this child before the
-                    # first gate reopens. Its event must remain unacknowledged
-                    # so the producer restarts from the same durable cursor.
-                    if deferred.source_client is not self._client:
-                        return
-                    admission = await self._route_validated_inbound(
-                        deferred.message,
-                        cursor_owned_protocol=(
-                            deferred.retry is not None
-                            and self._authoritative_inbound_channel_type()
-                            == "telegram"
-                        ),
-                        telegram_terminal_disposition=(
-                            deferred.telegram_terminal_disposition
-                        ),
-                    )
-                    if self._inbound_admission_is_durable(admission):
-                        self._record_runtime_activity()
-                        self._schedule_event_ingress_acknowledgement(
-                            deferred.source_client,
-                            deferred.acknowledgement,
-                        )
-                        emit_telemetry = True
-                    elif deferred.retry is not None:
-                        self._schedule_event_ingress_retry(
-                            deferred.source_client, deferred.retry
-                        )
-                if emit_telemetry:
-                    self._schedule_runtime_telemetry()
-            except (_TrafficGateClosedError, _TrafficGateTerminalError):
-                return
-            except asyncio.CancelledError:
-                raise
-            except BaseException as error:  # noqa: BLE001 - producer retains its cursor
-                if is_execution_control_error(error):
-                    raise
-                logger.warning(
-                    "Deferred acknowledged ingress from isolated feature %s failed",
-                    self.name,
-                )
-                # Match detached ingress: a validated NACK reaches the exact
-                # still-live facade after a routing exception, while any
-                # replacement/terminal lifecycle state retains the provider
-                # callback for its normal retry instead.
-                if deferred.retry is not None:
-                    self._schedule_event_ingress_retry(
-                        deferred.source_client, deferred.retry
-                    )
-
         task = asyncio.create_task(
-            deliver_after_reopen(),
+            route(True),
             name=f"isolated-deferred-ingress:{self.name}",
         )
         self._deferred_acknowledged_event_tasks.add(task)
@@ -16846,7 +16751,8 @@ class ProxyFeature(Feature):
         lifecycle transition owns ordinary admission.
         """
 
-        if self._terminal_lifecycle_latched or source_client is not self._client:
+        incarnation = self._event_ingress_incarnation
+        if not self._is_current_event_ingress_source(source_client, incarnation):
             return
         # Routing finishes before the provider RPC response comes back. A
         # cross-process child can therefore deliver callback two while callback
@@ -16885,6 +16791,11 @@ class ProxyFeature(Feature):
             )
             return
 
+        async def call_current_child(name: str, payload: HostIngressPayload) -> Any:
+            if self._is_current_event_ingress_source(source_client, incarnation):
+                return await _maybe_await(call(name, payload))
+            return None
+
         async def complete() -> None:
             for predecessor in predecessors:
                 try:
@@ -16915,12 +16826,14 @@ class ProxyFeature(Feature):
                         self.name,
                     )
             for attempt in range(_EVENT_INGRESS_ACK_ATTEMPTS):
-                if self._terminal_lifecycle_latched or source_client is not self._client:
+                if not self._is_current_event_ingress_source(source_client, incarnation):
                     return
                 self._require_event_ingress_work()
                 settled, result = await self._await_event_ingress_ack_attempt(
-                    call, request, source_client
+                    call_current_child, request, source_client
                 )
+                if not self._is_current_event_ingress_source(source_client, incarnation):
+                    return
                 if settled and self._is_event_ingress_completion(result, expected_state):
                     return
                 if not settled:
@@ -16936,9 +16849,8 @@ class ProxyFeature(Feature):
                 kind,
                 self.name,
             )
-            # Telegram's pending completion keeps its getUpdates offset
-            # unchanged; retiring this exact source makes it redeliver on a
-            # fresh process instead of silently losing the update.
+            # The producer retains its cursor. Retiring this exact source
+            # allows it to redeliver from its checkpoint on the next start.
             self._fence_event_ingress_ack_source(source_client)
 
         async def scoped_complete() -> None:
@@ -17388,7 +17300,7 @@ class ProxyFeature(Feature):
         message.channel_type = authoritative_channel_type
         # This transient attribute is never serialized by ChannelMessage. It
         # is written after child data is parsed and scoped by the ContextVar
-        # above, so only the host-validated Telegram polling path can request
+        # above, so only host-validated acknowledged ingress can request
         # cursor-owned durable cognition.
         setattr(
             message,
