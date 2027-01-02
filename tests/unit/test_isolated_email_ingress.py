@@ -548,23 +548,36 @@ async def test_supervised_email_replacement_accepts_notice_while_old_turn_runs(c
 
 
 @pytest.mark.parametrize("privacy", ["ephemeral", "isolated", "deidentified"])
-async def test_volatile_email_routes_without_cursor_or_ledger(cursor_email_channel, privacy, caplog):
+async def test_volatile_email_dispatches_a_legacy_turn_without_a_cursor(
+    cursor_email_channel, privacy, caplog
+):
     key = "email:volatile"
-    async with cursor_email_channel(privacy=privacy, receive_only=True) as (proxy, backend, _):
+    async with cursor_email_channel(privacy=privacy, receive_only=True) as (proxy, backend, dispatcher):
         client = proxy._client
-        channel = proxy.agent.features["ChannelFeature"]
-        channel.registry.route_message = AsyncMock()
+        handled = asyncio.Event()
+
+        async def process(prompt):
+            assert "Synthetic inbox notice" in prompt
+            handled.set()
+
+        proxy.agent.process_input = process
         assert "_kestrel_host_runtime_capabilities" not in client.kwargs["config"]
         await client.event_handler({"type": "channel.inbound", "payload": client.message(key)})
+        await asyncio.wait_for(handled.wait(), 1)
         await _settle_email_ingress(proxy)
-        channel.registry.route_message.assert_awaited_once()
-        assert client.pending == set()
+        await proxy._close_traffic_gate()
+        try:
+            await client.event_handler({
+                "type": "channel.inbound", "payload": client.message("email:during-reload"),
+            })
+            assert "Legacy email notification can be missed during restart" in caplog.text
+        finally:
+            await proxy._reopen_traffic_gate()
         assert client.ack_attempts == []
-        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 0
+        assert await dispatcher.list_durable_deliveries() == []
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
         assert await backend.fetch_val("SELECT count(*) FROM channel_messages") == 0
-        assert await backend.fetch_val("SELECT count(*) FROM signal_log") == 0
         assert await backend.fetch_val("SELECT count(*) FROM durable_signal_email_legacy_settlements") == 0
-        assert "notification can be missed during restart" in caplog.text
 
 
 @pytest.mark.timeout(12)

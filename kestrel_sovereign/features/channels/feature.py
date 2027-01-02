@@ -1143,11 +1143,6 @@ class ChannelFeature(Feature):
                 # An earlier NORMAL delivery owns the notice across the switch.
                 # The unnegotiated producer has no receipt callback.
                 return InboundAdmission(InboundAdmissionDisposition.LEGACY_ROUTED)
-        if not email_cursor and message.channel_type == "email" and self._persistent_content_hidden():
-            logger.warning("Email uses legacy routing; its notification can be missed during restart")
-            await self.registry.route_message(message)
-            return InboundAdmission(InboundAdmissionDisposition.LEGACY_ROUTED)
-
         source_event_id = message.id
         history_message = message
         if email_cursor:

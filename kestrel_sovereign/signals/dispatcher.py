@@ -4950,12 +4950,10 @@ class SignalDispatcher:
             async with optional_durable_persistence_gate(
                 _resolve_durable_persistence_gate(self._agent)
             ):
-                if signal.source == "channel.message" and signal.payload.get("channel_type") == "email":
-                    from kestrel_sovereign.features.storage_access import (
-                        email_cursor_privacy_enabled, hides_persisted_user_content,
-                    )
+                if legacy_email_event_id is not None:
+                    from kestrel_sovereign.features.storage_access import email_cursor_privacy_enabled
 
-                    if legacy_email_event_id is not None and not email_cursor_privacy_enabled(self._agent):
+                    if not email_cursor_privacy_enabled(self._agent):
                         legacy = await self._durable_store.find_unbound_legacy_email(
                             agent_id=self._agent.did, raw_key=legacy_email_event_id,
                         )
@@ -4965,9 +4963,6 @@ class SignalDispatcher:
                             )
                         return self._failure_result(signal, start,
                             error="Email cursor admission requires NORMAL privacy")
-                    if hides_persisted_user_content(self._agent):
-                        return self._failure_result(signal, start,
-                            error="Volatile email uses the legacy channel router")
                 # Normalize the opaque caller once before either the protected
                 # normal-row representation or an elided row's keyed MAC sees
                 # it. This makes caller identity stable across retries and
