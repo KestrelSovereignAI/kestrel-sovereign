@@ -616,6 +616,9 @@ async def test_volatile_email_dispatches_a_legacy_turn_without_a_cursor(
         assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
         assert await backend.fetch_val("SELECT count(*) FROM channel_messages") == 0
         assert await backend.fetch_val("SELECT count(*) FROM durable_signal_email_legacy_settlements") == 0
+        assert [record.getMessage() for record in caplog.records if key in record.getMessage()] == [
+            f"No inbound router configured; dropping message id={key} from channel=email",
+        ]
 
 
 @pytest.mark.timeout(12)
