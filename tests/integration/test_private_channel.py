@@ -5,12 +5,14 @@ from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
 
+import anyio
 import asyncpg
 import pytest
 from kestrel_sovereign.features.security.approval_queue import ChannelListener
 from kestrel_sdk.channels.webhook import IncomingText, UnsupportedMedia
 from kestrel_sdk.spending import CostCeiling, Expense
 
+from kestrel_sovereign.execution_custody import execution_evidence_carriers
 from kestrel_sovereign.services.private_channel import (
     DeliveryEvidence,
     PrivateInbox,
@@ -421,6 +423,43 @@ async def test_repeated_poll_cancellation_joins_borrower_before_unlock(
         await work.discard()
         assert await work.conn.fetchval("SELECT state FROM kestrel_private_inbox") == "unknown"
         assert (await replacement.budget.snapshot(work.conn)).held == held_micros
+
+
+@pytest.mark.parametrize("cancel_scope", [False, True])
+async def test_dispatch_drain_shields_scope_and_retains_direct_cancellations(channel, cancel_scope):
+    box = channel()
+    assert await submit(box, b"a", "one")
+    draining = asyncio.Event()
+
+    async def drain(work):
+        with anyio.CancelScope() as scope:
+            if cancel_scope:
+                scope.cancel()
+            draining.set()
+            await work.finish_dispatch()
+
+    async with box.next() as work, asyncio.timeout(3):
+        await work.claim(Expense.MODEL)
+        async with work.dispatch_transaction():
+            closer = asyncio.create_task(drain(work))
+            await draining.wait()
+            # A level-triggered scope must not cancel and requeue the
+            # lock waiter at every checkpoint while a borrower is active.
+            for _ in range(4):
+                await asyncio.sleep(0)
+            scoped_requests = closer.cancelling()
+            for reason in ("first", "second"):
+                closer.cancel(reason)
+                await asyncio.sleep(0)
+            assert not closer.done()
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await closer
+        assert scoped_requests == 0
+        evidence = execution_evidence_carriers(raised.value)
+        assert {str(exc) for exc in evidence} >= {"first", "second"}
+        with pytest.raises(TurnRefused):
+            async with work.dispatch_connection():
+                pytest.fail("Dispatch reopened after cancellation")
 
 
 async def test_replay_restart_and_late_receipt_do_not_duplicate_agent_history(channel):

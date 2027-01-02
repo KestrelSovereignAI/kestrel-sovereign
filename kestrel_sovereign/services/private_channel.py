@@ -11,6 +11,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcon
 from datetime import timedelta
 from uuid import UUID
 
+import anyio
 import asyncpg
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from kestrel_sdk.channels.webhook import (
@@ -24,6 +25,7 @@ from kestrel_sdk.isolated_feature.protocol import ProtocolError, validate_host_i
 from kestrel_sdk.spending import CostCeiling, Expense, SpendingWindow
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
+from ..async_ownership import acquire_lock_keeping_cancellation
 from ..signals.sources.channels import build_channel_message_registration
 from .sponsor_budget import SponsorBudget
 from .sponsor_dispatch import DispatchAuthority, SponsorPolicy, sponsored_dispatch
@@ -417,15 +419,12 @@ class ChannelWork:
     async def finish_dispatch(self):
         # Stop new borrowers before waiting for an in-flight transaction.
         self._dispatch_finished = True
-        cancelled = None
-        while True:
-            try:
-                async with self._dispatch_lock:
-                    break
-            except asyncio.CancelledError as error:
-                # Do not release the pooled connection or advisory locks
-                # under a borrower, even if cancellation arrives during cleanup.
-                cancelled = error
+        # Shield level-triggered withdrawal while a borrower owns the
+        # connection. Retain direct task cancellations until it is safe
+        # to unlock the conversation and return the connection.
+        with anyio.CancelScope(shield=True):
+            cancelled = await acquire_lock_keeping_cancellation(self._dispatch_lock)
+            self._dispatch_lock.release()
         if cancelled is not None:
             raise cancelled
 
