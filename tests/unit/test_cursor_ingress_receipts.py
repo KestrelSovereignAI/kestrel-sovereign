@@ -451,7 +451,7 @@ async def test_cognition_errors_cannot_persist_email_prompt(
 
 
 def test_content_bearing_signal_error_writers_use_one_projection():
-    """Guard every free-form cognition error writer, including native cleanup."""
+    """Require projection at free-form writers and review new ledger writers."""
     import ast
     import inspect
     import textwrap
@@ -459,18 +459,55 @@ def test_content_bearing_signal_error_writers_use_one_projection():
     from kestrel_sovereign.signals.dispatcher import SignalDispatcher
     from kestrel_sovereign.signals.durable import DurableSignalStore
     from kestrel_sovereign.signals.store import SignalLogStore
+    from kestrel_sovereign.storage.db.postgres import PostgresBackend
 
-    writers = (
-        SignalLogStore._prepare_outcome,
-        DurableSignalStore.abandon_initial_reservation,
-        DurableSignalStore.nack_delivery,
-        DurableSignalStore.release_managed_delivery_after_task,
-        SignalDispatcher._apply_cognition_control_terminal,
-    )
-    for writer in writers:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(writer)))
-        names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-        assert "persisted_signal_error" in names, writer.__qualname__
+    metadata_writers = {
+        "deactivate_consumer", "claim_delivery", "claim_delivery_for_event",
+        "claim_initial_delivery", "release_initial_reservations",
+        "recover_abandoned_initial_reservations", "recover_abandoned_leases",
+        "recover_owned_pending_cognition_admissions", "begin_cognition_execution",
+        "release_delivery_for_hold", "_recover_expired_leases",
+    }
+    native_entries = {"abandon_initial_reservation", "fail_cognition_delivery"}
+    projectors = set()
+    native_writes = set()
+
+    for owner in (DurableSignalStore, PostgresBackend, SignalDispatcher):
+        cls = ast.parse(textwrap.dedent(inspect.getsource(owner))).body[0]
+        for method in cls.body:
+            if not isinstance(method, ast.AsyncFunctionDef):
+                continue
+            for call in ast.walk(method):
+                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+                    continue
+                if call.func.attr in native_entries and ast.unparse(call.func.value) in {"backend", "self._backend"}:
+                    projectors.add((owner.__name__, method.name))
+                if call.func.attr not in {"execute", "fetch_one", "fetch_val"} or not call.args:
+                    continue
+                sql = ast.unparse(call.args[0])
+                if "UPDATE" not in sql or "last_error" not in sql:
+                    continue
+                if method.name in metadata_writers:
+                    bindings = {node.id for arg in call.args[1:] for node in ast.walk(arg)
+                                if isinstance(node, ast.Name)}
+                    assert not bindings & {"error", "last_error", "reason"}, method.name
+                elif owner is PostgresBackend:
+                    native_writes.add(method.name)
+                else:
+                    projectors.add((owner.__name__, method.name))
+
+    assert native_writes == native_entries
+    owners = {owner.__name__: owner for owner in (DurableSignalStore, SignalDispatcher, SignalLogStore)}
+    projectors.add((SignalLogStore.__name__, "_prepare_outcome"))
+    for owner, method in sorted(projectors):
+        writer = getattr(owners[owner], method)
+        tree = ast.parse(textwrap.dedent(inspect.getsource(inspect.unwrap(writer))))
+        assert any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "persisted_signal_error"
+            for node in ast.walk(tree)
+        ), writer.__qualname__
 
 
 @pytest.mark.parametrize("privacy", ["normal", "ephemeral"])
