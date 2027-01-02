@@ -2594,16 +2594,18 @@ class SignalDispatcher:
         self._pending_cognition_admissions[delivery.delivery_id] = owner_task
 
     async def has_unsettled_email_deliveries(self) -> bool:
-        await self.initialize_durable_delivery()
-        return await self._durable_store.has_unsettled_email_deliveries(
-            agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
-        )
+        async with self._admit_durable_operation():
+            await self.initialize_durable_delivery()
+            return await self._durable_store.has_unsettled_email_deliveries(
+                agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+            )
 
     async def get_legacy_email_settlement_event_id(self, scoped_key: str) -> str | None:
-        await self.initialize_durable_delivery()
-        return await self._durable_store.get_legacy_email_settlement_event_id(
-            agent_id=self._agent.did, scoped_key=scoped_key,
-        )
+        async with self._admit_durable_operation():
+            await self.initialize_durable_delivery()
+            return await self._durable_store.get_legacy_email_settlement_event_id(
+                agent_id=self._agent.did, scoped_key=scoped_key,
+            )
 
     async def list_unverified_legacy_email_settlements(self) -> list[dict[str, str]]:
         async with self._admit_durable_operation():
@@ -2616,17 +2618,18 @@ class SignalDispatcher:
     async def get_email_delivery_for_source_events(
         self, source_event_ids: tuple[str, ...],
     ) -> DurableDelivery | None:
-        await self.initialize_durable_delivery()
-        for source_event_id in source_event_ids:
-            delivery = await self._durable_store.get_delivery_for_source_event(
-                agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
-                source="channel.message", source_event_id=source_event_id,
-            )
-            if delivery is not None:
-                if delivery.event.dedupe_key != source_event_id:
-                    raise ValueError("Stored email event does not prove the producer scope")
-                return delivery
-        return None
+        async with self._admit_durable_operation():
+            await self.initialize_durable_delivery()
+            for source_event_id in source_event_ids:
+                delivery = await self._durable_store.get_delivery_for_source_event(
+                    agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+                    source="channel.message", source_event_id=source_event_id,
+                )
+                if delivery is not None:
+                    if delivery.event.dedupe_key != source_event_id:
+                        raise ValueError("Stored email event does not prove the producer scope")
+                    return delivery
+            return None
 
     async def get_durable_delivery_for_event(
         self, *, consumer_id: str, event_id: str
