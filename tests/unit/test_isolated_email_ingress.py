@@ -504,3 +504,67 @@ async def test_unbound_legacy_email_stops_producer_with_checkpoint_pending(curso
         assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
         await proxy.shutdown()
         assert client.stopped
+
+
+@pytest.mark.timeout(8)
+async def test_reload_releases_gate_for_email_cognition_tool(cursor_email_channel, monkeypatch):
+    key = "email:mailbox:reload-tool"
+    async with cursor_email_channel(privacy="ephemeral", receive_only=True) as (proxy, _, _):
+        first = proxy._client
+        cognition_started = asyncio.Event()
+        gate_closed = asyncio.Event()
+
+        async def process(_prompt):
+            cognition_started.set()
+            await gate_closed.wait()
+            await proxy.call_isolated_tool("ping", {"text": "from email"})
+
+        async def close_gate():
+            await proxy._close_traffic_gate_admission()
+            gate_closed.set()
+            await proxy._traffic_gate.drain()
+
+        proxy.agent.process_input = process
+        monkeypatch.setattr(proxy, "_close_traffic_gate", close_gate)
+        await first.emit(key)
+        await asyncio.wait_for(cognition_started.wait(), 2)
+        # On the defective path reload can't drain until the tool runs, and
+        # the tool can't acquire admission until reload reopens the gate.
+        await asyncio.wait_for(proxy.reload(), 2)
+        await _settle_email_ingress(proxy)
+        assert first.ack_attempts == []
+        await proxy._client.emit(key)
+        await _settle_email_ingress(proxy)
+        assert proxy._client.checkpointed == [key]
+
+
+@pytest.mark.timeout(12)
+async def test_supervised_email_replacement_accepts_notice_while_old_turn_runs(cursor_email_channel):
+    old_key = "email:mailbox:waiting-old-turn"
+    new_key = "email:mailbox:replacement-notice"
+    async with cursor_email_channel(privacy="ephemeral", receive_only=True) as (proxy, _, _):
+        client = proxy._client
+        old_started = asyncio.Event()
+        finish_old = asyncio.Event()
+
+        async def process(prompt):
+            if old_key in prompt:
+                old_started.set()
+                await finish_old.wait()
+
+        proxy.agent.process_input = process
+        await client.emit(old_key)
+        try:
+            await asyncio.wait_for(old_started.wait(), 3)
+            client.restart_notice = new_key
+            await asyncio.wait_for(client.replacement_sent.wait(), 5)
+            client.finish_start.set()
+            async with asyncio.timeout(2):
+                while client.checkpointed != [new_key]:
+                    await asyncio.sleep(0.01)
+        finally:
+            client.finish_start.set()
+            finish_old.set()
+        await _settle_email_ingress(proxy)
+        assert client.pending == {old_key}
+        assert client.ack_attempts == [(2, new_key)]

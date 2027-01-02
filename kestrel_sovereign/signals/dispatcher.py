@@ -1293,6 +1293,7 @@ class SignalDispatcher:
         _durable_terminal_consumer_id: Optional[str] = None,
         _durable_admission_fence: Any = None,
         _legacy_email_event_id: str | None = None,
+        _prior_email_event_ids: tuple[str, ...] = (),
         _journal_completion=None,
         _private_input: Callable | None = None,
     ) -> SignalResult:
@@ -1389,6 +1390,7 @@ class SignalDispatcher:
                     durable_terminal_consumer_id=_durable_terminal_consumer_id,
                     durable_admission_fence=_durable_admission_fence,
                     legacy_email_event_id=_legacy_email_event_id,
+                    prior_email_event_ids=_prior_email_event_ids,
                     original_outcome_acceptance=original_acceptance,
                     registration=registration,
                     private_input=_private_input,
@@ -1536,6 +1538,7 @@ class SignalDispatcher:
         consumer_id: str,
         admission_fence: Any = None,
         legacy_email_event_id: str | None = None,
+        prior_email_event_ids: tuple[str, ...] = (),
     ) -> SignalDispatchHandle:
         """Enqueue cursor-owning cognition behind one durable delivery lease.
 
@@ -1558,6 +1561,7 @@ class SignalDispatcher:
             _durable_delivery_consumer_id=consumer_id,
             _durable_admission_fence=admission_fence,
             _legacy_email_event_id=legacy_email_event_id,
+            _prior_email_event_ids=prior_email_event_ids,
             _journal_completion=journal_completion,
         )
         released = False
@@ -4730,6 +4734,28 @@ class SignalDispatcher:
         legacy_payload.pop(DURABLE_COGNITION_MARKER)
         return replace(signal, payload=legacy_payload)
 
+    def _email_replay_result(self, signal, registration, start, delivery, admission):
+        """Resolve a replay from the stored delivery without routing input."""
+        event = delivery.event
+        if event.dedupe_key != event.source_event_id:
+            raise ValueError("Stored email event does not prove the producer scope")
+        if delivery.status == RETRY and event.payload.get(_DURABLE_PRIVACY_GATED_MARKER):
+            # The normal integrity check can reattach an exact private input
+            # if the previous attempt released its lease for retry.
+            return None
+        settled = delivery.status in {ACKNOWLEDGED, TERMINAL_ACKABLE}
+        if admission is not None and not admission.done():
+            admission.set_result(DurableAdmissionResult(
+                DurableAdmissionDisposition.TERMINAL if settled else DurableAdmissionDisposition.NOT_ADMITTED,
+                signal.id,
+                event_id=event.event_id,
+            ))
+        return self._fail(
+            signal, start, Status.COALESCED,
+            error="Email delivery already settled" if settled else "Email delivery still pending",
+            registration=registration,
+        )
+
     # ------------------------------------------------------------------
     # Pipeline
     # ------------------------------------------------------------------
@@ -4745,6 +4771,7 @@ class SignalDispatcher:
         durable_terminal_consumer_id: Optional[str] = None,
         durable_admission_fence: Any = None,
         legacy_email_event_id: str | None = None,
+        prior_email_event_ids: tuple[str, ...] = (),
         original_outcome_acceptance: Any = None,
         _journal_completion=None,
         registration: SourceRegistration | None,
@@ -4839,6 +4866,21 @@ class SignalDispatcher:
         # observe it.  Thus a process loss after this point is replayable.
         try:
             await self.initialize_durable_delivery()
+            if legacy_email_event_id is not None:
+                for candidate in (source_event_id, *prior_email_event_ids):
+                    existing = await self._durable_store.get_delivery_for_source_event(
+                        agent_id=self._agent.did,
+                        consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+                        source=signal.source,
+                        source_event_id=candidate,
+                    )
+                    if existing is not None:
+                        replay = self._email_replay_result(
+                            signal, registration, start, existing, durable_admission
+                        )
+                        if replay is not None:
+                            return replay
+                        break
             # A transition and a durable write must not interleave.
             # Otherwise a NORMAL projection can be computed, the mode can
             # change to EPHEMERAL while persistence is blocked, and the stale
@@ -4896,7 +4938,7 @@ class SignalDispatcher:
                 )
                 volatile_integrity_binding = (
                     self._volatile_source_integrity_binding(signal, source_event_id)
-                    if durable_projection.payload_elided or (
+                    if (durable_projection.payload_elided and legacy_email_event_id is None) or (
                         signal.source == "channel.message"
                         and durable_terminal_consumer_id is not None
                         and (config := resolve_agent_privacy_config(self._agent)) is not None
@@ -4999,19 +5041,22 @@ class SignalDispatcher:
                     persistence_kwargs["admission_fence"] = durable_admission_fence
                 if legacy_email_event_id is not None:
                     persistence_kwargs["require_matching_dedupe_key"] = True
-                if legacy_email_event_id is not None and (
-                    durable_projection.payload_elided or get_agent_fernet(self._durable_agent_id()) is not None
-                ):
+                    persistence_kwargs["prior_email_event_ids"] = prior_email_event_ids
+                    if durable_projection.payload_elided:
+                        # The key is required to insert a fresh private event,
+                        # but not to resolve a settled or unbound stored notice.
+                        persistence_kwargs["integrity_binding_factory"] = (
+                            lambda: self._volatile_source_integrity_binding(signal, source_event_id)
+                        )
                     legacy = self._legacy_channel_cognition_signal(
                         signal, consumer_id=durable_delivery_consumer_id or ""
                     )
                     if legacy is not None:
-                        # Legacy email used the raw Message-ID both for lookup
-                        # and for the live envelope's equality proof.
+                        # Legacy email used the raw Message-ID for lookup
+                        # and as part of its retained envelope.
                         legacy.dedupe_key = f"email:{legacy_email_event_id}"
                         persistence_kwargs["unbound_legacy_email"] = (
-                            legacy_email_event_id.strip(),
-                            self._volatile_source_integrity_binding(legacy, legacy_email_event_id),
+                            legacy_email_event_id.strip(), legacy,
                         )
                 if durable_projection.payload_elided:
                     # Keep a local initial claimant outside the store's
@@ -5125,7 +5170,7 @@ class SignalDispatcher:
                 registration=registration,
             )
         if legacy_email_event_id is not None and persisted.unbound_legacy:
-            reason = "Legacy volatile channel notice has no verified producer binding"
+            reason = "Legacy channel notice has no verified producer binding"
             logger.warning("%s; cursor remains pending (event=%s)", reason, persisted.event_id)
             if durable_admission is not None and not durable_admission.done():
                 durable_admission.set_result(
@@ -5159,6 +5204,20 @@ class SignalDispatcher:
         use_verified_live_signal = False
         verified_terminal_retry = False
         if not persisted.created:
+            if legacy_email_event_id is not None:
+                existing = await self.get_durable_delivery_for_event(
+                    consumer_id=DURABLE_COGNITION_CONSUMER_ID, event_id=persisted.event_id,
+                )
+                if existing is not None:
+                    replay = self._email_replay_result(
+                        signal, registration, start, existing, durable_admission
+                    )
+                    if replay is not None:
+                        return replay
+                    # A retry of an older private row must verify the locator
+                    # that was bound when it was first accepted.
+                    source_event_id = existing.event.source_event_id
+                    signal.dedupe_key = existing.event.dedupe_key
             recorded_binding = await self._durable_store.get_event_integrity(
                 agent_id=self._agent.did, event_id=persisted.event_id
             )
@@ -5220,7 +5279,8 @@ class SignalDispatcher:
             legacy_signal = self._legacy_channel_cognition_signal(
                 signal, consumer_id=durable_delivery_consumer_id or ""
             )
-            if legacy_signal is not None and source_event_id is not None and not verified_terminal_retry:
+            if (legacy_signal is not None and source_event_id is not None
+                    and legacy_email_event_id is None and not verified_terminal_retry):
                 try:
                     upgraded_legacy_delivery = await self._durable_store.upgrade_legacy_delivery_for_redelivery(
                         agent_id=self._agent.did,

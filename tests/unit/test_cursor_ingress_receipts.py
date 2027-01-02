@@ -136,6 +136,11 @@ async def test_cursor_receipt_cannot_be_reused_across_producer_bindings(
         second = rig.bind("MailboxB")
         message = wire(provider)
         assert (await second._route_validated_inbound(message, cursor_owned_protocol=True)).durably_admitted
+        async with asyncio.timeout(5):
+            while await rig.db.fetch_val(
+                "SELECT count(*) FROM durable_signal_deliveries WHERE status = 'acknowledged'"
+            ) != 2:
+                await asyncio.sleep(0.005)
         assert (await second._route_validated_inbound(message, cursor_owned_protocol=True)).durably_admitted
         assert len(await rig.dispatcher.list_durable_deliveries()) == 2
         assert await rig.db.fetch_val("SELECT count(*) FROM channel_messages") == 2
@@ -158,12 +163,12 @@ async def test_telegram_cannot_claim_email_receipt_by_echoing_its_scoped_key(rec
 async def test_email_rejects_historical_raw_key_collision_without_binding_proof(receipt_rig):
     from kestrel_sovereign.signals.sources.channels import (
         DURABLE_COGNITION_CONSUMER_ID,
-        email_cursor_event_id,
+        email_cursor_event_ids,
     )
 
     async with receipt_rig() as rig:
-        scoped_key = email_cursor_event_id(
-            rig.agent.did, ("kestrel-channel-email", "MailboxA"), PRIVATE_KEY, require_key=False,
+        scoped_key, _ = email_cursor_event_ids(
+            rig.agent.did, ("kestrel-channel-email", "MailboxA"), PRIVATE_KEY,
         )
         # Model a cursor producer that was allowed to use arbitrary raw
         # source IDs before Core reserved the email namespace.
@@ -277,14 +282,146 @@ async def test_private_legacy_cursor_receipt_is_explicitly_refused(receipt_rig, 
         )
         assert not result.durably_admitted
         assert result.disposition.value == "unbound_legacy"
-        assert "Legacy volatile channel notice has no verified producer binding" in caplog.text
+        assert "Legacy channel notice has no verified producer binding" in caplog.text
         assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+
+
+RECEIPT_TRANSITIONS = [
+    pytest.param(first, replay, key_change, legacy, settled,
+                 id=f"{first}-{replay}-{key_change}-"
+                    f"{'legacy' if legacy else 'scoped'}-{'settled' if settled else 'pending'}")
+    for first in ("normal", "ephemeral", "isolated")
+    for replay in ("normal", "ephemeral", "isolated")
+    for legacy in (False, True)
+    for key_change in ("stable-key", "disable-key", "enable-key", "enable-after-v1")
+    # A keyless volatile host cannot create its original integrity proof.
+    if key_change in {"stable-key", "disable-key"} or (
+        first == "normal" and (key_change == "enable-key" or not legacy)
+    )
+    for settled in (False, True)
+]
+
+
+@pytest.mark.parametrize("first_mode,replay_mode,key_change,legacy,settled", RECEIPT_TRANSITIONS)
+async def test_email_receipt_transition_matrix(
+    receipt_rig, monkeypatch, first_mode, replay_mode, key_change, legacy, settled
+):
+    """Replay consults one immutable notice and never runs cognition twice."""
+    if key_change.startswith("enable"):
+        monkeypatch.delenv("KESTREL_DATA_KEY", raising=False)
+    async with receipt_rig(first_mode) as rig:
+        calls = []
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        message = wire("email")
+
+        async def process(prompt):
+            calls.append(prompt)
+            started.set()
+            await finish.wait()
+
+        rig.agent.process_input = process
+        if legacy:
+            original = asyncio.create_task(rig.dispatcher.dispatch_signal(
+                build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did),
+                source_event_id=message["id"],
+            ))
+        else:
+            from kestrel_sovereign.features.channels import feature
+
+            with monkeypatch.context() as original_scope:
+                current_ids = getattr(feature, "email_cursor_event_ids", None)
+                if key_change == "enable-after-v1" and current_ids is not None:
+                    def old_keyless_id(*args):
+                        _, (keyless,) = current_ids(*args)
+                        return keyless, ()
+
+                    original_scope.setattr(feature, "email_cursor_event_ids", old_keyless_id)
+                original = asyncio.create_task(rig.bind("MailboxA")._route_validated_inbound(
+                    message, cursor_owned_protocol=True,
+                ))
+                await asyncio.wait_for(started.wait(), 5)
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            if settled:
+                finish.set()
+                await asyncio.wait_for(original, 5)
+                if not legacy:
+                    async with asyncio.timeout(5):
+                        while await rig.db.fetch_val("SELECT status FROM durable_signal_deliveries") != "acknowledged":
+                            await asyncio.sleep(0.005)
+
+            rig.agent.privacy_config = get_privacy_preset(replay_mode)
+            if key_change.startswith("enable"):
+                monkeypatch.setenv("KESTREL_DATA_KEY", "synthetic-data-key-enabled-during-replay")
+            elif key_change == "disable-key":
+                monkeypatch.delenv("KESTREL_DATA_KEY", raising=False)
+            replay = asyncio.create_task(rig.bind("MailboxA")._route_validated_inbound(
+                message, cursor_owned_protocol=True,
+            ))
+            done, _ = await asyncio.wait({replay}, timeout=0.4)
+            pending_at_replay = not done
+        finally:
+            finish.set()
+            await asyncio.wait_for(original, 5)
+        result = await asyncio.wait_for(replay, 5)
+        async with asyncio.timeout(5):
+            while await rig.db.fetch_val(
+                "SELECT count(*) FROM durable_signal_deliveries WHERE status IN ('pending', 'leased', 'initial_reserved')"
+            ):
+                await asyncio.sleep(0.005)
+        assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+        assert len(calls) == 1
+        assert not pending_at_replay, "receipt lookup waited for a running turn"
+        assert result.durably_admitted is (settled and not legacy)
+        if legacy:
+            assert result.unbound_legacy
+        elif first_mode != "normal":
+            assert await rig.db.fetch_val("SELECT count(*) FROM channel_messages") == 0
 
 
 PRIVACY_PATHS = (
     [("email", False), ("telegram", True)] if os.environ.get("KESTREL_4891_PROBE_LEGACY")
     else [("email", True)]
 )
+
+
+@pytest.mark.parametrize("channel_type,cursor", PRIVACY_PATHS)
+async def test_history_commit_serializes_with_privacy_transition(
+    receipt_rig, monkeypatch, channel_type, cursor
+):
+    from kestrel_sovereign.storage.privacy_wrapper import _resolve_durable_persistence_gate
+
+    async with receipt_rig("normal") as rig:
+        history_db = rig.agent.storage.db
+        execute = history_db.execute
+        at_write = asyncio.Event()
+        allow_commit = asyncio.Event()
+        transition_started = asyncio.Event()
+        commit_modes = []
+
+        async def hold_history_write(sql, *args, **kwargs):
+            if "INSERT INTO channel_messages" in sql:
+                at_write.set()
+                await allow_commit.wait()
+                commit_modes.append(rig.agent.privacy_config.storage)
+            return await execute(sql, *args, **kwargs)
+
+        async def switch():
+            transition_started.set()
+            async with _resolve_durable_persistence_gate(rig.agent).exclusive():
+                rig.agent.privacy_config = get_privacy_preset("ephemeral")
+
+        monkeypatch.setattr(history_db, "execute", hold_history_write)
+        route = asyncio.create_task(rig.bind("MailboxA", channel_type)._route_validated_inbound(
+            wire(channel_type), cursor_owned_protocol=cursor,
+        ))
+        await asyncio.wait_for(at_write.wait(), 5)
+        transition = asyncio.create_task(switch())
+        await asyncio.wait_for(transition_started.wait(), 5)
+        allow_commit.set()
+        await asyncio.wait_for(asyncio.gather(route, transition), 5)
+        assert commit_modes == ["full"]
 
 
 @pytest.mark.parametrize("channel_type,cursor", PRIVACY_PATHS)

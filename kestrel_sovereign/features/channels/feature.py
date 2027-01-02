@@ -19,7 +19,7 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional
 
 from kestrel_sdk.signals import Status
 from kestrel_sdk.tools.base import ToolCategory
@@ -34,7 +34,6 @@ from kestrel_sovereign.features.storage_access import (
 )
 from kestrel_sovereign.security.encryption import (
     DecryptionError,
-    MasterKeyNotConfiguredError,
     decrypt_string_fernet,
     encrypt_string_fernet,
     get_agent_fernet,
@@ -52,8 +51,12 @@ from kestrel_sovereign.signals.sources.channels import (
     EMAIL_CURSOR_EVENT_PREFIX,
     build_channel_message_registration,
     build_signal_for_channel_message,
-    email_cursor_event_id,
+    email_cursor_event_ids,
     validate_channel_session_id,
+)
+from kestrel_sovereign.storage.privacy_wrapper import (
+    _resolve_durable_persistence_gate,
+    optional_durable_persistence_gate,
 )
 
 from .models import (
@@ -137,6 +140,7 @@ class InboundAdmission:
     """
 
     disposition: InboundAdmissionDisposition
+    finish_delivery: Callable[[], Awaitable["InboundAdmission"]] | None = None
 
     @property
     def durably_admitted(self) -> bool:
@@ -1068,7 +1072,10 @@ class ChannelFeature(Feature):
             return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
         return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
 
-    async def handle_inbound(self, message: ChannelMessage, *, admission_fence: Any = None) -> InboundAdmission:
+    async def handle_inbound(
+        self, message: ChannelMessage, *, admission_fence: Any = None,
+        defer_email_completion: bool = False,
+    ) -> InboundAdmission:
         """
         Process an inbound message from a channel adapter.
 
@@ -1125,31 +1132,27 @@ class ChannelFeature(Feature):
             binding = getattr(message, "_kestrel_email_binding", None)
             if binding is None:
                 return InboundAdmission(InboundAdmissionDisposition.REJECTED)
-            try:
-                source_event_id = email_cursor_event_id(
-                    message.agent_id, binding, message.id,
-                    require_key=self._persistent_content_hidden(),
-                )
-            except (MasterKeyNotConfiguredError, ValueError):
-                logger.warning("Email cursor admission requires a usable tenant key in volatile mode")
-                return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
+            source_event_id, prior_email_ids = email_cursor_event_ids(
+                message.agent_id, binding, message.id,
+            )
             history_message = replace(message, id=source_event_id)
         elif isinstance(message.id, str) and message.id.strip().startswith(EMAIL_CURSOR_EVENT_PREFIX):
             # Only Core can issue IDs in this namespace. Legacy producers
             # must never be able to target an email binding's receipt.
             return InboundAdmission(InboundAdmissionDisposition.REJECTED)
 
-        # Log inbound message
-        if admission_fence is None:
-            await self._log_message(history_message, status="received")
-        else:
-            from kestrel_sovereign.execution_custody import bind_execution_custody
-
-            # Logging and event admission are separate original commits; each
-            # must serialize against revocation, without leaking a finite
-            # constraint into the resident cognition that follows.
-            with bind_execution_custody(admission_fence):
+        async def log_received() -> None:
+            if admission_fence is None:
                 await self._log_message(history_message, status="received")
+            else:
+                from kestrel_sovereign.execution_custody import bind_execution_custody
+
+                # Apply the active ingress fence to the history commit too.
+                with bind_execution_custody(admission_fence):
+                    await self._log_message(history_message, status="received")
+
+        if not email_cursor:
+            await log_received()
 
         durable_admission = False
         durable_cognition_attempted = False
@@ -1186,7 +1189,10 @@ class ChannelFeature(Feature):
                         signal,
                         source_event_id=source_event_id,
                         consumer_id=DURABLE_COGNITION_CONSUMER_ID,
-                        **({"legacy_email_event_id": message.id} if email_cursor else {}),
+                        **({
+                            "legacy_email_event_id": message.id,
+                            "prior_email_event_ids": prior_email_ids,
+                        } if email_cursor else {}),
                         **({"admission_fence": admission_fence} if admission_fence is not None else {}),
                     )
                 elif cursor_owning:
@@ -1224,11 +1230,35 @@ class ChannelFeature(Feature):
                             return InboundAdmission(InboundAdmissionDisposition.UNBOUND_LEGACY)
                         if receipt.disposition is DurableAdmissionDisposition.HELD:
                             return InboundAdmission(InboundAdmissionDisposition.HELD)
-                        if not getattr(receipt, "event_id", None):
+                        if not receipt.acknowledged or not receipt.event_id:
                             # Validation and cycle refusal alone are not a
                             # recorded disposition for an email checkpoint.
                             return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
-                        requires_terminal = requires_terminal or receipt.requires_terminal_delivery
+                        if not receipt.requires_terminal_delivery:
+                            if receipt.disposition is DurableAdmissionDisposition.COMMITTED:
+                                # Receipt-only replays cannot add raw input to
+                                # history. Serialize a new notice's privacy
+                                # check and commit against mode transitions.
+                                gate = _resolve_durable_persistence_gate(self.agent)
+                                async with optional_durable_persistence_gate(gate):
+                                    await log_received()
+                            return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
+
+                        async def finish_delivery() -> InboundAdmission:
+                            await handle.wait()
+                            delivery = await dispatcher.get_durable_delivery_for_event(
+                                consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+                                event_id=receipt.event_id,
+                            )
+                            if getattr(delivery, "status", None) in {"acknowledged", "terminal_ackable"}:
+                                return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
+                            return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
+
+                        if defer_email_completion:
+                            return InboundAdmission(
+                                InboundAdmissionDisposition.RETRYABLE, finish_delivery,
+                            )
+                        return await finish_delivery()
                     if callable(wait_for_durable_admission) and requires_terminal:
                         # Privacy-elided durable rows intentionally retain
                         # only a marker plus a process-local handoff.  An
@@ -1251,8 +1281,7 @@ class ChannelFeature(Feature):
                             )
                         else:
                             terminal_result = await wait_for_terminal()
-                            if not email_cursor:
-                                receipt = await wait_for_durable_admission()
+                            receipt = await wait_for_durable_admission()
                             if getattr(receipt, "disposition", None) is DurableAdmissionDisposition.TERMINAL:
                                 # A verified retry can name an existing
                                 # terminal-only ledger row with no cognition
@@ -1272,9 +1301,7 @@ class ChannelFeature(Feature):
                                 return InboundAdmission(
                                     InboundAdmissionDisposition.HELD
                                 )
-                            event_id = (
-                                receipt.event_id if email_cursor else getattr(handle, "signal_id", None)
-                            )
+                            event_id = getattr(handle, "signal_id", None)
                             if not isinstance(event_id, str) or not event_id:
                                 logger.error(
                                     "Volatile channel cognition has no durable event ID "
@@ -1293,10 +1320,9 @@ class ChannelFeature(Feature):
                                 "terminal_ackable",
                             }
                     elif callable(wait_for_durable_admission):
-                        if not email_cursor:
-                            receipt = await wait_for_durable_admission()
-                            if getattr(receipt, "disposition", None) is DurableAdmissionDisposition.HELD:
-                                return InboundAdmission(InboundAdmissionDisposition.HELD)
+                        receipt = await wait_for_durable_admission()
+                        if getattr(receipt, "disposition", None) is DurableAdmissionDisposition.HELD:
+                            return InboundAdmission(InboundAdmissionDisposition.HELD)
                         durable_admission = getattr(receipt, "acknowledged", False) is True
             except Exception as error:
                 if is_execution_control_error(error):

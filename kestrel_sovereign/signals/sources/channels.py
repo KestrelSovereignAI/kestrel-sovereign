@@ -33,7 +33,7 @@ DURABLE_COGNITION_MARKER_VALUE = "channel-v1"
 # feature-instance detail: durable redelivery recovery must be able to name
 # this exact consumer without broadening delivery to other subscriptions.
 DURABLE_COGNITION_CONSUMER_ID = "core.channel-cognition-v1"
-EMAIL_CURSOR_EVENT_PREFIX = "core:email-cursor:v1:"
+EMAIL_CURSOR_EVENT_PREFIX = "core:email-cursor:"
 # A non-cognitive Telegram disposition (malformed transport input or an
 # authenticated care-only acknowledgement) retains its canonical bot/update
 # identity. Its selected delivery is completed as a durable terminal receipt
@@ -146,22 +146,27 @@ def _channel_redact(payload: dict) -> str:
     return f"channel={channel} sender={sender} content={content!r}"
 
 
-def email_cursor_event_id(
-    agent_id: str, binding: tuple[str, str], raw_key: str, *, require_key: bool
-) -> str:
-    """Scope the provider key to its host-owned feature slot."""
+def email_cursor_event_ids(
+    agent_id: str, binding: tuple[str, str], raw_key: str,
+) -> tuple[str, tuple[str, ...]]:
+    """Return a stable scoped locator and the prior release's lookup keys.
+
+    The locator is separate from the keyed equality proof for attaching live
+    input. Changing data protection cannot change the identity of a notice.
+    """
     from kestrel_sovereign.security.encryption import MasterKeyNotConfiguredError, get_agent_key
 
     envelope = json.dumps((agent_id, binding, raw_key), separators=(",", ":")).encode()
-    material = EMAIL_CURSOR_EVENT_PREFIX.encode() + envelope
+    current = EMAIL_CURSOR_EVENT_PREFIX + "v2:"
+    previous = EMAIL_CURSOR_EVENT_PREFIX + "v1:"
+    source_id = current + hashlib.sha256(current.encode() + envelope).hexdigest()
+    material = previous.encode() + envelope
+    old_keyless = previous + hashlib.sha256(material).hexdigest()
     try:
         key = get_agent_key(agent_id, "conversations")
     except MasterKeyNotConfiguredError:
-        if require_key:
-            raise
-        # Normal mode can already retain the envelope on keyless hosts.
-        return EMAIL_CURSOR_EVENT_PREFIX + hashlib.sha256(material).hexdigest()
-    return EMAIL_CURSOR_EVENT_PREFIX + hmac.new(key, material, hashlib.sha256).hexdigest()
+        return source_id, (old_keyless,)
+    return source_id, (old_keyless, previous + hmac.new(key, material, hashlib.sha256).hexdigest())
 
 
 def build_channel_message_registration() -> SourceRegistration:

@@ -3633,7 +3633,9 @@ class DurableSignalStore(UnifiedStoreBase):
         transient_selector_payload: Any = _PERSISTED_PAYLOAD,
         initial_lease_owner: Optional[str] = None,
         integrity_binding: Optional[str] = None,
-        unbound_legacy_email: tuple[str, str] | None = None,
+        integrity_binding_factory: Optional[Callable[[], str]] = None,
+        unbound_legacy_email: tuple[str, Signal] | None = None,
+        prior_email_event_ids: tuple[str, ...] = (),
         require_matching_dedupe_key: bool = False,
         caller_identity: Optional[str] = None,
         caller_identity_factory: Optional[Callable[[], str]] = None,
@@ -3697,6 +3699,10 @@ class DurableSignalStore(UnifiedStoreBase):
             or re.fullmatch(r"[0-9a-f]{64}", integrity_binding) is None
         ):
             raise ValueError("integrity_binding must be a SHA-256 hex digest")
+        if integrity_binding_factory is not None and (
+            integrity_binding is not None or not callable(integrity_binding_factory)
+        ):
+            raise ValueError("An integrity binding factory requires an unset binding")
         if caller_identity is not None and type(caller_identity) is not str:
             raise ValueError("caller_identity must be an opaque string when set")
         if caller_identity is not None and caller_identity_factory is not None:
@@ -3718,16 +3724,20 @@ class DurableSignalStore(UnifiedStoreBase):
         try:
             async with self._backend.transaction():
                 await self._lock_scope_handoff(agent_id=agent_id, source=signal.source)
-                existing = await self._existing_event_id_locked(
-                    agent_id, signal, source_event_id
-                )
+                matched_source_id = source_event_id
+                existing = await self._existing_event_id_locked(agent_id, signal, source_event_id)
+                for prior_id in prior_email_event_ids:
+                    if existing is not None:
+                        break
+                    existing = await self._existing_event_id_locked(agent_id, signal, prior_id)
+                    matched_source_id = prior_id
                 if existing is not None:
                     if require_matching_dedupe_key:
-                        stored_key = await self._backend.fetch_val(
-                            f"SELECT dedupe_key FROM {self.EVENTS} WHERE event_id = ?",
+                        stored_keys = await self._backend.fetch_one(
+                            f"SELECT source_event_id, dedupe_key FROM {self.EVENTS} WHERE event_id = ?",
                             (existing,),
                         )
-                        if stored_key != signal.dedupe_key:
+                        if stored_keys != (matched_source_id, matched_source_id):
                             raise ValueError("Stored channel event does not prove the producer scope")
                     existing_sequence = await self._event_source_sequence_locked(
                         event_id=existing,
@@ -3740,20 +3750,49 @@ class DurableSignalStore(UnifiedStoreBase):
                         source_sequence=existing_sequence,
                     )
                 if unbound_legacy_email is not None:
-                    legacy_id, expected_binding = unbound_legacy_email
+                    legacy_id, legacy_signal = unbound_legacy_email
                     legacy = await self._backend.fetch_one(
-                        f"SELECT e.event_id, e.source_sequence, i.integrity_binding FROM {self.EVENTS} e "
-                        f"JOIN {self.EVENT_INTEGRITY} i ON i.event_id = e.event_id "
-                        "WHERE e.agent_id = ? AND e.source = ? AND e.source_event_id = ?",
+                        f"""
+                        SELECT e.event_id, e.source_event_id, e.agent_id, e.target_agent,
+                               e.source, e.kind, e.mode, e.payload, e.session_id, e.caller_identity,
+                               e.visibility, e.urgency, e.dedupe_key, e.causation_chain,
+                               e.arrived_at, e.committed_at, e.retention_until, e.source_sequence,
+                               i.event_id
+                        FROM {self.EVENTS} e
+                        LEFT JOIN {self.EVENT_INTEGRITY} i ON i.event_id = e.event_id
+                        WHERE e.agent_id = ? AND e.source = ? AND e.source_event_id = ?
+                        """,
                         (agent_id, signal.source, legacy_id),
                     )
-                    if legacy is not None and secrets.compare_digest(legacy[2], expected_binding):
-                        # Neither reuse an unscoped receipt nor create a second
-                        # event for a verified legacy redelivery.
-                        return DurableEventPersistence(
-                            event_id=legacy[0], created=False,
-                            source_sequence=legacy[1], unbound_legacy=True,
+                    if legacy is not None:
+                        event = self._row_to_event(legacy[:-1])
+                        # A payload-elided legacy row lacks the retained
+                        # envelope and producer scope needed to rule out a
+                        # duplicate. A raw-key collision stays pending.
+                        matches = legacy[-1] is not None or self._legacy_event_matches_redelivery(
+                            event, legacy_signal, legacy_id
                         )
+                        if matches:
+                            # An unscoped event proves neither a fresh notice nor
+                            # a receipt for the current producer.
+                            return DurableEventPersistence(
+                                event_id=event.event_id, created=False,
+                                source_sequence=event.source_sequence, unbound_legacy=True,
+                            )
+                if len(prior_email_event_ids) == 1 and await self._backend.fetch_val(
+                    f"SELECT 1 FROM {self.EVENTS} WHERE agent_id = ? AND source = ? "
+                    "AND source_event_id LIKE 'core:email-cursor:v1:%' LIMIT 1",
+                    (agent_id, signal.source),
+                ):
+                    # A v1 keyed locator cannot be resolved without its key.
+                    # Refuse a new insert rather than risk processing it twice.
+                    raise ValueError("Restore the data key to reconcile earlier email receipt identities")
+                if integrity_binding_factory is not None:
+                    integrity_binding = integrity_binding_factory()
+                    if type(integrity_binding) is not str or re.fullmatch(
+                        r"[0-9a-f]{64}", integrity_binding
+                    ) is None:
+                        raise ValueError("Integrity binding factory returned an invalid digest")
                 # The transaction may have waited behind the cross-instance
                 # handoff lock. Start persisted event timing only after that
                 # contention has cleared, never from method entry.

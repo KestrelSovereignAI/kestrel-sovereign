@@ -665,6 +665,9 @@ _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS = 1
 _cursor_owned_inbound_protocol: ContextVar[bool] = ContextVar(
     "isolated_cursor_owned_inbound_protocol", default=False
 )
+_defer_email_completion: ContextVar[bool] = ContextVar(
+    "isolated_defer_email_completion", default=False
+)
 _telegram_admission_fence: ContextVar[Any] = ContextVar(
     "isolated_telegram_admission_fence", default=None,
 )
@@ -7532,13 +7535,13 @@ class ProxyFeature(Feature):
         self._event_ack_tasks: set[asyncio.Task[None]] = set()
         self._host_ingress_admissions: set[_HostIngressAdmission] = set()
         self._host_ingress_public_control: _HostIngressOutcome | None = None
-        self._event_ack_clients: list[tuple[Any, asyncio.Task[None]]] = []
+        self._event_ack_clients: list[tuple[Any, object | None, asyncio.Task[None]]] = []
         # Full inbound routing can run cognition. Keep it outside the SDK's
         # serial notification reader. Cursor-owning providers retain their own
         # next callback; legacy providers use the separate bounded serial queue
         # below because they have no cursor/NACK contract to prevent loss.
         self._event_ingress_tasks: set[asyncio.Task[None]] = set()
-        self._event_ingress_clients: list[tuple[Any, asyncio.Task[None]]] = []
+        self._event_ingress_clients: list[tuple[Any, object, asyncio.Task[None]]] = []
         self._event_ingress_incarnation: object | None = object()
         self._non_cursor_event_ingress_queues: list[_NonCursorIngressQueue] = []
         # Serial SDK readers normally invoke event handlers one at a time, but
@@ -16179,8 +16182,8 @@ class ProxyFeature(Feature):
         if incarnation is None:
             return
         if any(
-            client is source_client and not task.done()
-            for client, task in self._event_ingress_clients
+            client is source_client and owner is incarnation and not task.done()
+            for client, owner, task in self._event_ingress_clients
         ):
             # A cursor-owning source must retain the second update itself. Do
             # not turn a malformed/flooding notification stream into unbounded
@@ -16200,8 +16203,8 @@ class ProxyFeature(Feature):
         # already-emitted callback instead of dropping it.
         completion_predecessors = tuple(
             task
-            for client, task in self._event_ack_clients
-            if client is source_client and not task.done()
+            for client, owner, task in self._event_ack_clients
+            if client is source_client and owner is incarnation and not task.done()
         )
 
         async def route(wait_for_open: bool) -> None:
@@ -16248,6 +16251,8 @@ class ProxyFeature(Feature):
                         admission = await self._route_validated_inbound(
                             inbound,
                             cursor_owned_protocol=True,
+                            **({"defer_email_completion": True}
+                               if self._authoritative_inbound_channel_type() == "email" else {}),
                             telegram_terminal_disposition=self._telegram_terminal_disposition(
                                 data, cursor_owned_protocol=True
                             ),
@@ -16262,6 +16267,12 @@ class ProxyFeature(Feature):
                     return
                 if not self._is_current_event_ingress_source(source_client, incarnation):
                     return
+                finish_delivery = getattr(admission, "finish_delivery", None)
+                if finish_delivery is not None:
+                    # The resident turn may need a tool on this same gate.
+                    admission = await finish_delivery()
+                    if not self._is_current_event_ingress_source(source_client, incarnation):
+                        return
                 if self._inbound_admission_is_durable(admission):
                     if wait_for_open:
                         self._record_runtime_activity()
@@ -16300,14 +16311,14 @@ class ProxyFeature(Feature):
             route(False), name=f"isolated-event-ingress-route:{self.name}"
         )
         self._event_ingress_tasks.add(task)
-        self._event_ingress_clients.append((source_client, task))
+        self._event_ingress_clients.append((source_client, incarnation, task))
 
         def consume_route(completed: asyncio.Task[None]) -> None:
             self._retain_event_ingress_task_control(completed)
             self._event_ingress_tasks.discard(completed)
             self._event_ingress_clients = [
-                (client, owned_task)
-                for client, owned_task in self._event_ingress_clients
+                (client, owner, owned_task)
+                for client, owner, owned_task in self._event_ingress_clients
                 if owned_task is not completed
             ]
 
@@ -16823,8 +16834,8 @@ class ProxyFeature(Feature):
         # the exact active completions in arrival order.
         predecessors = tuple(
             task
-            for client, task in self._event_ack_clients
-            if client is source_client and not task.done()
+            for client, owner, task in self._event_ack_clients
+            if client is source_client and owner is incarnation and not task.done()
         )
         captured_custody = current_execution_custody(self.agent)
 
@@ -16926,14 +16937,14 @@ class ProxyFeature(Feature):
             name=f"isolated-event-ingress-{kind}:{self.name}",
         )
         self._event_ack_tasks.add(task)
-        self._event_ack_clients.append((source_client, task))
+        self._event_ack_clients.append((source_client, incarnation, task))
 
         def consume_acknowledgement(completed: asyncio.Task[None]) -> None:
             self._retain_event_ingress_task_control(completed)
             self._event_ack_tasks.discard(completed)
             self._event_ack_clients = [
-                (client, owned_task)
-                for client, owned_task in self._event_ack_clients
+                (client, owner, owned_task)
+                for client, owner, owned_task in self._event_ack_clients
                 if owned_task is not completed
             ]
 
@@ -17184,6 +17195,7 @@ class ProxyFeature(Feature):
         telegram_terminal_disposition: str | None = None,
         acknowledgement_session_id: str | None = None,
         admission_fence: Any = None,
+        defer_email_completion: bool = False,
     ) -> Any:
         """Route with a host-only protocol classification.
 
@@ -17208,6 +17220,7 @@ class ProxyFeature(Feature):
         )
         session_token = _telegram_acknowledgement_session_id.set(acknowledgement_session_id)
         admission_token = _telegram_admission_fence.set(admission_fence)
+        email_completion_token = _defer_email_completion.set(defer_email_completion)
         try:
             return await self._route_inbound(payload)
         finally:
@@ -17215,6 +17228,7 @@ class ProxyFeature(Feature):
             _telegram_terminal_inbound_disposition.reset(terminal_token)
             _telegram_acknowledgement_session_id.reset(session_token)
             _telegram_admission_fence.reset(admission_token)
+            _defer_email_completion.reset(email_completion_token)
 
     @_detached_host_ingress_control()
     async def admit_hosted_telegram_ingress(
@@ -17371,6 +17385,10 @@ class ProxyFeature(Feature):
         )
         if authoritative_channel_type == "email" and _cursor_owned_inbound_protocol.get():
             message._kestrel_email_binding = (self._runtime_distribution_name(), self.name)
+            return await channel.handle_inbound(
+                message, admission_fence=_telegram_admission_fence.get(),
+                defer_email_completion=_defer_email_completion.get(),
+            )
         if terminal_disposition is not None:
             terminal_arguments = {"disposition": terminal_disposition}
             if _telegram_admission_fence.get() is not None:
