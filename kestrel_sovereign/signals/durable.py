@@ -40,6 +40,7 @@ from kestrel_sdk.signals import Signal
 from kestrel_sovereign.a2a.stores.unified.base import UnifiedStoreBase
 from kestrel_sovereign.signals.store import (
     EXPIRED_INITIAL_HANDOFF_ERROR,
+    SignalLogStore,
     _json_default,
     _serialize_chain,
     persisted_signal_error,
@@ -59,6 +60,8 @@ FAILED = "failed"
 TERMINAL_ACKABLE = "terminal_ackable"
 _TERMINAL_STATUSES = frozenset({ACKNOWLEDGED, FAILED, TERMINAL_ACKABLE})
 _CLAIMABLE_STATUSES = frozenset({PENDING, RETRY})
+_VERIFIED_LEGACY_EMAIL = "verified_legacy_settlement"
+_UNVERIFIED_LEGACY_EMAIL = "unverified_legacy_settlement"
 _DEACTIVATED_CONSUMER_ERROR = "durable consumer deactivated"
 # The emitting dispatcher's first lease on a payload-elided delivery expired
 # (or its transfer failed) before any worker claimed it. The row is released
@@ -955,6 +958,7 @@ class DurableEventPersistence:
     initial_reservations: tuple["DurableInitialDeliveryReservation", ...] = ()
     source_sequence: Optional[int] = None
     unbound_legacy: bool = False
+    legacy_email_settled: bool = False
 
 
 @dataclass(frozen=True)
@@ -1225,6 +1229,8 @@ class DurableSignalStore(UnifiedStoreBase):
     # Payload-eliding privacy modes cannot retain their canonical input in the
     # event row. This side table stores only a fixed-width integrity binding.
     EVENT_INTEGRITY = "durable_signal_event_integrity"
+    LEGACY_EMAIL_ELIGIBLE = "durable_signal_email_legacy_eligible"
+    LEGACY_EMAIL_SETTLEMENTS = "durable_signal_email_legacy_settlements"
     # One immutable ingress trust receipt per event, written in the event's
     # own transaction (#3484). Events committed before this table existed
     # have none, and verify as having none.
@@ -1467,6 +1473,7 @@ class DurableSignalStore(UnifiedStoreBase):
             )
             for statement in statements:
                 await self._backend.execute(statement)
+            await self._initialize_legacy_email_upgrade()
             await self._ensure_source_sequence_backfill_marker_column()
             # ``CREATE TABLE IF NOT EXISTS`` cannot evolve an existing durable
             # ledger. Keep the caller representation additive: legacy rows
@@ -1617,6 +1624,42 @@ class DurableSignalStore(UnifiedStoreBase):
                         "disappeared before NOT NULL enforcement"
                     )
                 await self._enforce_postgres_source_sequence_required(source_state)
+
+    async def _initialize_legacy_email_upgrade(self) -> None:
+        """Snapshot existing legacy email IDs once, in the schema transaction."""
+        if await self._table_exists(self.LEGACY_EMAIL_ELIGIBLE):
+            return
+        await self._backend.execute(f"""
+            CREATE TABLE {self.LEGACY_EMAIL_ELIGIBLE} (
+                event_id TEXT PRIMARY KEY REFERENCES {self.EVENTS}(event_id) ON DELETE CASCADE
+            )
+        """)
+        # Only this migration seeds eligibility. Old writers running after
+        # the cutover cannot add themselves, even with a backdated envelope.
+        await self._backend.execute(f"""
+            INSERT INTO {self.LEGACY_EMAIL_ELIGIBLE} (event_id)
+            SELECT event_id FROM {self.EVENTS}
+            WHERE source = 'channel.message'
+              AND source_event_id IS NOT NULL AND dedupe_key LIKE 'email:%'
+        """)
+        # Receipts deliberately survive retention of the original event and
+        # its outcome. An expired event cannot be used to make a new receipt.
+        await self._backend.execute(f"""
+            CREATE TABLE {self.LEGACY_EMAIL_SETTLEMENTS} (
+                agent_id TEXT NOT NULL,
+                scoped_key TEXT NOT NULL,
+                legacy_event_id TEXT NOT NULL,
+                mailbox TEXT NOT NULL,
+                disposition TEXT NOT NULL
+                    CHECK (disposition IN ('{_VERIFIED_LEGACY_EMAIL}', '{_UNVERIFIED_LEGACY_EMAIL}')),
+                settled_at {self.timestamp_type()} NOT NULL,
+                PRIMARY KEY (agent_id, scoped_key)
+            )
+        """)
+        await self._backend.execute(f"""
+            CREATE INDEX idx_durable_signal_email_legacy_warnings
+            ON {self.LEGACY_EMAIL_SETTLEMENTS} (agent_id, disposition, settled_at)
+        """)
 
     @asynccontextmanager
     async def _schema_bootstrap_transaction(self) -> AsyncIterator[None]:
@@ -3638,6 +3681,7 @@ class DurableSignalStore(UnifiedStoreBase):
         initial_lease_owner: Optional[str] = None,
         integrity_binding: Optional[str] = None,
         unbound_legacy_email: str | None = None,
+        legacy_email_mailbox: str | None = None,
         prior_email_event_ids: tuple[str, ...] = (),
         require_matching_dedupe_key: bool = False,
         caller_identity: Optional[str] = None,
@@ -3711,12 +3755,24 @@ class DurableSignalStore(UnifiedStoreBase):
                 "ingress_attestation must be a DurableIngressAttestation when set"
             )
         source_event_id = self._normalize_source_event_id(source_event_id)
+        if unbound_legacy_email is not None and (
+            signal.source != "channel.message" or not source_event_id or not legacy_email_mailbox
+        ):
+            raise ValueError("Legacy email settlement requires a channel source, scoped key and mailbox")
         payload_json = _json_dump(signal.payload)
         chain_json = _json_dump(_serialize_chain(signal.causation_chain))
         persistence: Optional[DurableEventPersistence] = None
         try:
             async with self._backend.transaction():
                 await self._lock_scope_handoff(agent_id=agent_id, source=signal.source)
+                if unbound_legacy_email is not None:
+                    settlement_event_id = await self.get_legacy_email_settlement_event_id(
+                        agent_id=agent_id, scoped_key=source_event_id,
+                    )
+                    if settlement_event_id is not None:
+                        return DurableEventPersistence(
+                            event_id=settlement_event_id, created=False, legacy_email_settled=True,
+                        )
                 matched_source_id = source_event_id
                 existing = await self._existing_event_id_locked(agent_id, signal, source_event_id)
                 for prior_id in prior_email_event_ids:
@@ -3747,9 +3803,13 @@ class DurableSignalStore(UnifiedStoreBase):
                         agent_id=agent_id, raw_key=unbound_legacy_email,
                     )
                     if legacy is not None:
+                        settled = await self._settle_legacy_email_locked(
+                            agent_id=agent_id, scoped_key=source_event_id, event_id=legacy[0],
+                            mailbox=legacy_email_mailbox,
+                        )
                         return DurableEventPersistence(
-                            event_id=legacy[0], created=False,
-                            source_sequence=legacy[1], unbound_legacy=True,
+                            event_id=legacy[0], created=False, source_sequence=legacy[1],
+                            unbound_legacy=not settled, legacy_email_settled=settled,
                         )
                 if len(prior_email_event_ids) == 1 and await self._backend.fetch_val(
                     f"SELECT 1 FROM {self.EVENTS} WHERE agent_id = ? AND source = ? "
@@ -5605,6 +5665,47 @@ class DurableSignalStore(UnifiedStoreBase):
             "AND source_event_id = ? AND dedupe_key = ?",
             (agent_id, raw_key.strip(), f"email:{raw_key}"),
         )
+
+    async def _settle_legacy_email_locked(
+        self, *, agent_id: str, scoped_key: str, event_id: str, mailbox: str,
+    ) -> bool:
+        eligible = await self._backend.fetch_val(
+            f"SELECT 1 FROM {self.LEGACY_EMAIL_ELIGIBLE} eligible "
+            f"JOIN {self.EVENTS} e ON e.event_id = eligible.event_id "
+            "WHERE e.event_id = ? AND e.agent_id = ? AND e.target_agent = ?",
+            (event_id, agent_id, agent_id),
+        )
+        if not eligible:
+            return False
+
+        verified = await SignalLogStore(self._backend).has_completed_handler(
+            event_id=event_id, target_agent=agent_id, source="channel.message",
+        )
+        await self._backend.execute(
+            f"INSERT INTO {self.LEGACY_EMAIL_SETTLEMENTS} "
+            "(agent_id, scoped_key, legacy_event_id, mailbox, disposition, settled_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (agent_id, scoped_key, event_id, mailbox,
+             _VERIFIED_LEGACY_EMAIL if verified else _UNVERIFIED_LEGACY_EMAIL,
+             self.to_timestamp_param(self.now_utc())),
+        )
+        return True
+
+    async def get_legacy_email_settlement_event_id(self, *, agent_id: str, scoped_key: str) -> str | None:
+        return await self._backend.fetch_val(
+            f"SELECT legacy_event_id FROM {self.LEGACY_EMAIL_SETTLEMENTS} "
+            "WHERE agent_id = ? AND scoped_key = ?",
+            (agent_id, scoped_key),
+        )
+
+    async def list_unverified_legacy_email_settlements(self, *, agent_id: str) -> list[dict[str, str]]:
+        rows = await self._backend.fetch_all(
+            f"SELECT mailbox, legacy_event_id FROM {self.LEGACY_EMAIL_SETTLEMENTS} "
+            "WHERE agent_id = ? AND disposition = ? "
+            "ORDER BY settled_at DESC, scoped_key LIMIT 20",
+            (agent_id, _UNVERIFIED_LEGACY_EMAIL),
+        )
+        return [{"mailbox": mailbox, "message_reference": event_id} for mailbox, event_id in rows]
 
     async def has_unsettled_email_deliveries(self, *, agent_id: str, consumer_id: str) -> bool:
         from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX

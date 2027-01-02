@@ -1294,6 +1294,7 @@ class SignalDispatcher:
         _durable_terminal_consumer_id: Optional[str] = None,
         _durable_admission_fence: Any = None,
         _legacy_email_event_id: str | None = None,
+        _legacy_email_mailbox: str | None = None,
         _prior_email_event_ids: tuple[str, ...] = (),
         _journal_completion=None,
         _private_input: Callable | None = None,
@@ -1391,6 +1392,7 @@ class SignalDispatcher:
                     durable_terminal_consumer_id=_durable_terminal_consumer_id,
                     durable_admission_fence=_durable_admission_fence,
                     legacy_email_event_id=_legacy_email_event_id,
+                    legacy_email_mailbox=_legacy_email_mailbox,
                     prior_email_event_ids=_prior_email_event_ids,
                     original_outcome_acceptance=original_acceptance,
                     registration=registration,
@@ -1539,6 +1541,7 @@ class SignalDispatcher:
         consumer_id: str,
         admission_fence: Any = None,
         legacy_email_event_id: str | None = None,
+        legacy_email_mailbox: str | None = None,
         prior_email_event_ids: tuple[str, ...] = (),
     ) -> SignalDispatchHandle:
         """Enqueue cursor-owning cognition behind one durable delivery lease.
@@ -1562,6 +1565,7 @@ class SignalDispatcher:
             _durable_delivery_consumer_id=consumer_id,
             _durable_admission_fence=admission_fence,
             _legacy_email_event_id=legacy_email_event_id,
+            _legacy_email_mailbox=legacy_email_mailbox,
             _prior_email_event_ids=prior_email_event_ids,
             _journal_completion=journal_completion,
         )
@@ -2594,6 +2598,20 @@ class SignalDispatcher:
         return await self._durable_store.has_unsettled_email_deliveries(
             agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
         )
+
+    async def get_legacy_email_settlement_event_id(self, scoped_key: str) -> str | None:
+        await self.initialize_durable_delivery()
+        return await self._durable_store.get_legacy_email_settlement_event_id(
+            agent_id=self._agent.did, scoped_key=scoped_key,
+        )
+
+    async def list_unverified_legacy_email_settlements(self) -> list[dict[str, str]]:
+        async with self._admit_durable_operation():
+            if not self._durable_initialized:
+                return []
+            return await self._durable_store.list_unverified_legacy_email_settlements(
+                agent_id=self._agent.did,
+            )
 
     async def get_email_delivery_for_source_events(
         self, source_event_ids: tuple[str, ...],
@@ -4756,9 +4774,18 @@ class SignalDispatcher:
         legacy_payload.pop(DURABLE_COGNITION_MARKER)
         return replace(signal, payload=legacy_payload)
 
-    def _refuse_unbound_legacy_email(
-        self, signal, start, durable_admission, event_id,
+    def _resolve_legacy_email(
+        self, signal, start, durable_admission, event_id, *, settled: bool = False,
     ):
+        if settled:
+            if durable_admission is not None and not durable_admission.done():
+                durable_admission.set_result(DurableAdmissionResult(
+                    DurableAdmissionDisposition.TERMINAL, signal.id, event_id=event_id,
+                ))
+            return self._failure_result(
+                signal, start, status=Status.COALESCED,
+                error="Legacy email receipt recorded without admission",
+            )
         reason = "Legacy channel notice has no verified producer binding"
         logger.warning("%s; cursor remains pending (event=%s)", reason, event_id)
         if durable_admission is not None and not durable_admission.done():
@@ -4799,6 +4826,7 @@ class SignalDispatcher:
         durable_terminal_consumer_id: Optional[str] = None,
         durable_admission_fence: Any = None,
         legacy_email_event_id: str | None = None,
+        legacy_email_mailbox: str | None = None,
         prior_email_event_ids: tuple[str, ...] = (),
         original_outcome_acceptance: Any = None,
         _journal_completion=None,
@@ -4895,6 +4923,12 @@ class SignalDispatcher:
         try:
             await self.initialize_durable_delivery()
             if legacy_email_event_id is not None:
+                if source_event_id is not None:
+                    settlement_event_id = await self.get_legacy_email_settlement_event_id(source_event_id)
+                    if settlement_event_id is not None:
+                        return self._resolve_legacy_email(
+                            signal, start, durable_admission, settlement_event_id, settled=True,
+                        )
                 existing = await self.get_email_delivery_for_source_events(
                     (source_event_id, *prior_email_event_ids)
                 )
@@ -4926,7 +4960,7 @@ class SignalDispatcher:
                             agent_id=self._agent.did, raw_key=legacy_email_event_id,
                         )
                         if legacy is not None:
-                            return self._refuse_unbound_legacy_email(
+                            return self._resolve_legacy_email(
                                 signal, start, durable_admission, legacy[0],
                             )
                         return self._failure_result(signal, start,
@@ -5082,6 +5116,7 @@ class SignalDispatcher:
                     persistence_kwargs["require_matching_dedupe_key"] = True
                     persistence_kwargs["prior_email_event_ids"] = prior_email_event_ids
                     persistence_kwargs["unbound_legacy_email"] = legacy_email_event_id
+                    persistence_kwargs["legacy_email_mailbox"] = legacy_email_mailbox
                 if durable_projection.payload_elided:
                     # Keep a local initial claimant outside the store's
                     # uncommitted-transaction window. The synchronous
@@ -5193,9 +5228,10 @@ class SignalDispatcher:
                 error=f"Durable signal persistence failed: {type(exc).__name__}: {exc}",
                 registration=registration,
             )
-        if legacy_email_event_id is not None and persisted.unbound_legacy:
-            return self._refuse_unbound_legacy_email(
+        if persisted.unbound_legacy or persisted.legacy_email_settled:
+            return self._resolve_legacy_email(
                 signal, start, durable_admission, persisted.event_id,
+                settled=persisted.legacy_email_settled,
             )
         if (
             durable_admission is not None

@@ -30,11 +30,20 @@ def provider():
 
 
 @pytest.fixture
-def receipt_rig(tmp_path, provider):
+def receipt_rig(tmp_path, provider, monkeypatch):
     @asynccontextmanager
-    async def start(privacy=None):
+    async def start(privacy=None, *, pre_upgrade=False):
+        from unittest.mock import AsyncMock
+
+        from kestrel_sovereign.signals.durable import DurableSignalStore
+
         path = tmp_path / "receipts.db"
-        db, agent, dispatcher = await _channel_dispatcher(path, "did:test:cursor-receipts")
+        with monkeypatch.context() as bootstrap:
+            if pre_upgrade:
+                bootstrap.setattr(
+                    DurableSignalStore, "_initialize_legacy_email_upgrade", AsyncMock(), raising=False,
+                )
+            db, agent, dispatcher = await _channel_dispatcher(path, "did:test:cursor-receipts")
         agent.storage = SimpleNamespace(agent_id=agent.did, db=AsyncDatabase(db))
         agent.storage_path = str(path)
         agent.signal_registry = dispatcher._registry
@@ -364,22 +373,26 @@ async def test_cognition_errors_cannot_persist_email_prompt(
         assert PRIVATE_CONTENT not in repr((audit, deliveries))
 
 
-async def test_anonymous_legacy_identity_refuses_payload_mismatch(receipt_rig, caplog):
-    async with receipt_rig("anonymous") as rig:
-        message = wire("email")
-        await rig.dispatcher.dispatch_signal(
+async def test_anonymous_pre_upgrade_email_settles_without_comparing_payload(receipt_rig):
+    message = wire("email")
+    async with receipt_rig("anonymous", pre_upgrade=True) as rig:
+        outcome = await rig.dispatcher.dispatch_signal(
             build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did),
             source_event_id=message["id"],
         )
         [row] = await rig.db.fetch_all("SELECT payload FROM durable_signal_events")
         assert message["sender"] not in row[0]
-        rig.agent.privacy_config = get_privacy_preset("normal")
-        result = await rig.bind("MailboxA")._route_validated_inbound(
+        assert outcome.status.value == "ok"
+
+    async with receipt_rig("normal") as upgraded:
+        result = await upgraded.bind("MailboxA")._route_validated_inbound(
             message, cursor_owned_protocol=True,
         )
-        assert result.unbound_legacy
-        assert "cursor remains pending" in caplog.text
-        assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+        assert result.durably_admitted
+        assert await upgraded.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+        assert await upgraded.db.fetch_all(
+            "SELECT disposition FROM durable_signal_email_legacy_settlements"
+        ) == [("verified_legacy_settlement",)]
 
 
 @pytest.mark.parametrize("initial,target", [("normal", "isolated"), ("isolated", "normal")])
@@ -485,16 +498,26 @@ def test_content_bearing_signal_error_writers_use_one_projection():
         ), writer.__qualname__
 
 
-@pytest.mark.parametrize("privacy", ["normal", "ephemeral"])
-async def test_control_terminal_channel_error_persists_metadata_only(receipt_rig, privacy):
-    from kestrel_sovereign.signals.sources.channels import DURABLE_COGNITION_CONSUMER_ID
+@pytest.mark.parametrize("channel,privacy", [
+    ("email", "normal"), ("telegram", "normal"), ("telegram", "ephemeral"),
+])
+async def test_control_terminal_channel_error_persists_metadata_only(receipt_rig, channel, privacy):
+    from kestrel_sovereign.signals.sources.channels import (
+        DURABLE_COGNITION_CONSUMER_ID, email_cursor_event_ids,
+    )
 
     async with receipt_rig(privacy) as rig:
-        message = ChannelMessage.from_dict(wire("telegram"))
+        message = ChannelMessage.from_dict(wire(channel))
         signal = build_signal_for_channel_message(message, rig.agent.did, durable_cognition=True)
+        source_event_id = message.id
+        if channel == "email":
+            source_event_id, _ = email_cursor_event_ids(
+                rig.agent.did, ("kestrel-channel-email", "MailboxA"), message.id,
+            )
+            signal.dedupe_key = source_event_id
         store = rig.dispatcher._durable_store
         await store.persist_signal(
-            signal, agent_id=rig.agent.did, source_event_id=message.id, retention_days=1,
+            signal, agent_id=rig.agent.did, source_event_id=source_event_id, retention_days=1,
         )
         delivery = await store.claim_delivery_for_event(
             agent_id=rig.agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
@@ -510,8 +533,10 @@ async def test_control_terminal_channel_error_persists_metadata_only(receipt_rig
 
 
 @pytest.mark.parametrize("cognition_ran", [False, True], ids=["before-cognition", "after-cognition"])
-async def test_legacy_crash_leaves_same_receipt_evidence(receipt_rig, monkeypatch, cognition_ran):
-    """At the event/outcome write boundary, two histories leave the same receipt evidence."""
+async def test_legacy_crash_receives_one_unverified_settlement_and_warning(receipt_rig, monkeypatch, cognition_ran):
+    """Either crash history advances without turning an unknown outcome into cognition."""
+    from kestrel_sovereign.features.health.checks import check_signal_audit_log
+
     message = wire("email")
     calls = []
 
@@ -519,7 +544,7 @@ async def test_legacy_crash_leaves_same_receipt_evidence(receipt_rig, monkeypatc
         calls.append(prompt)
         return "handled"
 
-    async with receipt_rig("normal") as rig:
+    async with receipt_rig("normal", pre_upgrade=True) as rig:
         rig.agent.process_input = process
         original = build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did)
         route = rig.dispatcher._route_after_durable_persistence
@@ -544,19 +569,53 @@ async def test_legacy_crash_leaves_same_receipt_evidence(receipt_rig, monkeypatc
 
     async with receipt_rig("normal") as restarted:
         restarted.agent.process_input = process
-        replay = await restarted.bind("MailboxA")._route_validated_inbound(
-            message, cursor_owned_protocol=True,
-        )
-        assert replay.unbound_legacy
+        mailbox = restarted.bind("MailboxA")
+        replays = await asyncio.gather(*(
+            mailbox._route_validated_inbound(message, cursor_owned_protocol=True)
+            for _ in range(2)
+        ))
+        assert all(replay.durably_admitted for replay in replays)
         assert await restarted.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
         assert await restarted.db.fetch_val("SELECT count(*) FROM durable_signal_deliveries") == 0
         assert await restarted.db.fetch_val("SELECT count(*) FROM signal_log WHERE id = ?", (original.id,)) == 0
+        assert await restarted.db.fetch_all(
+            "SELECT disposition, mailbox, legacy_event_id FROM durable_signal_email_legacy_settlements"
+        ) == [("unverified_legacy_settlement", "MailboxA", original.id)]
+        check = await check_signal_audit_log(restarted.agent)
+        assert check["status"] == "warn"
+        assert "unverified legacy settlement" in check["message"].lower()
+        assert "inbox" in check["message"].lower()
+        warnings = check["details"]["unverified_legacy_settlements"]
+        assert warnings == [{"mailbox": "MailboxA", "message_reference": original.id}]
+        assert PRIVATE_CONTENT not in repr(check)
+        assert message["sender"] not in repr(check)
+        assert message["id"] not in repr(check)
+        assert len(calls) == int(cognition_ran)
+
+        # The settlement acts as a receipt even after the old event is purged.
+        await restarted.db.execute("DELETE FROM durable_signal_events WHERE event_id = ?", (original.id,))
+
+    async with receipt_rig("normal") as restarted:
+        restarted.agent.process_input = process
+        replay = await restarted.bind("MailboxA")._route_validated_inbound(
+            message, cursor_owned_protocol=True,
+        )
+        assert replay.durably_admitted
+        assert await restarted.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 0
+        assert await restarted.db.fetch_val(
+            "SELECT count(*) FROM durable_signal_email_legacy_settlements"
+        ) == 1
         assert len(calls) == int(cognition_ran)
 
 
-@pytest.mark.xfail(strict=True, reason="Meridian has not ruled on legacy receipt settlement proof")
-async def test_completed_legacy_replay_should_receive_receipt_without_readmission(receipt_rig):
+@pytest.mark.parametrize("proof", [
+    "ok", "coalesced", "dropped_rate_limit", "dropped_quiet_hours",
+    "dropped_cycle", "dropped_validation", "failed", "wrong-agent", "wrong-source", "wrong-id",
+])
+async def test_completed_legacy_replay_should_receive_receipt_without_readmission(receipt_rig, proof):
     """A completed legacy notice can exit the pause without a second cognition."""
+    from kestrel_sovereign.features.health.checks import check_signal_audit_log
+
     message = wire("email")
     calls = []
 
@@ -564,13 +623,23 @@ async def test_completed_legacy_replay_should_receive_receipt_without_readmissio
         calls.append(prompt)
         return "handled"
 
-    async with receipt_rig("normal") as rig:
+    async with receipt_rig("normal", pre_upgrade=True) as rig:
         rig.agent.process_input = process
         original = build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did)
         handle = await rig.dispatcher.enqueue_signal(original, source_event_id=message["id"])
         assert (await handle.wait()).status.value == "ok"
-        assert await rig.db.fetch_val("SELECT status FROM signal_log WHERE id = ?", (original.id,)) == "ok"
+        assert await rig.db.fetch_one(
+            "SELECT id, target_agent, source, status FROM signal_log WHERE id = ?", (original.id,)
+        ) == (original.id, rig.agent.did, "channel.message", "ok")
         assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_deliveries") == 0
+        if proof == "wrong-agent":
+            await rig.db.execute("UPDATE signal_log SET target_agent = ?", ("did:test:another-agent",))
+        elif proof == "wrong-source":
+            await rig.db.execute("UPDATE signal_log SET source = ?", ("another.source",))
+        elif proof == "wrong-id":
+            await rig.db.execute("UPDATE signal_log SET id = ?", ("sig_another_event",))
+        elif proof != "ok":
+            await rig.db.execute("UPDATE signal_log SET status = ?", (proof,))
 
     async with receipt_rig("normal") as restarted:
         restarted.agent.process_input = process
@@ -580,3 +649,40 @@ async def test_completed_legacy_replay_should_receive_receipt_without_readmissio
         assert await restarted.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
         assert len(calls) == 1
         assert replay.durably_admitted, "the completed legacy notice still leaves the producer paused"
+        assert await restarted.db.fetch_all(
+            "SELECT disposition, mailbox, legacy_event_id FROM durable_signal_email_legacy_settlements"
+        ) == [(
+            "verified_legacy_settlement" if proof == "ok" else "unverified_legacy_settlement",
+            "MailboxA", original.id,
+        )]
+        assert (await check_signal_audit_log(restarted.agent))["status"] == ("pass" if proof == "ok" else "warn")
+
+
+async def test_post_upgrade_email_without_delivery_stays_unbound_after_restart(receipt_rig):
+    pre_upgrade = wire("email", "historical@example.test")
+    post_upgrade = wire("email", "recent@example.test")
+
+    async def persist_without_cognition(rig, message):
+        signal = build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did)
+        receipt = await rig.dispatcher._durable_store.persist_signal(
+            signal, agent_id=rig.agent.did, source_event_id=message["id"], retention_days=1,
+        )
+        return receipt.event_id
+
+    async with receipt_rig("normal", pre_upgrade=True) as rig:
+        historical_id = await persist_without_cognition(rig, pre_upgrade)
+    async with receipt_rig("normal") as upgraded:
+        recent_id = await persist_without_cognition(upgraded, post_upgrade)
+
+    async with receipt_rig("normal") as restarted:
+        mailbox = restarted.bind("MailboxA")
+        refused = await mailbox._route_validated_inbound(post_upgrade, cursor_owned_protocol=True)
+        assert refused.unbound_legacy
+        settled = await mailbox._route_validated_inbound(pre_upgrade, cursor_owned_protocol=True)
+        assert settled.durably_admitted
+        assert await restarted.db.fetch_all(
+            "SELECT legacy_event_id FROM durable_signal_email_legacy_settlements"
+        ) == [(historical_id,)]
+        assert await restarted.db.fetch_val(
+            "SELECT count(*) FROM durable_signal_deliveries WHERE event_id = ?", (recent_id,)
+        ) == 0

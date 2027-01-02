@@ -1990,7 +1990,7 @@ async def check_bootstrap_state(agent, threshold_seconds: int = 3600) -> Dict[st
 
 
 async def check_signal_audit_log(agent) -> Dict[str, Any]:
-    """Report ``signal_log`` audit rows this process failed to persist (#2660).
+    """Report dropped audit rows and unverified legacy email settlements.
 
     A dropped audit row is a permanent loss, but until this check existed its
     only trace was an ERROR line: 3,323 accumulated over two months of
@@ -2013,14 +2013,13 @@ async def check_signal_audit_log(agent) -> Dict[str, Any]:
             "duration_ms": _elapsed(start),
         }
 
-    # Duck-typed on purpose: third-party agents and test doubles implement the
-    # DispatcherAgent protocol, not this accounting. A bare truthiness test
-    # would warn on any stand-in whose attribute access auto-creates a value
-    # (a MagicMock dispatcher reports a truthy count), so require a real
-    # positive integer before claiming rows were lost. Reporting a loss that
-    # did not happen is the same failure as hiding one that did.
-    dropped = getattr(dispatcher, "log_write_failure_count", 0)
-    if not isinstance(dropped, int) or isinstance(dropped, bool) or dropped <= 0:
+    # Lightweight dispatchers need not implement either audit capability.
+    dropped = _positive_int(getattr(dispatcher, "log_write_failure_count", 0)) or 0
+    warnings = []
+    if callable(getattr(type(dispatcher), "list_unverified_legacy_email_settlements", None)):
+        warnings = await dispatcher.list_unverified_legacy_email_settlements()
+
+    if not dropped and not warnings:
         return {
             "name": "signal_audit_log",
             "status": "pass",
@@ -2028,8 +2027,15 @@ async def check_signal_audit_log(agent) -> Dict[str, Any]:
             "duration_ms": _elapsed(start),
         }
 
-    last = getattr(dispatcher, "last_log_write_failure", None)
-    details: Dict[str, Any] = {"dropped": dropped}
+    details: Dict[str, Any] = {}
+    messages = []
+    if dropped:
+        details["dropped"] = dropped
+        messages.append(f"{dropped} signal_log audit row(s) dropped since start. The audit trail is incomplete.")
+    if warnings:
+        details["unverified_legacy_settlements"] = warnings
+        messages.append("Unverified legacy settlement. Check the listed mailbox inboxes for missed email notices.")
+    last = getattr(dispatcher, "last_log_write_failure", None) if dropped else None
     if last is not None:
         details["last_signal_id"] = str(getattr(last, "signal_id", ""))
         details["last_error"] = str(getattr(last, "error", ""))
@@ -2040,10 +2046,7 @@ async def check_signal_audit_log(agent) -> Dict[str, Any]:
     return {
         "name": "signal_audit_log",
         "status": "warn",
-        "message": (
-            f"{dropped} signal_log audit row(s) dropped since start; "
-            "the audit trail is incomplete"
-        ),
+        "message": " ".join(messages),
         "duration_ms": _elapsed(start),
         "details": details,
     }

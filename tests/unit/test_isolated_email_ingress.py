@@ -562,6 +562,8 @@ async def test_volatile_email_routes_without_cursor_or_ledger(cursor_email_chann
         assert client.ack_attempts == []
         assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 0
         assert await backend.fetch_val("SELECT count(*) FROM channel_messages") == 0
+        assert await backend.fetch_val("SELECT count(*) FROM signal_log") == 0
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_email_legacy_settlements") == 0
         assert "notification can be missed during restart" in caplog.text
 
 
@@ -730,3 +732,41 @@ async def test_email_deferred_timeout_keeps_slot_for_replay(cursor_email_channel
         await _settle_email_ingress(proxy)
         assert client.checkpointed == [key]
         assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+
+
+async def test_pre_upgrade_unverified_legacy_email_wire_acknowledges_without_admission(
+    cursor_email_channel, monkeypatch, tmp_path,
+):
+    from kestrel_sovereign.features.channels.models import ChannelMessage
+    from kestrel_sovereign.signals.durable import DurableSignalStore
+    from kestrel_sovereign.signals.sources.channels import build_signal_for_channel_message
+
+    key = "mail-from-before-upgrade@example.test"
+    with monkeypatch.context() as bootstrap:
+        bootstrap.setattr(DurableSignalStore, "_initialize_legacy_email_upgrade", AsyncMock(), raising=False)
+        backend, agent, dispatcher = await _channel_dispatcher(tmp_path / "synthetic-email.db", _TEST_AGENT_DID)
+    try:
+        message = ChannelMessage.from_dict(CursorEmailClient.message(key))
+        await dispatcher._durable_store.persist_signal(
+            build_signal_for_channel_message(message, agent.did),
+            agent_id=agent.did, source_event_id=key, retention_days=1,
+        )
+    finally:
+        await dispatcher.shutdown_durable_delivery()
+        await _close(backend, agent)
+
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, dispatcher):
+        proxy.agent.process_input = AsyncMock()
+        client = proxy._client
+        await client.emit(key)
+        await _settle_email_ingress(proxy)
+
+        assert client.checkpointed == [key]
+        assert client.pending == set()
+        assert client.ack_attempts == [(1, key)]
+        proxy.agent.process_input.assert_not_awaited()
+        assert not await dispatcher.list_durable_deliveries()
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+        assert await backend.fetch_all(
+            "SELECT disposition FROM durable_signal_email_legacy_settlements"
+        ) == [("unverified_legacy_settlement",)]

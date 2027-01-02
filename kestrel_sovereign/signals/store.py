@@ -31,6 +31,7 @@ from kestrel_sdk.signals import (
     Signal,
     SignalResult,
     SourceRegistration,
+    Status,
     Trust,
 )
 from kestrel_sovereign.a2a.stores.unified.base import UnifiedStoreBase
@@ -536,6 +537,14 @@ class SignalLogStore(UnifiedStoreBase):
     # ------------------------------------------------------------------
     # Retention sweep
     # ------------------------------------------------------------------
+
+    async def has_completed_handler(self, *, event_id: str, target_agent: str, source: str) -> bool:
+        """Look up the successful outcome of the original dispatch in its tenant."""
+        return bool(await self._backend.fetch_val(
+            f"SELECT 1 FROM {self.TABLE} WHERE id = ? AND target_agent = ? AND source = ? "
+            "AND status = ? AND completed_at IS NOT NULL",
+            (event_id, target_agent, source, Status.OK.value),
+        ))
 
     async def purge_expired(
         self,
