@@ -3638,7 +3638,7 @@ class DurableSignalStore(UnifiedStoreBase):
         initial_lease_owner: Optional[str] = None,
         integrity_binding: Optional[str] = None,
         integrity_binding_factory: Optional[Callable[[], str]] = None,
-        unbound_legacy_email: tuple[str, Signal] | None = None,
+        unbound_legacy_email: str | None = None,
         prior_email_event_ids: tuple[str, ...] = (),
         require_matching_dedupe_key: bool = False,
         caller_identity: Optional[str] = None,
@@ -3754,35 +3754,14 @@ class DurableSignalStore(UnifiedStoreBase):
                         source_sequence=existing_sequence,
                     )
                 if unbound_legacy_email is not None:
-                    legacy_id, legacy_signal = unbound_legacy_email
-                    legacy = await self._backend.fetch_one(
-                        f"""
-                        SELECT e.event_id, e.source_event_id, e.agent_id, e.target_agent,
-                               e.source, e.kind, e.mode, e.payload, e.session_id, e.caller_identity,
-                               e.visibility, e.urgency, e.dedupe_key, e.causation_chain,
-                               e.arrived_at, e.committed_at, e.retention_until, e.source_sequence,
-                               i.event_id
-                        FROM {self.EVENTS} e
-                        LEFT JOIN {self.EVENT_INTEGRITY} i ON i.event_id = e.event_id
-                        WHERE e.agent_id = ? AND e.source = ? AND e.source_event_id = ?
-                        """,
-                        (agent_id, signal.source, legacy_id),
+                    legacy = await self.find_unbound_legacy_email(
+                        agent_id=agent_id, raw_key=unbound_legacy_email,
                     )
                     if legacy is not None:
-                        event = self._row_to_event(legacy[:-1])
-                        # A payload-elided legacy row lacks the retained
-                        # envelope and producer scope needed to rule out a
-                        # duplicate. A raw-key collision stays pending.
-                        matches = legacy[-1] is not None or self._legacy_event_matches_redelivery(
-                            event, legacy_signal, legacy_id
+                        return DurableEventPersistence(
+                            event_id=legacy[0], created=False,
+                            source_sequence=legacy[1], unbound_legacy=True,
                         )
-                        if matches:
-                            # An unscoped event proves neither a fresh notice nor
-                            # a receipt for the current producer.
-                            return DurableEventPersistence(
-                                event_id=event.event_id, created=False,
-                                source_sequence=event.source_sequence, unbound_legacy=True,
-                            )
                 if len(prior_email_event_ids) == 1 and await self._backend.fetch_val(
                     f"SELECT 1 FROM {self.EVENTS} WHERE agent_id = ? AND source = ? "
                     "AND source_event_id LIKE 'core:email-cursor:v1:%' LIMIT 1",
@@ -5634,6 +5613,15 @@ class DurableSignalStore(UnifiedStoreBase):
         ):
             return None
         return receipt
+
+    async def find_unbound_legacy_email(self, *, agent_id: str, raw_key: str):
+        """Use legacy email's persisted dedupe namespace, never its envelope."""
+        return await self._backend.fetch_one(
+            f"SELECT event_id, source_sequence FROM {self.EVENTS} "
+            "WHERE agent_id = ? AND source = 'channel.message' "
+            "AND source_event_id = ? AND dedupe_key = ?",
+            (agent_id, raw_key.strip(), f"email:{raw_key}"),
+        )
 
     async def list_deliveries(
         self,

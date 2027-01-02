@@ -495,3 +495,94 @@ async def test_control_terminal_channel_error_persists_metadata_only(receipt_rig
         reason = await rig.db.fetch_val("SELECT last_error FROM durable_signal_deliveries")
         assert reason.startswith("execution_control_unresolved")
         assert PRIVATE_CONTENT not in reason
+
+
+async def test_anonymous_legacy_identity_refuses_payload_mismatch(receipt_rig, caplog):
+    async with receipt_rig("anonymous") as rig:
+        message = wire("email")
+        await rig.dispatcher.dispatch_signal(
+            build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did),
+            source_event_id=message["id"],
+        )
+        [row] = await rig.db.fetch_all("SELECT payload FROM durable_signal_events")
+        assert message["sender"] not in row[0]
+        rig.agent.privacy_config = get_privacy_preset("normal")
+        result = await rig.bind("MailboxA")._route_validated_inbound(
+            message, cursor_owned_protocol=True,
+        )
+        assert result.unbound_legacy
+        assert "cursor remains pending" in caplog.text
+        assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+
+
+@pytest.mark.parametrize("cognition_ran", [False, True], ids=["before-cognition", "after-cognition"])
+async def test_legacy_crash_leaves_same_receipt_evidence(receipt_rig, monkeypatch, cognition_ran):
+    """At the event/outcome write boundary, two histories leave the same receipt evidence."""
+    message = wire("email")
+    calls = []
+
+    async def process(prompt):
+        calls.append(prompt)
+        return "handled"
+
+    async with receipt_rig("normal") as rig:
+        rig.agent.process_input = process
+        original = build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did)
+        route = rig.dispatcher._route_after_durable_persistence
+
+        async def interrupt_before_outcome(*args, **kwargs):
+            if cognition_ran:
+                await route(*args, **kwargs)
+            raise asyncio.CancelledError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rig.dispatcher, "_route_after_durable_persistence", interrupt_before_outcome)
+            handle = await rig.dispatcher.enqueue_signal(original, source_event_id=message["id"])
+            with pytest.raises(asyncio.CancelledError):
+                await handle.wait()
+
+        assert len(calls) == int(cognition_ran)
+        assert await rig.db.fetch_val(
+            "SELECT count(*) FROM durable_signal_events WHERE source_event_id = ?", (message["id"],)
+        ) == 1
+        assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_deliveries") == 0
+        assert await rig.db.fetch_val("SELECT count(*) FROM signal_log WHERE id = ?", (original.id,)) == 0
+
+    async with receipt_rig("normal") as restarted:
+        restarted.agent.process_input = process
+        replay = await restarted.bind("MailboxA")._route_validated_inbound(
+            message, cursor_owned_protocol=True,
+        )
+        assert replay.unbound_legacy
+        assert await restarted.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+        assert await restarted.db.fetch_val("SELECT count(*) FROM durable_signal_deliveries") == 0
+        assert await restarted.db.fetch_val("SELECT count(*) FROM signal_log WHERE id = ?", (original.id,)) == 0
+        assert len(calls) == int(cognition_ran)
+
+
+@pytest.mark.xfail(strict=True, reason="Meridian has not ruled on legacy receipt settlement proof")
+async def test_completed_legacy_replay_should_receive_receipt_without_readmission(receipt_rig):
+    """A completed legacy notice can exit the pause without a second cognition."""
+    message = wire("email")
+    calls = []
+
+    async def process(prompt):
+        calls.append(prompt)
+        return "handled"
+
+    async with receipt_rig("normal") as rig:
+        rig.agent.process_input = process
+        original = build_signal_for_channel_message(ChannelMessage.from_dict(message), rig.agent.did)
+        handle = await rig.dispatcher.enqueue_signal(original, source_event_id=message["id"])
+        assert (await handle.wait()).status.value == "ok"
+        assert await rig.db.fetch_val("SELECT status FROM signal_log WHERE id = ?", (original.id,)) == "ok"
+        assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_deliveries") == 0
+
+    async with receipt_rig("normal") as restarted:
+        restarted.agent.process_input = process
+        replay = await restarted.bind("MailboxA")._route_validated_inbound(
+            message, cursor_owned_protocol=True,
+        )
+        assert await restarted.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+        assert len(calls) == 1
+        assert replay.durably_admitted, "the completed legacy notice still leaves the producer paused"

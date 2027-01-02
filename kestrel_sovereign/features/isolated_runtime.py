@@ -16279,11 +16279,7 @@ class ProxyFeature(Feature):
                     self._schedule_event_ingress_acknowledgement(source_client, acknowledgement)
                     self._schedule_runtime_telemetry()
                 elif getattr(admission, "unbound_legacy", False) is True:
-                    # A legacy notice without a binding cannot be retried
-                    # into a durable receipt. Pause this producer with its
-                    # checkpoint intact for operator reconciliation.
-                    logger.warning("Pausing isolated email ingress for %s after legacy refusal", self.name)
-                    self._fence_event_ingress_ack_source(source_client)
+                    self._pause_unbound_legacy_email(source_client)
                 elif retry is not None:
                     self._schedule_event_ingress_retry(source_client, retry)
             except asyncio.CancelledError:
@@ -16751,6 +16747,10 @@ class ProxyFeature(Feature):
             return None
         _, acknowledgement = self._split_inbound_event_acknowledgement(data)
         return acknowledgement
+
+    def _pause_unbound_legacy_email(self, source_client: Any) -> None:
+        logger.warning("Pausing isolated email ingress for %s after legacy refusal", self.name)
+        self._fence_event_ingress_ack_source(source_client)
 
     def _defer_current_acknowledged_event(
         self, route: Callable[[bool], Coroutine[Any, Any, None]], incarnation: object

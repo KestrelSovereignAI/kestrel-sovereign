@@ -4737,6 +4737,17 @@ class SignalDispatcher:
         legacy_payload.pop(DURABLE_COGNITION_MARKER)
         return replace(signal, payload=legacy_payload)
 
+    def _refuse_unbound_legacy_email(
+        self, signal, start, durable_admission, event_id,
+    ):
+        reason = "Legacy channel notice has no verified producer binding"
+        logger.warning("%s; cursor remains pending (event=%s)", reason, event_id)
+        if durable_admission is not None and not durable_admission.done():
+            durable_admission.set_result(
+                DurableAdmissionResult(DurableAdmissionDisposition.UNBOUND_LEGACY, signal.id)
+            )
+        return self._failure_result(signal, start, error=reason)
+
     def _email_replay_result(self, signal, registration, start, delivery, admission):
         """Resolve a replay from the stored delivery without routing input."""
         event = delivery.event
@@ -5051,16 +5062,7 @@ class SignalDispatcher:
                         persistence_kwargs["integrity_binding_factory"] = (
                             lambda: self._volatile_source_integrity_binding(signal, source_event_id)
                         )
-                    legacy = self._legacy_channel_cognition_signal(
-                        signal, consumer_id=durable_delivery_consumer_id or ""
-                    )
-                    if legacy is not None:
-                        # Legacy email used the raw Message-ID for lookup
-                        # and as part of its retained envelope.
-                        legacy.dedupe_key = f"email:{legacy_email_event_id}"
-                        persistence_kwargs["unbound_legacy_email"] = (
-                            legacy_email_event_id.strip(), legacy,
-                        )
+                    persistence_kwargs["unbound_legacy_email"] = legacy_email_event_id
                 if durable_projection.payload_elided:
                     # Keep a local initial claimant outside the store's
                     # uncommitted-transaction window. The synchronous
@@ -5173,13 +5175,9 @@ class SignalDispatcher:
                 registration=registration,
             )
         if legacy_email_event_id is not None and persisted.unbound_legacy:
-            reason = "Legacy channel notice has no verified producer binding"
-            logger.warning("%s; cursor remains pending (event=%s)", reason, persisted.event_id)
-            if durable_admission is not None and not durable_admission.done():
-                durable_admission.set_result(
-                    DurableAdmissionResult(DurableAdmissionDisposition.UNBOUND_LEGACY, signal.id)
-                )
-            return self._fail(signal, start, Status.FAILED, error=reason, registration=registration)
+            return self._refuse_unbound_legacy_email(
+                signal, start, durable_admission, persisted.event_id,
+            )
         if (
             durable_admission is not None
             and durable_delivery_consumer_id is None
