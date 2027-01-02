@@ -1470,6 +1470,75 @@ async def test_applied_privacy_reports_failed_email_restart_and_same_mode_can_re
         assert "_kestrel_host_runtime_capabilities" not in proxy._client.kwargs["config"]
 
 
+async def test_privacy_retry_keeps_operator_disabled_email_runtime_stopped(
+    cursor_email_channel, native_tool_effect_agent, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.auth import CallerContext
+    from kestrel_sovereign.endpoints.agent import set_privacy_mode
+    from kestrel_sovereign.endpoints.features import disable_feature
+
+    started = []
+    polls = []
+
+    class PollingEmailClient(CursorEmailClient):
+        fail_next_start = False
+
+        async def start(self):
+            if type(self).fail_next_start:
+                type(self).fail_next_start = False
+                raise RuntimeError("synthetic email relaunch failed")
+            await super().start()
+            started.append(self)
+
+        async def on_event(self, handler):
+            super().on_event(handler)
+            polls.append(self)
+            await handler({
+                "type": "channel.inbound",
+                "payload": self.message(f"email:poll:{len(polls)}"),
+            })
+
+    async with cursor_email_channel(receive_only=True, client_type=PollingEmailClient) as (proxy, _, _):
+        agent = await native_tool_effect_agent(did="did:test:disabled-email-privacy-retry")
+        agent.features[proxy.name] = proxy
+        monkeypatch.setattr(
+            type(proxy.agent), "privacy_config",
+            property(lambda _: get_privacy_preset(agent.privacy_mode.value)), raising=False,
+        )
+        request = SimpleNamespace(
+            state=SimpleNamespace(agent=agent, caller=CallerContext.sovereign()),
+            json=AsyncMock(return_value={"mode": "isolated"}),
+        )
+        registry = proxy.agent.features["ChannelFeature"].registry
+        assert started == polls == [proxy._client]
+        assert registry.get("email") is not None
+
+        PollingEmailClient.fail_next_start = True
+        changed = await set_privacy_mode(request)
+        assert changed["success"] and changed["mode"] == "isolated"
+        assert changed["email_restart_failures"] == [proxy.name]
+        assert proxy._client is None
+        assert proxy._terminal_lifecycle_latched
+        assert getattr(proxy, "enabled", True)  # Same default as the disable endpoint.
+        assert registry.get("email") is None
+
+        disabled = await disable_feature(request, proxy.name)
+        assert disabled["status"] == "disabled"
+        assert agent.features[proxy.name] is proxy  # HTTP disable is a soft toggle.
+        assert not proxy.enabled
+        assert proxy._client is None and registry.get("email") is None
+
+        retried = await set_privacy_mode(request)
+        assert retried["success"] and retried["mode"] == "isolated"
+        assert {
+            "child_started": proxy._client is not None or len(started) != 1,
+            "bridge_republished": registry.get("email") is not None,
+            "polling_resumed": len(polls) != 1,
+        } == {"child_started": False, "bridge_republished": False, "polling_resumed": False}
+
+
 async def test_privacy_confirmation_returns_its_snapshot_during_a_later_transition(
     cursor_email_channel, native_tool_effect_agent, monkeypatch
 ):
