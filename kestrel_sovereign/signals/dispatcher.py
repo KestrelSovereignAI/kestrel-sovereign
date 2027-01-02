@@ -154,6 +154,7 @@ from kestrel_sovereign.signals.durable import (
     TERMINAL_ACKABLE,
     DurableConsumerRegistration,
     DurableDelivery,
+    DurableDeliveryReceipt,
     DurableIngressAttestation,
     DurableSignalStore,
     DurableSourceBoundary,
@@ -2616,19 +2617,22 @@ class SignalDispatcher:
             )
 
     async def get_email_delivery_for_source_events(
-        self, source_event_ids: tuple[str, ...],
-    ) -> DurableDelivery | None:
+        self, source_event_ids: tuple[str | None, ...],
+    ) -> DurableDeliveryReceipt | None:
+        """Read a scoped email receipt without loading its original envelope."""
         async with self._admit_durable_operation():
             await self.initialize_durable_delivery()
             for source_event_id in source_event_ids:
-                delivery = await self._durable_store.get_delivery_for_source_event(
+                if source_event_id is None:
+                    continue
+                receipt = await self._durable_store.get_delivery_receipt_for_source_event(
                     agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
                     source="channel.message", source_event_id=source_event_id,
                 )
-                if delivery is not None:
-                    if delivery.event.dedupe_key != source_event_id:
+                if receipt is not None:
+                    if receipt.dedupe_key != source_event_id:
                         raise ValueError("Stored email event does not prove the producer scope")
-                    return delivery
+                    return receipt
             return None
 
     async def get_durable_delivery_for_event(
@@ -4797,17 +4801,14 @@ class SignalDispatcher:
             )
         return self._failure_result(signal, start, error=reason)
 
-    def _email_replay_result(self, signal, start, delivery, admission):
+    def _email_replay_result(self, signal, start, receipt: DurableDeliveryReceipt, admission):
         """Resolve a replay from the stored delivery without routing input."""
-        event = delivery.event
-        if event.dedupe_key != event.source_event_id:
-            raise ValueError("Stored email event does not prove the producer scope")
-        settled = delivery.status in {ACKNOWLEDGED, TERMINAL_ACKABLE}
+        settled = receipt.status in {ACKNOWLEDGED, TERMINAL_ACKABLE}
         if admission is not None and not admission.done():
             admission.set_result(DurableAdmissionResult(
                 DurableAdmissionDisposition.TERMINAL if settled else DurableAdmissionDisposition.DUPLICATE,
                 signal.id,
-                event_id=event.event_id,
+                event_id=receipt.event_id,
             ))
         return self._failure_result(
             signal, start, status=Status.COALESCED,
@@ -5259,10 +5260,10 @@ class SignalDispatcher:
         verified_terminal_retry = False
         if not persisted.created:
             if legacy_email_event_id is not None:
-                existing = await self.get_durable_delivery_for_event(
-                    consumer_id=DURABLE_COGNITION_CONSUMER_ID, event_id=persisted.event_id,
+                existing = await self.get_email_delivery_for_source_events(
+                    (source_event_id, *prior_email_event_ids),
                 )
-                if existing is not None:
+                if existing is not None and existing.event_id == persisted.event_id:
                     return self._email_replay_result(
                         signal, start, existing, durable_admission
                     )

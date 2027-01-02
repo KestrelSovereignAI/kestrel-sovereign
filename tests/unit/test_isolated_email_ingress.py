@@ -10,7 +10,7 @@ import venv
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from kestrel_sdk.isolated_feature import HostIngressCapabilities
@@ -1193,3 +1193,25 @@ async def test_cancelled_applied_privacy_request_finishes_email_renegotiation(
             while proxy._client is None or proxy._client is original or proxy._traffic_gate.closed:
                 await asyncio.sleep(0.01)
         assert "_kestrel_host_runtime_capabilities" not in proxy._client.kwargs["config"]
+
+
+@pytest.mark.parametrize("privacy", ["ephemeral", "isolated", "deidentified"])
+async def test_legacy_email_replay_reads_only_receipt_metadata(cursor_email_channel, monkeypatch, privacy):
+    key = "email:metadata-only-replay"
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, dispatcher):
+        turn = AsyncMock()
+        proxy.agent.process_input = turn
+        await proxy._client.emit(key)
+        await _settle_email_ingress(proxy)
+        turn.assert_awaited_once()
+
+        proxy.agent.privacy_config = get_privacy_preset(privacy)
+        await proxy.reload()
+        decode = Mock(wraps=dispatcher._durable_store._row_to_delivery)
+        monkeypatch.setattr(dispatcher._durable_store, "_row_to_delivery", decode)
+        client = proxy._client
+        await client.event_handler({"type": "channel.inbound", "payload": client.message(key)})
+        await _settle_email_ingress(proxy)
+        decode.assert_not_called()
+        turn.assert_awaited_once()
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1

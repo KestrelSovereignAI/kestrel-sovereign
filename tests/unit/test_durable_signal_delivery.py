@@ -8976,7 +8976,7 @@ async def test_shutdown_waits_for_admitted_dispatch_then_rejects_late_storage_ca
     [
         ("has_unsettled_email_deliveries", "has_unsettled_email_deliveries", ()),
         ("get_legacy_email_settlement_event_id", "get_legacy_email_settlement_event_id", ("scope",)),
-        ("get_email_delivery_for_source_events", "get_delivery_for_source_event", (("scope", "prior"),)),
+        ("get_email_delivery_for_source_events", "get_delivery_receipt_for_source_event", (("scope", "prior"),)),
     ],
     ids=["unsettled", "legacy-settlement", "scoped-delivery"],
 )

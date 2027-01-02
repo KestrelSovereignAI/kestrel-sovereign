@@ -1301,14 +1301,14 @@ class ChannelFeature(Feature):
 
                         async def finish_delivery() -> InboundAdmission:
                             while True:
-                                delivery = await dispatcher.get_durable_delivery_for_event(
-                                    consumer_id=DURABLE_COGNITION_CONSUMER_ID,
-                                    event_id=receipt.event_id,
+                                delivery = await dispatcher.get_email_delivery_for_source_events(
+                                    (source_event_id, *prior_email_ids),
                                 )
-                                status = getattr(delivery, "status", None)
-                                if status in {"acknowledged", "terminal_ackable"}:
+                                if delivery is None or delivery.event_id != receipt.event_id:
+                                    return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
+                                if delivery.status in {"acknowledged", "terminal_ackable"}:
                                     return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
-                                if status in {None, "failed"}:
+                                if delivery.status == "failed":
                                     return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
                                 await asyncio.sleep(0.05)
 

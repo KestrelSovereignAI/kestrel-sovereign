@@ -45,6 +45,33 @@ async def claim(store, agent, delivery, owner, exact):
     return await store.claim_delivery(**kwargs)
 
 
+async def test_email_receipt_query_excludes_the_postgres_envelope(native_pg, monkeypatch):
+    backend, controller, _ = native_pg
+    agent, dispatcher, delivery, _signal = await setup_delivery(native_pg)
+    key = "core:email-cursor:v2:metadata-only-test"
+    try:
+        await controller.execute(
+            "UPDATE durable_signal_events SET source_event_id=$1, dedupe_key=$1 WHERE event_id=$2",
+            key, delivery.event_id,
+        )
+        fetch = backend.fetch_one
+
+        async def require_metadata_projection(query, params=()):
+            if key in params:
+                selected = query.lower().split("from", 1)[0]
+                assert "payload" not in selected
+                assert "caller_identity" not in selected
+            return await fetch(query, params)
+
+        with monkeypatch.context() as observe:
+            observe.setattr(backend, "fetch_one", require_metadata_projection)
+            receipt = await dispatcher.get_email_delivery_for_source_events((key,))
+        assert receipt.event_id == delivery.event_id
+        assert receipt.status == "leased"
+    finally:
+        await join_owned(agent, dispatcher)
+
+
 @pytest.mark.parametrize("kind", ["nack", "managed", "hold"])
 @pytest.mark.parametrize("exact", [False, True])
 async def test_native_retry_retains_original_capability_and_excludes_live_sibling(native_pg, kind, exact):

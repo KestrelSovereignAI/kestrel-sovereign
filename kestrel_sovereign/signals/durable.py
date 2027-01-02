@@ -860,6 +860,15 @@ class DurableSignalEvent:
 
 
 @dataclass(frozen=True)
+class DurableDeliveryReceipt:
+    """Delivery identity and outcome that can be read without the envelope."""
+
+    event_id: str
+    status: str
+    dedupe_key: str | None
+
+
+@dataclass(frozen=True)
 class DurableSourceBoundary:
     """A durable linearization boundary for one agent-owned signal source.
 
@@ -5574,6 +5583,20 @@ class DurableSignalStore(UnifiedStoreBase):
             ),
         )
         return self._row_to_delivery(row) if row is not None else None
+
+    async def get_delivery_receipt_for_source_event(
+        self, *, agent_id: str, consumer_id: str, source: str, source_event_id: str,
+    ) -> DurableDeliveryReceipt | None:
+        """Read the exact producer receipt without selecting payload or caller fields."""
+        self._require_nonempty("agent_id", agent_id)
+        self._require_nonempty("source", source)
+        row = await self._backend.fetch_one(
+            f"SELECT d.event_id, d.status, e.dedupe_key FROM {self.DELIVERIES} d "
+            f"JOIN {self.EVENTS} e ON e.event_id = d.event_id AND e.agent_id = d.agent_id "
+            "WHERE d.agent_id = ? AND d.consumer_id = ? AND e.source = ? AND e.source_event_id = ?",
+            (agent_id, consumer_id, source, self._normalize_source_event_id(source_event_id)),
+        )
+        return DurableDeliveryReceipt(*row) if row is not None else None
 
     async def get_event_integrity(
         self, *, agent_id: str, event_id: str
