@@ -429,6 +429,7 @@ class PrivacyTransitionResult:
     # applied: ``applied`` is False and the agent stays in its current mode.
     persistence_failed: bool = False
     email_restart_failures: tuple[str, ...] = ()
+    mode: PrivacyMode | None = None
 
 
 @dataclass(frozen=True)
@@ -5619,9 +5620,11 @@ class KestrelAgent(
                 return PrivacyTransitionResult(
                     message="No pending privacy-mode change to confirm.",
                     allows_cloud_llm=privacy_mode_to_config(self._privacy_mode).allows_cloud_llm(),
+                    mode=self._privacy_mode,
                 )
             self._pending_privacy_transition = None
             result = await self._apply_privacy_mode_locked(mode)
+            result = _replace_dataclass(result, mode=self._privacy_mode)
             if result.retryable_conflict:
                 # Keep the consented target staged. Retrying confirmation after
                 # the active fact finishes must apply that same target, not

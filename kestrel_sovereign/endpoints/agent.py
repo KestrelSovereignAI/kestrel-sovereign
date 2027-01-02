@@ -1939,10 +1939,11 @@ async def confirm_privacy_mode(request: Request):
         # for a staged result — so a stale/double-click confirm reports success
         # False instead of masquerading as an applied transition.
         applied = getattr(result, "applied", False)
+        mode = getattr(result, "mode", None) or agent.privacy_mode
         response = {
             "success": applied,
             "applied": applied,
-            "mode": agent.privacy_mode.value,
+            "mode": mode.value,
             "message": result.message,
             "allows_cloud_llm": result.allows_cloud_llm,
             "model_switched": result.model_switched,

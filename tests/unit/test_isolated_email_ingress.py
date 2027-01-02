@@ -968,3 +968,42 @@ async def test_applied_privacy_reports_failed_email_restart_and_same_mode_can_re
         assert not retry.get("email_restart_failures")
         assert proxy._client is not None
         assert "_kestrel_host_runtime_capabilities" not in proxy._client.kwargs["config"]
+
+
+async def test_privacy_confirmation_returns_its_snapshot_during_a_later_transition(
+    cursor_email_channel, native_tool_effect_agent, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.endpoints import agent as endpoint
+    from kestrel_sovereign.privacy import PrivacyMode
+
+    async with cursor_email_channel(receive_only=True) as (proxy, _, _):
+        agent = await native_tool_effect_agent(did="did:test:email-confirmation-snapshot")
+        agent.features[proxy.name] = proxy
+        entered = asyncio.Event()
+        unblock = asyncio.Event()
+
+        async def renegotiate():
+            if not entered.is_set():
+                entered.set()
+                await unblock.wait()
+
+        monkeypatch.setattr(proxy, "renegotiate_email_cursor_privacy", renegotiate)
+        monkeypatch.setattr(endpoint, "get_agent", lambda _request: agent)
+        agent._pending_privacy_transition = PrivacyMode.ISOLATED
+        confirmation = asyncio.create_task(endpoint.confirm_privacy_mode(SimpleNamespace()))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            second = await asyncio.wait_for(agent.set_privacy_mode_with_effects(PrivacyMode.NORMAL), 3)
+            if second.requires_confirmation:
+                second = await asyncio.wait_for(agent.confirm_privacy_transition(), 3)
+            assert second.applied
+            assert agent.privacy_mode is PrivacyMode.NORMAL
+        finally:
+            unblock.set()
+            result = await confirmation
+        assert result["success"] and result["applied"]
+        assert result["mode"] == "isolated"
+        assert not result["allows_cloud_llm"]
+        assert "isolated" in result["message"].lower()
