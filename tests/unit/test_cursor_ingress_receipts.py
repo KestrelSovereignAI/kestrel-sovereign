@@ -279,3 +279,35 @@ async def test_private_legacy_cursor_receipt_is_explicitly_refused(receipt_rig, 
         assert result.disposition.value == "unbound_legacy"
         assert "Legacy volatile channel notice has no verified producer binding" in caplog.text
         assert await rig.db.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+
+
+PRIVACY_PATHS = (
+    [("email", False), ("telegram", True)] if os.environ.get("KESTREL_4891_PROBE_LEGACY")
+    else [("email", True)]
+)
+
+
+@pytest.mark.parametrize("channel_type,cursor", PRIVACY_PATHS)
+async def test_cognition_errors_cannot_persist_email_prompt(
+    receipt_rig, channel_type, cursor
+):
+    async with receipt_rig("ephemeral") as rig:
+        async def fail(prompt):
+            assert PRIVATE_CONTENT in prompt
+            raise RuntimeError(prompt)
+
+        rig.agent.process_input = fail
+        payload = wire(channel_type)
+        if cursor:
+            await rig.bind("MailboxA", channel_type)._route_validated_inbound(
+                payload, cursor_owned_protocol=True,
+            )
+        else:
+            message = ChannelMessage.from_dict(payload)
+            await rig.dispatcher.dispatch_signal(
+                build_signal_for_channel_message(message, rig.agent.did), source_event_id=message.id,
+            )
+        audit = await rig.db.fetch_all("SELECT error FROM signal_log")
+        deliveries = await rig.db.fetch_all("SELECT last_error FROM durable_signal_deliveries")
+        assert audit and (deliveries or not cursor)
+        assert PRIVATE_CONTENT not in repr((audit, deliveries))

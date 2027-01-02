@@ -475,6 +475,15 @@ class SignalLogStore(UnifiedStoreBase):
             json.dumps(dropped_clauses) if dropped_clauses is not None else None
         )
 
+        from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX
+
+        outcome_error = result.error
+        if (
+            outcome_error is not None
+            and signal.source == "channel.message"
+            and (signal.dedupe_key or "").startswith(EMAIL_CURSOR_EVENT_PREFIX)
+        ):
+            outcome_error = f"Email dispatch returned {result.status.value}"
         prepared = _PreparedSignalOutcome(
             values=(
                 signal.id,
@@ -499,7 +508,7 @@ class SignalLogStore(UnifiedStoreBase):
                 payload_raw_json,
                 result_summary,
                 _digest(_serialize_chain(signal.causation_chain)),
-                result.error,
+                outcome_error,
                 self.to_timestamp_param(retention_until),
                 constitution_hash,
                 doctrine_bundle_hash,

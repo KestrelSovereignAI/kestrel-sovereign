@@ -169,6 +169,7 @@ from kestrel_sovereign.signals.sources.channels import (
     DURABLE_COGNITION_CONSUMER_ID,
     DURABLE_COGNITION_MARKER,
     DURABLE_COGNITION_MARKER_VALUE,
+    EMAIL_CURSOR_EVENT_PREFIX,
     DURABLE_TERMINAL_CONSUMER_ID,
     DURABLE_TERMINAL_MARKER,
     DURABLE_TERMINAL_MARKER_VALUE,
@@ -6492,12 +6493,15 @@ class SignalDispatcher:
             await self._terminalize_failed_cognition(delivery, result._original_error)
             return False
         terminal = self._cognition_result_is_terminal(result)
+        delivery_error = result.error or f"Cognition delivery returned {result.status.value}"
+        if (delivery.event.source_event_id or "").startswith(EMAIL_CURSOR_EVENT_PREFIX):
+            delivery_error = f"Email cognition returned {result.status.value}"
         try:
             released = await self.nack_durable_delivery(
                 consumer_id=consumer_id,
                 delivery_id=delivery.delivery_id,
                 lease_token=delivery.lease_token or "",
-                error=result.error or f"Cognition delivery returned {result.status.value}",
+                error=delivery_error,
                 retry_delay=retry_delay,
                 terminal=terminal,
                 terminal_ackable=terminal and not reconciliation,
@@ -6513,7 +6517,7 @@ class SignalDispatcher:
                     consumer_id=consumer_id,
                     delivery_id=delivery.delivery_id,
                     lease_token=delivery.lease_token or "",
-                    error=result.error or f"Cognition delivery returned {result.status.value}",
+                    error=delivery_error,
                     terminal=terminal,
                     terminal_ackable=terminal and not reconciliation,
                 )
@@ -7508,12 +7512,16 @@ class SignalDispatcher:
             # here so the per-dispatch forensic trail (constitution
             # hash, bundle hash, MISSING canary stamp) lands in
             # signal_log even for LLM/API failure cases.
-            logger.exception(
-                "COGNITION dispatch raised for signal %s "
-                "(source=%s) — preserving audit on _fail",
-                signal.id,
-                signal.source,
-            )
+            email_cursor = (signal.dedupe_key or "").startswith(EMAIL_CURSOR_EVENT_PREFIX)
+            if email_cursor:
+                logger.warning("Email cognition raised for signal %s", signal.id)
+            else:
+                logger.exception(
+                    "COGNITION dispatch raised for signal %s "
+                    "(source=%s) — preserving audit on _fail",
+                    signal.id,
+                    signal.source,
+                )
             declined = advised_wait_exceeding_budget(e)
             if declined is not None:
                 self._record_declined_wait(signal.id, declined.retry_at)
@@ -7521,7 +7529,7 @@ class SignalDispatcher:
                 signal,
                 start,
                 Status.FAILED,
-                error=f"{type(e).__name__}: {e}",
+                error="Email cognition failed" if email_cursor else f"{type(e).__name__}: {e}",
                 registration=registration,
                 audit=audit,
             )
