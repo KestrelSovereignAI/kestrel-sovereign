@@ -23,6 +23,7 @@ from kestrel_sovereign.features.isolated_runtime import (
     _NonCursorIngressQueue,
 )
 from tests.integration.test_execution_authority_postgres import native_pg as native_pg
+from tests.unit.test_isolated_feature_runtime import _cfg_runtime
 
 
 @pytest.mark.asyncio
@@ -90,14 +91,10 @@ async def test_bounded_ingress_observers_join_without_owning_source(
     worker = create_owned_task(native_worker())
     entry.worker = worker
     gate = SimpleNamespace(closed=False)
-    feature = SimpleNamespace(
-        _terminal_lifecycle_latched=False,
-        _traffic_gate=gate,
-        _client=client,
-        _non_cursor_event_ingress_lock=asyncio.Lock(),
-        _non_cursor_event_ingress_queues=[entry],
-        name="actual-local-ingress-component",
-    )
+    feature = ProxyFeature(SimpleNamespace(), _cfg_runtime())
+    feature._traffic_gate = gate
+    feature._client = client
+    feature._non_cursor_event_ingress_queues.append(entry)
     await asyncio.wait_for(started.wait(), 5)
     actual_create = asyncio.create_task
 
@@ -148,9 +145,7 @@ async def test_bounded_ingress_observers_join_without_owning_source(
 
     async def enqueue():
         try:
-            await ProxyFeature._enqueue_non_cursor_inbound_event(
-                feature, new_event, client
-            )
+            await feature._enqueue_non_cursor_inbound_event(new_event, client)
         except asyncio.CancelledError as cancellation:
             if cancellation.args == ("actual ingress observer withdrawal",):
                 withdrawals.append(cancellation)
