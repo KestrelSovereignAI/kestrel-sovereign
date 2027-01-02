@@ -1,11 +1,18 @@
+import asyncio
 import os
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import timedelta
 from uuid import uuid4
 
+import anyio
+import asyncpg
 import pytest
 from kestrel_sovereign.features.security.approval_queue import ChannelListener
 from kestrel_sdk.channels.webhook import IncomingText, UnsupportedMedia
 from kestrel_sdk.spending import CostCeiling, Expense
 
+from kestrel_sovereign.execution_custody import execution_evidence_carriers
 from kestrel_sovereign.services.private_channel import (
     DeliveryEvidence,
     PrivateInbox,
@@ -46,7 +53,7 @@ async def channel(ledger):
 
     key = os.urandom(32)
 
-    def restart(policy=None, *, rate=None, confirm=False):
+    def restart(policy=None, *, rate=None, confirm=False, poll_pool=None):
         async def notice(conn, event, kind):
             assert isinstance(event, IncomingText) and event.text == "[redacted]"
             route = await resolve(conn, event)
@@ -54,7 +61,7 @@ async def channel(ledger):
                 return route, "Welcome"
 
         return PrivateInbox(
-            pool=pool,
+            pool=pool if poll_pool is None else poll_pool,
             account="channel",
             sponsor_policy=policy,
             key=key,
@@ -187,6 +194,317 @@ async def submit(box, key, peer, media=False):
         if not await box.observe(conn, operation):
             return False
         return await box.enqueue(conn, operation, msg)
+
+
+@pytest.fixture
+async def selected_channel(channel, native_pg):
+    _, _, schema = native_pg
+    async with asyncpg.create_pool(
+        os.environ["TEST_POSTGRES_URL"], min_size=0, max_size=3,
+        server_settings={"search_path": schema},
+    ) as pool:
+        # Advisory locks span the database, even across isolated schemas.
+        worker_key = f"test:private-inbox:{schema}"
+        yield channel(poll_pool=pool), channel(poll_pool=pool), worker_key
+
+
+@asynccontextmanager
+async def _worker_fence(conn, worker_key):
+    assert await conn.fetchval(
+        "SELECT pg_try_advisory_lock_shared(hashtextextended($1,0))", worker_key
+    )
+    try:
+        yield
+    finally:
+        assert await conn.fetchval(
+            "SELECT pg_advisory_unlock_shared(hashtextextended($1,0))", worker_key
+        )
+
+
+async def _assert_poll_fences(
+    pool, worker_pid, session, worker_key, *, policy_held, conversation_held
+):
+    # In a three-slot pool, two unrelated clients can check out concurrently.
+    async with pool.acquire(timeout=3) as operator, pool.acquire(timeout=3) as other:
+        assert len({worker_pid, operator.get_server_pid(), other.get_server_pid()}) == 3
+        async with operator.transaction():
+            for key, held in ((worker_key, policy_held), (str(session), conversation_held)):
+                acquired = await operator.fetchval(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", key
+                )
+                assert acquired is not held
+
+
+async def test_same_connection_selection_fences_full_private_poll(selected_channel):
+    original, replacement, worker_key = selected_channel
+    pool = original.pool
+    seen = []
+    assert await submit(original, b"a", "one", media=True)
+    await pool.execute(
+        "INSERT INTO kestrel_private_evidence(receipt,observed_at) "
+        "VALUES ('expired',clock_timestamp()-interval '31 days')"
+    )
+
+    @asynccontextmanager
+    async def select(conn):
+        async with _worker_fence(conn, worker_key):
+            seen.append(conn)
+            assert await conn.fetchval("SELECT count(*) FROM kestrel_private_evidence") == 1
+            yield replacement
+            assert await conn.fetchval("SELECT state FROM kestrel_private_inbox") == "accepted"
+            await _assert_poll_fences(
+                pool, conn.get_server_pid(), session, worker_key, policy_held=True, conversation_held=False
+            )
+
+    async with original.next(select=select) as work:
+        assert work.conn is seen[0] and work.inbox is replacement
+        pid, session = work.conn.get_server_pid(), work.turn.route.session
+        assert not work.conn.is_in_transaction()
+        assert await work.conn.fetchval("SELECT count(*) FROM kestrel_private_evidence") == 0
+        await _assert_poll_fences(pool, pid, session, worker_key, policy_held=True, conversation_held=True)
+        await work.claim(Expense.DELIVERY)
+        assert not work.conn.is_in_transaction()
+        await _assert_poll_fences(pool, pid, session, worker_key, policy_held=True, conversation_held=True)
+        await work.accepted(b"test-receipt")
+        await _assert_poll_fences(pool, pid, session, worker_key, policy_held=True, conversation_held=True)
+    async with pool.acquire(timeout=3) as conn:
+        await _assert_poll_fences(
+            pool, conn.get_server_pid(), session, worker_key, policy_held=False, conversation_held=False
+        )
+        async with conn.transaction():
+            assert await replacement.delivered(conn, b"test-receipt")
+    async with original.next() as work:
+        assert work is None
+
+
+@pytest.mark.parametrize("selection", ["idle", "non-inbox", "pool", "account", "campaign", "window", "transaction"])
+async def test_selector_refusal_and_idle_never_access_queue(selected_channel, channel, selection):
+    original, replacement, worker_key = selected_channel
+    await submit(original, b"a", "one")
+    await original.pool.execute(
+        "INSERT INTO kestrel_private_evidence(receipt,observed_at) "
+        "VALUES ('expired',clock_timestamp()-interval '31 days')"
+    )
+    choice = replacement
+    if selection == "non-inbox":
+        choice = object()
+    elif selection == "pool":
+        choice = channel()
+    elif selection == "account":
+        replacement.account = "different-account"
+    elif selection == "campaign":
+        replacement.budget = SponsorBudget("another-campaign")
+    elif selection == "window":
+        replacement.window = replace(replacement.window, ends_at=replacement.window.ends_at - timedelta(days=1))
+    elif selection == "idle":
+        choice = None
+
+    @asynccontextmanager
+    async def select(conn):
+        async with _worker_fence(conn, worker_key):
+            if selection == "transaction":
+                async with conn.transaction():
+                    yield choice
+            else:
+                yield choice
+
+    if selection == "idle":
+        async with original.next(select=select) as work:
+            assert work is None
+    else:
+        error, message = (
+            (RuntimeError, "transaction open")
+            if selection == "transaction" else (ValueError, "different scope")
+        )
+        with pytest.raises(error, match=message):
+            async with original.next(select=select):
+                pytest.fail("The invalid selector yielded work")
+
+    async with original.pool.acquire() as conn, conn.transaction():
+        assert await conn.fetchval("SELECT count(*) FROM kestrel_private_evidence") == 1
+        assert await conn.fetchval("SELECT state FROM kestrel_private_inbox") == "queued"
+        assert await conn.fetchval(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", worker_key
+        )
+
+
+async def test_cancelled_selector_entry_releases_campaign_fence(selected_channel):
+    original, replacement, worker_key = selected_channel
+    entered = asyncio.Event()
+    wait_for_exit = asyncio.Event()
+
+    @asynccontextmanager
+    async def select(conn):
+        async with _worker_fence(conn, worker_key):
+            entered.set()
+            await wait_for_exit.wait()
+            yield replacement
+
+    async def poll():
+        async with original.next(select=select):
+            pytest.fail("Cancellation during selection must not start a poll")
+
+    async with asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(poll())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+        finally:
+            task.cancel()
+    assert task.cancelled()
+    async with original.pool.acquire() as conn, conn.transaction():
+        assert await conn.fetchval(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", worker_key
+        )
+
+
+@pytest.mark.parametrize(
+    ("expense", "claimed_state", "held_micros"),
+    [(Expense.MODEL, "generating", 100), (Expense.DELIVERY, "sending", 20)],
+)
+async def test_repeated_poll_cancellation_joins_borrower_before_unlock(
+    selected_channel, expense, claimed_state, held_micros
+):
+    original, replacement, worker_key = selected_channel
+    pool = original.pool
+    assert await submit(original, b"a", "one", media=expense is Expense.DELIVERY)
+    claimed = asyncio.Event()
+    borrowed, release, exiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    dispatch = []
+
+    @asynccontextmanager
+    async def select(conn):
+        async with _worker_fence(conn, worker_key):
+            yield replacement
+            pytest.fail("Cancellation was suppressed")
+
+    async def poll():
+        async with original.next(select=select) as work:
+            await work.claim(expense)
+            dispatch.append((work, work.conn.get_server_pid(), work.turn.route.session))
+            claimed.set()
+            try:
+                await release.wait()
+            finally:
+                exiting.set()
+
+    async def borrow(work):
+        async with work.dispatch_transaction() as conn:
+            borrowed.set()
+            await release.wait()
+            assert await conn.fetchval("SELECT state FROM kestrel_private_inbox") == claimed_state
+
+    async with asyncio.TaskGroup() as tasks:
+        poll_task = tasks.create_task(poll())
+        try:
+            async with asyncio.timeout(3):
+                await claimed.wait()
+                (work, pid, session), = dispatch
+                borrower = tasks.create_task(borrow(work))
+                await borrowed.wait()
+                poll_task.cancel("body")
+                await exiting.wait()
+                poll_task.cancel("drain")
+                await asyncio.sleep(0)
+                assert not poll_task.done()
+                await _assert_poll_fences(
+                    pool, pid, session, worker_key, policy_held=True, conversation_held=True
+                )
+        finally:
+            release.set()
+    assert borrower.done() and poll_task.cancelled()
+    with pytest.raises(asyncio.CancelledError) as raised:
+        await poll_task
+    assert {str(exc) for exc in execution_evidence_carriers(raised.value)} >= {"body", "drain"}
+    async with pool.acquire(timeout=3) as conn:
+        await _assert_poll_fences(
+            pool, conn.get_server_pid(), session, worker_key, policy_held=False, conversation_held=False
+        )
+    async with replacement.next() as work:
+        assert work.state == claimed_state
+        with pytest.raises(TurnRefused):
+            await work.claim(expense)
+        await work.discard()
+        assert await work.conn.fetchval("SELECT state FROM kestrel_private_inbox") == "unknown"
+        assert (await replacement.budget.snapshot(work.conn)).held == held_micros
+
+
+@pytest.mark.parametrize("cancel_scope", [False, True])
+async def test_dispatch_drain_shields_scope_and_retains_direct_cancellations(channel, cancel_scope):
+    box = channel()
+    assert await submit(box, b"a", "one")
+    draining = asyncio.Event()
+
+    async def drain(work):
+        with anyio.CancelScope() as scope:
+            if cancel_scope:
+                scope.cancel()
+            draining.set()
+            await work.finish_dispatch()
+
+    async with box.next() as work, asyncio.timeout(3):
+        await work.claim(Expense.MODEL)
+        async with work.dispatch_transaction():
+            closer = asyncio.create_task(drain(work))
+            await draining.wait()
+            # A level-triggered scope must not cancel and requeue the
+            # lock waiter at every checkpoint while a borrower is active.
+            for _ in range(4):
+                await asyncio.sleep(0)
+            scoped_requests = closer.cancelling()
+            for reason in ("first", "second"):
+                closer.cancel(reason)
+                await asyncio.sleep(0)
+            assert not closer.done()
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await closer
+        assert scoped_requests == 0
+        evidence = execution_evidence_carriers(raised.value)
+        assert {str(exc) for exc in evidence} >= {"first", "second"}
+        with pytest.raises(TurnRefused):
+            async with work.dispatch_connection():
+                pytest.fail("Dispatch reopened after cancellation")
+
+
+async def test_cancelled_scope_finishes_selector_exit_after_drain(selected_channel):
+    original, replacement, worker_key = selected_channel
+    assert await submit(original, b"a", "one")
+    borrowed = asyncio.Event()
+    exiting = asyncio.Event()
+    released = asyncio.Event()
+    ready = asyncio.get_running_loop().create_future()
+
+    @asynccontextmanager
+    async def select(conn):
+        try:
+            async with _worker_fence(conn, worker_key):
+                yield replacement
+        finally:
+            await asyncio.sleep(0)
+            released.set()
+
+    async def poll():
+        with anyio.CancelScope() as scope:
+            async with original.next(select=select) as work:
+                await work.claim(Expense.MODEL)
+                ready.set_result((scope, work))
+                await borrowed.wait()
+                exiting.set()
+
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(poll())
+        scope, work = await ready
+        async with work.dispatch_transaction():
+            borrowed.set()
+            await exiting.wait()
+            scope.cancel()
+            task.cancel("during drain")
+            await asyncio.sleep(0)
+            assert not released.is_set() and not task.done()
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await task
+        assert released.is_set()
+        assert "during drain" in {str(exc) for exc in execution_evidence_carriers(raised.value)}
+        assert original.pool.get_idle_size() == original.pool.get_size()
 
 
 async def test_replay_restart_and_late_receipt_do_not_duplicate_agent_history(channel):
