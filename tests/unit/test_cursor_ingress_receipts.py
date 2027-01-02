@@ -177,6 +177,66 @@ async def test_email_rejects_historical_raw_key_collision_without_binding_proof(
         assert delivery.event.payload["channel_type"] == "telegram"
 
 
+@pytest.mark.parametrize("operation", ["privacy-switch", "email-health", "abandon-as-email"])
+async def test_failed_historical_telegram_email_prefix_collision(
+    receipt_rig, native_tool_effect_agent, operation,
+):
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+
+    from kestrel_sovereign.auth import CallerContext
+    from kestrel_sovereign.endpoints.agent import set_privacy_mode
+    from kestrel_sovereign.features.health.checks import check_operator_signal_audit_log
+    from kestrel_sovereign.signals.sources.channels import DURABLE_COGNITION_CONSUMER_ID, email_cursor_event_ids
+
+    async with receipt_rig() as rig:
+        scoped_key, _ = email_cursor_event_ids(
+            rig.agent.did, ("kestrel-channel-email", "MailboxA"), PRIVATE_KEY,
+        )
+        historical = build_signal_for_channel_message(
+            ChannelMessage.from_dict(wire("telegram", scoped_key)),
+            rig.agent.did, durable_cognition=True,
+        )
+        handle = await rig.dispatcher.enqueue_durable_cognition(
+            historical, source_event_id=scoped_key, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+        )
+        await handle.wait()
+        assert (await handle.wait_for_durable_admission()).acknowledged
+        [delivery] = await rig.dispatcher.list_durable_deliveries()
+        assert delivery.event.source_event_id == scoped_key
+        assert delivery.event.dedupe_key == f"telegram:{scoped_key}"
+        await rig.db.execute(
+            "UPDATE durable_signal_deliveries SET status = 'failed' WHERE event_id = ?",
+            (delivery.event.event_id,),
+        )
+
+        if operation == "email-health":
+            report = await check_operator_signal_audit_log(rig.agent, settlements_only=True)
+            assert "failed_email_delivery_count" not in report.get("details", {})
+            assert delivery.event.event_id not in str(report)
+            return
+
+        agent = await native_tool_effect_agent(did="did:test:telegram-email-prefix-collision")
+        agent.dispatcher = rig.dispatcher
+        payload = {"mode": "isolated"}
+        if operation == "abandon-as-email":
+            payload["abandon_failed_email_event"] = delivery.event.event_id
+        request = SimpleNamespace(
+            state=SimpleNamespace(agent=agent, caller=CallerContext.sovereign()),
+            app=SimpleNamespace(state=SimpleNamespace(agent_manager=None)),
+            json=AsyncMock(return_value=payload),
+        )
+        if operation == "privacy-switch":
+            result = await set_privacy_mode(request)
+            assert result["success"] and result["mode"] == "isolated"
+        else:
+            with pytest.raises(HTTPException) as refused:
+                await set_privacy_mode(request)
+            assert refused.value.status_code == 404
+        assert await rig.db.fetch_val("SELECT status FROM durable_signal_deliveries") == "failed"
+
+
 async def test_pending_unscoped_telegram_delivery_replays_exactly_once(receipt_rig):
     key = "telegram:v2:bot:42:update:103"
     async with receipt_rig() as rig:

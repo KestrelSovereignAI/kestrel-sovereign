@@ -5746,28 +5746,35 @@ class DurableSignalStore(UnifiedStoreBase):
             (agent_id, _UNVERIFIED_LEGACY_EMAIL),
         ) or 0)
 
-    async def has_unsettled_email_deliveries(self, *, agent_id: str, consumer_id: str) -> bool:
+    @staticmethod
+    def _stored_email_cursor_filter() -> tuple[str, str]:
+        """Require the host-scoped key in both identity columns, as on replay."""
         from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX
 
+        return (
+            "e.source = 'channel.message' AND e.source_event_id LIKE ? AND e.dedupe_key = e.source_event_id",
+            EMAIL_CURSOR_EVENT_PREFIX + "%",
+        )
+
+    async def has_unsettled_email_deliveries(self, *, agent_id: str, consumer_id: str) -> bool:
+        email_filter, key_pattern = self._stored_email_cursor_filter()
         return bool(await self._backend.fetch_val(
-            f"SELECT 1 FROM {self.DELIVERIES} d JOIN {self.EVENTS} e ON e.event_id = d.event_id "
-            "WHERE d.agent_id = ? AND d.consumer_id = ? AND e.source = 'channel.message' "
-            "AND e.source_event_id LIKE ? AND d.status NOT IN (?, ?, ?) LIMIT 1",
-            (agent_id, consumer_id, EMAIL_CURSOR_EVENT_PREFIX + "%",
-             ACKNOWLEDGED, TERMINAL_ACKABLE, ABANDONED),
+            f"SELECT 1 FROM {self.DELIVERIES} d JOIN {self.EVENTS} e "
+            "ON e.event_id = d.event_id AND e.agent_id = d.agent_id "
+            f"WHERE d.agent_id = ? AND d.consumer_id = ? AND {email_filter} "
+            "AND d.status NOT IN (?, ?, ?) LIMIT 1",
+            (agent_id, consumer_id, key_pattern, ACKNOWLEDGED, TERMINAL_ACKABLE, ABANDONED),
         ))
 
     async def abandon_failed_email_delivery(self, *, agent_id: str, consumer_id: str, event_id: str) -> bool:
         """Retain an explicit terminal refusal for an exact failed email event."""
-        from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX
-
+        email_filter, key_pattern = self._stored_email_cursor_filter()
         now = self.to_timestamp_param(self.now_utc())
         scope = (
             "agent_id = ? AND consumer_id = ? AND event_id = ? AND EXISTS ("
-            f"SELECT 1 FROM {self.EVENTS} WHERE event_id = ? AND agent_id = ? "
-            "AND source = 'channel.message' AND source_event_id LIKE ?)"
+            f"SELECT 1 FROM {self.EVENTS} e WHERE e.event_id = ? AND e.agent_id = ? AND {email_filter})"
         )
-        args = (agent_id, consumer_id, event_id, event_id, agent_id, EMAIL_CURSOR_EVENT_PREFIX + "%")
+        args = (agent_id, consumer_id, event_id, event_id, agent_id, key_pattern)
         changed = await self._backend.execute(
             f"UPDATE {self.DELIVERIES} SET status = ?, acknowledged_at = NULL, terminal_at = ?, updated_at = ? "
             f"WHERE {scope} AND status = ?",
@@ -5782,14 +5789,12 @@ class DurableSignalStore(UnifiedStoreBase):
     async def email_delivery_disposition_summary(
         self, *, agent_id: str, consumer_id: str, include_references: bool, diagnostic_event_id: str | None = None,
     ) -> dict[str, Any]:
-        from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX
-
+        email_filter, key_pattern = self._stored_email_cursor_filter()
         scope = (
             f"FROM {self.DELIVERIES} d JOIN {self.EVENTS} e ON e.event_id = d.event_id AND e.agent_id = d.agent_id "
-            "WHERE d.agent_id = ? AND d.consumer_id = ? AND e.source = 'channel.message' "
-            "AND e.source_event_id LIKE ?"
+            f"WHERE d.agent_id = ? AND d.consumer_id = ? AND {email_filter}"
         )
-        args = (agent_id, consumer_id, EMAIL_CURSOR_EVENT_PREFIX + "%")
+        args = (agent_id, consumer_id, key_pattern)
         rows = await self._backend.fetch_all(
             f"SELECT d.status, COUNT(*), MAX(CASE WHEN d.event_id = ? THEN 1 ELSE 0 END) "
             f"{scope} AND d.status IN (?, ?) GROUP BY d.status",
