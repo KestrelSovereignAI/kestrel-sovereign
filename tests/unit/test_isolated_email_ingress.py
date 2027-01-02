@@ -1,8 +1,15 @@
 """Drive an isolated email producer through Core with a temporary durable ledger."""
 
 import asyncio
+import importlib
+import os
+import shutil
+import sys
+import venv
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
+from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from kestrel_sdk.isolated_feature import HostIngressCapabilities
@@ -101,12 +108,40 @@ class CursorEmailClient(FakeIsolatedClient):
         return {"status": "ok", "http_status": 200, "state": "acknowledged"}
 
 
+class LegacyEmailClient(CursorEmailClient):
+    async def start(self):
+        if self.kwargs["config"].keys() - {"enabled", "disabled_skills"}:
+            raise ValueError("unknown email config key")
+        self.host_ingress_capabilities = None
+        await super().start()
+
+
 @pytest.fixture
 def cursor_email_channel(monkeypatch, tmp_path):
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    child_env = tmp_path / "child-venv"
+    venv.create(child_env, with_pip=False, symlinks=os.name != "nt")
+    site_packages = next(child_env.glob("lib/python*/site-packages"), child_env / "Lib/site-packages")
 
     @asynccontextmanager
-    async def start(*, privacy=None, **registration):
+    async def start(
+        *, privacy=None, declares_ack=True, client_type=CursorEmailClient,
+        cached_distribution=None, bin_override=False, **registration
+    ):
+        if cached_distribution is not None:
+            shutil.copytree(cached_distribution, site_packages / cached_distribution.name)
+        else:
+            metadata = site_packages / "kestrel_channel_email-1.0.dist-info"
+            metadata.mkdir()
+            (metadata / "METADATA").write_text(
+                "Metadata-Version: 2.1\nName: kestrel-channel-email\nVersion: 1.0\n"
+            )
+            if declares_ack:
+                (metadata / "entry_points.txt").write_text(
+                    "[kestrel.host_runtime_capabilities]\n"
+                    "channel-inbound-acknowledgement-v1 = kestrel_channel_email.service:main\n"
+                )
+        if bin_override:
+            monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
         path = tmp_path / "synthetic-email.db"
         backend, agent, dispatcher = await _channel_dispatcher(path, _TEST_AGENT_DID)
         agent.storage = _FakeStorage()
@@ -121,13 +156,23 @@ def cursor_email_channel(monkeypatch, tmp_path):
         agent.features["ChannelFeature"] = channel
 
         def make_client(**kwargs):
-            return CursorEmailClient(registration=registration, **kwargs)
+            return client_type(registration=registration, **kwargs)
 
         proxy = ProxyFeature(
             agent,
-            replace(_cfg_runtime(), distribution="kestrel-channel-email"),
+            replace(
+                _cfg_runtime(), distribution="kestrel-channel-email",
+                service="kestrel_channel_email.service:main", venv=str(child_env),
+            ),
             client_factory=make_client,
         )
+        # The facade is synthetic. Leave this prebuilt metadata-only venv as
+        # supplied, and exercise Core's real metadata probe at launch.
+        monkeypatch.setattr(proxy, "_ensure_venv_without_blocking_event_loop", AsyncMock())
+        config = {"enabled": True, "disabled_skills": []}
+        if not declares_ack and cached_distribution is None:
+            config["_kestrel_host_runtime_capabilities"] = ["channel-inbound-acknowledgement-v1"]
+        monkeypatch.setattr(proxy, "_load_host_config", AsyncMock(return_value=config))
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(_close, backend, agent)
             cleanup.push_async_callback(dispatcher.shutdown_durable_delivery)
@@ -146,6 +191,78 @@ async def _settle_email_ingress(proxy):
     await asyncio.wait_for(asyncio.gather(*proxy._deferred_acknowledged_event_tasks), timeout=5)
     # Exhausting the ACK retries retires the source and may cancel its ACK task.
     await asyncio.wait_for(asyncio.gather(*proxy._event_ack_tasks, return_exceptions=True), timeout=5)
+
+
+@pytest.mark.parametrize("bin_override", [False, True], ids=["undeclared", "unverified-bin"])
+async def test_email_without_verified_ack_declaration_starts_and_routes_legacy(
+    cursor_email_channel, caplog, bin_override
+):
+    async with cursor_email_channel(
+        receive_only=True, declares_ack=bin_override, client_type=LegacyEmailClient,
+        bin_override=bin_override,
+    ) as (proxy, backend, dispatcher):
+        client = proxy._client
+        assert client.started
+        assert client.kwargs["config"] == {"enabled": True, "disabled_skills": []}
+        assert "using legacy inbound routing" in caplog.text
+        await client.event_handler({
+            "type": "channel.inbound",
+            "payload": {
+                "id": "email:legacy", "direction": "inbound", "channel_type": "email",
+                "sender": "sender@example.test", "recipient": "mailbox@example.test",
+                "content": "Legacy notice",
+            },
+        })
+        await _settle_email_ingress(proxy)
+        assert await backend.fetch_val("SELECT id FROM channel_messages") == "email:legacy"
+        assert await dispatcher.list_durable_deliveries() == []
+        assert client.ack_attempts == []
+
+
+async def test_cached_email_011_accepts_core_config_without_ack_marker(
+    cursor_email_channel, monkeypatch
+):
+    cached = os.environ.get("KESTREL_TEST_EMAIL_011_WHEEL_TREE")
+    if not cached:
+        pytest.skip("Set KESTREL_TEST_EMAIL_011_WHEEL_TREE to the extracted 0.1.1 wheel")
+    wheel = Path(cached)
+    monkeypatch.syspath_prepend(str(wheel))
+    service_module = importlib.import_module("kestrel_channel_email.service")
+    assert Path(sys.modules[service_module.__name__].__file__).is_relative_to(wheel)
+
+    class ValidatingClient(LegacyEmailClient):
+        async def start(self):
+            # The released service override of on_initialize would start its
+            # mailbox worker. Exercise only its actual config validator.
+            await service_module.EmailService().configure(self.kwargs["config"])
+            await super().start()
+
+    async with cursor_email_channel(
+        receive_only=True, client_type=ValidatingClient,
+        cached_distribution=wheel / "kestrel_channel_email-0.1.1.dist-info",
+    ) as (proxy, _, _):
+        config = proxy._client.kwargs["config"]
+        assert config == {"enabled": True, "disabled_skills": []}
+        with pytest.raises(service_module.ReviewError, match="mailbox binding"):
+            await service_module.EmailService().configure({
+                **config, "_kestrel_host_runtime_capabilities": [
+                    "channel-inbound-acknowledgement-v1"
+                ],
+            })
+
+
+async def test_email_declared_ack_capability_offers_marker_and_receipt(cursor_email_channel):
+    key = "email:mailbox:declared"
+    async with cursor_email_channel(receive_only=True) as (proxy, _, dispatcher):
+        client = proxy._client
+        assert client.kwargs["config"]["_kestrel_host_runtime_capabilities"] == [
+            "channel-inbound-acknowledgement-v1"
+        ]
+        await client.emit(key)
+        await _settle_email_ingress(proxy)
+        assert client.checkpointed == [key]
+        [delivery] = await dispatcher.list_durable_deliveries()
+        assert delivery.event.source_event_id == key
 
 
 async def test_email_negotiates_ack_after_supervised_restart(cursor_email_channel, monkeypatch):

@@ -644,6 +644,10 @@ _EVENT_INGRESS_ACK_BACKOFF = 0.1
 # guessing Core versions from an arbitrary client name.
 _HOST_RUNTIME_CAPABILITIES_FIELD = "_kestrel_host_runtime_capabilities"
 _ACKNOWLEDGED_CHANNEL_INBOUND_CAPABILITY = "channel-inbound-acknowledgement-v1"
+# A feature distribution can declare that it understands the reserved
+# initialize marker via this entry-point group and the capability as its name.
+# Core reads the declaration from the child venv without loading the target.
+_HOST_RUNTIME_CAPABILITY_ENTRY_POINT_GROUP = "kestrel.host_runtime_capabilities"
 _MAINTENANCE_BOOT_CAPABILITY = "kestrel-maintenance-boot-v1"
 # A host-only startup fence for an externally provisioned Telegram webhook.
 # It is deliberately injected at process launch rather than stored in feature
@@ -2984,14 +2988,19 @@ class _FeatureDistributionProbe:
 
     state: str
     version: str | None = None
+    declares_inbound_ack: bool = False
 
     @classmethod
-    def versioned(cls, version: str) -> "_FeatureDistributionProbe":
-        return cls("versioned", version)
+    def versioned(
+        cls, version: str, *, declares_inbound_ack: bool = False
+    ) -> "_FeatureDistributionProbe":
+        return cls("versioned", version, declares_inbound_ack)
 
     @classmethod
-    def present_unversioned(cls) -> "_FeatureDistributionProbe":
-        return cls("present-unversioned")
+    def present_unversioned(
+        cls, *, declares_inbound_ack: bool = False
+    ) -> "_FeatureDistributionProbe":
+        return cls("present-unversioned", declares_inbound_ack=declares_inbound_ack)
 
     @classmethod
     def missing(cls) -> "_FeatureDistributionProbe":
@@ -3025,6 +3034,7 @@ def _venv_feature_distribution_probe(
     venv_path = bin_dir.parent if bin_dir.name in {"bin", "Scripts"} else None
     probe = (
         "from importlib import metadata as m\n"
+        "import json\n"
         f"distribution = {json.dumps(distribution)}\n"
         "try:\n"
         "    installed = m.distribution(distribution)\n"
@@ -3037,11 +3047,18 @@ def _venv_feature_distribution_probe(
         "        version = installed.version\n"
         "    except Exception:\n"
         "        version = None\n"
-        "    if isinstance(version, str) and version:\n"
-        "        import json\n"
-        "        print(json.dumps({\"state\": \"versioned\", \"version\": version}))\n"
-        "    else:\n"
-        "        print('{\"state\": \"present-unversioned\"}')\n"
+        "    if not isinstance(version, str) or not version:\n"
+        "        version = None\n"
+        "    state = 'versioned' if version else 'present-unversioned'\n"
+        "    try:\n"
+        "        declares_inbound_ack = any(\n"
+        f"            ep.group == {_HOST_RUNTIME_CAPABILITY_ENTRY_POINT_GROUP!r}\n"
+        f"            and ep.name == {_ACKNOWLEDGED_CHANNEL_INBOUND_CAPABILITY!r}\n"
+        "            for ep in installed.entry_points\n"
+        "        )\n"
+        "    except (OSError, ValueError, TypeError, AttributeError):\n"
+        "        declares_inbound_ack = False\n"
+        "    print(json.dumps(dict(state=state, version=version, declares_inbound_ack=declares_inbound_ack)))\n"
     )
     try:
         result = subprocess.run(
@@ -3060,10 +3077,15 @@ def _venv_feature_distribution_probe(
         if type(decoded) is not dict:
             return _FeatureDistributionProbe.failed()
         state = decoded.get("state")
+        declares_inbound_ack = decoded.get("declares_inbound_ack") is True
         if state == "versioned" and type(decoded.get("version")) is str and decoded["version"]:
-            return _FeatureDistributionProbe.versioned(decoded["version"])
+            return _FeatureDistributionProbe.versioned(
+                decoded["version"], declares_inbound_ack=declares_inbound_ack
+            )
         if state == "present-unversioned":
-            return _FeatureDistributionProbe.present_unversioned()
+            return _FeatureDistributionProbe.present_unversioned(
+                declares_inbound_ack=declares_inbound_ack
+            )
         if state == "missing":
             return _FeatureDistributionProbe.missing()
         if state == "probe-failed":
@@ -8313,11 +8335,11 @@ class ProxyFeature(Feature):
         except (OSError, psutil.Error):
             pass
 
+    def _runtime_distribution_name(self) -> str:
+        return re.sub(r"[-_.]+", "-", self.runtime.distribution.strip().lower())
+
     def _is_telegram_runtime(self) -> bool:
-        return (
-            re.sub(r"[-_.]+", "-", self.runtime.distribution.strip().lower())
-            == "kestrel-channel-telegram"
-        )
+        return self._runtime_distribution_name() == "kestrel-channel-telegram"
 
     def _require_telegram_runtime(self) -> None:
         """Reject route attestation for any non-Telegram isolated runtime."""
@@ -9175,7 +9197,25 @@ class ProxyFeature(Feature):
 
         child_config = self._host_config if config is None else config
         try:
-            client = self._build_client(config=child_config)
+            declares_email_ack = False
+            # An arbitrary BIN override cannot be attributed to the configured
+            # venv. Probe only when that venv supplies the launch artifact.
+            if (
+                self._runtime_distribution_name() == "kestrel-channel-email"
+                and self._venv_path is not None
+                and self._bin_path is None
+            ):
+                self._assert_child_start_allowed()
+                attempt = _ProxyLifecycleAttempt(self._terminal_lifecycle_generation)
+                attempt.start(
+                    asyncio.to_thread(
+                        self._probe_feature_distribution, _venv_python(self._venv_path)
+                    ),
+                    name=f"isolated-email-distribution-probe:{self.name}",
+                )
+                distribution = await attempt.join()
+                declares_email_ack = distribution.declares_inbound_ack
+            client = self._build_client(config=child_config, declares_email_ack=declares_email_ack)
         except (
             IsolatedRuntimeNamespaceError,
             IsolatedRuntimeConfigurationError,
@@ -14959,7 +14999,9 @@ class ProxyFeature(Feature):
         if completed.returncode != 0:
             raise subprocess.CalledProcessError(completed.returncode, completed.argv)
 
-    def _build_client(self, config: Optional[Dict[str, Any]] = None) -> Any:
+    def _build_client(
+        self, config: Optional[Dict[str, Any]] = None, *, declares_email_ack: bool = False
+    ) -> Any:
         self._assert_child_start_allowed()
         factory = self._client_factory
         if factory is None:
@@ -14970,25 +15012,31 @@ class ProxyFeature(Feature):
         runtime_dir = self._feature_runtime_dir()
         hosted = self._runtime_is_hosted()
         child_config = self._host_config if config is None else config
-        # SDK 0.35.1's subprocess wrapper does not yet expose a reverse
-        # host-capability field in ``clientInfo``.  Its initialize ``config``
-        # envelope is host-authenticated stdio input. Opt in the distributions
-        # that understand and strip this reserved marker. At launch we do not
-        # yet have the child's channel or host-ingress advertisement.
+        # The SDK wrapper passes initialize config through to the service.
+        # Telegram already consumes this marker. Email releases opt in through
+        # their installed distribution metadata before we pass it to them.
         child_config = dict(child_config) if isinstance(child_config, dict) else {}
-        runtime_distribution = re.sub(
-            r"[-_.]+", "-", self.runtime.distribution.strip().lower()
-        )
-        if runtime_distribution in {"kestrel-channel-telegram", "kestrel-channel-email"}:
+        if self._is_telegram_runtime():
             capabilities = [_ACKNOWLEDGED_CHANNEL_INBOUND_CAPABILITY]
-            if runtime_distribution == "kestrel-channel-telegram":
-                from kestrel_sovereign.agent.runtime_start import maintenance_boot_active
+            from kestrel_sovereign.agent.runtime_start import maintenance_boot_active
 
-                if maintenance_boot_active(self.agent):
-                    capabilities.append(_MAINTENANCE_BOOT_CAPABILITY)
-                elif self._hosted_telegram_startup_attested:
-                    capabilities.append(_HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY)
+            if maintenance_boot_active(self.agent):
+                capabilities.append(_MAINTENANCE_BOOT_CAPABILITY)
+            elif self._hosted_telegram_startup_attested:
+                capabilities.append(_HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY)
             child_config[_HOST_RUNTIME_CAPABILITIES_FIELD] = capabilities
+        elif self._runtime_distribution_name() == "kestrel-channel-email":
+            child_config.pop(_HOST_RUNTIME_CAPABILITIES_FIELD, None)
+            if declares_email_ack:
+                child_config[_HOST_RUNTIME_CAPABILITIES_FIELD] = [
+                    _ACKNOWLEDGED_CHANNEL_INBOUND_CAPABILITY
+                ]
+            else:
+                logger.warning(
+                    "Isolated email feature %s has no verified %s declaration "
+                    "in its launch distribution; using legacy inbound routing",
+                    self.name, _ACKNOWLEDGED_CHANNEL_INBOUND_CAPABILITY,
+                )
         client = None
 
         async def handle_built_client_event(event: Any) -> None:
