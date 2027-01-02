@@ -5583,9 +5583,16 @@ class KestrelAgent(
 
         # Reload can drain channel traffic whose admission takes the shared
         # persistence gate. Renegotiate after releasing the exclusive gate.
-        failures = []
-        for feature in tuple(self.features.values()):
-            if isinstance(feature, ProxyFeature):
+        features = tuple(
+            feature for feature in self.features.values()
+            if isinstance(feature, ProxyFeature) and feature._is_email_runtime()
+        )
+        if not features:
+            return result
+
+        async def renegotiate() -> PrivacyTransitionResult:
+            failures = []
+            for feature in features:
                 try:
                     await feature.renegotiate_email_cursor_privacy()
                 except Exception as error:
@@ -5593,16 +5600,19 @@ class KestrelAgent(
                         raise
                     failures.append(feature.name)
                     logging.warning("Email restart failed after applying privacy mode for %s", feature.name)
-        if failures:
-            return _replace_dataclass(
-                result,
-                email_restart_failures=tuple(failures),
-                message=(
-                    f"{result.message} Email restart failed for {', '.join(failures)}. "
-                    "Retry setting the active privacy mode to restart email."
-                ),
-            )
-        return result
+            if failures:
+                return _replace_dataclass(
+                    result,
+                    email_restart_failures=tuple(failures),
+                    message=(
+                        f"{result.message} Email restart failed for {', '.join(failures)}. "
+                        "Retry setting the active privacy mode to restart email."
+                    ),
+                )
+            return result
+
+        owner = self._track_background_task(renegotiate(), name="privacy-email-renegotiation")
+        return await asyncio.shield(owner)
 
     async def confirm_privacy_transition(self) -> PrivacyTransitionResult:
         """Apply a privacy transition previously staged as pending confirmation.

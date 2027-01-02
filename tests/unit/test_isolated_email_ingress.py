@@ -1155,3 +1155,41 @@ async def test_email_startup_overflow_retries_after_handlers_are_ready(cursor_em
         assert client.retry_attempts == [overflow]
         assert client.pending == {overflow}
         assert len(await dispatcher.list_durable_deliveries()) == 1
+
+
+@pytest.mark.parametrize("confirm", [False, True], ids=["set", "confirm"])
+async def test_cancelled_applied_privacy_request_finishes_email_renegotiation(
+    cursor_email_channel, native_tool_effect_agent, monkeypatch, confirm,
+):
+    from kestrel_sovereign.privacy import PrivacyMode
+
+    async with cursor_email_channel(receive_only=True) as (proxy, _, _):
+        agent = await native_tool_effect_agent(did="did:test:email-cancelled-privacy")
+        agent.features[proxy.name] = proxy
+        monkeypatch.setattr(
+            type(proxy.agent), "privacy_config",
+            property(lambda _: get_privacy_preset(agent.privacy_mode.value)), raising=False,
+        )
+        original = proxy._client
+        async with proxy._traffic_gate.admit():
+            if confirm:
+                agent._pending_privacy_transition = PrivacyMode.ISOLATED
+                request = asyncio.create_task(agent.confirm_privacy_transition())
+            else:
+                request = asyncio.create_task(agent.set_privacy_mode_with_effects(PrivacyMode.ISOLATED))
+            try:
+                async with asyncio.timeout(3):
+                    while not proxy._traffic_gate.closed:
+                        await asyncio.sleep(0.01)
+                assert agent.privacy_mode is PrivacyMode.ISOLATED
+            finally:
+                request.cancel()
+                # Let cancellation reach the waiting request while the call
+                # is still admitted, then release the call so it can drain.
+                await asyncio.sleep(0)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request, 2)
+        async with asyncio.timeout(2):
+            while proxy._client is None or proxy._client is original or proxy._traffic_gate.closed:
+                await asyncio.sleep(0.01)
+        assert "_kestrel_host_runtime_capabilities" not in proxy._client.kwargs["config"]
