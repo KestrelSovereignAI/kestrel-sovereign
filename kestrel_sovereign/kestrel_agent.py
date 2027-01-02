@@ -428,6 +428,7 @@ class PrivacyTransitionResult:
     # implies, failed to write. A mode that would not survive a restart is not
     # applied: ``applied`` is False and the agent stays in its current mode.
     persistence_failed: bool = False
+    email_restart_failures: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -5569,22 +5570,38 @@ class KestrelAgent(
         Note: Changing to a more restrictive mode does NOT delete existing data.
         """
         async with self.privacy_transition():
-            previous_mode = self._privacy_mode
             result = await self._set_privacy_mode_with_effects_locked(mode)
         if result.applied:
-            await self._renegotiate_email_cursor_privacy(previous_mode)
+            result = await self._renegotiate_email_cursor_privacy(result)
         return result
 
-    async def _renegotiate_email_cursor_privacy(self, previous_mode: PrivacyMode) -> None:
+    async def _renegotiate_email_cursor_privacy(
+        self, result: PrivacyTransitionResult
+    ) -> PrivacyTransitionResult:
         from kestrel_sovereign.features.isolated_runtime import ProxyFeature
 
-        if (previous_mode is PrivacyMode.NORMAL) == (self._privacy_mode is PrivacyMode.NORMAL):
-            return
         # Reload can drain channel traffic whose admission takes the shared
         # persistence gate. Renegotiate after releasing the exclusive gate.
+        failures = []
         for feature in tuple(self.features.values()):
             if isinstance(feature, ProxyFeature):
-                await feature.renegotiate_email_cursor_privacy()
+                try:
+                    await feature.renegotiate_email_cursor_privacy()
+                except Exception as error:
+                    if is_execution_control_error(error):
+                        raise
+                    failures.append(feature.name)
+                    logging.warning("Email restart failed after applying privacy mode for %s", feature.name)
+        if failures:
+            return _replace_dataclass(
+                result,
+                email_restart_failures=tuple(failures),
+                message=(
+                    f"{result.message} Email restart failed for {', '.join(failures)}. "
+                    "Retry setting the active privacy mode to restart email."
+                ),
+            )
+        return result
 
     async def confirm_privacy_transition(self) -> PrivacyTransitionResult:
         """Apply a privacy transition previously staged as pending confirmation.
@@ -5604,7 +5621,6 @@ class KestrelAgent(
                     allows_cloud_llm=privacy_mode_to_config(self._privacy_mode).allows_cloud_llm(),
                 )
             self._pending_privacy_transition = None
-            previous_mode = self._privacy_mode
             result = await self._apply_privacy_mode_locked(mode)
             if result.retryable_conflict:
                 # Keep the consented target staged. Retrying confirmation after
@@ -5612,7 +5628,7 @@ class KestrelAgent(
                 # silently become a "nothing pending" no-op.
                 self._pending_privacy_transition = mode
         if result.applied:
-            await self._renegotiate_email_cursor_privacy(previous_mode)
+            result = await self._renegotiate_email_cursor_privacy(result)
         return result
 
     async def cancel_privacy_transition(self) -> PrivacyTransitionResult:

@@ -884,3 +884,51 @@ async def test_email_rechecks_privacy_between_child_start_and_publication(
         assert proxy._client is candidates[-1]
         offered = "_kestrel_host_runtime_capabilities" in proxy._client.kwargs["config"]
         assert offered is (target == "normal")
+
+
+@pytest.mark.parametrize("confirm", [False, True], ids=["set", "confirm"])
+async def test_applied_privacy_reports_failed_email_restart_and_same_mode_can_retry(
+    cursor_email_channel, native_tool_effect_agent, monkeypatch, confirm
+):
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.endpoints import agent as endpoint
+    from kestrel_sovereign.privacy import PrivacyMode
+
+    class FailOnceEmailClient(CursorEmailClient):
+        fail_next = False
+
+        async def start(self):
+            if type(self).fail_next:
+                type(self).fail_next = False
+                raise RuntimeError("synthetic child restart refusal")
+            await super().start()
+
+    async with cursor_email_channel(receive_only=True, client_type=FailOnceEmailClient) as (proxy, _, _):
+        agent = await native_tool_effect_agent(did="did:test:email-restart-retry")
+        agent.features[proxy.name] = proxy
+        monkeypatch.setattr(
+            type(proxy.agent), "privacy_config",
+            property(lambda _: get_privacy_preset(agent._privacy_mode.value)), raising=False,
+        )
+        monkeypatch.setattr(endpoint, "get_agent", lambda _request: agent)
+        request = SimpleNamespace(json=AsyncMock(return_value={"mode": "isolated"}))
+        FailOnceEmailClient.fail_next = True
+        if confirm:
+            agent._pending_privacy_transition = PrivacyMode.ISOLATED
+            result = await endpoint.confirm_privacy_mode(request)
+        else:
+            result = await endpoint.set_privacy_mode(request)
+        assert result["success"] is True
+        assert result["mode"] == agent.privacy_mode.value == "isolated"
+        assert agent.storage.privacy_mode is PrivacyMode.ISOLATED
+        assert result["email_restart_failures"] == [proxy.name]
+        assert "retry" in result["message"].lower()
+        assert proxy._client is None
+
+        retry = await endpoint.set_privacy_mode(request)
+        assert retry["success"] is True
+        assert retry["mode"] == "isolated"
+        assert not retry.get("email_restart_failures")
+        assert proxy._client is not None
+        assert "_kestrel_host_runtime_capabilities" not in proxy._client.kwargs["config"]

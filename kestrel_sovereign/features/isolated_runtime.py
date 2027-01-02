@@ -7563,6 +7563,8 @@ class ProxyFeature(Feature):
         # and the next notification reserving that worker's bounded queue.
         self._non_cursor_event_ingress_lock = asyncio.Lock()
         self._deferred_email_ingress: _DeferredEmailIngress | None = None
+        self._email_privacy_restart_lock = asyncio.Lock()
+        self._email_privacy_restart_pending = False
         self._deferred_acknowledged_event_tasks: dict[asyncio.Task[None], object] = {}
         self._fenced_recovery_failed = False
         self._venv_path: Optional[Path] = None
@@ -8380,9 +8382,20 @@ class ProxyFeature(Feature):
         )
 
     async def renegotiate_email_cursor_privacy(self) -> None:
-        client = self._client
-        if self._is_email_runtime() and client is not None and not self._email_offer_matches_privacy(client):
-            await self.reload()
+        if not self._is_email_runtime():
+            return
+        async with self._email_privacy_restart_lock:
+            client = self._client
+            if client is None:
+                if not (self._email_privacy_restart_pending and self._terminal_lifecycle_latched):
+                    return
+                # A failed reload quarantines its child. Use the lifecycle's
+                # explicit initializer to recover it on the next privacy request.
+                await self.initialize()
+            elif not self._email_offer_matches_privacy(client):
+                self._email_privacy_restart_pending = True
+                await self.reload()
+            self._email_privacy_restart_pending = False
 
     def _require_telegram_runtime(self) -> None:
         """Reject route attestation for any non-Telegram isolated runtime."""

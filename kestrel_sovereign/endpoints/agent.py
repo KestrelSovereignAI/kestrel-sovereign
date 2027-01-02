@@ -1889,8 +1889,9 @@ async def set_privacy_mode(request: Request):
         model_switched = getattr(transition, "model_switched", None)
         voice_switched = getattr(transition, "voice_switched", None)
         biometric_warning = getattr(transition, "biometric_warning", None)
+        email_restart_failures = getattr(transition, "email_restart_failures", ())
 
-        return {
+        response = {
             "success": True,
             "mode": new_mode.value,
             "message": f"Privacy mode set to {new_mode.value}",
@@ -1899,6 +1900,10 @@ async def set_privacy_mode(request: Request):
             "voice_switched": voice_switched,
             "biometric_warning": biometric_warning,
         }
+        if email_restart_failures:
+            response["email_restart_failures"] = list(email_restart_failures)
+            response["message"] = transition.message
+        return response
     except HTTPException:
         raise
     except PrivacyViolationError:
@@ -1934,7 +1939,7 @@ async def confirm_privacy_mode(request: Request):
         # for a staged result — so a stale/double-click confirm reports success
         # False instead of masquerading as an applied transition.
         applied = getattr(result, "applied", False)
-        return {
+        response = {
             "success": applied,
             "applied": applied,
             "mode": agent.privacy_mode.value,
@@ -1944,6 +1949,10 @@ async def confirm_privacy_mode(request: Request):
             "voice_switched": result.voice_switched,
             "biometric_warning": result.biometric_warning,
         }
+        email_restart_failures = getattr(result, "email_restart_failures", ())
+        if email_restart_failures:
+            response["email_restart_failures"] = list(email_restart_failures)
+        return response
     except HTTPException:
         raise
     except PrivacyViolationError:
