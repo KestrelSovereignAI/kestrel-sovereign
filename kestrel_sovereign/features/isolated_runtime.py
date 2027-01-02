@@ -3179,6 +3179,9 @@ class _EmailIngressTransitionPending(IsolatedRuntimePreparationError):
 
     retryable = True
 
+    def __init__(self) -> None:
+        super().__init__("Resolve outstanding email dispatches before retrying the routing change.")
+
 
 class IsolatedToolSchemaError(IsolatedRuntimePreparationError):
     """An isolated service advertised a tool schema Core will not expose.
@@ -8393,12 +8396,19 @@ class ProxyFeature(Feature):
 
         return declares_ack and eligible and email_cursor_privacy_enabled(self.agent)
 
-    async def _check_email_routing_change(self, *, cursor: bool) -> None:
+    async def _check_email_routing_change(self, *, cursor: bool, wait: bool = False) -> None:
         from kestrel_sovereign.signals.dispatcher import SignalDispatcher
 
         dispatcher = getattr(self.agent, "dispatcher", None)
-        if isinstance(dispatcher, SignalDispatcher) and await dispatcher.email_routing_change_blocked(cursor=cursor):
-            raise _EmailIngressTransitionPending("Resolve outstanding email dispatches before retrying the routing change.")
+        if not isinstance(dispatcher, SignalDispatcher):
+            return
+        if cursor and wait and not self._traffic_gate.closed:
+            from kestrel_sovereign.features.channels.feature import EMAIL_SETTLEMENT_TIMEOUT_SECONDS
+
+            if not await dispatcher.wait_for_legacy_email_commits(timeout=EMAIL_SETTLEMENT_TIMEOUT_SECONDS):
+                raise _EmailIngressTransitionPending()
+        if await dispatcher.email_routing_change_blocked(cursor=cursor):
+            raise _EmailIngressTransitionPending()
 
     def _supports_email_cursor_pair(self, client: Any) -> bool:
         capabilities = self._host_ingress_capabilities(client)
@@ -10036,11 +10046,13 @@ class ProxyFeature(Feature):
         async with self._reload_lock:
             self._begin_reload()
             previous_client = self._client
-            # Set this before the await: a cancelled drain still closed the
-            # gate and must take the matching final boundary below.
-            gate_closed = True
+            gate_closed = False
             replacement_started = False
             try:
+                if self._is_email_runtime() and self._wants_email_cursor(await self._email_ack_declared()):
+                    await self._check_email_routing_change(cursor=True, wait=True)
+                # A cancelled drain can still close the gate.
+                gate_closed = True
                 await self._close_traffic_gate()
                 replacement_started = True
                 await self._replace_client()
@@ -15940,10 +15952,7 @@ class ProxyFeature(Feature):
                     if self._stopping or self._reloading or self._reload_gen != gen:
                         backoff = 1.0
                         continue
-                    # Mark ownership before draining. A supervisor cancellation
-                    # while an admitted tool is active must still run the final
-                    # gate boundary below instead of leaving callers blocked.
-                    gate_closed = True
+                    gate_closed = False
                     stop_completion: _TerminalStopCompletionMarker | None = None
                     try:
                         # A health failure is not a finite reload.  Close new
@@ -15953,8 +15962,18 @@ class ProxyFeature(Feature):
                         # reload/config transitions deliberately retain the
                         # drain-before-retire order above.
                         email_runtime = self._is_email_runtime()
+                        if email_runtime:
+                            declared = await self._email_ack_declared()
+                            if self._wants_email_cursor(declared):
+                                try:
+                                    await self._check_email_routing_change(cursor=True, wait=True)
+                                except _EmailIngressTransitionPending:
+                                    logger.warning("Email routing change for %s is still pending", self.name)
+                                    continue
                         if not email_runtime:
                             self._invalidate_event_ingress()
+                        # A cancelled close can still change gate admission.
+                        gate_closed = True
                         await self._close_traffic_gate_admission()
                         client = self._client
                         if client is None:
@@ -15964,7 +15983,6 @@ class ProxyFeature(Feature):
                             )
                         refresh_email_offer = False
                         if email_runtime:
-                            declared = await self._email_ack_declared()
                             proposed_cursor = self._wants_email_cursor(declared)
                             try:
                                 await self._check_email_routing_change(cursor=proposed_cursor)

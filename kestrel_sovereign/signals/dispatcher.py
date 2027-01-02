@@ -992,6 +992,8 @@ class SignalDispatcher:
         # exact task owners; completed tasks are pruned before repair.
         self._pending_cognition_admissions: dict[str, asyncio.Task[Any]] = {}
         self._uncommitted_legacy_email: set[asyncio.Future[DurableAdmissionResult]] = set()
+        self._legacy_email_drained = asyncio.Event()
+        self._legacy_email_drained.set()
         self._pending_cognition_admission_lock = asyncio.Lock()
         # A process may be asked to unload while a cognition turn keeps
         # suppressing cancellation.  Ordinary shutdown stays bounded, but its
@@ -1368,7 +1370,7 @@ class SignalDispatcher:
                 if receipt.disposition in {
                     DurableAdmissionDisposition.COMMITTED, DurableAdmissionDisposition.DUPLICATE,
                 }:
-                    self._uncommitted_legacy_email.discard(_durable_admission)
+                    self._finish_legacy_email_commit(_durable_admission)
                 if receipt.resident_owned and not _durable_admission.done():
                     _durable_admission.set_result(receipt)
 
@@ -1539,6 +1541,7 @@ class SignalDispatcher:
                 if admission is None:
                     admission = OwnedTaskAdmission()
                 self._uncommitted_legacy_email.add(durable_admission)
+                self._legacy_email_drained.clear()
             options = {"admission": admission} if admission is not None else {}
             task = None
             try:
@@ -1552,11 +1555,11 @@ class SignalDispatcher:
                 if legacy_email:
                     accepted_task = task if task is not None else admission.task
                     if accepted_task is None:
-                        self._uncommitted_legacy_email.discard(durable_admission)
+                        self._finish_legacy_email_commit(durable_admission)
                     else:
                         # Covers refusals and cancellation before dispatch enters.
                         accepted_task.add_done_callback(
-                            lambda _: self._uncommitted_legacy_email.discard(durable_admission)
+                            lambda _: self._finish_legacy_email_commit(durable_admission)
                         )
         return SignalDispatchHandle(
             signal_id=signal.id,
@@ -2623,6 +2626,22 @@ class SignalDispatcher:
         if owner_task is None:
             raise RuntimeError("Durable cognition admission requires an asyncio task")
         self._pending_cognition_admissions[delivery.delivery_id] = owner_task
+
+    def _finish_legacy_email_commit(self, admission: asyncio.Future[DurableAdmissionResult]) -> None:
+        if admission in self._uncommitted_legacy_email:
+            self._uncommitted_legacy_email.remove(admission)
+            if not self._uncommitted_legacy_email:
+                self._legacy_email_drained.set()
+
+    async def wait_for_legacy_email_commits(self, *, timeout: float) -> bool:
+        """Wait for a chance to switch, then have the caller recheck at launch."""
+        try:
+            async with asyncio.timeout(timeout):
+                while self._uncommitted_legacy_email:
+                    await self._legacy_email_drained.wait()
+        except TimeoutError:
+            return False
+        return True
 
     async def email_routing_change_blocked(self, *, cursor: bool | None = None) -> bool:
         """Check incompatible email work with ingress fenced by the caller.

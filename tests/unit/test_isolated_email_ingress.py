@@ -210,6 +210,47 @@ async def _wait_for_email_gate_to_reopen(proxy):
             await asyncio.sleep(0.01)
 
 
+@pytest.mark.timeout(8)
+async def test_legacy_commit_wait_is_bounded_outside_traffic_gate(cursor_email_channel, monkeypatch, tmp_path):
+    from kestrel_sovereign.features.channels import feature
+
+    monkeypatch.setattr(feature, "EMAIL_SETTLEMENT_TIMEOUT_SECONDS", 0.2)
+    async with cursor_email_channel(receive_only=True, declares_ack=False) as (proxy, _, dispatcher):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        dispatch = dispatcher.dispatch_signal
+
+        async def delayed_dispatch(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await dispatch(*args, **kwargs)
+
+        monkeypatch.setattr(dispatcher, "dispatch_signal", delayed_dispatch)
+        child = proxy._client
+        await child.event_handler({"type": "channel.inbound", "payload": child.message("email:slow-commit")})
+        await asyncio.wait_for(entered.wait(), 2)
+        declaration = next(tmp_path.glob("child-venv/**/kestrel_channel_email-*.dist-info")) / "entry_points.txt"
+        declaration.write_text(
+            "[kestrel.host_runtime_capabilities]\n"
+            "channel-inbound-acknowledgement-v1 = kestrel_channel_email.service:main\n"
+        )
+
+        transition = asyncio.create_task(proxy.reload())
+        try:
+            await asyncio.sleep(0.1)
+            assert not transition.done(), "The bounded wait should give the original dispatch time to commit"
+            async with proxy._traffic_gate.admit(wait_for_open=False):
+                assert proxy._client is child
+            with pytest.raises(RuntimeError, match="outstanding email dispatches") as refused:
+                await asyncio.wait_for(asyncio.shield(transition), 1)
+            assert refused.value.retryable
+            assert not release.is_set()
+            assert not proxy._traffic_gate.closed and proxy._client is child
+        finally:
+            release.set()
+            await asyncio.gather(transition, return_exceptions=True)
+
+
 @pytest.mark.parametrize("trigger", [
     "privacy", "declaration", "ack-only", "supervised", "supervised-declaration", "re-enable",
 ])
