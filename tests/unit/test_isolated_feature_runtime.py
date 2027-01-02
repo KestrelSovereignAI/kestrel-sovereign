@@ -18261,7 +18261,7 @@ async def test_terminal_owner_joins_ack_and_deferred_workers_and_blocks_new_ack(
         release_ack.set()
         await feature._complete_terminal_cleanup()
         assert feature._event_ack_tasks == set()
-        assert feature._deferred_acknowledged_event_tasks == set()
+        assert not feature._deferred_acknowledged_event_tasks
         request = feature._event_ingress_acknowledgement(first)
         assert request is not None
         feature._schedule_event_ingress_acknowledgement(client, request)

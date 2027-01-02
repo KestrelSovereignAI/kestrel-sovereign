@@ -265,6 +265,48 @@ async def test_email_declared_ack_capability_offers_marker_and_receipt(cursor_em
         assert delivery.event.source_event_id == key
 
 
+async def test_email_reload_releases_retired_deferred_slot(cursor_email_channel, monkeypatch):
+    old_key = "email:mailbox:old-deferred"
+    new_key = "email:mailbox:new-deferred"
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, dispatcher):
+        previous = proxy._client
+        close_gate = proxy._close_traffic_gate
+        register_handler = proxy._register_event_handler
+
+        async def notice_from_old_child():
+            await close_gate()
+            await previous.emit(old_key)
+            await asyncio.gather(*proxy._event_ingress_tasks)
+            assert len(proxy._deferred_acknowledged_event_tasks) == 1
+
+        async def notice_from_replacement(child):
+            await register_handler(child)
+            assert proxy._traffic_gate.closed
+            await child.emit(new_key)
+            await asyncio.gather(*proxy._event_ingress_tasks)
+            assert child.pending == {new_key}
+            assert await dispatcher.list_durable_deliveries() == []
+
+        monkeypatch.setattr(proxy, "_close_traffic_gate", notice_from_old_child)
+        monkeypatch.setattr(proxy, "_register_event_handler", notice_from_replacement)
+        await proxy.reload()
+        await _settle_email_ingress(proxy)
+
+        replacement = proxy._client
+        assert replacement is not previous
+        assert replacement.checkpointed == [new_key]
+        assert replacement.ack_attempts == [(1, new_key)]
+        assert previous.pending == {old_key}
+        assert previous.ack_attempts == []
+        [delivery] = await dispatcher.list_durable_deliveries()
+        assert delivery.event.source_event_id == new_key
+        assert await backend.fetch_val("SELECT id FROM channel_messages") == new_key
+
+        await replacement.emit(old_key)
+        await _settle_email_ingress(proxy)
+        assert replacement.checkpointed == [new_key, old_key]
+
+
 async def test_email_negotiates_ack_after_supervised_restart(cursor_email_channel, monkeypatch):
     key = "email:mailbox:after-restart"
     async with cursor_email_channel(receive_only=True) as (proxy, backend, dispatcher):

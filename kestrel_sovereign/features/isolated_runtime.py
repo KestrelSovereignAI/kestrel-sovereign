@@ -7546,7 +7546,7 @@ class ProxyFeature(Feature):
         # well.  It closes the only race between a worker deciding it is idle
         # and the next notification reserving that worker's bounded queue.
         self._non_cursor_event_ingress_lock = asyncio.Lock()
-        self._deferred_acknowledged_event_tasks: set[asyncio.Task[None]] = set()
+        self._deferred_acknowledged_event_tasks: dict[asyncio.Task[None], object] = {}
         self._fenced_recovery_failed = False
         self._venv_path: Optional[Path] = None
         self._bin_path: Optional[Path] = None
@@ -9310,6 +9310,7 @@ class ProxyFeature(Feature):
         self._unregister_channel_bridge()
         client = self._client
         self._client = None
+        self._event_ingress_incarnation = None
         self._tools = []
         return client
 
@@ -16208,6 +16209,8 @@ class ProxyFeature(Feature):
             try:
                 try:
                     async with self._traffic_gate.admit(wait_for_open=wait_for_open):
+                        if not self._is_current_event_ingress_source(source_client, incarnation):
+                            return
                         for predecessor in completion_predecessors:
                             from kestrel_sovereign._async_ownership import (
                                 owned_task_error,
@@ -16253,7 +16256,7 @@ class ProxyFeature(Feature):
                     if not wait_for_open and self._is_current_event_ingress_source(
                         source_client, incarnation
                     ):
-                        self._defer_current_acknowledged_event(route)
+                        self._defer_current_acknowledged_event(route, incarnation)
                     return
                 except _TrafficGateTerminalError:
                     return
@@ -16733,11 +16736,16 @@ class ProxyFeature(Feature):
         return acknowledgement
 
     def _defer_current_acknowledged_event(
-        self, route: Callable[[bool], Coroutine[Any, Any, None]]
+        self, route: Callable[[bool], Coroutine[Any, Any, None]], incarnation: object
     ) -> None:
         """Wait for the gate using the same admission path as live ingress."""
 
-        if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
+        # Invalidating an incarnation releases its reservation immediately.
+        # Keep owning its task until it settles so shutdown can still join it.
+        reserved = sum(
+            owner is incarnation for owner in self._deferred_acknowledged_event_tasks.values()
+        )
+        if reserved >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
             logger.warning(
                 "Dropping excess deferred acknowledged ingress from isolated feature %s",
                 self.name,
@@ -16748,11 +16756,11 @@ class ProxyFeature(Feature):
             route(True),
             name=f"isolated-deferred-ingress:{self.name}",
         )
-        self._deferred_acknowledged_event_tasks.add(task)
+        self._deferred_acknowledged_event_tasks[task] = incarnation
 
         def consume_deferred_event(completed: asyncio.Task[None]) -> None:
             self._retain_event_ingress_task_control(completed)
-            self._deferred_acknowledged_event_tasks.discard(completed)
+            self._deferred_acknowledged_event_tasks.pop(completed, None)
 
         task.add_done_callback(consume_deferred_event)
 
