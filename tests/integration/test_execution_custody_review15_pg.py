@@ -1,7 +1,6 @@
 """Native lost-CAS and first Stop admission preserve unresolved ownership."""
 
 import asyncio
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -29,7 +28,10 @@ async def test_native_lost_terminal_and_liveness_cas_keep_cleanup_debt_and_succe
     await dispatcher.initialize_durable_delivery()
     dispatcher._discard_transient_durable_handoff = Mock()
     error = ExecutionCommitOutcomeError("unknown")
-    delivery = SimpleNamespace(delivery_id="delivery1", consumer_id=DURABLE_COGNITION_CONSUMER_ID, lease_token="token1")
+    delivery = await dispatcher._durable_store.get_delivery(
+        agent_id=agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID, delivery_id="delivery1",
+    )
+    assert delivery is not None and delivery.lease_token == "token1"
     if state == "retry":
         await controller.execute("UPDATE durable_signal_deliveries SET status='retry',lease_owner=NULL,lease_token=NULL WHERE delivery_id='delivery1'")
     else:

@@ -5049,8 +5049,8 @@ app.add_middleware(InteractiveAuthenticationLifetimeMiddleware)
 
 
 #: The operations a delegated operator key may perform over HTTP, after the
-#: host strips an agent prefix (#4613): talk to that one agent and read its
-#: conversation history. ``kestrel ask`` uses ``GET /api/agent/info`` and
+#: host strips an agent prefix (#4613): talk to that one agent, read its
+#: history, and check its email settlement warning. ``kestrel ask`` uses ``GET /api/agent/info`` and
 #: ``POST /api/agent/invoke``. Inside a turn it opens, the key acts with the
 #: Sovereign's standing on that agent; everything else over HTTP refuses it,
 #: other methods on these paths included. An operation is open to it only by
@@ -5060,6 +5060,7 @@ DELEGATED_KEY_OPERATIONS = frozenset({
     ("POST", "/api/agent/invoke"),
     ("POST", "/api/agent/stream"),
     ("POST", "/api/agent/stop"),
+    ("GET", "/health/detailed"),
 })
 #: Read-only history: ``GET`` on these paths and on any path beneath them.
 DELEGATED_KEY_HISTORY_ROUTES = ("/api/conversations", "/api/sessions")
@@ -5092,6 +5093,8 @@ def _delegated_key_agent(request: Request):
     if routed is not None:
         return manager.get_agent(routed[0])
     agent = getattr(request.state, "agent", None)
+    if path == "/health/detailed" and manager is not None:
+        return agent  # Only a routed or already pinned agent is eligible on a fleet host.
     return agent if agent is not None else getattr(app_state, "agent", None)
 
 
@@ -6062,8 +6065,10 @@ def _agent_release_health_check(manager) -> dict | None:
 
 async def _agent_detailed_health(agent) -> dict:
     """Detailed health for one agent, including any refused contributions."""
+    from kestrel_sovereign.features.health.checks import without_email_delivery_references
+
     result = _with_contribution_rejections(
-        agent, await _agent_health_result(agent)
+        agent, without_email_delivery_references(await _agent_health_result(agent))
     )
     owner_status = _distributed_invocation_owner_status(agent)
     # Fences that cancelled work are counted apart from fences of an idle
@@ -6213,8 +6218,22 @@ async def health_detailed(request: Request):
     memory system, disk space, and context budget. Global auth middleware
     requires an API key, JWT, or OAuth session before this handler runs.
     """
-    agent = getattr(request.state, 'agent', None) or getattr(request.app.state, 'agent', None)
+    from kestrel_sovereign.endpoints.agent_helpers import caller_is_sovereign, get_caller
+    from kestrel_sovereign.features.health.checks import (
+        check_operator_signal_audit_log, derive_overall_status, has_email_audit_counts,
+    )
+
+    scoped_agent = getattr(request.state, "agent", None)
+    agent = scoped_agent or getattr(request.app.state, "agent", None)
     manager = getattr(request.app.state, "agent_manager", None)
+    caller = get_caller(request)
+    if getattr(caller, "delegated_api_key", False) is True:
+        # Authentication binds this key to the routed recipient. Its health
+        # access covers only the settlement warning for that recipient.
+        if scoped_agent is None or _delegated_key_agent(request) is not scoped_agent:
+            raise HTTPException(status_code=403, detail="Agent health scope required")
+        check = await check_operator_signal_audit_log(scoped_agent, settlements_only=True)
+        return {"status": derive_overall_status([check]), "checks": [check]}
     # Tracing status is surfaced on every branch so an off/unreachable trace
     # backend (and its disabled reason) is visible regardless of agent health.
     tracing = await _phoenix_tracing_status(request.app)
@@ -6300,6 +6319,14 @@ async def health_detailed(request: Request):
             # and tracing must not be frozen into it (#4526).
             result = dict(result)
             result.setdefault("tracing", tracing)
+            if caller_is_sovereign(request) and (manager is None or scoped_agent is agent):
+                checks = result.get("checks", [])
+                for index, check in enumerate(checks):
+                    if has_email_audit_counts(check):
+                        audit = await check_operator_signal_audit_log(agent)
+                        if has_email_audit_counts(audit):
+                            result["checks"] = [*checks[:index], audit, *checks[index + 1:]]
+                        break
         if scheduler_unavailable:
             content = dict(result) if isinstance(result, dict) else {
                 "checks": []

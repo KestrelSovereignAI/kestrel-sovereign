@@ -8971,6 +8971,84 @@ async def test_shutdown_waits_for_admitted_dispatch_then_rejects_late_storage_ca
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read_name, store_name, args",
+    [
+        ("has_unsettled_email_deliveries", "has_unsettled_email_deliveries", ()),
+        ("get_legacy_email_settlement_event_id", "get_legacy_email_settlement_event_id", ("scope",)),
+        ("get_email_delivery_for_source_events", "get_delivery_receipt_for_source_event", (("scope", "prior"),)),
+    ],
+    ids=["unsettled", "legacy-settlement", "scoped-delivery"],
+)
+async def test_shutdown_waits_for_admitted_email_ledger_read(tmp_path, monkeypatch, read_name, store_name, args):
+    backend, agent, dispatcher = await _channel_dispatcher(tmp_path / "email-read.db", "did:test:email-read")
+    store_read = getattr(dispatcher._durable_store, store_name)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    shutdown = None
+
+    async def blocked_read(**kwargs):
+        entered.set()
+        await release.wait()
+        return await store_read(**kwargs)
+
+    monkeypatch.setattr(dispatcher._durable_store, store_name, blocked_read)
+    read = asyncio.create_task(getattr(dispatcher, read_name)(*args))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        shutdown = asyncio.create_task(dispatcher.shutdown_durable_delivery())
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(shutdown), 0.1)
+        assert dispatcher._durable_shutdown
+        assert not read.done()
+    finally:
+        release.set()
+        await read
+        if shutdown is not None:
+            await shutdown
+        else:
+            await dispatcher.shutdown_durable_delivery()
+        await _close(backend, agent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments, error",
+    [
+        ({"caller_identity": 42}, "caller_identity must be an opaque string"),
+        (
+            {"caller_identity": "explicit", "caller_identity_factory": lambda: "replacement"},
+            "mutually exclusive",
+        ),
+    ],
+    ids=["non-string", "explicit-and-factory"],
+)
+async def test_persist_signal_rejects_invalid_caller_identity_before_transaction(
+    tmp_path, monkeypatch, arguments, error,
+):
+    backend, agent, dispatcher = await _dispatcher(tmp_path / "caller-validation.db", "did:test:caller")
+    original = backend.transaction
+    transactions = []
+
+    def track_transaction(*args, **kwargs):
+        transactions.append(True)
+        return original(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as observe:
+            observe.setattr(backend, "transaction", track_transaction)
+            with pytest.raises(ValueError, match=error):
+                await dispatcher._durable_store.persist_signal(
+                    _signal(agent_id=agent.did, message="synthetic notice"),
+                    agent_id=agent.did, source_event_id="synthetic", retention_days=1, **arguments,
+                )
+            assert not transactions
+    finally:
+        await dispatcher.shutdown_durable_delivery()
+        await _close(backend, agent)
+
+
+@pytest.mark.asyncio
 async def test_shutdown_serializes_an_inflight_runtime_owner_registration(tmp_path):
     """A registration that crosses shutdown is released before close returns."""
     backend = SQLiteBackend(str(tmp_path / "shutdown-owner-registration.db"))

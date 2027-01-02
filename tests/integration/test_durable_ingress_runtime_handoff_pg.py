@@ -15,6 +15,7 @@ from kestrel_sovereign.signals import (
     ACKNOWLEDGED, DurableConsumerRegistration, OrderedLockManager,
     SignalDispatcher, SignalLogStore, SourceRegistry,
 )
+from kestrel_sovereign.signals.durable import DurableSignalStore
 from kestrel_sovereign.signals.sources.channels import (
     DURABLE_COGNITION_CONSUMER_ID, DURABLE_COGNITION_MARKER,
     DURABLE_COGNITION_MARKER_VALUE, build_channel_message_registration,
@@ -30,6 +31,119 @@ from tests.shared.channel_runtime import telegram_channel_runtime
 from tests.utils.runtime_task_factory import refusing_runtime_completion_factory
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
+
+
+async def test_unverified_settlement_count_is_agent_scoped_and_uncapped(native_pg):
+    backend, _, _ = native_pg
+    store = DurableSignalStore(backend)
+    await store.initialize()
+    await backend.execute_many(
+        """INSERT INTO durable_signal_email_legacy_settlements
+           (agent_id, scoped_key, legacy_event_id, mailbox, disposition, settled_at)
+           VALUES (?, ?, ?, ?, ?, NOW())""",
+        [
+            ("first", f"scoped-{index}", f"event-{index}", "first-slot", "unverified_legacy_settlement")
+            for index in range(21)
+        ] + [
+            ("first", "verified", "verified-event", "first-slot", "verified_legacy_settlement"),
+            ("second", "scoped-0", "other-event", "second-slot", "unverified_legacy_settlement"),
+        ],
+    )
+
+    assert await store.count_unverified_legacy_email_settlements(agent_id="first") == 21
+    assert await store.count_unverified_legacy_email_settlements(agent_id="second") == 1
+    assert await store.count_unverified_legacy_email_settlements(agent_id="unrelated") == 0
+    listed = await store.list_unverified_legacy_email_settlements(agent_id="first")
+    assert len(listed) == 20
+    assert {warning["mailbox"] for warning in listed} == {"first-slot"}
+    assert all(warning["message_reference"].startswith("event-") for warning in listed)
+
+
+async def test_pg_failed_email_abandonment_is_scoped_idempotent_and_terminal(native_pg):
+    from kestrel_sovereign.features.channels.models import ChannelMessage
+    from kestrel_sovereign.signals.sources.channels import build_signal_for_channel_message, email_cursor_event_ids
+
+    backend, _, _ = native_pg
+    store = DurableSignalStore(backend)
+    await store.initialize()
+    consumer = DURABLE_COGNITION_CONSUMER_ID
+    agent_id = "did:test:email-disposition"
+    await store.register_consumer(DurableConsumerRegistration(
+        agent_id=agent_id, consumer_id=consumer, source="channel.message",
+    ))
+    key, _ = email_cursor_event_ids(agent_id, ("kestrel-channel-email", "mail"), "private@example.test")
+    message = ChannelMessage.from_dict({
+        "id": "private@example.test", "channel_type": "email", "direction": "inbound",
+        "sender": "sender@example.test", "recipient": "mailbox@example.test", "content": "Synthetic email notice",
+    })
+    email = build_signal_for_channel_message(message, agent_id, durable_cognition=True)
+    email.dedupe_key = key
+    original = await store.persist_signal(
+        email,
+        agent_id=agent_id, source_event_id=key, retention_days=14,
+    )
+    other = await store.persist_signal(
+        _channel_signal(agent_id, "telegram"),
+        agent_id=agent_id, source_event_id="telegram:update:123", retention_days=14,
+    )
+    assert not await store.abandon_failed_email_delivery(
+        agent_id=agent_id, consumer_id=consumer, event_id=original.event_id,
+    )
+    await backend.execute("UPDATE durable_signal_deliveries SET status = 'failed'")
+    assert not await store.abandon_failed_email_delivery(
+        agent_id="did:test:foreign", consumer_id=consumer, event_id=original.event_id,
+    )
+    assert not await store.abandon_failed_email_delivery(
+        agent_id=agent_id, consumer_id=consumer, event_id=other.event_id,
+    )
+    assert await store.has_unsettled_email_deliveries(agent_id=agent_id, consumer_id=consumer)
+    for _ in range(2):
+        assert await store.abandon_failed_email_delivery(
+            agent_id=agent_id, consumer_id=consumer, event_id=original.event_id,
+        )
+    assert not await store.has_unsettled_email_deliveries(agent_id=agent_id, consumer_id=consumer)
+    await store.deactivate_consumer(agent_id=agent_id, consumer_id=consumer)
+    receipt = await store.get_delivery_receipt_for_source_event(
+        agent_id=agent_id, consumer_id=consumer, source="channel.message", source_event_id=key,
+    )
+    assert receipt.status == "abandoned"
+    assert await store.email_delivery_disposition_summary(
+        agent_id=agent_id, consumer_id=consumer, include_references=True,
+    ) == {"abandoned_email_delivery_count": 1, "abandoned_email_deliveries": [
+        {"message_reference": original.event_id},
+    ]}
+
+
+@pytest.mark.parametrize("operation", ["routing-blocker", "email-health", "abandonment"])
+async def test_pg_failed_telegram_email_prefix_collision_is_not_email(native_pg, operation):
+    from kestrel_sovereign.signals.sources.channels import email_cursor_event_ids
+
+    backend, _, _ = native_pg
+    store = DurableSignalStore(backend)
+    await store.initialize()
+    consumer = DURABLE_COGNITION_CONSUMER_ID
+    agent_id = "did:test:telegram-email-prefix-collision"
+    await store.register_consumer(DurableConsumerRegistration(
+        agent_id=agent_id, consumer_id=consumer, source="channel.message",
+    ))
+    key, _ = email_cursor_event_ids(agent_id, ("kestrel-channel-email", "mail"), "private@example.test")
+    original = await store.persist_signal(
+        _channel_signal(agent_id, key), agent_id=agent_id, source_event_id=key, retention_days=14,
+    )
+    await backend.execute(
+        "UPDATE durable_signal_deliveries SET status = 'failed' WHERE event_id = ?", (original.event_id,),
+    )
+    if operation == "routing-blocker":
+        assert not await store.has_unsettled_email_deliveries(agent_id=agent_id, consumer_id=consumer)
+    elif operation == "email-health":
+        assert await store.email_delivery_disposition_summary(
+            agent_id=agent_id, consumer_id=consumer, include_references=True, diagnostic_event_id=original.event_id,
+        ) == {}
+    else:
+        assert not await store.abandon_failed_email_delivery(
+            agent_id=agent_id, consumer_id=consumer, event_id=original.event_id,
+        )
+        assert await backend.fetch_val("SELECT status FROM durable_signal_deliveries") == "failed"
 
 
 @pytest.mark.parametrize("offset", [0, -5, 9])

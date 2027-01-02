@@ -38,7 +38,13 @@ from typing import (
 from kestrel_sdk.signals import Signal
 
 from kestrel_sovereign.a2a.stores.unified.base import UnifiedStoreBase
-from kestrel_sovereign.signals.store import _json_default, _serialize_chain
+from kestrel_sovereign.signals.store import (
+    EXPIRED_INITIAL_HANDOFF_ERROR,
+    SignalLogStore,
+    _json_default,
+    _serialize_chain,
+    persisted_signal_error,
+)
 from kestrel_sovereign.storage.db.interface import DatabaseBackend
 
 PENDING = "pending"
@@ -47,19 +53,21 @@ LEASED = "leased"
 RETRY = "retry"
 ACKNOWLEDGED = "acknowledged"
 FAILED = "failed"
+ABANDONED = "abandoned"
 # A validation/cycle refusal has no effects to retry, but an ACK-bearing
 # provider can redeliver it when its provider-side ACK was lost.  Keep that
 # fact distinct from a normal terminal worker failure: only this state is a
 # durable, idempotent receipt for a redelivery.
 TERMINAL_ACKABLE = "terminal_ackable"
-_TERMINAL_STATUSES = frozenset({ACKNOWLEDGED, FAILED, TERMINAL_ACKABLE})
+_TERMINAL_STATUSES = frozenset({ACKNOWLEDGED, FAILED, TERMINAL_ACKABLE, ABANDONED})
 _CLAIMABLE_STATUSES = frozenset({PENDING, RETRY})
+_VERIFIED_LEGACY_EMAIL = "verified_legacy_settlement"
+_UNVERIFIED_LEGACY_EMAIL = "unverified_legacy_settlement"
 _DEACTIVATED_CONSUMER_ERROR = "durable consumer deactivated"
 # The emitting dispatcher's first lease on a payload-elided delivery expired
 # (or its transfer failed) before any worker claimed it. The row is released
 # to marker-only retry work rather than left leased to a live owner, which
 # ordinary claim recovery never reclaims (#3370).
-EXPIRED_INITIAL_HANDOFF_ERROR = "initial handoff expired before a worker claimed it"
 _COGNITION_ADMISSION_PENDING = "cognition admission pending"
 _SELECTOR_KEY = re.compile(r"^(?:payload\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|session_id|kind)=(.+)$")
 _PERSISTED_PAYLOAD = object()
@@ -853,6 +861,15 @@ class DurableSignalEvent:
 
 
 @dataclass(frozen=True)
+class DurableDeliveryReceipt:
+    """Delivery identity and outcome that can be read without the envelope."""
+
+    event_id: str
+    status: str
+    dedupe_key: str | None
+
+
+@dataclass(frozen=True)
 class DurableSourceBoundary:
     """A durable linearization boundary for one agent-owned signal source.
 
@@ -950,6 +967,8 @@ class DurableEventPersistence:
     retention_until: Optional[datetime] = None
     initial_reservations: tuple["DurableInitialDeliveryReservation", ...] = ()
     source_sequence: Optional[int] = None
+    unbound_legacy: bool = False
+    legacy_email_settled: bool = False
 
 
 @dataclass(frozen=True)
@@ -1220,6 +1239,8 @@ class DurableSignalStore(UnifiedStoreBase):
     # Payload-eliding privacy modes cannot retain their canonical input in the
     # event row. This side table stores only a fixed-width integrity binding.
     EVENT_INTEGRITY = "durable_signal_event_integrity"
+    LEGACY_EMAIL_ELIGIBLE = "durable_signal_email_legacy_eligible"
+    LEGACY_EMAIL_SETTLEMENTS = "durable_signal_email_legacy_settlements"
     # One immutable ingress trust receipt per event, written in the event's
     # own transaction (#3484). Events committed before this table existed
     # have none, and verify as having none.
@@ -1462,6 +1483,7 @@ class DurableSignalStore(UnifiedStoreBase):
             )
             for statement in statements:
                 await self._backend.execute(statement)
+            await self._initialize_legacy_email_upgrade()
             await self._ensure_source_sequence_backfill_marker_column()
             # ``CREATE TABLE IF NOT EXISTS`` cannot evolve an existing durable
             # ledger. Keep the caller representation additive: legacy rows
@@ -1612,6 +1634,42 @@ class DurableSignalStore(UnifiedStoreBase):
                         "disappeared before NOT NULL enforcement"
                     )
                 await self._enforce_postgres_source_sequence_required(source_state)
+
+    async def _initialize_legacy_email_upgrade(self) -> None:
+        """Snapshot existing legacy email IDs once, in the schema transaction."""
+        if await self._table_exists(self.LEGACY_EMAIL_ELIGIBLE):
+            return
+        await self._backend.execute(f"""
+            CREATE TABLE {self.LEGACY_EMAIL_ELIGIBLE} (
+                event_id TEXT PRIMARY KEY REFERENCES {self.EVENTS}(event_id) ON DELETE CASCADE
+            )
+        """)
+        # Only this migration seeds eligibility. Old writers running after
+        # the cutover cannot add themselves, even with a backdated envelope.
+        await self._backend.execute(f"""
+            INSERT INTO {self.LEGACY_EMAIL_ELIGIBLE} (event_id)
+            SELECT event_id FROM {self.EVENTS}
+            WHERE source = 'channel.message'
+              AND source_event_id IS NOT NULL AND dedupe_key LIKE 'email:%'
+        """)
+        # Receipts deliberately survive retention of the original event and
+        # its outcome. An expired event cannot be used to make a new receipt.
+        await self._backend.execute(f"""
+            CREATE TABLE {self.LEGACY_EMAIL_SETTLEMENTS} (
+                agent_id TEXT NOT NULL,
+                scoped_key TEXT NOT NULL,
+                legacy_event_id TEXT NOT NULL,
+                mailbox TEXT NOT NULL,
+                disposition TEXT NOT NULL
+                    CHECK (disposition IN ('{_VERIFIED_LEGACY_EMAIL}', '{_UNVERIFIED_LEGACY_EMAIL}')),
+                settled_at {self.timestamp_type()} NOT NULL,
+                PRIMARY KEY (agent_id, scoped_key)
+            )
+        """)
+        await self._backend.execute(f"""
+            CREATE INDEX idx_durable_signal_email_legacy_warnings
+            ON {self.LEGACY_EMAIL_SETTLEMENTS} (agent_id, disposition, settled_at)
+        """)
 
     @asynccontextmanager
     async def _schema_bootstrap_transaction(self) -> AsyncIterator[None]:
@@ -3608,7 +3666,7 @@ class DurableSignalStore(UnifiedStoreBase):
                     lease_expires_at = NULL, next_attempt_at = NULL,
                     last_error = ?, terminal_at = ?, updated_at = ?
                 WHERE agent_id = ? AND consumer_id = ?
-                  AND status NOT IN ('{ACKNOWLEDGED}', '{FAILED}', '{TERMINAL_ACKABLE}')
+                  AND status NOT IN ('{ACKNOWLEDGED}', '{FAILED}', '{TERMINAL_ACKABLE}', '{ABANDONED}')
                 """,
                 (
                     FAILED,
@@ -3632,6 +3690,10 @@ class DurableSignalStore(UnifiedStoreBase):
         transient_selector_payload: Any = _PERSISTED_PAYLOAD,
         initial_lease_owner: Optional[str] = None,
         integrity_binding: Optional[str] = None,
+        unbound_legacy_email: str | None = None,
+        legacy_email_mailbox: str | None = None,
+        prior_email_event_ids: tuple[str, ...] = (),
+        require_matching_dedupe_key: bool = False,
         caller_identity: Optional[str] = None,
         caller_identity_factory: Optional[Callable[[], str]] = None,
         before_commit: Optional[Callable[[DurableEventPersistence], None]] = None,
@@ -3678,6 +3740,10 @@ class DurableSignalStore(UnifiedStoreBase):
         ``admission_fence`` is an optional host-owned native transaction
         validator. It is applied only while this method persists the event
         and deliveries; no consumer or later cognition inherits its scope.
+
+        A scoped email admission checks its stored dedupe proof before reusing
+        an event. A verified unbound legacy match is reported under the same
+        source lock without committing a second event or granting a receipt.
         """
         if retention_days < 0:
             raise ValueError("retention_days must be >= 0")
@@ -3693,9 +3759,7 @@ class DurableSignalStore(UnifiedStoreBase):
         if caller_identity is not None and type(caller_identity) is not str:
             raise ValueError("caller_identity must be an opaque string when set")
         if caller_identity is not None and caller_identity_factory is not None:
-            raise ValueError(
-                "caller_identity and caller_identity_factory are mutually exclusive"
-            )
+            raise ValueError("caller_identity and caller_identity_factory are mutually exclusive")
         if caller_identity_factory is not None and not callable(caller_identity_factory):
             raise ValueError("caller_identity_factory must be callable when set")
         if ingress_attestation is not None and not isinstance(
@@ -3705,16 +3769,39 @@ class DurableSignalStore(UnifiedStoreBase):
                 "ingress_attestation must be a DurableIngressAttestation when set"
             )
         source_event_id = self._normalize_source_event_id(source_event_id)
+        if unbound_legacy_email is not None and (
+            signal.source != "channel.message" or not source_event_id or not legacy_email_mailbox
+        ):
+            raise ValueError("Legacy email settlement requires a channel source, scoped key and mailbox")
         payload_json = _json_dump(signal.payload)
         chain_json = _json_dump(_serialize_chain(signal.causation_chain))
         persistence: Optional[DurableEventPersistence] = None
         try:
             async with self._backend.transaction():
                 await self._lock_scope_handoff(agent_id=agent_id, source=signal.source)
-                existing = await self._existing_event_id_locked(
-                    agent_id, signal, source_event_id
-                )
+                if unbound_legacy_email is not None:
+                    settlement_event_id = await self.get_legacy_email_settlement_event_id(
+                        agent_id=agent_id, scoped_key=source_event_id,
+                    )
+                    if settlement_event_id is not None:
+                        return DurableEventPersistence(
+                            event_id=settlement_event_id, created=False, legacy_email_settled=True,
+                        )
+                matched_source_id = source_event_id
+                existing = await self._existing_event_id_locked(agent_id, signal, source_event_id)
+                for prior_id in prior_email_event_ids:
+                    if existing is not None:
+                        break
+                    existing = await self._existing_event_id_locked(agent_id, signal, prior_id)
+                    matched_source_id = prior_id
                 if existing is not None:
+                    if require_matching_dedupe_key:
+                        stored_keys = await self._backend.fetch_one(
+                            f"SELECT source_event_id, dedupe_key FROM {self.EVENTS} WHERE event_id = ?",
+                            (existing,),
+                        )
+                        if stored_keys != (matched_source_id, matched_source_id):
+                            raise ValueError("Stored channel event does not prove the producer scope")
                     existing_sequence = await self._event_source_sequence_locked(
                         event_id=existing,
                         agent_id=agent_id,
@@ -3725,6 +3812,27 @@ class DurableSignalStore(UnifiedStoreBase):
                         created=False,
                         source_sequence=existing_sequence,
                     )
+                if unbound_legacy_email is not None:
+                    legacy = await self.find_unbound_legacy_email(
+                        agent_id=agent_id, raw_key=unbound_legacy_email,
+                    )
+                    if legacy is not None:
+                        settled = await self._settle_legacy_email_locked(
+                            agent_id=agent_id, scoped_key=source_event_id, event_id=legacy[0],
+                            mailbox=legacy_email_mailbox,
+                        )
+                        return DurableEventPersistence(
+                            event_id=legacy[0], created=False, source_sequence=legacy[1],
+                            unbound_legacy=not settled, legacy_email_settled=settled,
+                        )
+                if len(prior_email_event_ids) == 1 and await self._backend.fetch_val(
+                    f"SELECT 1 FROM {self.EVENTS} WHERE agent_id = ? AND source = ? "
+                    "AND source_event_id LIKE 'core:email-cursor:v1:%' LIMIT 1",
+                    (agent_id, signal.source),
+                ):
+                    # A v1 keyed locator cannot be resolved without its key.
+                    # Refuse a new insert rather than risk processing it twice.
+                    raise ValueError("Restore the data key to reconcile earlier email receipt identities")
                 # The transaction may have waited behind the cross-instance
                 # handoff lock. Start persisted event timing only after that
                 # contention has cleared, never from method entry.
@@ -4824,6 +4932,9 @@ class DurableSignalStore(UnifiedStoreBase):
                 owner_id=owner_id, reservation_token=reservation_token, now=now, reason=reason,
             )
         async with self._backend.transaction():
+            reason = persisted_signal_error(
+                await self._delivery_error_source(agent_id, consumer_id, delivery_id), reason,
+            )
             released = await self._backend.execute(
                 f"""
                 UPDATE {self.DELIVERIES}
@@ -5148,6 +5259,14 @@ class DurableSignalStore(UnifiedStoreBase):
                 raise RuntimeError("Acknowledged delivery lost its original consumer")
             return updated == 1
 
+    async def _delivery_error_source(self, agent_id: str, consumer_id: str, delivery_id: str) -> str | None:
+        """Read the immutable source inside the transaction that writes the error."""
+        return await self._backend.fetch_val(
+            f"SELECT e.source FROM {self.DELIVERIES} d JOIN {self.EVENTS} e ON e.event_id = d.event_id "
+            "WHERE d.agent_id = ? AND d.consumer_id = ? AND d.delivery_id = ?",
+            (agent_id, consumer_id, delivery_id),
+        )
+
     @_owns_retry_release_receipt
     async def nack_delivery(
         self,
@@ -5180,6 +5299,9 @@ class DurableSignalStore(UnifiedStoreBase):
             )
             if now is None:
                 return None
+            error = persisted_signal_error(
+                await self._delivery_error_source(agent_id, consumer_id, delivery_id), error,
+            )
             retry_at = now + retry_delay
             assignment, identity_params = self._retry_identity_assignment(terminal=terminal or terminal_ackable)
             timestamp = self._timestamp_placeholder()
@@ -5322,55 +5444,61 @@ class DurableSignalStore(UnifiedStoreBase):
             raise ValueError("terminal_ackable deliveries must be terminal")
         if not owner_id.startswith("dispatcher:"):
             raise ValueError("owner_id must identify a managed dispatcher")
-        now = _as_utc(now or self.now_utc())
-        assignment, identity_params = self._retry_identity_assignment(terminal=terminal or terminal_ackable)
-        timestamp = self._timestamp_placeholder()
-        updated = await self._backend.execute(
-            f"""
-            UPDATE {self.DELIVERIES}
-            SET status = CASE
-                    WHEN ? THEN ?
-                    WHEN ? OR (max_attempts > 0 AND attempts >= max_attempts) THEN ?
-                    ELSE ?
-                END,
-                {assignment},
-                next_attempt_at = CASE
-                    WHEN ? OR ? OR (max_attempts > 0 AND attempts >= max_attempts)
-                        THEN NULL ELSE {timestamp}
-                END,
-                last_error = ?,
-                terminal_at = CASE
-                    WHEN ? OR ? OR (max_attempts > 0 AND attempts >= max_attempts)
-                        THEN {timestamp} ELSE NULL
-                END,
-                updated_at = ?
-            WHERE agent_id = ? AND consumer_id = ? AND delivery_id = ?
-              AND status IN (?, ?) AND lease_owner = ? AND lease_token = ?
-            """,
-            (
-                self.to_bool_param(terminal_ackable),
-                TERMINAL_ACKABLE,
-                self.to_bool_param(terminal),
-                FAILED,
-                RETRY,
-                *identity_params,
-                self.to_bool_param(terminal_ackable),
-                self.to_bool_param(terminal),
-                self.to_timestamp_param(now),
-                error,
-                self.to_bool_param(terminal_ackable),
-                self.to_bool_param(terminal),
-                self.to_timestamp_param(now),
-                self.to_timestamp_param(now),
-                agent_id,
-                consumer_id,
-                delivery_id,
-                LEASED,
-                RETRY if terminal and not terminal_ackable else LEASED,
-                owner_id,
-                lease_token,
-            ),
-        )
+        # A fenced read outside this transaction can acknowledge its own
+        # COMMIT before the original owner/token update has even run.
+        async with self._backend.transaction():
+            error = persisted_signal_error(
+                await self._delivery_error_source(agent_id, consumer_id, delivery_id), error,
+            )
+            now = _as_utc(now or self.now_utc())
+            assignment, identity_params = self._retry_identity_assignment(terminal=terminal or terminal_ackable)
+            timestamp = self._timestamp_placeholder()
+            updated = await self._backend.execute(
+                f"""
+                UPDATE {self.DELIVERIES}
+                SET status = CASE
+                        WHEN ? THEN ?
+                        WHEN ? OR (max_attempts > 0 AND attempts >= max_attempts) THEN ?
+                        ELSE ?
+                    END,
+                    {assignment},
+                    next_attempt_at = CASE
+                        WHEN ? OR ? OR (max_attempts > 0 AND attempts >= max_attempts)
+                            THEN NULL ELSE {timestamp}
+                    END,
+                    last_error = ?,
+                    terminal_at = CASE
+                        WHEN ? OR ? OR (max_attempts > 0 AND attempts >= max_attempts)
+                            THEN {timestamp} ELSE NULL
+                    END,
+                    updated_at = ?
+                WHERE agent_id = ? AND consumer_id = ? AND delivery_id = ?
+                  AND status IN (?, ?) AND lease_owner = ? AND lease_token = ?
+                """,
+                (
+                    self.to_bool_param(terminal_ackable),
+                    TERMINAL_ACKABLE,
+                    self.to_bool_param(terminal),
+                    FAILED,
+                    RETRY,
+                    *identity_params,
+                    self.to_bool_param(terminal_ackable),
+                    self.to_bool_param(terminal),
+                    self.to_timestamp_param(now),
+                    error,
+                    self.to_bool_param(terminal_ackable),
+                    self.to_bool_param(terminal),
+                    self.to_timestamp_param(now),
+                    self.to_timestamp_param(now),
+                    agent_id,
+                    consumer_id,
+                    delivery_id,
+                    LEASED,
+                    RETRY if terminal and not terminal_ackable else LEASED,
+                    owner_id,
+                    lease_token,
+                ),
+            )
         if updated == 0:
             return None
         return await self.get_delivery(
@@ -5456,6 +5584,20 @@ class DurableSignalStore(UnifiedStoreBase):
             ),
         )
         return self._row_to_delivery(row) if row is not None else None
+
+    async def get_delivery_receipt_for_source_event(
+        self, *, agent_id: str, consumer_id: str, source: str, source_event_id: str,
+    ) -> DurableDeliveryReceipt | None:
+        """Read the exact producer receipt without selecting payload or caller fields."""
+        self._require_nonempty("agent_id", agent_id)
+        self._require_nonempty("source", source)
+        row = await self._backend.fetch_one(
+            f"SELECT d.event_id, d.status, e.dedupe_key FROM {self.DELIVERIES} d "
+            f"JOIN {self.EVENTS} e ON e.event_id = d.event_id AND e.agent_id = d.agent_id "
+            "WHERE d.agent_id = ? AND d.consumer_id = ? AND e.source = ? AND e.source_event_id = ?",
+            (agent_id, consumer_id, source, self._normalize_source_event_id(source_event_id)),
+        )
+        return DurableDeliveryReceipt(*row) if row is not None else None
 
     async def get_event_integrity(
         self, *, agent_id: str, event_id: str
@@ -5546,6 +5688,132 @@ class DurableSignalStore(UnifiedStoreBase):
         ):
             return None
         return receipt
+
+    async def find_unbound_legacy_email(self, *, agent_id: str, raw_key: str):
+        """Use legacy email's persisted dedupe namespace, never its envelope."""
+        return await self._backend.fetch_one(
+            f"SELECT event_id, source_sequence FROM {self.EVENTS} "
+            "WHERE agent_id = ? AND source = 'channel.message' "
+            "AND source_event_id = ? AND dedupe_key = ?",
+            (agent_id, raw_key.strip(), f"email:{raw_key}"),
+        )
+
+    async def _settle_legacy_email_locked(
+        self, *, agent_id: str, scoped_key: str, event_id: str, mailbox: str,
+    ) -> bool:
+        eligible = await self._backend.fetch_val(
+            f"SELECT 1 FROM {self.LEGACY_EMAIL_ELIGIBLE} eligible "
+            f"JOIN {self.EVENTS} e ON e.event_id = eligible.event_id "
+            "WHERE e.event_id = ? AND e.agent_id = ? AND e.target_agent = ?",
+            (event_id, agent_id, agent_id),
+        )
+        if not eligible:
+            return False
+
+        verified = await SignalLogStore(self._backend).has_completed_handler(
+            event_id=event_id, target_agent=agent_id, source="channel.message",
+        )
+        await self._backend.execute(
+            f"INSERT INTO {self.LEGACY_EMAIL_SETTLEMENTS} "
+            "(agent_id, scoped_key, legacy_event_id, mailbox, disposition, settled_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (agent_id, scoped_key, event_id, mailbox,
+             _VERIFIED_LEGACY_EMAIL if verified else _UNVERIFIED_LEGACY_EMAIL,
+             self.to_timestamp_param(self.now_utc())),
+        )
+        return True
+
+    async def get_legacy_email_settlement_event_id(self, *, agent_id: str, scoped_key: str) -> str | None:
+        return await self._backend.fetch_val(
+            f"SELECT legacy_event_id FROM {self.LEGACY_EMAIL_SETTLEMENTS} "
+            "WHERE agent_id = ? AND scoped_key = ?",
+            (agent_id, scoped_key),
+        )
+
+    async def list_unverified_legacy_email_settlements(self, *, agent_id: str) -> list[dict[str, str]]:
+        rows = await self._backend.fetch_all(
+            f"SELECT mailbox, legacy_event_id FROM {self.LEGACY_EMAIL_SETTLEMENTS} "
+            "WHERE agent_id = ? AND disposition = ? "
+            "ORDER BY settled_at DESC, scoped_key LIMIT 20",
+            (agent_id, _UNVERIFIED_LEGACY_EMAIL),
+        )
+        return [{"mailbox": mailbox, "message_reference": event_id} for mailbox, event_id in rows]
+
+    async def count_unverified_legacy_email_settlements(self, *, agent_id: str) -> int:
+        return int(await self._backend.fetch_val(
+            f"SELECT COUNT(*) FROM {self.LEGACY_EMAIL_SETTLEMENTS} "
+            "WHERE agent_id = ? AND disposition = ?",
+            (agent_id, _UNVERIFIED_LEGACY_EMAIL),
+        ) or 0)
+
+    @staticmethod
+    def _stored_email_cursor_filter() -> tuple[str, str]:
+        """Require the host-scoped key in both identity columns, as on replay."""
+        from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX
+
+        return (
+            "e.source = 'channel.message' AND e.source_event_id LIKE ? AND e.dedupe_key = e.source_event_id",
+            EMAIL_CURSOR_EVENT_PREFIX + "%",
+        )
+
+    async def has_unsettled_email_deliveries(self, *, agent_id: str, consumer_id: str) -> bool:
+        email_filter, key_pattern = self._stored_email_cursor_filter()
+        return bool(await self._backend.fetch_val(
+            f"SELECT 1 FROM {self.DELIVERIES} d JOIN {self.EVENTS} e "
+            "ON e.event_id = d.event_id AND e.agent_id = d.agent_id "
+            f"WHERE d.agent_id = ? AND d.consumer_id = ? AND {email_filter} "
+            "AND d.status NOT IN (?, ?, ?) LIMIT 1",
+            (agent_id, consumer_id, key_pattern, ACKNOWLEDGED, TERMINAL_ACKABLE, ABANDONED),
+        ))
+
+    async def abandon_failed_email_delivery(self, *, agent_id: str, consumer_id: str, event_id: str) -> bool:
+        """Retain an explicit terminal refusal for an exact failed email event."""
+        email_filter, key_pattern = self._stored_email_cursor_filter()
+        now = self.to_timestamp_param(self.now_utc())
+        scope = (
+            "agent_id = ? AND consumer_id = ? AND event_id = ? AND EXISTS ("
+            f"SELECT 1 FROM {self.EVENTS} e WHERE e.event_id = ? AND e.agent_id = ? AND {email_filter})"
+        )
+        args = (agent_id, consumer_id, event_id, event_id, agent_id, key_pattern)
+        changed = await self._backend.execute(
+            f"UPDATE {self.DELIVERIES} SET status = ?, acknowledged_at = NULL, terminal_at = ?, updated_at = ? "
+            f"WHERE {scope} AND status = ?",
+            (ABANDONED, now, now, *args, FAILED),
+        )
+        if changed:
+            return True
+        return bool(await self._backend.fetch_val(
+            f"SELECT 1 FROM {self.DELIVERIES} WHERE {scope} AND status = ?", (*args, ABANDONED),
+        ))
+
+    async def email_delivery_disposition_summary(
+        self, *, agent_id: str, consumer_id: str, include_references: bool, diagnostic_event_id: str | None = None,
+    ) -> dict[str, Any]:
+        email_filter, key_pattern = self._stored_email_cursor_filter()
+        scope = (
+            f"FROM {self.DELIVERIES} d JOIN {self.EVENTS} e ON e.event_id = d.event_id AND e.agent_id = d.agent_id "
+            f"WHERE d.agent_id = ? AND d.consumer_id = ? AND {email_filter}"
+        )
+        args = (agent_id, consumer_id, key_pattern)
+        rows = await self._backend.fetch_all(
+            f"SELECT d.status, COUNT(*), MAX(CASE WHEN d.event_id = ? THEN 1 ELSE 0 END) "
+            f"{scope} AND d.status IN (?, ?) GROUP BY d.status",
+            (diagnostic_event_id, *args, FAILED, ABANDONED),
+        )
+        summary: dict[str, Any] = {}
+        for status, count, diagnostic_matches in rows:
+            summary[f"{status}_email_delivery_count"] = count
+            if diagnostic_matches:
+                summary["private_diagnostic_event"] = True
+            if include_references:
+                references = await self._backend.fetch_all(
+                    f"SELECT d.event_id {scope} AND d.status = ? ORDER BY d.updated_at DESC, d.event_id LIMIT 20",
+                    (*args, status),
+                )
+                summary[f"{status}_email_deliveries"] = [
+                    {"message_reference": event_id} for (event_id,) in references
+                ]
+        return summary
 
     async def list_deliveries(
         self,
@@ -5698,7 +5966,7 @@ class DurableSignalStore(UnifiedStoreBase):
         where.append(
             f"NOT EXISTS (SELECT 1 FROM {self.DELIVERIES} d "
             "WHERE d.event_id = e.event_id "
-            f"AND d.status NOT IN ('{ACKNOWLEDGED}', '{FAILED}', '{TERMINAL_ACKABLE}'))"
+            f"AND d.status NOT IN ('{ACKNOWLEDGED}', '{FAILED}', '{TERMINAL_ACKABLE}', '{ABANDONED}'))"
         )
         bound = ""
         if limit is not None:
@@ -6580,6 +6848,7 @@ class DurableSignalStore(UnifiedStoreBase):
 
 
 __all__ = [
+    "ABANDONED",
     "ACKNOWLEDGED",
     "FAILED",
     "INITIAL_RESERVED",

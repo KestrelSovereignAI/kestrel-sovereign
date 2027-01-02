@@ -254,6 +254,17 @@ def resolve_agent_privacy_config(agent: Any) -> Optional[Any]:
     return _safe_privacy_config(raw_storage)
 
 
+def email_cursor_privacy_enabled(agent: Any) -> bool:
+    """The email cursor contract is available only under NORMAL policy."""
+    from kestrel_sovereign.privacy import PrivacyMode, privacy_mode_to_config
+
+    mode = _safe_attr(agent, "_privacy_mode")
+    if isinstance(mode, PrivacyMode):
+        return mode is PrivacyMode.NORMAL
+    config = resolve_agent_privacy_config(agent)
+    return config is None or config == privacy_mode_to_config(PrivacyMode.NORMAL)
+
+
 def hides_persisted_user_content(agent: Any) -> bool:
     """True when persisted user-authored content must not be read or written.
 

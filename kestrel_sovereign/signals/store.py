@@ -31,6 +31,7 @@ from kestrel_sdk.signals import (
     Signal,
     SignalResult,
     SourceRegistration,
+    Status,
     Trust,
 )
 from kestrel_sovereign.a2a.stores.unified.base import UnifiedStoreBase
@@ -41,6 +42,27 @@ from kestrel_sovereign.storage.retention import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+EXPIRED_INITIAL_HANDOFF_ERROR = "initial handoff expired before a worker claimed it"
+CONTROL_COMMIT_OUTCOME_ERROR = "execution_control_unresolved: ExecutionCommitOutcomeError"
+CONTROL_RECONCILIATION_REQUIRED = "execution_control_unresolved: tool_effect_reconciliation_required"
+
+
+def persisted_signal_error(
+    source: str | None, error: str | None, *, outcome: str = "delivery_failed",
+) -> str | None:
+    """Project channel errors to host-authored outcome metadata before storage."""
+    if error is None or source != "channel.message":
+        return error
+    if error in {
+        "hold_deferred", EXPIRED_INITIAL_HANDOFF_ERROR, CONTROL_COMMIT_OUTCOME_ERROR,
+        CONTROL_RECONCILIATION_REQUIRED,
+    }:
+        return error
+    if error == "execution_control_unresolved" or outcome == "execution_control_unresolved":
+        return "execution_control_unresolved"
+    return f"Channel signal outcome: {outcome}"
 
 
 def _digest(data: Any) -> str:
@@ -475,6 +497,7 @@ class SignalLogStore(UnifiedStoreBase):
             json.dumps(dropped_clauses) if dropped_clauses is not None else None
         )
 
+        outcome_error = persisted_signal_error(signal.source, result.error, outcome=result.status.value)
         prepared = _PreparedSignalOutcome(
             values=(
                 signal.id,
@@ -499,7 +522,7 @@ class SignalLogStore(UnifiedStoreBase):
                 payload_raw_json,
                 result_summary,
                 _digest(_serialize_chain(signal.causation_chain)),
-                result.error,
+                outcome_error,
                 self.to_timestamp_param(retention_until),
                 constitution_hash,
                 doctrine_bundle_hash,
@@ -518,6 +541,14 @@ class SignalLogStore(UnifiedStoreBase):
     # ------------------------------------------------------------------
     # Retention sweep
     # ------------------------------------------------------------------
+
+    async def has_completed_handler(self, *, event_id: str, target_agent: str, source: str) -> bool:
+        """Look up the successful outcome of the original dispatch in its tenant."""
+        return bool(await self._backend.fetch_val(
+            f"SELECT 1 FROM {self.TABLE} WHERE id = ? AND target_agent = ? AND source = ? "
+            "AND status = ? AND completed_at IS NOT NULL",
+            (event_id, target_agent, source, Status.OK.value),
+        ))
 
     async def purge_expired(
         self,

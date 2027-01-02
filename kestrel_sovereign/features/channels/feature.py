@@ -11,15 +11,16 @@ DB tables (created on initialize):
   channel_config    -- per-agent per-channel configuration
 """
 
+import asyncio
 import inspect
 import json
 import logging
 import re
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional
 
 from kestrel_sdk.signals import Status
 from kestrel_sdk.tools.base import ToolCategory
@@ -40,6 +41,7 @@ from kestrel_sovereign.security.encryption import (
     get_fernet,
 )
 from kestrel_sovereign.signals import DurableAdmissionDisposition
+from kestrel_sovereign.signals.durable import ABANDONED
 from kestrel_sovereign.storage.timestamps import utc_timestamp_parameter
 from kestrel_sovereign.signals.sources.channels import (
     DURABLE_COGNITION_CONSUMER_ID,
@@ -48,9 +50,15 @@ from kestrel_sovereign.signals.sources.channels import (
     DURABLE_TERMINAL_CONSUMER_ID,
     DURABLE_TERMINAL_MARKER,
     DURABLE_TERMINAL_MARKER_VALUE,
+    EMAIL_CURSOR_EVENT_PREFIX,
     build_channel_message_registration,
     build_signal_for_channel_message,
+    email_cursor_event_ids,
     validate_channel_session_id,
+)
+from kestrel_sovereign.storage.privacy_wrapper import (
+    _resolve_durable_persistence_gate,
+    optional_durable_persistence_gate,
 )
 
 from .models import (
@@ -113,6 +121,9 @@ def canonical_telegram_allowed_senders(value: object) -> list[str]:
     return [sender for item in value if (sender := canonical_telegram_user_id(item))]
 
 
+EMAIL_SETTLEMENT_TIMEOUT_SECONDS = 5.0
+
+
 class InboundAdmissionDisposition(str, Enum):
     """What the channel feature proved about one inbound message."""
 
@@ -121,6 +132,8 @@ class InboundAdmissionDisposition(str, Enum):
     RETRYABLE = "retryable"
     LEGACY_ROUTED = "legacy_routed"
     REJECTED = "rejected"
+    UNBOUND_LEGACY = "unbound_legacy"
+    ABANDONED = "abandoned"
 
 
 @dataclass(frozen=True)
@@ -133,10 +146,15 @@ class InboundAdmission:
     """
 
     disposition: InboundAdmissionDisposition
+    finish_delivery: Callable[[], Awaitable["InboundAdmission"]] | None = None
 
     @property
     def durably_admitted(self) -> bool:
         return self.disposition is InboundAdmissionDisposition.DURABLY_ADMITTED
+
+    @property
+    def unbound_legacy(self) -> bool:
+        return self.disposition is InboundAdmissionDisposition.UNBOUND_LEGACY
 
 # SQL for the two tables managed by this feature.  Keep the message-table DDL
 # as one source of truth: the identity migration creates this exact shape in
@@ -727,12 +745,14 @@ class ChannelFeature(Feature):
             meta["enc"] = True
             meta["key_version"] = CHANNEL_KEY_VERSION
 
+        scoped_email = message.channel_type == "email" and message.id.startswith(EMAIL_CURSOR_EVENT_PREFIX)
+        conflict_clause = " ON CONFLICT (agent_id, id) DO NOTHING" if scoped_email else ""
         try:
             await self._db.execute(
                 """INSERT INTO channel_messages
                    (id, agent_id, channel_type, direction, sender,
                     recipient, content, status, metadata, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""" + conflict_clause,
                 (
                     message.id,
                     message.agent_id or self._agent_id,
@@ -747,9 +767,45 @@ class ChannelFeature(Feature):
                 ),
             )
         except Exception as exc:
-            if is_execution_control_error(exc):
+            if is_execution_control_error(exc) or (
+                scoped_email and message.direction == MessageDirection.INBOUND
+            ):
                 raise
             logger.error("Failed to log channel message: %s", exc)
+
+    @staticmethod
+    async def _retained_email_history(
+        dispatcher: Any, event_id: str, scoped_ids: tuple[str, ...],
+    ) -> ChannelMessage | None:
+        """Use the admitted envelope to repair history for a scoped replay."""
+        delivery = await dispatcher.get_durable_delivery_for_event(
+            consumer_id=DURABLE_COGNITION_CONSUMER_ID, event_id=event_id,
+        )
+        if delivery is None:
+            # Legacy settlement receipts do not name a scoped delivery.
+            return None
+        event = delivery.event
+        payload = event.payload
+        if (
+            event.source_event_id not in scoped_ids
+            or event.dedupe_key != event.source_event_id
+            or event.source != "channel.message"
+            or type(payload) is not dict
+            or payload.get("channel_type") != "email"
+            or not all(isinstance(payload.get(key), str) for key in ("sender", "recipient", "content"))
+        ):
+            return None
+        return ChannelMessage(
+            id=event.source_event_id,
+            agent_id=event.agent_id,
+            channel_type="email",
+            direction=MessageDirection.INBOUND,
+            sender=payload["sender"],
+            recipient=payload["recipient"],
+            content=payload["content"],
+            metadata=payload.get("metadata") or {},
+            timestamp=event.arrived_at,
+        )
 
     async def _log_outbound(
         self,
@@ -1055,7 +1111,10 @@ class ChannelFeature(Feature):
             return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
         return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
 
-    async def handle_inbound(self, message: ChannelMessage, *, admission_fence: Any = None) -> InboundAdmission:
+    async def handle_inbound(
+        self, message: ChannelMessage, *, admission_fence: Any = None,
+        defer_email_completion: bool = False,
+    ) -> InboundAdmission:
         """
         Process an inbound message from a channel adapter.
 
@@ -1069,17 +1128,13 @@ class ChannelFeature(Feature):
         # host adapter's enabled state and sender policy before logging,
         # dispatching, or issuing a cursor-advancing receipt.
         is_telegram = message.channel_type == "telegram"
-        # The channel name alone is not a cursor protocol.  The isolated
-        # proxy supplies this flag only after it has validated Telegram's
-        # paired acknowledgement/retry contract on its registered bridge.
-        # The proxy stamps this in-memory attribute only after it validates
-        # Telegram's paired ACK/NACK contract.  It is intentionally absent
-        # from ChannelMessage serialization and ordinary callers cannot turn
-        # on durable cursor semantics through persisted/user config.
-        cursor_owning = (
-            is_telegram
-            and getattr(message, "_kestrel_cursor_owned_protocol", False) is True
-        )
+        # The proxy sets this transient attribute after validating the child's
+        # advertised acknowledgement contract. It is absent from serialization.
+        cursor_owning = getattr(message, "_kestrel_cursor_owned_protocol", False) is True
+        binding = getattr(message, "_kestrel_email_binding", None)
+        email_cursor = cursor_owning and binding is not None
+        if cursor_owning and message.channel_type == "email" and binding is None:
+            return InboundAdmission(InboundAdmissionDisposition.REJECTED)
         canonical_sender = (
             canonical_telegram_user_id(message.sender) if is_telegram else None
         )
@@ -1098,11 +1153,14 @@ class ChannelFeature(Feature):
                 or telegram_default_deny
                 or not config.is_sender_allowed(message.sender)
             ):
-                logger.info(
-                    "Blocked inbound message from sender '%s' on channel '%s'",
-                    message.sender,
-                    message.channel_type,
-                )
+                if email_cursor:
+                    logger.info("Blocked cursor-owned email by the channel sender policy")
+                else:
+                    logger.info(
+                        "Blocked inbound message from sender '%s' on channel '%s'",
+                        message.sender,
+                        message.channel_type,
+                    )
                 return InboundAdmission(InboundAdmissionDisposition.REJECTED)
 
         # A child transport is never an authority for the message tenant. Bind
@@ -1110,21 +1168,50 @@ class ChannelFeature(Feature):
         # including a non-empty child-supplied value.
         message.agent_id = self._authoritative_agent_id
 
-        # Log inbound message
-        if admission_fence is None:
-            await self._log_message(message, status="received")
-        else:
-            from kestrel_sovereign.execution_custody import bind_execution_custody
+        dispatcher = getattr(self.agent, "dispatcher", None)
+        if not email_cursor and binding is not None and dispatcher is not None:
+            source_id, prior_ids = email_cursor_event_ids(message.agent_id, binding, message.id)
+            if await dispatcher.get_legacy_email_settlement_event_id(source_id) is not None:
+                return InboundAdmission(InboundAdmissionDisposition.LEGACY_ROUTED)
+            receipt = await dispatcher.get_email_delivery_for_source_events((source_id, *prior_ids))
+            if receipt is not None:
+                if receipt.status == ABANDONED:
+                    return InboundAdmission(InboundAdmissionDisposition.ABANDONED)
+                # An earlier NORMAL delivery owns the notice across the switch.
+                # The unnegotiated producer has no receipt callback.
+                return InboundAdmission(InboundAdmissionDisposition.LEGACY_ROUTED)
+        source_event_id = message.id
+        history_message = message
+        if email_cursor:
+            source_event_id, prior_email_ids = email_cursor_event_ids(
+                message.agent_id, binding, message.id,
+            )
+            history_message = replace(message, id=source_event_id)
+        elif isinstance(message.id, str) and message.id.strip().startswith(EMAIL_CURSOR_EVENT_PREFIX):
+            # Only Core can issue IDs in this namespace. Legacy producers
+            # must never be able to target an email binding's receipt.
+            return InboundAdmission(InboundAdmissionDisposition.REJECTED)
 
-            # Logging and event admission are separate original commits; each
-            # must serialize against revocation, without leaking a finite
-            # constraint into the resident cognition that follows.
-            with bind_execution_custody(admission_fence):
-                await self._log_message(message, status="received")
+        async def log_received(history_message: ChannelMessage) -> None:
+            if admission_fence is None:
+                await self._log_message(history_message, status="received")
+            else:
+                from kestrel_sovereign.execution_custody import bind_execution_custody
+
+                # Apply the active ingress fence to the history commit too.
+                with bind_execution_custody(admission_fence):
+                    await self._log_message(history_message, status="received")
+
+        if not email_cursor:
+            if message.channel_type == "email":
+                gate = _resolve_durable_persistence_gate(self.agent)
+                async with optional_durable_persistence_gate(gate):
+                    await log_received(history_message)
+            else:
+                await log_received(history_message)
 
         durable_admission = False
         durable_cognition_attempted = False
-        dispatcher = getattr(self.agent, "dispatcher", None)
         if self._durable_cognition_registration_failed and cursor_owning:
             # A dispatcher that rejected the durable consumer contract is not
             # an older compatibility host. Falling back to ordinary enqueue
@@ -1138,8 +1225,10 @@ class ChannelFeature(Feature):
                     target_agent=getattr(self.agent, "did", self._agent_id),
                     durable_cognition=cursor_owning,
                 )
+                if email_cursor:
+                    signal.dedupe_key = source_event_id
                 # Provider retries reuse the channel message ID. Only the
-                # negotiated cursor-owning Telegram path gets a dedicated
+                # negotiated cursor-owning path gets a dedicated
                 # durable cognition delivery; ordinary channels retain their
                 # historical signal/router behavior.
                 enqueue_durable_cognition = getattr(
@@ -1153,24 +1242,29 @@ class ChannelFeature(Feature):
                     durable_cognition_attempted = True
                     handle = await enqueue_durable_cognition(
                         signal,
-                        source_event_id=message.id,
+                        source_event_id=source_event_id,
                         consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+                        **({
+                            "legacy_email_event_id": message.id,
+                            "legacy_email_mailbox": binding[1],
+                            "prior_email_event_ids": prior_email_ids,
+                        } if email_cursor else {}),
                         **({"admission_fence": admission_fence} if admission_fence is not None else {}),
                     )
                 elif cursor_owning:
-                    # Telegram polling owns a provider cursor. It has an
-                    # explicit negotiated durable path and must never fall
-                    # through to ordinary queue persistence or legacy routing.
+                    # Cursor owners require durable cognition before the host
+                    # can issue a receipt.
                     logger.error(
-                        "Telegram inbound lacks a verified durable cognition path; "
+                        "Channel %s lacks a verified durable cognition path; "
                         "retaining provider cursor for message id=%s",
-                        message.id,
+                        message.channel_type,
+                        source_event_id,
                     )
                     return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
                 else:
                     # Legacy channels may still enqueue their ordinary signal
                     # for the dispatcher, but they neither create nor wait on
-                    # the Telegram cursor delivery receipt. Their router path
+                    # the cursor delivery receipt. Their router path
                     # remains the compatibility contract.
                     await dispatcher.enqueue_signal(
                         signal, source_event_id=message.id
@@ -1179,16 +1273,66 @@ class ChannelFeature(Feature):
                     wait_for_durable_admission = getattr(
                         handle, "wait_for_durable_admission", None
                     )
+                    requires_terminal = self._persistent_content_hidden()
                     if not callable(wait_for_durable_admission):
                         logger.error(
                             "Channel dispatcher returned no durable-admission receipt "
                             "for message id=%s",
-                            message.id,
+                            source_event_id,
                         )
-                    elif self._persistent_content_hidden():
+                    elif email_cursor:
+                        receipt = await wait_for_durable_admission()
+                        if receipt.disposition is DurableAdmissionDisposition.ABANDONED:
+                            return InboundAdmission(InboundAdmissionDisposition.ABANDONED)
+                        if receipt.disposition is DurableAdmissionDisposition.UNBOUND_LEGACY:
+                            return InboundAdmission(InboundAdmissionDisposition.UNBOUND_LEGACY)
+                        if receipt.disposition is DurableAdmissionDisposition.HELD:
+                            return InboundAdmission(InboundAdmissionDisposition.HELD)
+                        if not receipt.acknowledged or not receipt.event_id:
+                            # Validation and cycle refusal alone are not a
+                            # recorded disposition for an email checkpoint.
+                            return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
+                        gate = _resolve_durable_persistence_gate(self.agent)
+                        async with optional_durable_persistence_gate(gate):
+                            if receipt.disposition is DurableAdmissionDisposition.COMMITTED:
+                                await log_received(history_message)
+                            elif not self._persistent_content_hidden():
+                                retained_history = await self._retained_email_history(
+                                    dispatcher, receipt.event_id, (source_event_id, *prior_email_ids),
+                                )
+                                if retained_history is not None:
+                                    await log_received(retained_history)
+                        if receipt.disposition is DurableAdmissionDisposition.TERMINAL:
+                            return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
+
+                        async def finish_delivery() -> InboundAdmission:
+                            while True:
+                                delivery = await dispatcher.get_email_delivery_for_source_events(
+                                    (source_event_id, *prior_email_ids),
+                                )
+                                if delivery is None or delivery.event_id != receipt.event_id:
+                                    return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
+                                if delivery.status in {"acknowledged", "terminal_ackable"}:
+                                    return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)
+                                if delivery.status == ABANDONED:
+                                    return InboundAdmission(InboundAdmissionDisposition.ABANDONED)
+                                if delivery.status == "failed":
+                                    return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
+                                await asyncio.sleep(0.05)
+
+                        if defer_email_completion:
+                            return InboundAdmission(
+                                InboundAdmissionDisposition.RETRYABLE, finish_delivery,
+                            )
+                        try:
+                            async with asyncio.timeout(EMAIL_SETTLEMENT_TIMEOUT_SECONDS):
+                                return await finish_delivery()
+                        except TimeoutError:
+                            return InboundAdmission(InboundAdmissionDisposition.RETRYABLE)
+                    if callable(wait_for_durable_admission) and requires_terminal:
                         # Privacy-elided durable rows intentionally retain
                         # only a marker plus a process-local handoff.  An
-                        # admission ACK at that point would let Telegram
+                        # admission ACK at that point would let the producer
                         # advance its cursor even though a restart could no
                         # longer recover caller/content.  Keep the provider
                         # cursor until cognition reaches a terminal durable
@@ -1201,9 +1345,9 @@ class ChannelFeature(Feature):
                             delivery_for_event
                         ):
                             logger.error(
-                                "Volatile Telegram cognition has no terminal durable "
+                                "Volatile channel cognition has no terminal durable "
                                 "receipt for message id=%s",
-                                message.id,
+                                source_event_id,
                             )
                         else:
                             terminal_result = await wait_for_terminal()
@@ -1230,9 +1374,9 @@ class ChannelFeature(Feature):
                             event_id = getattr(handle, "signal_id", None)
                             if not isinstance(event_id, str) or not event_id:
                                 logger.error(
-                                    "Volatile Telegram cognition has no durable event ID "
+                                    "Volatile channel cognition has no durable event ID "
                                     "for message id=%s",
-                                    message.id,
+                                    source_event_id,
                                 )
                                 return InboundAdmission(
                                     InboundAdmissionDisposition.RETRYABLE
@@ -1245,25 +1389,21 @@ class ChannelFeature(Feature):
                                 "acknowledged",
                                 "terminal_ackable",
                             }
-                    else:
+                    elif callable(wait_for_durable_admission):
                         receipt = await wait_for_durable_admission()
-                        if (
-                            getattr(receipt, "disposition", None)
-                            is DurableAdmissionDisposition.HELD
-                        ):
-                            return InboundAdmission(
-                                InboundAdmissionDisposition.HELD
-                            )
-                        durable_admission = (
-                            getattr(receipt, "acknowledged", False) is True
-                        )
+                        if getattr(receipt, "disposition", None) is DurableAdmissionDisposition.HELD:
+                            return InboundAdmission(InboundAdmissionDisposition.HELD)
+                        durable_admission = getattr(receipt, "acknowledged", False) is True
             except Exception as error:
                 if is_execution_control_error(error):
                     raise
-                logger.exception(
-                    "Failed to durably admit channel.message signal for message id=%s",
-                    message.id,
-                )
+                if email_cursor:
+                    logger.warning("Could not complete durable email ingress for event %s", source_event_id)
+                else:
+                    logger.exception(
+                        "Failed to durably admit channel.message signal for message id=%s",
+                        source_event_id,
+                    )
 
         if durable_admission:
             return InboundAdmission(InboundAdmissionDisposition.DURABLY_ADMITTED)

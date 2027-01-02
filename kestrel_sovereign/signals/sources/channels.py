@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -30,6 +33,7 @@ DURABLE_COGNITION_MARKER_VALUE = "channel-v1"
 # feature-instance detail: durable redelivery recovery must be able to name
 # this exact consumer without broadening delivery to other subscriptions.
 DURABLE_COGNITION_CONSUMER_ID = "core.channel-cognition-v1"
+EMAIL_CURSOR_EVENT_PREFIX = "core:email-cursor:"
 # A non-cognitive Telegram disposition (malformed transport input or an
 # authenticated care-only acknowledgement) retains its canonical bot/update
 # identity. Its selected delivery is completed as a durable terminal receipt
@@ -131,11 +135,38 @@ def _channel_sanitize(payload: dict) -> dict:
 
 def _channel_redact(payload: dict) -> str:
     channel = payload.get("channel_type", "<missing>")
+    if channel == "email" and payload.get(DURABLE_COGNITION_MARKER) == DURABLE_COGNITION_MARKER_VALUE:
+        # Cursor outcomes may be written by a resident delivery after the
+        # ingress privacy scope has ended. Keep these audits metadata-only.
+        return "channel=email"
     sender = payload.get("sender", "<missing>")
     content = payload.get("content", "") or ""
     if len(content) > 120:
         content = content[:120] + "...(truncated)"
     return f"channel={channel} sender={sender} content={content!r}"
+
+
+def email_cursor_event_ids(
+    agent_id: str, binding: tuple[str, str], raw_key: str,
+) -> tuple[str, tuple[str, ...]]:
+    """Return a stable scoped locator and the prior release's lookup keys.
+
+    The locator is separate from the keyed equality proof for attaching live
+    input. Changing data protection cannot change the identity of a notice.
+    """
+    from kestrel_sovereign.security.encryption import MasterKeyNotConfiguredError, get_agent_key
+
+    envelope = json.dumps((agent_id, binding, raw_key), separators=(",", ":")).encode()
+    current = EMAIL_CURSOR_EVENT_PREFIX + "v2:"
+    previous = EMAIL_CURSOR_EVENT_PREFIX + "v1:"
+    source_id = current + hashlib.sha256(current.encode() + envelope).hexdigest()
+    material = previous.encode() + envelope
+    old_keyless = previous + hashlib.sha256(material).hexdigest()
+    try:
+        key = get_agent_key(agent_id, "conversations")
+    except MasterKeyNotConfiguredError:
+        return source_id, (old_keyless,)
+    return source_id, (old_keyless, previous + hmac.new(key, material, hashlib.sha256).hexdigest())
 
 
 def build_channel_message_registration() -> SourceRegistration:
@@ -185,10 +216,8 @@ def build_signal_for_channel_message(
 ) -> Signal:
     """Build one normalized channel signal.
 
-    The durable-cognition marker is a negotiated cursor protocol capability,
-    not a property of the generic ``channel.message`` source.  Adding it to
-    Slack/WhatsApp/etc. would materialize a Telegram-owned delivery for an
-    event whose producer cannot retain or acknowledge a cursor.
+    The durable-cognition marker selects the delivery that backs the receipt
+    for a producer with a negotiated cursor acknowledgement contract.
 
     ``session_id`` is explicit host-owned correlation, never inferred from
     message metadata. It does not promote visibility or source trust. A host

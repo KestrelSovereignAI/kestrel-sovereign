@@ -37,7 +37,7 @@ from kestrel_sdk.signals import (
     Status,
 )
 
-from kestrel_sovereign.kestrel_agent import KestrelAgent
+from kestrel_sovereign.kestrel_agent import KestrelAgent, PrivacyTransitionResult
 from tests.unit.test_non_streaming_turn_privacy_span import _turn_agent
 from kestrel_sovereign.signals import (
     OrderedLockManager,
@@ -555,9 +555,10 @@ async def test_a_transition_inside_the_dispatch_cannot_reach_the_turn(
 
     agent._process_input_traced_locked = traced
 
-    async def apply(_mode):
+    async def apply(mode):
+        agent._privacy_mode = mode
         flipped.set()
-        return object()
+        return PrivacyTransitionResult("Privacy mode updated", allows_cloud_llm=False, applied=True)
 
     agent._set_privacy_mode_with_effects_locked = apply
 

@@ -145,6 +145,7 @@ from kestrel_sovereign.signals.constitution_metrics import (
 from kestrel_sovereign.signals.correlation import durable_correlation_values
 from kestrel_sovereign.signals.delivery import detached_from_enclosing_turn
 from kestrel_sovereign.signals.durable import (
+    ABANDONED,
     ACKNOWLEDGED,
     EXPIRED_INITIAL_HANDOFF_ERROR,
     FAILED,
@@ -154,6 +155,7 @@ from kestrel_sovereign.signals.durable import (
     TERMINAL_ACKABLE,
     DurableConsumerRegistration,
     DurableDelivery,
+    DurableDeliveryReceipt,
     DurableIngressAttestation,
     DurableSignalStore,
     DurableSourceBoundary,
@@ -177,7 +179,11 @@ from kestrel_sovereign.signals.sources.channels import (
     channel_payload_verified_sender,
     channel_prompt_payload,
 )
-from kestrel_sovereign.signals.store import SignalLogStore
+from kestrel_sovereign.signals.store import (
+    CONTROL_COMMIT_OUTCOME_ERROR,
+    SignalLogStore,
+    persisted_signal_error,
+)
 from kestrel_sovereign.storage.db.write_audit import (
     capture_write_queries,
     requested_handler_write_audit_callback,
@@ -257,6 +263,8 @@ class DurableAdmissionDisposition(str, Enum):
     # so an external cursor still stays put; but re-admitting the same source
     # event cannot change it, so it must not read as a retryable NOT_ADMITTED.
     DELIVERY_FAILED = "delivery_failed"
+    ABANDONED = "abandoned"
+    UNBOUND_LEGACY = "unbound_legacy"
     NOT_ADMITTED = "not_admitted"
 
 
@@ -269,6 +277,8 @@ class DurableAdmissionResult:
     # Core's finite dispatch has transferred the selected lease and every
     # remaining writer to the original resident runtime before publication.
     resident_owned: bool = False
+    # The retained event that actually owns the delivery, when proved.
+    event_id: str | None = None
 
     @property
     def acknowledged(self) -> bool:
@@ -983,6 +993,9 @@ class SignalDispatcher:
         # still-live task between its claim and final Hold snapshot. Values are
         # exact task owners; completed tasks are pruned before repair.
         self._pending_cognition_admissions: dict[str, asyncio.Task[Any]] = {}
+        self._uncommitted_legacy_email: set[asyncio.Future[DurableAdmissionResult]] = set()
+        self._legacy_email_drained = asyncio.Event()
+        self._legacy_email_drained.set()
         self._pending_cognition_admission_lock = asyncio.Lock()
         # A process may be asked to unload while a cognition turn keeps
         # suppressing cancellation.  Ordinary shutdown stays bounded, but its
@@ -1286,6 +1299,9 @@ class SignalDispatcher:
         _durable_delivery_consumer_id: Optional[str] = None,
         _durable_terminal_consumer_id: Optional[str] = None,
         _durable_admission_fence: Any = None,
+        _legacy_email_event_id: str | None = None,
+        _legacy_email_mailbox: str | None = None,
+        _prior_email_event_ids: tuple[str, ...] = (),
         _journal_completion=None,
         _private_input: Callable | None = None,
     ) -> SignalResult:
@@ -1353,6 +1369,10 @@ class SignalDispatcher:
             error = staged.exception()
             if error is None:
                 receipt = staged.result()
+                if receipt.disposition in {
+                    DurableAdmissionDisposition.COMMITTED, DurableAdmissionDisposition.DUPLICATE,
+                }:
+                    self._finish_legacy_email_commit(_durable_admission)
                 if receipt.resident_owned and not _durable_admission.done():
                     _durable_admission.set_result(receipt)
 
@@ -1381,6 +1401,9 @@ class SignalDispatcher:
                     durable_delivery_consumer_id=_durable_delivery_consumer_id,
                     durable_terminal_consumer_id=_durable_terminal_consumer_id,
                     durable_admission_fence=_durable_admission_fence,
+                    legacy_email_event_id=_legacy_email_event_id,
+                    legacy_email_mailbox=_legacy_email_mailbox,
+                    prior_email_event_ids=_prior_email_event_ids,
                     original_outcome_acceptance=original_acceptance,
                     registration=registration,
                     private_input=_private_input,
@@ -1499,21 +1522,47 @@ class SignalDispatcher:
         an agent-owned background task; exceptions are logged not swallowed,
         and the task is cancellable via the agent's shutdown path."""
         self._require_standalone_native_outcome_entry()
+        legacy_email = (
+            signal.source == "channel.message"
+            and type(signal.payload) is dict
+            and signal.payload.get("channel_type") == "email"
+        )
         durable_admission: asyncio.Future[DurableAdmissionResult] = (
             asyncio.get_running_loop().create_future()
         )
-        coro = self.dispatch_signal(
-            signal,
-            source_event_id=source_event_id,
-            _durable_admission=durable_admission,
-        )
-        options = {"admission": admission} if admission is not None else {}
-        # The dispatch is its own unit of work, never a join obligation of
-        # the turn that enqueued it (#4023).
-        with detached_from_enclosing_turn():
-            task = self._agent._track_background_task(
-                coro, name=f"signal_dispatch:{signal.source}:{signal.id}", **options,
+        gate = _resolve_durable_persistence_gate(self._agent) if legacy_email else None
+        async with optional_durable_persistence_gate(gate):
+            coro = self.dispatch_signal(
+                signal,
+                source_event_id=source_event_id,
+                _durable_admission=durable_admission,
             )
+            if legacy_email:
+                from kestrel_sovereign._async_ownership import OwnedTaskAdmission
+
+                if admission is None:
+                    admission = OwnedTaskAdmission()
+                self._uncommitted_legacy_email.add(durable_admission)
+                self._legacy_email_drained.clear()
+            options = {"admission": admission} if admission is not None else {}
+            task = None
+            try:
+                # The dispatch is its own unit of work, never a join obligation of
+                # the turn that enqueued it (#4023).
+                with detached_from_enclosing_turn():
+                    task = self._agent._track_background_task(
+                        coro, name=f"signal_dispatch:{signal.source}:{signal.id}", **options,
+                    )
+            finally:
+                if legacy_email:
+                    accepted_task = task if task is not None else admission.task
+                    if accepted_task is None:
+                        self._finish_legacy_email_commit(durable_admission)
+                    else:
+                        # Covers refusals and cancellation before dispatch enters.
+                        accepted_task.add_done_callback(
+                            lambda _: self._finish_legacy_email_commit(durable_admission)
+                        )
         return SignalDispatchHandle(
             signal_id=signal.id,
             task=task,
@@ -1527,6 +1576,9 @@ class SignalDispatcher:
         source_event_id: Optional[str],
         consumer_id: str,
         admission_fence: Any = None,
+        legacy_email_event_id: str | None = None,
+        legacy_email_mailbox: str | None = None,
+        prior_email_event_ids: tuple[str, ...] = (),
     ) -> SignalDispatchHandle:
         """Enqueue cursor-owning cognition behind one durable delivery lease.
 
@@ -1548,6 +1600,9 @@ class SignalDispatcher:
             _durable_admission=durable_admission,
             _durable_delivery_consumer_id=consumer_id,
             _durable_admission_fence=admission_fence,
+            _legacy_email_event_id=legacy_email_event_id,
+            _legacy_email_mailbox=legacy_email_mailbox,
+            _prior_email_event_ids=prior_email_event_ids,
             _journal_completion=journal_completion,
         )
         released = False
@@ -2573,6 +2628,100 @@ class SignalDispatcher:
         if owner_task is None:
             raise RuntimeError("Durable cognition admission requires an asyncio task")
         self._pending_cognition_admissions[delivery.delivery_id] = owner_task
+
+    def _finish_legacy_email_commit(self, admission: asyncio.Future[DurableAdmissionResult]) -> None:
+        if admission in self._uncommitted_legacy_email:
+            self._uncommitted_legacy_email.remove(admission)
+            if not self._uncommitted_legacy_email:
+                self._legacy_email_drained.set()
+
+    async def wait_for_legacy_email_commits(self, *, timeout: float) -> bool:
+        """Wait for a chance to switch, then have the caller recheck at launch."""
+        try:
+            async with asyncio.timeout(timeout):
+                while self._uncommitted_legacy_email:
+                    await self._legacy_email_drained.wait()
+        except TimeoutError:
+            return False
+        return True
+
+    async def email_routing_change_blocked(self, *, cursor: bool | None = None) -> bool:
+        """Check incompatible email work with ingress fenced by the caller.
+
+        A privacy transition can affect both routes and checks both sides.
+        A child launch checks the work incompatible with its proposed route.
+        """
+        if cursor is not False and self._uncommitted_legacy_email:
+            return True
+        return cursor is not True and await self.has_unsettled_email_deliveries()
+
+    async def has_unsettled_email_deliveries(self) -> bool:
+        async with self._admit_durable_operation():
+            await self.initialize_durable_delivery()
+            return await self._durable_store.has_unsettled_email_deliveries(
+                agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+            )
+
+    async def abandon_failed_email_delivery(self, event_id: str) -> bool:
+        async with self._admit_durable_operation():
+            await self.initialize_durable_delivery()
+            async with optional_durable_persistence_gate(_resolve_durable_persistence_gate(self._agent)):
+                return await self._durable_store.abandon_failed_email_delivery(
+                    agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID, event_id=event_id,
+                )
+
+    async def email_delivery_disposition_summary(
+        self, *, include_references: bool = False, diagnostic_event_id: str | None = None,
+    ) -> dict[str, Any]:
+        async with self._admit_durable_operation():
+            if not self._durable_initialized:
+                return {}
+            return await self._durable_store.email_delivery_disposition_summary(
+                agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+                include_references=include_references, diagnostic_event_id=diagnostic_event_id,
+            )
+
+    async def get_legacy_email_settlement_event_id(self, scoped_key: str) -> str | None:
+        async with self._admit_durable_operation():
+            await self.initialize_durable_delivery()
+            return await self._durable_store.get_legacy_email_settlement_event_id(
+                agent_id=self._agent.did, scoped_key=scoped_key,
+            )
+
+    async def list_unverified_legacy_email_settlements(self) -> list[dict[str, str]]:
+        async with self._admit_durable_operation():
+            if not self._durable_initialized:
+                return []
+            return await self._durable_store.list_unverified_legacy_email_settlements(
+                agent_id=self._agent.did,
+            )
+
+    async def count_unverified_legacy_email_settlements(self) -> int:
+        async with self._admit_durable_operation():
+            if not self._durable_initialized:
+                return 0
+            return await self._durable_store.count_unverified_legacy_email_settlements(
+                agent_id=self._agent.did,
+            )
+
+    async def get_email_delivery_for_source_events(
+        self, source_event_ids: tuple[str | None, ...],
+    ) -> DurableDeliveryReceipt | None:
+        """Read a scoped email receipt without loading its original envelope."""
+        async with self._admit_durable_operation():
+            await self.initialize_durable_delivery()
+            for source_event_id in source_event_ids:
+                if source_event_id is None:
+                    continue
+                receipt = await self._durable_store.get_delivery_receipt_for_source_event(
+                    agent_id=self._agent.did, consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+                    source="channel.message", source_event_id=source_event_id,
+                )
+                if receipt is not None:
+                    if receipt.dedupe_key != source_event_id:
+                        raise ValueError("Stored email event does not prove the producer scope")
+                    return receipt
+            return None
 
     async def get_durable_delivery_for_event(
         self, *, consumer_id: str, event_id: str
@@ -4720,6 +4869,45 @@ class SignalDispatcher:
         legacy_payload.pop(DURABLE_COGNITION_MARKER)
         return replace(signal, payload=legacy_payload)
 
+    def _resolve_legacy_email(
+        self, signal, start, durable_admission, event_id, *, settled: bool = False,
+    ):
+        if settled:
+            if durable_admission is not None and not durable_admission.done():
+                durable_admission.set_result(DurableAdmissionResult(
+                    DurableAdmissionDisposition.TERMINAL, signal.id, event_id=event_id,
+                ))
+            return self._failure_result(
+                signal, start, status=Status.COALESCED,
+                error="Legacy email receipt recorded without admission",
+            )
+        reason = "Legacy channel notice has no verified producer binding"
+        logger.warning("%s; cursor remains pending (event=%s)", reason, event_id)
+        if durable_admission is not None and not durable_admission.done():
+            durable_admission.set_result(
+                DurableAdmissionResult(DurableAdmissionDisposition.UNBOUND_LEGACY, signal.id)
+            )
+        return self._failure_result(signal, start, error=reason)
+
+    def _email_replay_result(self, signal, start, receipt: DurableDeliveryReceipt, admission):
+        """Resolve a replay from the stored delivery without routing input."""
+        if receipt.status == ABANDONED:
+            disposition = DurableAdmissionDisposition.ABANDONED
+            reason = "Email delivery explicitly abandoned"
+        elif receipt.status in {ACKNOWLEDGED, TERMINAL_ACKABLE}:
+            disposition = DurableAdmissionDisposition.TERMINAL
+            reason = "Email delivery already settled"
+        else:
+            disposition = DurableAdmissionDisposition.DUPLICATE
+            reason = "Email delivery still pending"
+        if admission is not None and not admission.done():
+            admission.set_result(DurableAdmissionResult(
+                disposition, signal.id, event_id=receipt.event_id,
+            ))
+        return self._failure_result(
+            signal, start, status=Status.COALESCED, error=reason,
+        )
+
     # ------------------------------------------------------------------
     # Pipeline
     # ------------------------------------------------------------------
@@ -4734,6 +4922,9 @@ class SignalDispatcher:
         durable_delivery_consumer_id: Optional[str] = None,
         durable_terminal_consumer_id: Optional[str] = None,
         durable_admission_fence: Any = None,
+        legacy_email_event_id: str | None = None,
+        legacy_email_mailbox: str | None = None,
+        prior_email_event_ids: tuple[str, ...] = (),
         original_outcome_acceptance: Any = None,
         _journal_completion=None,
         registration: SourceRegistration | None,
@@ -4828,6 +5019,20 @@ class SignalDispatcher:
         # observe it.  Thus a process loss after this point is replayable.
         try:
             await self.initialize_durable_delivery()
+            if legacy_email_event_id is not None:
+                if source_event_id is not None:
+                    settlement_event_id = await self.get_legacy_email_settlement_event_id(source_event_id)
+                    if settlement_event_id is not None:
+                        return self._resolve_legacy_email(
+                            signal, start, durable_admission, settlement_event_id, settled=True,
+                        )
+                existing = await self.get_email_delivery_for_source_events(
+                    (source_event_id, *prior_email_event_ids)
+                )
+                if existing is not None:
+                    return self._email_replay_result(
+                        signal, start, existing, durable_admission
+                    )
             # A transition and a durable write must not interleave.
             # Otherwise a NORMAL projection can be computed, the mode can
             # change to EPHEMERAL while persistence is blocked, and the stale
@@ -4842,6 +5047,13 @@ class SignalDispatcher:
             async with optional_durable_persistence_gate(
                 _resolve_durable_persistence_gate(self._agent)
             ):
+                if legacy_email_event_id is not None:
+                    from kestrel_sovereign.features.storage_access import email_cursor_privacy_enabled
+
+                    if not email_cursor_privacy_enabled(self._agent):
+                        return self._failure_result(
+                            signal, start, error="Email cursor admission requires NORMAL privacy",
+                        )
                 # Normalize the opaque caller once before either the protected
                 # normal-row representation or an elided row's keyed MAC sees
                 # it. This makes caller identity stable across retries and
@@ -4986,6 +5198,11 @@ class SignalDispatcher:
                 }
                 if durable_admission_fence is not None:
                     persistence_kwargs["admission_fence"] = durable_admission_fence
+                if legacy_email_event_id is not None:
+                    persistence_kwargs["require_matching_dedupe_key"] = True
+                    persistence_kwargs["prior_email_event_ids"] = prior_email_event_ids
+                    persistence_kwargs["unbound_legacy_email"] = legacy_email_event_id
+                    persistence_kwargs["legacy_email_mailbox"] = legacy_email_mailbox
                 if durable_projection.payload_elided:
                     # Keep a local initial claimant outside the store's
                     # uncommitted-transaction window. The synchronous
@@ -5097,6 +5314,11 @@ class SignalDispatcher:
                 error=f"Durable signal persistence failed: {type(exc).__name__}: {exc}",
                 registration=registration,
             )
+        if persisted.unbound_legacy or persisted.legacy_email_settled:
+            return self._resolve_legacy_email(
+                signal, start, durable_admission, persisted.event_id,
+                settled=persisted.legacy_email_settled,
+            )
         if (
             durable_admission is not None
             and durable_delivery_consumer_id is None
@@ -5124,6 +5346,14 @@ class SignalDispatcher:
         use_verified_live_signal = False
         verified_terminal_retry = False
         if not persisted.created:
+            if legacy_email_event_id is not None:
+                existing = await self.get_email_delivery_for_source_events(
+                    (source_event_id, *prior_email_event_ids),
+                )
+                if existing is not None and existing.event_id == persisted.event_id:
+                    return self._email_replay_result(
+                        signal, start, existing, durable_admission
+                    )
             recorded_binding = await self._durable_store.get_event_integrity(
                 agent_id=self._agent.did, event_id=persisted.event_id
             )
@@ -5185,7 +5415,8 @@ class SignalDispatcher:
             legacy_signal = self._legacy_channel_cognition_signal(
                 signal, consumer_id=durable_delivery_consumer_id or ""
             )
-            if legacy_signal is not None and source_event_id is not None and not verified_terminal_retry:
+            if (legacy_signal is not None and source_event_id is not None
+                    and legacy_email_event_id is None and not verified_terminal_retry):
                 try:
                     upgraded_legacy_delivery = await self._durable_store.upgrade_legacy_delivery_for_redelivery(
                         agent_id=self._agent.did,
@@ -5477,6 +5708,7 @@ class SignalDispatcher:
                                 else DurableAdmissionDisposition.TERMINAL
                             ),
                             signal.id,
+                            event_id=persisted_event_id,
                         )
                     )
                 return self._fail(
@@ -5517,6 +5749,7 @@ class SignalDispatcher:
                         DurableAdmissionResult(
                             DurableAdmissionDisposition.DUPLICATE,
                             signal.id,
+                            event_id=persisted_event_id,
                         )
                     )
                 return self._fail(
@@ -5670,6 +5903,7 @@ class SignalDispatcher:
                     ),
                     signal.id,
                     resident_owned=resident is not None,
+                    event_id=persisted_event_id,
                 )
             )
 
@@ -6219,9 +6453,12 @@ class SignalDispatcher:
         except asyncio.CancelledError as error:
             if routing_task is None and routing_admission.task is not None:
                 from kestrel_sovereign._async_ownership import await_owned_task
-                routing_task = routing_admission.task
-                outcome = await await_owned_task(routing_task)
+                outcome = await await_owned_task(routing_admission.task)
                 error = execution_observation_error(error, outcome.error, outcome.cancellation)
+                # Publication failed and the original task has finished.
+                # Let the enclosing claim owner settle its lease before
+                # propagating cancellation.
+                raise execution_observation_error(lease_loss_error, error)
             error = execution_observation_error(lease_loss_error, error)
             if is_tool_execution_terminal_error(error):
                 error = await self._settle_cognition_control(delivery, error, routing_task)
@@ -6452,12 +6689,13 @@ class SignalDispatcher:
             await self._terminalize_failed_cognition(delivery, result._original_error)
             return False
         terminal = self._cognition_result_is_terminal(result)
+        delivery_error = result.error or f"Cognition delivery returned {result.status.value}"
         try:
             released = await self.nack_durable_delivery(
                 consumer_id=consumer_id,
                 delivery_id=delivery.delivery_id,
                 lease_token=delivery.lease_token or "",
-                error=result.error or f"Cognition delivery returned {result.status.value}",
+                error=delivery_error,
                 retry_delay=retry_delay,
                 terminal=terminal,
                 terminal_ackable=terminal and not reconciliation,
@@ -6473,7 +6711,7 @@ class SignalDispatcher:
                     consumer_id=consumer_id,
                     delivery_id=delivery.delivery_id,
                     lease_token=delivery.lease_token or "",
-                    error=result.error or f"Cognition delivery returned {result.status.value}",
+                    error=delivery_error,
                     terminal=terminal,
                     terminal_ackable=terminal and not reconciliation,
                 )
@@ -6835,6 +7073,14 @@ class SignalDispatcher:
         detail = (f"{failure.code}: {failure.message}" if failure is not None
             and failure.reconciliation_required else f"{type(error).__name__}: {error}")
         reason = f"execution_control_unresolved: {detail}"[:500]
+        if delivery.event.source == "channel.message":
+            if execution_commit_outcome(error) is not None:
+                reason = CONTROL_COMMIT_OUTCOME_ERROR
+            elif failure is not None and failure.reconciliation_required:
+                reason = f"execution_control_unresolved: {failure.code}"
+        reason = persisted_signal_error(
+            delivery.event.source, reason, outcome="execution_control_unresolved",
+        )
         backend = self._durable_store.backend
         if backend.backend_type == "postgres":
             # Ordinary admission is deliberately still denied. Only the fixed
@@ -7468,12 +7714,16 @@ class SignalDispatcher:
             # here so the per-dispatch forensic trail (constitution
             # hash, bundle hash, MISSING canary stamp) lands in
             # signal_log even for LLM/API failure cases.
-            logger.exception(
-                "COGNITION dispatch raised for signal %s "
-                "(source=%s) — preserving audit on _fail",
-                signal.id,
-                signal.source,
-            )
+            channel_input = signal.source == "channel.message"
+            if channel_input:
+                logger.warning("Channel cognition raised for signal %s", signal.id)
+            else:
+                logger.exception(
+                    "COGNITION dispatch raised for signal %s "
+                    "(source=%s) — preserving audit on _fail",
+                    signal.id,
+                    signal.source,
+                )
             declined = advised_wait_exceeding_budget(e)
             if declined is not None:
                 self._record_declined_wait(signal.id, declined.retry_at)

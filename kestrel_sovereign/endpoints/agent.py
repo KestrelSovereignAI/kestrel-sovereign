@@ -56,6 +56,7 @@ from kestrel_sovereign.endpoints.agent_helpers import (
     prime_durable_stop_fence,
     reject_reserved_session_id,
     request_invocation_provenance,
+    require_sovereign_host_lifecycle,
     resolve_request_invocation_id,
     self_fenced_invocation_http_error,
     validate_request_invocation_id,
@@ -1829,6 +1830,10 @@ async def set_privacy_mode(request: Request):
     #867 for the wipe that prompted this gate).  On a live agent the rail
     therefore requires the ``X-Kestrel-Allow-Destructive`` header so a
     stray script can't change a live agent's privacy contract by accident.
+
+    An agent-scoped Sovereign can explicitly abandon one failed cursor email
+    using ``abandon_failed_email_event`` with its event reference. The durable
+    abandonment precedes the privacy request, which may need its own confirmation.
     """
     try:
         from kestrel_sovereign.privacy import PrivacyMode, privacy_mode_to_config
@@ -1846,6 +1851,23 @@ async def set_privacy_mode(request: Request):
             )
 
         agent = get_agent(request)
+        abandonment = {}
+        if "abandon_failed_email_event" in data:
+            require_sovereign_host_lifecycle(request)
+            if (
+                getattr(request.app.state, "agent_manager", None) is not None
+                and getattr(request.state, "agent", None) is not agent
+            ):
+                raise HTTPException(status_code=403, detail="Agent scope is required for email abandonment.")
+            event_id = data["abandon_failed_email_event"]
+            if type(event_id) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", event_id) is None:
+                raise HTTPException(status_code=400, detail="A valid email event reference is required.")
+            from kestrel_sovereign.signals.dispatcher import SignalDispatcher
+
+            dispatcher = getattr(agent, "dispatcher", None)
+            if not isinstance(dispatcher, SignalDispatcher) or not await dispatcher.abandon_failed_email_delivery(event_id):
+                raise HTTPException(status_code=404, detail="No failed cursor email matches that event on this agent.")
+            abandonment["abandoned_email_event"] = event_id
         transition = None
         if getattr(type(agent), "set_privacy_mode_with_effects", None):
             transition = await agent.set_privacy_mode_with_effects(new_mode)
@@ -1863,10 +1885,14 @@ async def set_privacy_mode(request: Request):
                 "pending_mode": transition.pending_mode,
                 "mode": agent.privacy_mode.value,
                 "message": transition.message,
+                **abandonment,
             }
 
         if getattr(transition, "retryable_conflict", False):
-            raise _privacy_transition_conflict(transition.message)
+            message = transition.message
+            if abandonment:
+                message = f"Email abandonment recorded. {message}"
+            raise _privacy_transition_conflict(message)
 
         # The transition was REFUSED: an EPHEMERAL exit whose required no-trace
         # purge sweep failed (#2673), or a mode that could not be recorded
@@ -1880,6 +1906,7 @@ async def set_privacy_mode(request: Request):
                 "persistence_failed": getattr(transition, "persistence_failed", False),
                 "mode": agent.privacy_mode.value,
                 "message": transition.message,
+                **abandonment,
             }
 
         # Model and voice side effects are the agent's: it forces a local
@@ -1889,8 +1916,9 @@ async def set_privacy_mode(request: Request):
         model_switched = getattr(transition, "model_switched", None)
         voice_switched = getattr(transition, "voice_switched", None)
         biometric_warning = getattr(transition, "biometric_warning", None)
+        email_restart_failures = getattr(transition, "email_restart_failures", ())
 
-        return {
+        response = {
             "success": True,
             "mode": new_mode.value,
             "message": f"Privacy mode set to {new_mode.value}",
@@ -1898,7 +1926,12 @@ async def set_privacy_mode(request: Request):
             "model_switched": model_switched,
             "voice_switched": voice_switched,
             "biometric_warning": biometric_warning,
+            **abandonment,
         }
+        if email_restart_failures:
+            response["email_restart_failures"] = list(email_restart_failures)
+            response["message"] = transition.message
+        return response
     except HTTPException:
         raise
     except PrivacyViolationError:
@@ -1934,16 +1967,21 @@ async def confirm_privacy_mode(request: Request):
         # for a staged result — so a stale/double-click confirm reports success
         # False instead of masquerading as an applied transition.
         applied = getattr(result, "applied", False)
-        return {
+        mode = getattr(result, "mode", None) or agent.privacy_mode
+        response = {
             "success": applied,
             "applied": applied,
-            "mode": agent.privacy_mode.value,
+            "mode": mode.value,
             "message": result.message,
             "allows_cloud_llm": result.allows_cloud_llm,
             "model_switched": result.model_switched,
             "voice_switched": result.voice_switched,
             "biometric_warning": result.biometric_warning,
         }
+        email_restart_failures = getattr(result, "email_restart_failures", ())
+        if email_restart_failures:
+            response["email_restart_failures"] = list(email_restart_failures)
+        return response
     except HTTPException:
         raise
     except PrivacyViolationError:

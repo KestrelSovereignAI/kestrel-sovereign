@@ -662,6 +662,19 @@ unique on `(agent_id, source, source_event_id)`.  A repeat returns a
 `COALESCED` result, does not route the signal again, and creates no second
 delivery.  `channel.message` passes its `ChannelMessage.id` this way.
 
+An email cursor replay can also use a migration receipt for an unbound email
+event captured in the upgrade snapshot. Core matches the legacy email identity
+without comparing its payload. In NORMAL, Core stores a producer-scoped
+settlement and returns a receipt without running cognition. An `ok` outcome
+for the original event, target agent and source verifies the settlement. A
+missing outcome or any other status leaves it unverified. The signal audit
+health check reports the mailbox and legacy event reference so operators can
+check the inbox for a missed notice. New unbound events do not qualify.
+Settlements survive expiry of the original event and its outcome so a lost
+receipt cannot cause a second turn. Remove the migration path under
+[#4893](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4893)
+once no pre-upgrade events can remain.
+
 The delivery guarantee is **at least once**.  Claim is an atomic conditional
 lease transition and returns an unguessable `lease_token`; only that live
 token can ack or nack.  A crash after a side effect but before ack causes a

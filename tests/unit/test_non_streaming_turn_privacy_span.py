@@ -40,7 +40,7 @@ from unittest.mock import AsyncMock
 import pytest
 from kestrel_sdk.signals import ResourceLock
 
-from kestrel_sovereign.kestrel_agent import KestrelAgent, _BootstrapReply
+from kestrel_sovereign.kestrel_agent import KestrelAgent, PrivacyTransitionResult, _BootstrapReply
 from kestrel_sovereign.privacy import PrivacyMode
 from kestrel_sovereign.storage.privacy_wrapper import optional_transition_lock
 
@@ -210,9 +210,10 @@ async def test_privacy_transition_waits_for_an_in_flight_non_streaming_turn(nati
     may_finish = asyncio.Event()
     applied = asyncio.Event()
 
-    async def apply(_mode):
+    async def apply(mode):
+        agent._privacy_mode = mode
         applied.set()
-        return object()
+        return PrivacyTransitionResult("Privacy mode updated", allows_cloud_llm=False, applied=True)
 
     agent._set_privacy_mode_with_effects_locked = apply
 
@@ -264,9 +265,10 @@ async def test_streamed_turn_signal_turn_and_transition_do_not_deadlock(native_t
         order.append("streamed-turn")
         yield "chunk"
 
-    async def apply(_mode):
+    async def apply(mode):
+        agent._privacy_mode = mode
         order.append("transition")
-        return object()
+        return PrivacyTransitionResult("Privacy mode updated", allows_cloud_llm=False, applied=True)
 
     agent._process_input_traced_locked = traced
     agent._process_input_streaming_traced_locked = streamed

@@ -529,6 +529,17 @@ The service can include a `channel` object in the initialize response's
 | `status_tool` | Optional service status tool name. |
 | `link_tool` | Optional pairing tool name. Defaults to `<channel_type>_link`. |
 
+An isolated email distribution can declare `channel-inbound-acknowledgement-v1`
+in the `kestrel.host_runtime_capabilities` entry point group. In NORMAL privacy
+mode, Core offers that capability in `_kestrel_host_runtime_capabilities` and
+requires the initialize response to advertise both `email-inbound-ack` and
+`email-inbound-retry`. Each cursor notice supplies both completion descriptors
+with the same dedupe key and, if present, the same attempt token. An
+`acknowledged` completion releases the checkpoint. A `retrying` completion
+keeps the checkpoint pending. Core starts the legacy configuration if either
+handler is missing. Outside NORMAL, Core withholds the offer and uses ordinary
+signal routing. Legacy notifications can be missed during a restart.
+
 A receive-only channel appears in `channels_list` and processes inbound
 notifications normally. A send attempt returns a `receive-only channel` error
 without invoking a service tool. Core warns and skips registration when

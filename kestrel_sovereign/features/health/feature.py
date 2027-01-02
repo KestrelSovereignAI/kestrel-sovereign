@@ -403,6 +403,7 @@ class HealthFeature(Feature):
 
         if not history:
             history = list(reversed(self._in_memory_history[-limit:]))
+        history = [health_checks.without_email_delivery_references(entry) for entry in history]
 
         trend = "unknown"
         if len(history) >= 2:
@@ -685,6 +686,8 @@ class HealthFeature(Feature):
         """Return static status info about the feature (no LLM, no IO)."""
         uptime_seconds = time.monotonic() - self._start_time
         last = self._in_memory_history[-1] if self._in_memory_history else None
+        if last is not None:
+            last = health_checks.without_email_delivery_references(last)
         return {
             "enabled": True,
             "running": self._running,
