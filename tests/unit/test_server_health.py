@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 
@@ -2158,6 +2158,142 @@ def test_oauth_session_can_access_detailed_health():
     assert response.status_code == 200
     assert response.json()["status"] == "degraded"
     assert "operator-only backend diagnostic" in response.text
+
+
+@pytest.fixture
+def settlement_health_app(monkeypatch):
+    from kestrel_sovereign import server, verified_senders
+    from kestrel_sovereign.endpoints import auth_oauth
+    from kestrel_sovereign.features.health.checks import check_signal_audit_log
+    from kestrel_sovereign.security.sovereign_key import api_key_fingerprint
+
+    monkeypatch.setenv("KESTREL_API_KEY", "fixture-host-key")
+    monkeypatch.setattr(verified_senders, "host_record_delegates_sovereign_key", lambda _key: False)
+    monkeypatch.setattr(server, "ensure_a2a_transport_key", lambda: "fixture-transport-key")
+    monkeypatch.setattr(
+        auth_oauth, "_verify_jwt",
+        lambda token: {"sub": "viewer@example.test"} if token == "fixture-jwt" else None,
+    )
+
+    class SettlementDispatcher:
+        def __init__(self, name):
+            self.pair = {
+                "mailbox": f"{name}-mailbox-slot",
+                "message_reference": f"{name}-legacy-reference",
+            }
+            self.list_unverified_legacy_email_settlements = AsyncMock(return_value=[self.pair])
+
+        async def list_unverified_legacy_email_settlements(self):
+            raise AssertionError("The fixture must observe detail reads")
+
+        async def count_unverified_legacy_email_settlements(self):
+            return 1
+
+    def mock_agent(name):
+        dispatcher = SettlementDispatcher(name)
+        resolver = MagicMock(spec=verified_senders.SenderIdentityResolver)
+        resolver.refresh = AsyncMock()
+        fingerprint = api_key_fingerprint(f"fixture-{name}-key")
+        resolver.api_key_principal = AsyncMock(
+            side_effect=lambda supplied, _snapshot: name if supplied == fingerprint else None,
+        )
+        agent = SimpleNamespace(
+            name=name, dispatcher=dispatcher, sender_identity_resolver=resolver,
+        )
+
+        class HealthFeature:
+            async def get_latest(self):
+                return {"status": "degraded", "checks": [await check_signal_audit_log(agent)]}
+
+        agent.features = {"HealthFeature": HealthFeature()}
+        return agent
+
+    fleet = {name: mock_agent(name) for name in ("mail", "other")}
+    app = FastAPI()
+    app.state.agent = None
+    app.state.agent_manager = SimpleNamespace(get_agent=fleet.get, list_agents=lambda: fleet)
+    app.add_api_route("/health/detailed", server.health_detailed)
+    app.add_middleware(server.MultiAgentAgentRoutingMiddleware)
+    app.middleware("http")(server.auth_middleware)
+    app.add_middleware(server.SessionMiddleware, secret_key="fixture-health-session-key")
+
+    @app.get("/_test/health-session")
+    def establish_session(request: Request):
+        request.session["user_email"] = "viewer@example.test"
+        return {"ok": True}
+
+    return app, fleet
+
+
+@pytest.mark.parametrize("auth", ["jwt", "oauth", "host-key"])
+def test_fleet_health_shows_legacy_settlement_counts_only(settlement_health_app, auth):
+    app, fleet = settlement_health_app
+    with TestClient(app) as client:
+        headers = {}
+        if auth == "jwt":
+            headers = {"Authorization": "Bearer fixture-jwt"}
+        elif auth == "oauth":
+            assert client.get(
+                "/_test/health-session", headers={"X-API-Key": "fixture-host-key"},
+            ).status_code == 200
+        else:
+            headers = {"X-API-Key": "fixture-host-key"}
+        response = client.get("/health/detailed", headers=headers)
+
+    assert response.status_code == 200
+    for name, agent in fleet.items():
+        [audit] = response.json()["agents"][name]["checks"]
+        assert "unverified_legacy_settlements" not in audit["details"]
+        assert audit["details"]["unverified_legacy_settlement_count"] == 1
+        assert agent.dispatcher.pair["mailbox"] not in response.text
+        assert agent.dispatcher.pair["message_reference"] not in response.text
+        agent.dispatcher.list_unverified_legacy_email_settlements.assert_not_awaited()
+
+
+@pytest.mark.parametrize("operator", ["mail", "host"])
+def test_agent_operator_can_read_its_legacy_settlement_details(settlement_health_app, operator):
+    app, fleet = settlement_health_app
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/agents/mail/health/detailed", headers={"X-API-Key": f"fixture-{operator}-key"},
+        )
+    assert response.status_code == 200
+    [audit] = [
+        check for check in response.json()["checks"] if check["name"] == "signal_audit_log"
+    ]
+    assert audit["details"]["unverified_legacy_settlements"] == [fleet["mail"].dispatcher.pair]
+    fleet["mail"].dispatcher.list_unverified_legacy_email_settlements.assert_awaited_once()
+    fleet["other"].dispatcher.list_unverified_legacy_email_settlements.assert_not_awaited()
+
+
+def test_other_agent_operator_cannot_read_mail_settlement_details(settlement_health_app):
+    app, fleet = settlement_health_app
+    headers = {"X-API-Key": "fixture-other-key"}
+    with TestClient(app) as client:
+        own = client.get("/api/agents/other/health/detailed", headers=headers)
+        foreign = client.get("/api/agents/mail/health/detailed", headers=headers)
+        fleet_view = client.get("/health/detailed", headers=headers)
+    assert own.status_code == 200
+    assert fleet["other"].dispatcher.pair["message_reference"] in own.text
+    assert foreign.status_code in (401, 403)
+    assert fleet_view.status_code in (401, 403)
+    for response in (own, foreign, fleet_view):
+        assert fleet["mail"].dispatcher.pair["mailbox"] not in response.text
+        assert fleet["mail"].dispatcher.pair["message_reference"] not in response.text
+    fleet["mail"].dispatcher.list_unverified_legacy_email_settlements.assert_not_awaited()
+
+
+def test_agent_health_hides_settlements_from_an_ordinary_jwt(settlement_health_app):
+    app, fleet = settlement_health_app
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/agents/mail/health/detailed", headers={"Authorization": "Bearer fixture-jwt"},
+        )
+    assert response.status_code == 200
+    [audit] = response.json()["checks"]
+    assert audit["details"]["unverified_legacy_settlement_count"] == 1
+    assert fleet["mail"].dispatcher.pair["message_reference"] not in response.text
+    fleet["mail"].dispatcher.list_unverified_legacy_email_settlements.assert_not_awaited()
 
 
 def _restricted_agent(**overrides):

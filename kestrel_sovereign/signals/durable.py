@@ -5738,6 +5738,13 @@ class DurableSignalStore(UnifiedStoreBase):
         )
         return [{"mailbox": mailbox, "message_reference": event_id} for mailbox, event_id in rows]
 
+    async def count_unverified_legacy_email_settlements(self, *, agent_id: str) -> int:
+        return int(await self._backend.fetch_val(
+            f"SELECT COUNT(*) FROM {self.LEGACY_EMAIL_SETTLEMENTS} "
+            "WHERE agent_id = ? AND disposition = ?",
+            (agent_id, _UNVERIFIED_LEGACY_EMAIL),
+        ) or 0)
+
     async def has_unsettled_email_deliveries(self, *, agent_id: str, consumer_id: str) -> bool:
         from kestrel_sovereign.signals.sources.channels import EMAIL_CURSOR_EVENT_PREFIX
 

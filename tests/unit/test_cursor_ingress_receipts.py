@@ -539,7 +539,9 @@ async def test_control_terminal_channel_error_persists_metadata_only(receipt_rig
 @pytest.mark.parametrize("cognition_ran", [False, True], ids=["before-cognition", "after-cognition"])
 async def test_legacy_crash_receives_one_unverified_settlement_and_warning(receipt_rig, monkeypatch, cognition_ran):
     """Either crash history advances without turning an unknown outcome into cognition."""
-    from kestrel_sovereign.features.health.checks import check_signal_audit_log
+    from kestrel_sovereign.features.health.checks import (
+        check_operator_signal_audit_log, check_signal_audit_log,
+    )
 
     message = wire("email")
     calls = []
@@ -589,11 +591,13 @@ async def test_legacy_crash_receives_one_unverified_settlement_and_warning(recei
         assert check["status"] == "warn"
         assert "unverified legacy settlement" in check["message"].lower()
         assert "inbox" in check["message"].lower()
-        warnings = check["details"]["unverified_legacy_settlements"]
+        assert check["details"] == {"unverified_legacy_settlement_count": 1}
+        operator_check = await check_operator_signal_audit_log(restarted.agent, settlements_only=True)
+        warnings = operator_check["details"]["unverified_legacy_settlements"]
         assert warnings == [{"mailbox": "MailboxA", "message_reference": original.id}]
-        assert PRIVATE_CONTENT not in repr(check)
-        assert message["sender"] not in repr(check)
-        assert message["id"] not in repr(check)
+        assert PRIVATE_CONTENT not in repr(operator_check)
+        assert message["sender"] not in repr(operator_check)
+        assert message["id"] not in repr(operator_check)
         assert len(calls) == int(cognition_ran)
 
         # The settlement acts as a receipt even after the old event is purged.

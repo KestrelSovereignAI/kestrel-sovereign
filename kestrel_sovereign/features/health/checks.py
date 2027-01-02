@@ -1989,7 +1989,31 @@ async def check_bootstrap_state(agent, threshold_seconds: int = 3600) -> Dict[st
     }
 
 
-async def check_signal_audit_log(agent) -> Dict[str, Any]:
+def without_legacy_settlement_references(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Omit per-message pairs from health results saved by older code."""
+    checks = result.get("checks", [])
+    if not isinstance(checks, list):
+        return result
+    for index, check in enumerate(checks):
+        if not isinstance(check, dict) or check.get("name") != "signal_audit_log":
+            continue
+        details = check.get("details") or {}
+        if isinstance(details, dict) and "unverified_legacy_settlements" in details:
+            summary = dict(details)
+            del summary["unverified_legacy_settlements"]
+            checks = list(checks)
+            checks[index] = {
+                **check,
+                "details": summary,
+                "message": check["message"].replace("listed mailbox inboxes", "affected mailbox inboxes"),
+            }
+            return {**result, "checks": checks}
+    return result
+
+
+async def check_signal_audit_log(
+    agent, *, include_legacy_references: bool = False, settlements_only: bool = False,
+) -> Dict[str, Any]:
     """Report dropped audit rows and unverified legacy email settlements.
 
     A dropped audit row is a permanent loss, but until this check existed its
@@ -2014,16 +2038,18 @@ async def check_signal_audit_log(agent) -> Dict[str, Any]:
         }
 
     # Lightweight dispatchers need not implement either audit capability.
-    dropped = _positive_int(getattr(dispatcher, "log_write_failure_count", 0)) or 0
-    warnings = []
-    if callable(getattr(type(dispatcher), "list_unverified_legacy_email_settlements", None)):
-        warnings = await dispatcher.list_unverified_legacy_email_settlements()
+    dropped = 0 if settlements_only else (
+        _positive_int(getattr(dispatcher, "log_write_failure_count", 0)) or 0
+    )
+    settlement_count = 0
+    if callable(getattr(type(dispatcher), "count_unverified_legacy_email_settlements", None)):
+        settlement_count = await dispatcher.count_unverified_legacy_email_settlements()
 
-    if not dropped and not warnings:
+    if not dropped and not settlement_count:
         return {
             "name": "signal_audit_log",
             "status": "pass",
-            "message": "No signal_log writes dropped",
+            "message": "No unverified legacy settlements" if settlements_only else "No signal_log writes dropped",
             "duration_ms": _elapsed(start),
         }
 
@@ -2032,9 +2058,11 @@ async def check_signal_audit_log(agent) -> Dict[str, Any]:
     if dropped:
         details["dropped"] = dropped
         messages.append(f"{dropped} signal_log audit row(s) dropped since start. The audit trail is incomplete.")
-    if warnings:
-        details["unverified_legacy_settlements"] = warnings
-        messages.append("Unverified legacy settlement. Check the listed mailbox inboxes for missed email notices.")
+    if settlement_count:
+        details["unverified_legacy_settlement_count"] = settlement_count
+        if include_legacy_references:
+            details["unverified_legacy_settlements"] = await dispatcher.list_unverified_legacy_email_settlements()
+        messages.append("Unverified legacy settlement. Check the affected mailbox inboxes for missed email notices.")
     last = getattr(dispatcher, "last_log_write_failure", None) if dropped else None
     if last is not None:
         details["last_signal_id"] = str(getattr(last, "signal_id", ""))
@@ -2720,6 +2748,16 @@ async def _run_isolated_check(
             "message": message,
             "duration_ms": _elapsed(started),
         }
+
+
+async def check_operator_signal_audit_log(agent, *, settlements_only: bool = False) -> Dict[str, Any]:
+    """Load fresh references for an already authorized, agent-scoped response."""
+    return await _run_isolated_check(
+        "signal_audit_log",
+        check_signal_audit_log(
+            agent, include_legacy_references=True, settlements_only=settlements_only,
+        ),
+    )
 
 
 async def run_standard_checks(agent, db) -> List[Dict[str, Any]]:

@@ -2616,6 +2616,14 @@ class SignalDispatcher:
                 agent_id=self._agent.did,
             )
 
+    async def count_unverified_legacy_email_settlements(self) -> int:
+        async with self._admit_durable_operation():
+            if not self._durable_initialized:
+                return 0
+            return await self._durable_store.count_unverified_legacy_email_settlements(
+                agent_id=self._agent.did,
+            )
+
     async def get_email_delivery_for_source_events(
         self, source_event_ids: tuple[str | None, ...],
     ) -> DurableDeliveryReceipt | None:

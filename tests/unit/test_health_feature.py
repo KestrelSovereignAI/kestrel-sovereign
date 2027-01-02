@@ -1205,6 +1205,28 @@ class TestHeartbeatStatus:
         assert data["history"][1]["id"] == "id-2"
 
     @pytest.mark.asyncio
+    async def test_health_history_hides_pre_upgrade_settlement_references(self, feature):
+        pair = {"mailbox": "legacy-mailbox-slot", "message_reference": "legacy-event-ref"}
+        checks = [{
+            "name": "signal_audit_log",
+            "status": "warn",
+            "message": "Unverified legacy settlement. Check the listed mailbox inboxes for missed email notices.",
+            "details": {"unverified_legacy_settlements": [pair]},
+        }]
+        feature._db.fetchall = AsyncMock(return_value=[
+            ("old", "degraded", json.dumps(checks), 0, "2027-01-01"),
+        ])
+
+        result = await feature.health_history(limit=1)
+        [entry] = result.data["history"]
+        [warning] = entry["checks"]
+        assert warning["status"] == "warn"
+        assert "unverified legacy settlement" in warning["message"].lower()
+        assert "unverified_legacy_settlements" not in warning.get("details", {})
+        assert pair["mailbox"] not in repr(result.data)
+        assert pair["message_reference"] not in repr(result.data)
+
+    @pytest.mark.asyncio
     async def test_trend_stable(self, feature):
         """Trend is 'stable' when recent heartbeats are both healthy."""
         feature._db.fetchall = AsyncMock(return_value=[

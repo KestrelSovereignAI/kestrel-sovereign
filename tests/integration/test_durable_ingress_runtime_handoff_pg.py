@@ -15,6 +15,7 @@ from kestrel_sovereign.signals import (
     ACKNOWLEDGED, DurableConsumerRegistration, OrderedLockManager,
     SignalDispatcher, SignalLogStore, SourceRegistry,
 )
+from kestrel_sovereign.signals.durable import DurableSignalStore
 from kestrel_sovereign.signals.sources.channels import (
     DURABLE_COGNITION_CONSUMER_ID, DURABLE_COGNITION_MARKER,
     DURABLE_COGNITION_MARKER_VALUE, build_channel_message_registration,
@@ -30,6 +31,32 @@ from tests.shared.channel_runtime import telegram_channel_runtime
 from tests.utils.runtime_task_factory import refusing_runtime_completion_factory
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
+
+
+async def test_unverified_settlement_count_is_agent_scoped_and_uncapped(native_pg):
+    backend, _, _ = native_pg
+    store = DurableSignalStore(backend)
+    await store.initialize()
+    await backend.execute_many(
+        """INSERT INTO durable_signal_email_legacy_settlements
+           (agent_id, scoped_key, legacy_event_id, mailbox, disposition, settled_at)
+           VALUES (?, ?, ?, ?, ?, NOW())""",
+        [
+            ("first", f"scoped-{index}", f"event-{index}", "first-slot", "unverified_legacy_settlement")
+            for index in range(21)
+        ] + [
+            ("first", "verified", "verified-event", "first-slot", "verified_legacy_settlement"),
+            ("second", "scoped-0", "other-event", "second-slot", "unverified_legacy_settlement"),
+        ],
+    )
+
+    assert await store.count_unverified_legacy_email_settlements(agent_id="first") == 21
+    assert await store.count_unverified_legacy_email_settlements(agent_id="second") == 1
+    assert await store.count_unverified_legacy_email_settlements(agent_id="unrelated") == 0
+    listed = await store.list_unverified_legacy_email_settlements(agent_id="first")
+    assert len(listed) == 20
+    assert {warning["mailbox"] for warning in listed} == {"first-slot"}
+    assert all(warning["message_reference"].startswith("event-") for warning in listed)
 
 
 @pytest.mark.parametrize("offset", [0, -5, 9])
