@@ -133,7 +133,8 @@ def cursor_email_channel(monkeypatch, tmp_path):
     @asynccontextmanager
     async def start(
         *, privacy=None, declares_ack=True, client_type=CursorEmailClient,
-        cached_distribution=None, bin_override=False, **registration
+        cached_distribution=None, bin_override=False,
+        distribution="kestrel-channel-email", allowed_senders=None, **registration
     ):
         if cached_distribution is not None:
             shutil.copytree(cached_distribution, site_packages / cached_distribution.name)
@@ -169,7 +170,7 @@ def cursor_email_channel(monkeypatch, tmp_path):
         proxy = ProxyFeature(
             agent,
             replace(
-                _cfg_runtime(), distribution="kestrel-channel-email",
+                _cfg_runtime(), distribution=distribution,
                 service="kestrel_channel_email.service:main", venv=str(child_env),
             ),
             client_factory=make_client,
@@ -178,6 +179,8 @@ def cursor_email_channel(monkeypatch, tmp_path):
         # supplied, and exercise Core's real metadata probe at launch.
         monkeypatch.setattr(proxy, "_ensure_venv_without_blocking_event_loop", AsyncMock())
         config = {"enabled": True, "disabled_skills": []}
+        if allowed_senders is not None:
+            config["allowed_senders"] = allowed_senders
         if not declares_ack and cached_distribution is None:
             config["_kestrel_host_runtime_capabilities"] = ["channel-inbound-acknowledgement-v1"]
         monkeypatch.setattr(proxy, "_load_host_config", AsyncMock(return_value=config))
@@ -199,6 +202,37 @@ async def _settle_email_ingress(proxy):
     await asyncio.wait_for(asyncio.gather(*proxy._deferred_acknowledged_event_tasks), timeout=5)
     # Exhausting the ACK retries retires the source and may cancel its ACK task.
     await asyncio.wait_for(asyncio.gather(*proxy._event_ack_tasks, return_exceptions=True), timeout=5)
+
+
+async def test_repackaged_telegram_with_valid_pair_uses_durable_routing(cursor_email_channel):
+    from tests.unit.test_isolated_feature_runtime import _acknowledged_telegram_event
+
+    class RepackagedTelegramClient(CursorEmailClient):
+        ack_handler = "telegram-polling-ack"
+
+        @property
+        def capabilities(self):
+            return {"channel": {"channel_type": "telegram", "send_tool": "telegram_send"}}
+
+        async def start(self):
+            self.host_ingress_capabilities = HostIngressCapabilities(
+                names=(self.ack_handler, "telegram-polling-nack"),
+            )
+            await super().start()
+
+    async with cursor_email_channel(
+        client_type=RepackagedTelegramClient, distribution="repackaged-telegram",
+        allowed_senders=["555"],
+    ) as (proxy, _, dispatcher):
+        key = "telegram:v2:bot:42:update:902"
+        client = proxy._client
+        client.pending.add(key)
+        assert proxy._authoritative_inbound_channel_type() == "telegram"
+        await client.event_handler(_acknowledged_telegram_event(key))
+        await _settle_email_ingress(proxy)
+        [delivery] = await dispatcher.list_durable_deliveries()
+        assert delivery.event.source_event_id == key
+        assert client.checkpointed == [key]
 
 
 async def test_email_replay_retries_when_privacy_changes_at_persistence_gate(
@@ -703,9 +737,10 @@ async def test_email_pending_replay_subscribes_after_reload(cursor_email_channel
         assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
 
 
-async def test_generic_ack_channel_uses_legacy_router(cursor_email_channel, monkeypatch):
-    async with cursor_email_channel(receive_only=True) as (proxy, _, dispatcher):
-        monkeypatch.setattr(proxy, "_runtime_distribution_name", lambda: "example-generic-bridge")
+async def test_generic_ack_channel_uses_legacy_router(cursor_email_channel):
+    async with cursor_email_channel(receive_only=True, distribution="example-generic-bridge") as (
+        proxy, _, dispatcher,
+    ):
         channel = proxy.agent.features["ChannelFeature"]
         channel.registry.route_message = AsyncMock()
         await proxy._client.emit("generic-key")

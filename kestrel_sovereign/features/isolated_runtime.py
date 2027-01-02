@@ -16416,11 +16416,8 @@ class ProxyFeature(Feature):
                         else:
                             retry = self._inbound_event_retry_completion(route_data)
                         telegram_cursor = (
-                            self._is_telegram_runtime()
-                            and self._authoritative_inbound_channel_type() == "telegram"
-                            and acknowledgement.name == _TELEGRAM_POLLING_ACK
+                            self._authoritative_inbound_channel_type() == "telegram"
                             and retry is not None
-                            and retry.name == _TELEGRAM_POLLING_NACK
                         )
                         admission = await self._route_validated_inbound(
                             inbound,
