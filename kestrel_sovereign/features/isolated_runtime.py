@@ -17635,10 +17635,7 @@ class ProxyFeature(Feature):
             _cursor_owned_inbound_protocol.get(),
         )
         if authoritative_channel_type == "email" and self._is_email_runtime():
-            if _cursor_owned_inbound_protocol.get() or getattr(
-                self._client, "_kestrel_email_cursor_declared", False
-            ) is True:
-                message._kestrel_email_binding = (self._runtime_distribution_name(), self.name)
+            message._kestrel_email_binding = (self._runtime_distribution_name(), self.name)
             if _cursor_owned_inbound_protocol.get():
                 return await channel.handle_inbound(
                     message, admission_fence=_telegram_admission_fence.get(),

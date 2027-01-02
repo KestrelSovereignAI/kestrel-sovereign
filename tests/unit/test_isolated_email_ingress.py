@@ -1058,3 +1058,67 @@ async def test_email_replay_repairs_missing_history_from_original_event(
         assert channel._decrypt_content(content, json.loads(metadata) if metadata else None) == (
             "Synthetic inbox notice"
         )
+
+
+@pytest.mark.parametrize("first_has_cursor", [True, False], ids=["fallback", "legacy-to-cursor"])
+async def test_email_replay_across_distribution_negotiation_runs_one_turn(
+    cursor_email_channel, tmp_path, first_has_cursor, caplog,
+):
+    key = "email:negotiation-replay"
+    async with cursor_email_channel(receive_only=True, declares_ack=first_has_cursor) as (
+        proxy, backend, dispatcher,
+    ):
+        handled = asyncio.Event()
+        notice = AsyncMock(side_effect=lambda *_args, **_kwargs: handled.set())
+        proxy.agent.process_input = notice
+        first = proxy._client
+        if first_has_cursor:
+            first.lost_ack = True
+            await first.emit(key)
+        else:
+            await first.event_handler({"type": "channel.inbound", "payload": first.message(key)})
+        await _settle_email_ingress(proxy)
+        await asyncio.wait_for(handled.wait(), 2)
+        notice.assert_awaited_once()
+
+        metadata = next(tmp_path.glob("child-venv/**/kestrel_channel_email-*.dist-info"))
+        declaration = metadata / "entry_points.txt"
+        if first_has_cursor:
+            declaration.unlink()
+        else:
+            declaration.write_text(
+                "[kestrel.host_runtime_capabilities]\n"
+                "channel-inbound-acknowledgement-v1 = kestrel_channel_email.service:main\n"
+            )
+            assert await backend.fetch_val(
+                "SELECT source_event_id FROM durable_signal_events"
+            ) == key
+
+        await proxy.shutdown()
+        await proxy.initialize()
+        replacement = proxy._client
+        if first_has_cursor:
+            assert "_kestrel_host_runtime_capabilities" not in replacement.kwargs["config"]
+            channel = proxy.agent.features["ChannelFeature"]
+            channel.registry.route_message = AsyncMock()
+            await replacement.event_handler({
+                "type": "channel.inbound", "payload": replacement.message(key),
+            })
+            await _settle_email_ingress(proxy)
+        else:
+            assert "_kestrel_host_runtime_capabilities" in replacement.kwargs["config"]
+            await replacement.emit(key)
+            await asyncio.wait_for(
+                asyncio.gather(*proxy._event_ingress_tasks, return_exceptions=True), timeout=5,
+            )
+            assert proxy._terminal_lifecycle_latched
+
+        notice.assert_awaited_once()
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+        assert not replacement.ack_attempts
+        if first_has_cursor:
+            channel.registry.route_message.assert_not_awaited()
+        else:
+            assert replacement.pending == {key}
+            assert "cursor remains pending" in caplog.text
+            assert await dispatcher.list_durable_deliveries() == []
