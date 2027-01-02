@@ -4912,15 +4912,15 @@ class DurableSignalStore(UnifiedStoreBase):
         self._require_nonempty("owner_id", owner_id)
         self._require_nonempty("reservation_token", reservation_token)
         now = _as_utc(now or self.now_utc())
-        reason = persisted_signal_error(
-            await self._delivery_error_source(agent_id, consumer_id, delivery_id), reason,
-        )
         if self.is_postgres:
             return await self._backend.abandon_initial_reservation(
                 agent_id=agent_id, consumer_id=consumer_id, delivery_id=delivery_id,
                 owner_id=owner_id, reservation_token=reservation_token, now=now, reason=reason,
             )
         async with self._backend.transaction():
+            reason = persisted_signal_error(
+                await self._delivery_error_source(agent_id, consumer_id, delivery_id), reason,
+            )
             released = await self._backend.execute(
                 f"""
                 UPDATE {self.DELIVERIES}
@@ -5246,6 +5246,7 @@ class DurableSignalStore(UnifiedStoreBase):
             return updated == 1
 
     async def _delivery_error_source(self, agent_id: str, consumer_id: str, delivery_id: str) -> str | None:
+        """Read the immutable source inside the transaction that writes the error."""
         return await self._backend.fetch_val(
             f"SELECT e.source FROM {self.DELIVERIES} d JOIN {self.EVENTS} e ON e.event_id = d.event_id "
             "WHERE d.agent_id = ? AND d.consumer_id = ? AND d.delivery_id = ?",
@@ -5429,58 +5430,61 @@ class DurableSignalStore(UnifiedStoreBase):
             raise ValueError("terminal_ackable deliveries must be terminal")
         if not owner_id.startswith("dispatcher:"):
             raise ValueError("owner_id must identify a managed dispatcher")
-        error = persisted_signal_error(
-            await self._delivery_error_source(agent_id, consumer_id, delivery_id), error,
-        )
-        now = _as_utc(now or self.now_utc())
-        assignment, identity_params = self._retry_identity_assignment(terminal=terminal or terminal_ackable)
-        timestamp = self._timestamp_placeholder()
-        updated = await self._backend.execute(
-            f"""
-            UPDATE {self.DELIVERIES}
-            SET status = CASE
-                    WHEN ? THEN ?
-                    WHEN ? OR (max_attempts > 0 AND attempts >= max_attempts) THEN ?
-                    ELSE ?
-                END,
-                {assignment},
-                next_attempt_at = CASE
-                    WHEN ? OR ? OR (max_attempts > 0 AND attempts >= max_attempts)
-                        THEN NULL ELSE {timestamp}
-                END,
-                last_error = ?,
-                terminal_at = CASE
-                    WHEN ? OR ? OR (max_attempts > 0 AND attempts >= max_attempts)
-                        THEN {timestamp} ELSE NULL
-                END,
-                updated_at = ?
-            WHERE agent_id = ? AND consumer_id = ? AND delivery_id = ?
-              AND status IN (?, ?) AND lease_owner = ? AND lease_token = ?
-            """,
-            (
-                self.to_bool_param(terminal_ackable),
-                TERMINAL_ACKABLE,
-                self.to_bool_param(terminal),
-                FAILED,
-                RETRY,
-                *identity_params,
-                self.to_bool_param(terminal_ackable),
-                self.to_bool_param(terminal),
-                self.to_timestamp_param(now),
-                error,
-                self.to_bool_param(terminal_ackable),
-                self.to_bool_param(terminal),
-                self.to_timestamp_param(now),
-                self.to_timestamp_param(now),
-                agent_id,
-                consumer_id,
-                delivery_id,
-                LEASED,
-                RETRY if terminal and not terminal_ackable else LEASED,
-                owner_id,
-                lease_token,
-            ),
-        )
+        # A fenced read outside this transaction can acknowledge its own
+        # COMMIT before the original owner/token update has even run.
+        async with self._backend.transaction():
+            error = persisted_signal_error(
+                await self._delivery_error_source(agent_id, consumer_id, delivery_id), error,
+            )
+            now = _as_utc(now or self.now_utc())
+            assignment, identity_params = self._retry_identity_assignment(terminal=terminal or terminal_ackable)
+            timestamp = self._timestamp_placeholder()
+            updated = await self._backend.execute(
+                f"""
+                UPDATE {self.DELIVERIES}
+                SET status = CASE
+                        WHEN ? THEN ?
+                        WHEN ? OR (max_attempts > 0 AND attempts >= max_attempts) THEN ?
+                        ELSE ?
+                    END,
+                    {assignment},
+                    next_attempt_at = CASE
+                        WHEN ? OR ? OR (max_attempts > 0 AND attempts >= max_attempts)
+                            THEN NULL ELSE {timestamp}
+                    END,
+                    last_error = ?,
+                    terminal_at = CASE
+                        WHEN ? OR ? OR (max_attempts > 0 AND attempts >= max_attempts)
+                            THEN {timestamp} ELSE NULL
+                    END,
+                    updated_at = ?
+                WHERE agent_id = ? AND consumer_id = ? AND delivery_id = ?
+                  AND status IN (?, ?) AND lease_owner = ? AND lease_token = ?
+                """,
+                (
+                    self.to_bool_param(terminal_ackable),
+                    TERMINAL_ACKABLE,
+                    self.to_bool_param(terminal),
+                    FAILED,
+                    RETRY,
+                    *identity_params,
+                    self.to_bool_param(terminal_ackable),
+                    self.to_bool_param(terminal),
+                    self.to_timestamp_param(now),
+                    error,
+                    self.to_bool_param(terminal_ackable),
+                    self.to_bool_param(terminal),
+                    self.to_timestamp_param(now),
+                    self.to_timestamp_param(now),
+                    agent_id,
+                    consumer_id,
+                    delivery_id,
+                    LEASED,
+                    RETRY if terminal and not terminal_ackable else LEASED,
+                    owner_id,
+                    lease_token,
+                ),
+            )
         if updated == 0:
             return None
         return await self.get_delivery(

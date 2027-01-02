@@ -2400,6 +2400,7 @@ class PostgresBackend(DatabaseBackend):
     ) -> bool:
         """Repair only an existing original raw-handoff owner/token CAS."""
         from kestrel_sovereign.signals.durable import DurableSignalStore
+        from kestrel_sovereign.signals.store import persisted_signal_error
 
         identities = (agent_id, consumer_id, delivery_id, owner_id, reservation_token)
         if any(type(value) is not str or not value.strip() for value in identities):
@@ -2411,17 +2412,26 @@ class PostgresBackend(DatabaseBackend):
         pool = self._pool
         if pool is None:
             raise ConnectionError("initial reservation cleanup requires the original backend")
+        exact_reservation = (
+            "agent_id=$1 AND consumer_id=$2 AND delivery_id=$3 "
+            "AND lease_owner=$4 AND lease_token=$5 AND status IN ('initial_reserved','leased')"
+        )
         async with asyncio.timeout(5):
             async with self._tracked_pool_checkout(pool, admit_work=False) as (connection, state):
                 async with self._tracked_native_transaction(connection, state.scopes, state):
+                    source = await connection.fetchval(
+                        f"SELECT (SELECT e.source FROM {DurableSignalStore.EVENTS} e "
+                        f"WHERE e.event_id = d.event_id AND e.agent_id = d.agent_id) "
+                        f"FROM {DurableSignalStore.DELIVERIES} d WHERE {exact_reservation}",
+                        *identities,
+                    )
+                    reason = persisted_signal_error(source, reason)
                     result = await connection.execute(
                         f"UPDATE {DurableSignalStore.DELIVERIES} "
                         "SET status='retry', lease_owner=NULL, lease_token=NULL, "
                         "lease_expires_at=NULL, next_attempt_at=$6, last_error=$7, "
-                        "updated_at=$6 WHERE agent_id=$1 AND consumer_id=$2 "
-                        "AND delivery_id=$3 AND lease_owner=$4 AND lease_token=$5 "
-                        "AND status IN ('initial_reserved','leased')",
-                        agent_id, consumer_id, delivery_id, owner_id, reservation_token, now, reason,
+                        f"updated_at=$6 WHERE {exact_reservation}",
+                        *identities, now, reason,
                     )
                     return result == "UPDATE 1"
 

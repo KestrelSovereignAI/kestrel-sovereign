@@ -485,7 +485,11 @@ def test_content_bearing_signal_error_writers_use_one_projection():
                     projectors.add((owner.__name__, method.name))
 
     assert native_writes == native_entries
-    owners = {owner.__name__: owner for owner in (DurableSignalStore, SignalDispatcher, SignalLogStore)}
+    owners = {
+        owner.__name__: owner
+        for owner in (DurableSignalStore, PostgresBackend, SignalDispatcher, SignalLogStore)
+    }
+    projectors.add((PostgresBackend.__name__, "abandon_initial_reservation"))
     projectors.add((SignalLogStore.__name__, "_prepare_outcome"))
     for owner, method in sorted(projectors):
         writer = getattr(owners[owner], method)

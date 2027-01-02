@@ -10,6 +10,7 @@ from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError, ExecutionCustody, ProcessRuntimeExecutionFence,
     execution_commit_outcome,
 )
+from kestrel_sovereign.signals.durable import DurableSignalStore
 from kestrel_sovereign.signals.sources.channels import DURABLE_COGNITION_CONSUMER_ID
 from kestrel_sovereign.stop import DistributedInvocationStore
 from kestrel_sovereign.agent.request_lifecycle import RequestCompletionDisposition
@@ -70,7 +71,11 @@ async def test_retired_fixed_cleanup_native_ack_never_reports_success(native_pg,
             elif route == "reservations":
                 await backend.release_initial_reservations(agent_id="original", owner_id="dispatcher:original", now=now, mark_owner_stopped=True)
             elif route == "handoff":
-                await backend.abandon_initial_reservation(agent_id="original", consumer_id=DURABLE_COGNITION_CONSUMER_ID, delivery_id="delivery0", owner_id="dispatcher:original", reservation_token="token0", now=now, reason="original failed handoff")
+                await DurableSignalStore(backend).abandon_initial_reservation(
+                    agent_id="original", consumer_id=DURABLE_COGNITION_CONSUMER_ID,
+                    delivery_id="delivery0", owner_id="dispatcher:original",
+                    reservation_token="token0", now=now, reason="original failed handoff",
+                )
             elif route == "cognition":
                 await backend.fail_cognition_delivery(agent_id="original", consumer_id=DURABLE_COGNITION_CONSUMER_ID, delivery_id="delivery1", owner_id="dispatcher:original", lease_token="token1", error="original terminal control")
             else:
@@ -83,6 +88,10 @@ async def test_retired_fixed_cleanup_native_ack_never_reports_success(native_pg,
         elif route in {"reservations", "handoff", "cognition"}:
             selected = "delivery1" if route == "cognition" else "delivery0"
             assert await observer.fetchval("SELECT status FROM durable_signal_deliveries WHERE delivery_id=$1", selected) == ("failed" if route == "cognition" else "retry")
+            if route == "handoff":
+                assert await observer.fetchval(
+                    "SELECT last_error FROM durable_signal_deliveries WHERE delivery_id=$1", selected,
+                ) == "Channel signal outcome: delivery_failed"
         else:
             assert await observer.fetchval("SELECT heartbeat_at > NOW()-INTERVAL '1 minute' FROM durable_signal_runtime_owners WHERE owner_id='dispatcher:original'")
         assert await observer.fetchval("SELECT status FROM durable_signal_deliveries WHERE delivery_id='delivery2'") == "initial_reserved"
