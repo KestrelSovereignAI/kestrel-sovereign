@@ -1537,6 +1537,162 @@ async def test_privacy_retry_keeps_operator_disabled_email_runtime_stopped(
             "bridge_republished": registry.get("email") is not None,
             "polling_resumed": len(polls) != 1,
         } == {"child_started": False, "bridge_republished": False, "polling_resumed": False}
+        assert not retried.get("email_restart_failures")
+        assert "retry" not in retried["message"].lower()
+
+
+@pytest.fixture
+def email_privacy_lifecycle(cursor_email_channel, native_tool_effect_agent, monkeypatch):
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.auth import CallerContext
+
+    @asynccontextmanager
+    async def start(*, initial="normal"):
+        attempts = []
+
+        class TrackedEmailClient(CursorEmailClient):
+            fail_next_start = False
+
+            async def start(self):
+                attempts.append(self)
+                if type(self).fail_next_start:
+                    type(self).fail_next_start = False
+                    raise RuntimeError("synthetic email relaunch failed")
+                await super().start()
+
+        async with cursor_email_channel(
+            receive_only=True, privacy=initial, client_type=TrackedEmailClient,
+        ) as (proxy, _, _):
+            agent = await native_tool_effect_agent(did="did:test:email-privacy-lifecycle")
+            agent.features[proxy.name] = proxy
+            from kestrel_sovereign.privacy import PrivacyMode
+
+            agent._privacy_mode = PrivacyMode(initial)
+            agent.storage.set_privacy_mode(agent._privacy_mode)
+            agent.privacy_agent.set_mode(agent._privacy_mode)
+            monkeypatch.delattr(proxy.agent, "privacy_config")
+            monkeypatch.setattr(
+                type(proxy.agent), "privacy_config",
+                property(lambda _: get_privacy_preset(agent.privacy_mode.value)), raising=False,
+            )
+
+            def request(mode):
+                return SimpleNamespace(
+                    state=SimpleNamespace(agent=agent, caller=CallerContext.sovereign()),
+                    json=AsyncMock(return_value={"mode": mode}),
+                )
+
+            def fail_next_start():
+                TrackedEmailClient.fail_next_start = True
+
+            yield proxy, request, attempts, fail_next_start
+
+    return start
+
+
+class _ObservedPrivacyRestartLock(asyncio.Lock):
+    def __init__(self):
+        super().__init__()
+        self.waiter = asyncio.Event()
+
+    async def acquire(self):
+        if self.locked():
+            self.waiter.set()
+        return await super().acquire()
+
+
+async def test_privacy_retry_skips_disable_while_queued_for_restart_lock(email_privacy_lifecycle, monkeypatch):
+    from kestrel_sovereign.endpoints.agent import set_privacy_mode
+    from kestrel_sovereign.endpoints.features import disable_feature
+
+    async with email_privacy_lifecycle() as (proxy, request, attempts, fail_next_start):
+        fail_next_start()
+        changed = await set_privacy_mode(request("isolated"))
+        assert changed["email_restart_failures"] == [proxy.name]
+        assert proxy._client is None and proxy._terminal_lifecycle_latched
+        assert len(attempts) == 2
+
+        lock = _ObservedPrivacyRestartLock()
+        monkeypatch.setattr(proxy, "_email_privacy_restart_lock", lock)
+        async with lock:
+            retried = asyncio.create_task(set_privacy_mode(request("isolated")))
+            await asyncio.wait_for(lock.waiter.wait(), 3)
+            # The background task selected this feature and is now queued at its lock.
+            disabled = await disable_feature(request("isolated"), proxy.name)
+            assert disabled["status"] == "disabled" and not proxy.enabled
+            assert proxy._client is None
+            owed_after_disable = proxy._email_privacy_restart_pending
+            # An unauthorized retry would expose itself as a restart failure.
+            fail_next_start()
+        result = await asyncio.wait_for(retried, 3)
+        assert result["success"] and result["mode"] == "isolated"
+        assert not result.get("email_restart_failures")
+        assert "retry" not in result["message"].lower()
+        assert owed_after_disable is None
+        assert len(attempts) == 2
+        assert proxy._client is None and proxy._authoritative_inbound_channel_type() is None
+
+
+async def test_privacy_offer_mismatch_skips_a_feature_disabling_with_a_live_child(
+    email_privacy_lifecycle, monkeypatch,
+):
+    from kestrel_sovereign.endpoints.agent import set_privacy_mode
+    from kestrel_sovereign.endpoints.features import disable_feature
+
+    async with email_privacy_lifecycle() as (proxy, request, attempts, _):
+        first = proxy._client
+        lock = _ObservedPrivacyRestartLock()
+        monkeypatch.setattr(proxy, "_email_privacy_restart_lock", lock)
+        disabling = asyncio.Event()
+        finish_disable = asyncio.Event()
+        on_disable = proxy.on_disable
+
+        async def paused_disable():
+            disabling.set()
+            await finish_disable.wait()
+            await on_disable()
+
+        monkeypatch.setattr(proxy, "on_disable", paused_disable)
+        async with lock:
+            changing = asyncio.create_task(set_privacy_mode(request("isolated")))
+            await asyncio.wait_for(lock.waiter.wait(), 3)
+            disable = asyncio.create_task(disable_feature(request("isolated"), proxy.name))
+            await asyncio.wait_for(disabling.wait(), 3)
+            assert proxy._client is first
+        try:
+            result = await asyncio.wait_for(changing, 3)
+            assert result["success"] and not result.get("email_restart_failures")
+            assert attempts == [first]
+        finally:
+            finish_disable.set()
+            assert (await asyncio.wait_for(disable, 3))["status"] == "disabled"
+
+
+@pytest.mark.parametrize("enabled_mode,failed_mode", [("normal", "isolated"), ("isolated", "normal")])
+async def test_enable_uses_current_privacy_after_disabling_a_failed_email_restart(
+    email_privacy_lifecycle, enabled_mode, failed_mode,
+):
+    from kestrel_sovereign.endpoints.agent import set_privacy_mode
+    from kestrel_sovereign.endpoints.features import disable_feature, enable_feature
+
+    async with email_privacy_lifecycle(initial=enabled_mode) as (proxy, request, attempts, fail_next_start):
+        fail_next_start()
+        failed = await set_privacy_mode(request(failed_mode))
+        assert failed["mode"] == failed_mode and failed["email_restart_failures"] == [proxy.name]
+        assert (await disable_feature(request(failed_mode), proxy.name))["status"] == "disabled"
+        owed_after_disable = proxy._email_privacy_restart_pending
+
+        changed = await set_privacy_mode(request(enabled_mode))
+        assert changed["success"] and changed["mode"] == enabled_mode
+        assert len(attempts) == 2 and proxy._client is None
+        assert proxy._authoritative_inbound_channel_type() is None and not changed.get("email_restart_failures")
+        assert owed_after_disable is None
+
+        assert (await enable_feature(request(enabled_mode), proxy.name))["status"] == "enabled"
+        assert len(attempts) == 3 and proxy._client is attempts[-1]
+        assert proxy._authoritative_inbound_channel_type() == "email"
+        assert ("_kestrel_host_runtime_capabilities" in proxy._client.kwargs["config"]) is (enabled_mode == "normal")
 
 
 async def test_privacy_confirmation_returns_its_snapshot_during_a_later_transition(

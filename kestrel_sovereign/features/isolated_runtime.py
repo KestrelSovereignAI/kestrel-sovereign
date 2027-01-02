@@ -2193,6 +2193,11 @@ class _BufferedEmailRetry:
     context: Context
 
 
+@dataclass(frozen=True)
+class _EmailPrivacyRestart:
+    activation_generation: object | None
+
+
 @dataclass
 class _EmailIngressBuffer:
     """One notice and one overflow retry owned by a single email incarnation."""
@@ -7580,7 +7585,7 @@ class ProxyFeature(Feature):
         # and the next notification reserving that worker's bounded queue.
         self._non_cursor_event_ingress_lock = asyncio.Lock()
         self._email_privacy_restart_lock = asyncio.Lock()
-        self._email_privacy_restart_pending = False
+        self._email_privacy_restart_pending: _EmailPrivacyRestart | None = None
         self._deferred_acknowledged_event_tasks: dict[asyncio.Task[None], object] = {}
         self._fenced_recovery_failed = False
         self._venv_path: Optional[Path] = None
@@ -8426,21 +8431,50 @@ class ProxyFeature(Feature):
             True, eligible=client._kestrel_email_cursor_eligible,
         )
 
+    def _email_privacy_activation_is_current(self, generation: object | None) -> bool:
+        return (
+            bool(getattr(self, "enabled", True))
+            and not getattr(self, "_kestrel_activation_pending", False)
+            and getattr(self, "_kestrel_activation_token", None) is generation
+        )
+
+    def _email_privacy_restart_is_current(self, restart: _EmailPrivacyRestart) -> bool:
+        return (
+            self._email_privacy_restart_pending is restart
+            and self._email_privacy_activation_is_current(restart.activation_generation)
+        )
+
     async def renegotiate_email_cursor_privacy(self) -> None:
         if not self._is_email_runtime():
             return
+        generation = getattr(self, "_kestrel_activation_token", None)
         async with self._email_privacy_restart_lock:
+            if not self._email_privacy_activation_is_current(generation):
+                return
+            restart = self._email_privacy_restart_pending
+            if restart is not None and not self._email_privacy_restart_is_current(restart):
+                self._email_privacy_restart_pending = restart = None
             client = self._client
             if client is None:
-                if not (self._email_privacy_restart_pending and self._terminal_lifecycle_latched):
+                if restart is None or not self._terminal_lifecycle_latched:
                     return
-                # A failed reload quarantines its child. Use the lifecycle's
-                # explicit initializer to recover it on the next privacy request.
-                await self.initialize()
-            elif not self._email_offer_matches_privacy(client):
-                self._email_privacy_restart_pending = True
-                await self.reload()
-            self._email_privacy_restart_pending = False
+            elif self._email_offer_matches_privacy(client):
+                self._email_privacy_restart_pending = None
+                return
+            else:
+                # Quarantine can retire a child without ending its feature activation.
+                restart = _EmailPrivacyRestart(generation)
+                self._email_privacy_restart_pending = restart
+            try:
+                if client is None:
+                    await self.initialize(_email_restart=restart)
+                else:
+                    await self.reload(_email_restart=restart)
+            except Exception as error:
+                if is_execution_control_error(error) or self._email_privacy_restart_is_current(restart):
+                    raise
+            if self._email_privacy_restart_pending is restart:
+                self._email_privacy_restart_pending = None
 
     def _require_telegram_runtime(self) -> None:
         """Reject route attestation for any non-Telegram isolated runtime."""
@@ -8899,7 +8933,7 @@ class ProxyFeature(Feature):
         return self.runtime.config_schema
 
     @_detached_host_ingress_control()
-    async def initialize(self):
+    async def initialize(self, *, _email_restart: _EmailPrivacyRestart | None = None):
         """Initialize a child as an all-or-terminal lifecycle transaction.
 
         ``_connect_client`` intentionally publishes before event registration
@@ -8908,6 +8942,11 @@ class ProxyFeature(Feature):
         Run the initialization body independently, then terminally retire any
         published state before reporting *any* failure to the caller.
         """
+
+        if _email_restart is None:
+            self._email_privacy_restart_pending = None
+        elif not self._email_privacy_restart_is_current(_email_restart):
+            return
 
         # A prior terminal stop failure leaves the proxy sealed with a private
         # retirement handle.  Do not begin a fresh enable cycle beside that
@@ -8931,7 +8970,7 @@ class ProxyFeature(Feature):
 
         attempt = _ProxyLifecycleAttempt(enable_generation)
         self._initialization_attempts.append(attempt)
-        attempt.start(self._initialize_uninterrupted(enable_generation),
+        attempt.start(self._initialize_uninterrupted(enable_generation, _email_restart=_email_restart),
                       name=f"isolated-initialize:{self.name}")
         try:
             await attempt.join()
@@ -8948,11 +8987,15 @@ class ProxyFeature(Feature):
             if not is_execution_control_error(attempt.failure):
                 self._initialization_attempts.remove(attempt)
 
-    async def _initialize_uninterrupted(self, terminal_generation: int) -> None:
+    async def _initialize_uninterrupted(
+        self, terminal_generation: int, *, _email_restart: _EmailPrivacyRestart | None = None,
+    ) -> None:
         """Build and publish a fresh child while holding lifecycle ownership."""
 
         async with self._reload_lock:
             require_execution_work(self.agent)
+            if _email_restart is not None and not self._email_privacy_restart_is_current(_email_restart):
+                return
             if terminal_generation != self._terminal_lifecycle_generation:
                 raise _TerminalLifecyclePermitRevoked(
                     "isolated feature terminal lifecycle changed during initialize"
@@ -9000,6 +9043,8 @@ class ProxyFeature(Feature):
             await self._ensure_host_config_loaded()
             if self._is_telegram_runtime():
                 await self._resolve_hosted_telegram_startup_attestation()
+            if _email_restart is not None and not self._email_privacy_restart_is_current(_email_restart):
+                return
             self._assert_child_start_allowed()
             await self._connect_client()
             self._assert_child_start_allowed()
@@ -10038,12 +10083,14 @@ class ProxyFeature(Feature):
         return True
 
     @_detached_host_ingress_control()
-    async def reload(self) -> None:
+    async def reload(self, *, _email_restart: _EmailPrivacyRestart | None = None) -> None:
         """Restart the isolated service so the current ``_host_config`` takes
         effect (config is forwarded only at the initialize handshake, so a live
         config change requires a re-launch). Guarded so the health supervisor
         doesn't treat the intentional stop as a crash and double-restart."""
         async with self._reload_lock:
+            if _email_restart is not None and not self._email_privacy_restart_is_current(_email_restart):
+                return
             self._begin_reload()
             previous_client = self._client
             gate_closed = False
@@ -10051,9 +10098,13 @@ class ProxyFeature(Feature):
             try:
                 if self._is_email_runtime() and self._wants_email_cursor(await self._email_ack_declared()):
                     await self._check_email_routing_change(cursor=True, wait=True)
+                if _email_restart is not None and not self._email_privacy_restart_is_current(_email_restart):
+                    return
                 # A cancelled drain can still close the gate.
                 gate_closed = True
                 await self._close_traffic_gate()
+                if _email_restart is not None and not self._email_privacy_restart_is_current(_email_restart):
+                    return
                 replacement_started = True
                 await self._replace_client()
             except _EmailIngressTransitionPending:
@@ -10161,10 +10212,15 @@ class ProxyFeature(Feature):
             register_channel_bridge=register_channel_bridge,
         )
 
+    async def on_disable(self) -> None:
+        self._email_privacy_restart_pending = None
+        await super().on_disable()
+
     @_detached_host_ingress_control(cleanup=True)
     async def shutdown(self):
         # Set the latch before scheduling the transaction so a health probe
         # cannot decide to restart the child in the tiny interval before seal.
+        self._email_privacy_restart_pending = None
         self._latch_terminal_lifecycle()
         await self._complete_terminal_cleanup()
 
@@ -10177,6 +10233,7 @@ class ProxyFeature(Feature):
         cleanup task exist even when this proxy receives no execution slice.
         """
 
+        self._email_privacy_restart_pending = None
         self._latch_terminal_lifecycle()
         self._admit_terminal_cleanup(retry_retirement=True)
 
