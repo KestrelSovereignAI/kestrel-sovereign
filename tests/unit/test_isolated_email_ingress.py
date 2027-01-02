@@ -204,6 +204,121 @@ async def _settle_email_ingress(proxy):
     await asyncio.wait_for(asyncio.gather(*proxy._event_ack_tasks, return_exceptions=True), timeout=5)
 
 
+async def _wait_for_email_gate_to_reopen(proxy):
+    async with asyncio.timeout(3):
+        while proxy._traffic_gate.closed:
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize(("lifecycle", "callback"), [
+    ("initialize", "event_handler"),
+    ("initialize", "notification_handler"),
+    ("initialize", "on_event"),
+    ("re-enable", "event_handler"),
+    ("re-enable", "set_event_handler"),
+    ("re-enable", "add_event_handler"),
+    ("re-enable", "subscribe"),
+    ("re-enable", "on_event"),
+    ("reload", "event_handler"),
+    ("reload", "on_event"),
+    ("cold-wake", "notification_handler"),
+    ("fenced-config-recovery", "event_handler"),
+    ("supervised-recovery", "notification_handler"),
+    ("supervised-recovery", "registered-handler"),
+    ("closed-gate", "registered-handler"),
+], ids=lambda value: value)
+@pytest.mark.timeout(15)
+async def test_email_prepublication_ingress_waits_for_its_incarnation(
+    cursor_email_channel, monkeypatch, lifecycle, callback,
+):
+    key = "email:prepublication"
+    armed = lifecycle == "initialize"
+
+    class EarlyEmailClient(CursorEmailClient):
+        async def start(self):
+            if self.starts == 0 and armed and callback in self.kwargs:
+                await self.emit(key, handler=self.kwargs[callback])
+                assert not self.ack_attempts and not self.retry_attempts
+            if self.starts == 1 and self.restart_notice is not None:
+                self.starts += 1
+                raise RuntimeError("synthetic failed supervised restart")
+            await super().start()
+
+        async def on_event(self, handler):
+            super().on_event(handler)
+            if armed and callback in {"on_event", "set_event_handler", "add_event_handler", "subscribe"}:
+                await self.emit(key, handler=handler)
+                assert not self.ack_attempts and not self.retry_attempts
+
+        async def emit(self, notice, *, handler=None, **kwargs):
+            if self.starts > 1 and callback == "notification_handler":
+                handler = self.kwargs[callback]
+            await super().emit(notice, handler=handler, **kwargs)
+
+        async def health(self):
+            return self.restart_notice is None or self.starts > 2
+
+    if callback in {"set_event_handler", "add_event_handler", "subscribe"}:
+        setattr(EarlyEmailClient, callback, EarlyEmailClient.on_event)
+
+    async with cursor_email_channel(receive_only=True, client_type=EarlyEmailClient) as (
+        proxy, _, dispatcher,
+    ):
+        armed = True
+        initial = proxy._client
+        if lifecycle == "re-enable":
+            await proxy.shutdown()
+            await proxy.initialize()
+        elif lifecycle == "reload":
+            await proxy.reload()
+        elif lifecycle == "cold-wake":
+            with monkeypatch.context() as retirement:
+                # Model an idle generation before its replacement becomes an inbound producer.
+                retirement.setattr(proxy, "_owns_inbound_producer", lambda: False)
+                retirement.setattr(proxy, "_idle_timeout_seconds", 0)
+                assert await proxy._retire_idle_generation(
+                    expected_activity_generation=proxy._activity_generation,
+                    expected_last_used=proxy._last_used_monotonic,
+                )
+            await proxy._wake_idle_runtime()
+        elif lifecycle == "fenced-config-recovery":
+            from kestrel_sovereign.features.isolated_runtime import _ConfigTransition
+
+            config = dict(proxy._host_config)
+            async with proxy._reload_lock:
+                await proxy._close_traffic_gate()
+                await proxy._recover_fenced_transition_uninterrupted(_ConfigTransition(
+                    active_config=config, next_config=config, persistent=False, storage=None,
+                    expected_properties=None, staged_properties=None, promoted_properties=None,
+                ))
+                await proxy._finalize_external_ingress_transition(None)
+        elif lifecycle == "supervised-recovery":
+            initial.restart_notice = key
+            try:
+                await asyncio.wait_for(initial.replacement_sent.wait(), 8)
+                assert proxy._traffic_gate.closed
+                assert proxy._authoritative_inbound_channel_type() is None
+                assert await dispatcher.list_durable_deliveries() == []
+                assert not initial.ack_attempts and not initial.retry_attempts
+            finally:
+                initial.finish_start.set()
+            await _wait_for_email_gate_to_reopen(proxy)
+        elif lifecycle == "closed-gate":
+            await proxy._close_traffic_gate()
+            await initial.emit(key)
+            assert await dispatcher.list_durable_deliveries() == []
+            assert not initial.ack_attempts and not initial.retry_attempts
+            await proxy._reopen_traffic_gate()
+
+        await _settle_email_ingress(proxy)
+        client = proxy._client
+        assert client.checkpointed == [key]
+        assert client.ack_attempts == [(client.starts, key)]
+        assert client.retry_attempts == []
+        [delivery] = await dispatcher.list_durable_deliveries()
+        assert delivery.event.payload["message_id"] == key
+
+
 async def test_repackaged_telegram_with_valid_pair_uses_durable_routing(cursor_email_channel):
     from tests.unit.test_isolated_feature_runtime import _acknowledged_telegram_event
 
@@ -368,7 +483,8 @@ async def test_email_deferred_slot_survives_replacement(cursor_email_channel, mo
             await close_gate()
             await previous.emit(old_key)
             await asyncio.gather(*proxy._event_ingress_tasks)
-            assert len(proxy._deferred_acknowledged_event_tasks) == 1
+            assert previous.pending == {old_key}
+            assert await dispatcher.list_durable_deliveries() == []
 
         async def notice_from_replacement(child):
             await register_handler(child)
@@ -376,7 +492,6 @@ async def test_email_deferred_slot_survives_replacement(cursor_email_channel, mo
             await child.emit(old_key)
             await asyncio.gather(*proxy._event_ingress_tasks)
             assert child.pending == {old_key}
-            assert len(proxy._deferred_acknowledged_event_tasks) == 1
             assert await dispatcher.list_durable_deliveries() == []
 
         monkeypatch.setattr(proxy, "_close_traffic_gate", notice_from_old_child)
@@ -462,9 +577,7 @@ async def test_email_defers_notice_until_failed_supervised_restart_restores_brid
             assert not client.ack_attempts and not client.retry_attempts
         finally:
             client.finish_start.set()
-        async with asyncio.timeout(3):
-            while proxy._traffic_gate.closed:
-                await asyncio.sleep(0.01)
+        await _wait_for_email_gate_to_reopen(proxy)
         await _settle_email_ingress(proxy)
         assert client.checkpointed == [key]
         assert client.ack_attempts == [(2, key)]
@@ -483,6 +596,7 @@ async def test_email_retiring_incarnation_cannot_ack_after_in_place_restart(curs
         await asyncio.wait_for(client.replacement_sent.wait(), timeout=5)
         assert client.pending == {old_key, new_key}
         client.finish_start.set()
+        await _wait_for_email_gate_to_reopen(proxy)
         await _settle_email_ingress(proxy)
         assert client.checkpointed == [new_key]
         assert client.pending == {old_key}
@@ -507,6 +621,7 @@ async def test_email_ack_retry_cannot_cross_supervised_incarnations(cursor_email
         finally:
             client.finish_ack.set()
             client.finish_start.set()
+        await _wait_for_email_gate_to_reopen(proxy)
         await _settle_email_ingress(proxy)
         assert client.ack_attempts == [(1, old_key), (2, new_key)]
         assert client.checkpointed == [new_key]
@@ -842,7 +957,7 @@ async def test_email_privacy_switch_renegotiates_offer(
 
 
 @pytest.mark.timeout(10)
-async def test_email_deferred_timeout_keeps_slot_for_replay(cursor_email_channel, monkeypatch):
+async def test_email_buffered_expiry_completes_only_after_publication(cursor_email_channel, monkeypatch):
     from kestrel_sovereign.features.channels import feature
 
     monkeypatch.setattr(feature, "EMAIL_SETTLEMENT_TIMEOUT_SECONDS", 0.15, raising=False)
@@ -852,17 +967,18 @@ async def test_email_deferred_timeout_keeps_slot_for_replay(cursor_email_channel
         await proxy._close_traffic_gate()
         try:
             await client.emit(key, retry=True)
-            async with asyncio.timeout(1):
-                while not client.retry_attempts:
-                    await asyncio.sleep(0.01)
-            assert client.retry_attempts == [key]
+            await asyncio.sleep(0.2)
+            assert not client.retry_attempts and not client.ack_attempts
             assert client.pending == {key}
-            assert len(proxy._deferred_acknowledged_event_tasks) == 1
             assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 0
-            await client.emit(key, retry=True)
-            assert len(proxy._deferred_acknowledged_event_tasks) == 1
         finally:
             await proxy._reopen_traffic_gate()
+        await _settle_email_ingress(proxy)
+        assert client.retry_attempts == [key]
+        assert client.pending == {key}
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 0
+
+        await client.emit(key)
         await _settle_email_ingress(proxy)
         assert client.checkpointed == [key]
         assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
@@ -1234,9 +1350,7 @@ async def test_email_startup_overflow_retries_after_handlers_are_ready(cursor_em
             client.host_ingress_capabilities = advertised
         finally:
             client.finish_start.set()
-        async with asyncio.timeout(3):
-            while proxy._traffic_gate.closed:
-                await asyncio.sleep(0.01)
+        await _wait_for_email_gate_to_reopen(proxy)
         await _settle_email_ingress(proxy)
         assert client.checkpointed == [first]
         assert client.retry_attempts == [overflow]

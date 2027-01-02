@@ -39,7 +39,7 @@ import time
 import weakref
 from concurrent.futures import Executor, Future
 from contextlib import ExitStack, asynccontextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -2188,13 +2188,20 @@ def _detached_host_ingress_context(method):
 
 
 @dataclass
-class _DeferredEmailIngress:
-    key: str
-    client: Any
-    incarnation: object
-    data: Any
+class _BufferedEmailRetry:
+    request: _HostIngressRequest
+    context: Context
 
-    deadline: asyncio.TimerHandle | None = None
+
+@dataclass
+class _EmailIngressBuffer:
+    """One notice and one overflow retry owned by a single email incarnation."""
+
+    client: Any = None
+    incarnation: object = field(default_factory=object)
+    ready: bool = False
+    notice: tuple[Any, _BufferedEmailRetry, float] | None = None
+    overflow: _BufferedEmailRetry | None = None
 
 
 @dataclass
@@ -7556,15 +7563,13 @@ class ProxyFeature(Feature):
         self._event_ingress_tasks: set[asyncio.Task[None]] = set()
         self._event_ingress_clients: list[tuple[Any, object, asyncio.Task[None]]] = []
         self._event_ingress_incarnation: object | None = object()
-        self._starting_event_ingress_incarnation: object | None = None
-        self._startup_email_retry: tuple[Any, object, _HostIngressRequest] | None = None
+        self._email_ingress_buffer: _EmailIngressBuffer | None = None
         self._non_cursor_event_ingress_queues: list[_NonCursorIngressQueue] = []
         # Serial SDK readers normally invoke event handlers one at a time, but
         # the queue handoff must stay correct for a concurrent/custom facade as
         # well.  It closes the only race between a worker deciding it is idle
         # and the next notification reserving that worker's bounded queue.
         self._non_cursor_event_ingress_lock = asyncio.Lock()
-        self._deferred_email_ingress: _DeferredEmailIngress | None = None
         self._email_privacy_restart_lock = asyncio.Lock()
         self._email_privacy_restart_pending = False
         self._deferred_acknowledged_event_tasks: dict[asyncio.Task[None], object] = {}
@@ -9010,6 +9015,7 @@ class ProxyFeature(Feature):
 
         self._terminal_lifecycle_generation += 1
         self._terminal_lifecycle_latched = True
+        self._email_ingress_buffer = None
         self._stopping = True
         self._idle_retired = False
         self._idle_ui_contributions = None
@@ -9087,9 +9093,16 @@ class ProxyFeature(Feature):
 
     async def _reopen_traffic_gate(self) -> None:
         await self._run_traffic_gate_operation(
-            self._traffic_gate.reopen(),
+            self._open_traffic_gate_and_release_ingress(self._traffic_gate.reopen),
             name="reopen",
         )
+
+    async def _open_traffic_gate_and_release_ingress(
+        self, open_gate: Callable[[], Awaitable[None]],
+    ) -> None:
+        # The owned gate mutation also owns the buffer handoff if its caller cancels.
+        await open_gate()
+        await self._release_buffered_email_ingress()
 
     async def _seal_traffic_gate(self) -> None:
         await self._run_traffic_gate_operation(
@@ -9126,7 +9139,7 @@ class ProxyFeature(Feature):
 
     async def _reset_traffic_gate_after_initialize(self) -> None:
         await self._run_traffic_gate_operation(
-            self._traffic_gate.reset_and_reopen(),
+            self._open_traffic_gate_and_release_ingress(self._traffic_gate.reset_and_reopen),
             name="initialize",
         )
 
@@ -9372,7 +9385,10 @@ class ProxyFeature(Feature):
 
         self._assert_child_start_allowed()
         self._client = client
-        self._event_ingress_incarnation = object()
+        buffer = self._email_ingress_buffer
+        self._event_ingress_incarnation = (
+            buffer.incarnation if buffer is not None and buffer.client is client else object()
+        )
         self._tools = tools
         self._idle_ui_contributions = self._ui_contributions_from_capabilities(
             self._client_capabilities()
@@ -9394,9 +9410,13 @@ class ProxyFeature(Feature):
         self._unregister_channel_bridge()
         client = self._client
         self._client = None
-        self._event_ingress_incarnation = None
+        self._invalidate_event_ingress()
         self._tools = []
         return client
+
+    def _invalidate_event_ingress(self) -> None:
+        self._event_ingress_incarnation = None
+        self._email_ingress_buffer = None
 
     async def _retire_detached_client(self, client: Any) -> bool:
         """Attempt neutral retirement of a child which was never published.
@@ -9407,6 +9427,9 @@ class ProxyFeature(Feature):
         only records whether a later terminal cleanup must retry the child.
         """
 
+        buffer = self._email_ingress_buffer
+        if buffer is not None and buffer.client is client:
+            self._email_ingress_buffer = None
         self._retain_terminal_retirement_client(client)
         return await self._retire_terminal_clients()
 
@@ -15128,13 +15151,22 @@ class ProxyFeature(Feature):
             elif enable_email_offer:
                 logger.info("Email cursor capability withheld outside NORMAL privacy for %s", self.name)
 
+        email_ingress = (
+            _EmailIngressBuffer()
+            if declares_email_ack and _HOST_RUNTIME_CAPABILITIES_FIELD in child_config
+            else None
+        )
+
         def record_email_offer(client):
+            nonlocal email_ingress
             if declares_email_ack:
                 client._kestrel_email_cursor_declared = True
                 client._kestrel_email_cursor_eligible = enable_email_offer
-                client._kestrel_email_cursor_offered = (
-                    _HOST_RUNTIME_CAPABILITIES_FIELD in child_config
-                )
+                client._kestrel_email_cursor_offered = email_ingress is not None
+            if email_ingress is not None:
+                email_ingress.client = client
+                self._email_ingress_buffer = email_ingress
+                email_ingress = None
             return client
 
         client = None
@@ -15142,6 +15174,8 @@ class ProxyFeature(Feature):
         async def handle_built_client_event(event: Any) -> None:
             if client is not None:
                 await self._handle_event(event, source_client=client)
+            elif email_ingress is not None and self._is_inbound_event(event):
+                await self._schedule_event_ingress_routing(event, None, email_ingress=email_ingress)
 
         kwargs = {
             "feature_name": self.name,
@@ -15896,7 +15930,7 @@ class ProxyFeature(Feature):
                         # drain-before-retire order above.
                         # Health recovery reuses the SDK wrapper. Revoke its
                         # cursor ingress before retiring the old stdio reader.
-                        self._event_ingress_incarnation = None
+                        self._invalidate_event_ingress()
                         await self._close_traffic_gate_admission()
                         client = self._client
                         if client is None:
@@ -16006,7 +16040,10 @@ class ProxyFeature(Feature):
                             self._forget_terminal_stop_completion(client)
                             started = asyncio.get_running_loop().time()
                             self._event_ingress_incarnation = object()
-                            self._starting_event_ingress_incarnation = self._event_ingress_incarnation
+                            if getattr(client, "_kestrel_email_cursor_offered", False) is True:
+                                self._email_ingress_buffer = _EmailIngressBuffer(
+                                    client=client, incarnation=self._event_ingress_incarnation,
+                                )
                             await _await_owned_facade_lifecycle_operation(
                                 client.start(),
                                 name=f"isolated-supervisor-start:{self.name}",
@@ -16063,7 +16100,7 @@ class ProxyFeature(Feature):
                             )
                             break
                         except Exception as error:  # noqa: BLE001 - facade details stay private
-                            self._event_ingress_incarnation = None
+                            self._invalidate_event_ingress()
                             if is_execution_control_error(error):
                                 terminal_unwind = True
                                 self._latch_terminal_lifecycle()
@@ -16073,8 +16110,6 @@ class ProxyFeature(Feature):
                                 "Isolated feature %s restart failed", self.name
                             )
                             backoff = min(backoff * 2, 30.0)
-                        finally:
-                            self._starting_event_ingress_incarnation = None
                     except asyncio.CancelledError:
                         # This must happen before the gate finalizer.  Without
                         # it, a cancellation during close-admission/recovery
@@ -16086,8 +16121,6 @@ class ProxyFeature(Feature):
                         raise
                     finally:
                         if gate_closed:
-                            startup_retry = self._startup_email_retry
-                            self._startup_email_retry = None
                             if (
                                 terminal_unwind
                                 or self._stopping
@@ -16096,10 +16129,6 @@ class ProxyFeature(Feature):
                                 await self._seal_traffic_gate()
                             else:
                                 await self._reopen_traffic_gate()
-                                if startup_retry is not None:
-                                    retry_client, retry_incarnation, request = startup_retry
-                                    if self._is_current_event_ingress_source(retry_client, retry_incarnation):
-                                        self._schedule_event_ingress_retry(retry_client, request)
         finally:
             # If the task is cancelled (e.g. agent shutdown cancelling tracked
             # background tasks) rather than stopped via shutdown(), make sure the
@@ -16256,7 +16285,7 @@ class ProxyFeature(Feature):
         return False
 
     async def _schedule_event_ingress_routing(
-        self, event: Any, source_client: Any
+        self, event: Any, source_client: Any, *, email_ingress: _EmailIngressBuffer | None = None,
     ) -> None:
         """Route one inbound callback with its negotiated retention protocol.
 
@@ -16266,7 +16295,13 @@ class ProxyFeature(Feature):
         permanent loss; it must enter the bounded serial queue instead.
         """
 
-        if self._terminal_lifecycle_latched or source_client is not self._client:
+        if email_ingress is None:
+            buffer = self._email_ingress_buffer
+            if buffer is not None and buffer.client is source_client:
+                email_ingress = buffer
+        if self._terminal_lifecycle_latched or (
+            source_client is not self._client and email_ingress is None
+        ):
             self._log_volatile_email_ingress_loss()
             return
         # The SDK reader owns an untrusted JSON graph. Copy the complete
@@ -16284,25 +16319,18 @@ class ProxyFeature(Feature):
         data = self._inbound_event_data(detached_event)
         _, acknowledgement = self._split_inbound_event_acknowledgement(data)
         incarnation = self._event_ingress_incarnation
-        email_cursor = (
-            self._is_email_runtime()
-            and getattr(source_client, "_kestrel_email_cursor_offered", False) is True
-            and (
-                self._authoritative_inbound_channel_type() == "email"
-                or (
-                    incarnation is not None
-                    and incarnation is self._starting_event_ingress_incarnation
-                )
-            )
-        )
+        email_cursor = email_ingress is not None
         if acknowledgement is not None and self._is_email_runtime() and not email_cursor:
             logger.warning("Email feature %s sent a cursor notice without a negotiated offer", self.name)
             return
         email_retry = None
-        if email_cursor:
+        if email_ingress is not None:
             email_retry = self._email_event_ingress_retry(data, acknowledgement)
             if email_retry is None:
                 logger.warning("Isolated email feature %s sent ingress without its negotiated ACK and retry pair", self.name)
+                return
+            if not email_ingress.ready or self._traffic_gate.closed:
+                self._buffer_email_ingress(email_ingress, detached_event, email_retry)
                 return
         if acknowledgement is None:
             if type(data) is dict and (
@@ -16347,30 +16375,12 @@ class ProxyFeature(Feature):
             if client is source_client and owner is incarnation and not task.done()
         )
 
-        if email_cursor:
-            key = acknowledgement.payload["dedupe_key"]
-            slot = self._deferred_email_ingress
-            if slot is not None and slot.key == key:
-                if slot.incarnation is not incarnation or slot.deadline is None:
-                    slot.client, slot.incarnation, slot.data = source_client, incarnation, data
-                    self._arm_deferred_email_waiter(slot)
-                return
-
         async def route(wait_for_open: bool) -> None:
             retry: _HostIngressRequest | None = None
-            route_client, route_incarnation, route_data = source_client, incarnation, data
             try:
                 try:
                     async with self._traffic_gate.admit(wait_for_open=wait_for_open):
-                        slot = self._deferred_email_ingress
-                        if wait_for_open and email_cursor:
-                            if slot is None or slot.deadline is None:
-                                return
-                            slot.deadline.cancel()
-                            slot.deadline = None
-                            self._deferred_email_ingress = None
-                            route_client, route_incarnation, route_data = slot.client, slot.incarnation, slot.data
-                        if not self._is_current_event_ingress_source(route_client, route_incarnation):
+                        if not self._is_current_event_ingress_source(source_client, incarnation):
                             return
                         for predecessor in completion_predecessors:
                             from kestrel_sovereign._async_ownership import (
@@ -16396,25 +16406,25 @@ class ProxyFeature(Feature):
                                     "source ownership",
                                     self.name,
                                 )
-                        if not self._is_current_event_ingress_source(route_client, route_incarnation):
+                        if not self._is_current_event_ingress_source(source_client, incarnation):
                             return
-                        # Validate against the live subscriber after a deferred handoff.
-                        inbound, acknowledgement = self._split_inbound_event_acknowledgement(route_data)
+                        # Validate against the live bridge after opening admission.
+                        inbound, acknowledgement = self._split_inbound_event_acknowledgement(data)
                         if acknowledgement is None or not self._advertises_event_ingress_ack(
-                            route_client, acknowledgement
+                            source_client, acknowledgement
                         ):
                             return
                         if email_cursor:
                             if (
                                 self._authoritative_inbound_channel_type() != "email"
-                                or not self._supports_email_cursor_pair(route_client)
+                                or not self._supports_email_cursor_pair(source_client)
                             ):
                                 return
-                            retry = self._email_event_ingress_retry(route_data, acknowledgement)
+                            retry = self._email_event_ingress_retry(data, acknowledgement)
                             if retry is None:
                                 return
                         else:
-                            retry = self._inbound_event_retry_completion(route_data)
+                            retry = self._inbound_event_retry_completion(data)
                         telegram_cursor = (
                             self._authoritative_inbound_channel_type() == "telegram"
                             and retry is not None
@@ -16424,27 +16434,21 @@ class ProxyFeature(Feature):
                             cursor_owned_protocol=email_cursor or telegram_cursor,
                             **({"defer_email_completion": True} if email_cursor else {}),
                             telegram_terminal_disposition=self._telegram_terminal_disposition(
-                                route_data, cursor_owned_protocol=telegram_cursor
+                                data, cursor_owned_protocol=telegram_cursor
                             ),
                         )
                 except _TrafficGateClosedError:
                     if not wait_for_open and self._is_current_event_ingress_source(
                         source_client, incarnation
                     ):
-                        if email_retry is not None:
-                            if self._deferred_email_ingress is None:
-                                slot = _DeferredEmailIngress(key, source_client, incarnation, data)
-                                self._deferred_email_ingress = slot
-                                self._arm_deferred_email_waiter(slot)
-                                self._defer_current_acknowledged_event(route, incarnation, email=True)
-                            else:
-                                self._schedule_event_ingress_retry(source_client, email_retry)
+                        if email_ingress is not None and email_retry is not None:
+                            self._buffer_email_ingress(email_ingress, detached_event, email_retry)
                         else:
                             self._defer_current_acknowledged_event(route, incarnation)
                     return
                 except _TrafficGateTerminalError:
                     return
-                if not self._is_current_event_ingress_source(route_client, route_incarnation):
+                if not self._is_current_event_ingress_source(source_client, incarnation):
                     return
                 finish_delivery = getattr(admission, "finish_delivery", None)
                 if finish_delivery is not None:
@@ -16454,20 +16458,20 @@ class ProxyFeature(Feature):
                         async with asyncio.timeout(EMAIL_SETTLEMENT_TIMEOUT_SECONDS):
                             admission = await finish_delivery()
                     except TimeoutError:
-                        if retry is not None and self._is_current_event_ingress_source(route_client, route_incarnation):
-                            self._schedule_event_ingress_retry(route_client, retry)
+                        if retry is not None and self._is_current_event_ingress_source(source_client, incarnation):
+                            self._schedule_event_ingress_retry(source_client, retry)
                         return
-                    if not self._is_current_event_ingress_source(route_client, route_incarnation):
+                    if not self._is_current_event_ingress_source(source_client, incarnation):
                         return
                 if self._inbound_admission_is_durable(admission):
                     if wait_for_open:
                         self._record_runtime_activity()
-                    self._schedule_event_ingress_acknowledgement(route_client, acknowledgement)
+                    self._schedule_event_ingress_acknowledgement(source_client, acknowledgement)
                     self._schedule_runtime_telemetry()
                 elif getattr(admission, "unbound_legacy", False) is True:
-                    self._pause_unbound_legacy_email(route_client)
+                    self._pause_unbound_legacy_email(source_client)
                 elif retry is not None:
-                    self._schedule_event_ingress_retry(route_client, retry)
+                    self._schedule_event_ingress_retry(source_client, retry)
             except asyncio.CancelledError:
                 raise
             except BaseException as error:  # noqa: BLE001 - producer retains its cursor
@@ -16482,9 +16486,9 @@ class ProxyFeature(Feature):
                 # the update is retained correctly but its serial poll loop is
                 # stuck awaiting a completion Core will never send.
                 if retry is not None and self._is_current_event_ingress_source(
-                    route_client, route_incarnation
+                    source_client, incarnation
                 ):
-                    self._schedule_event_ingress_retry(route_client, retry)
+                    self._schedule_event_ingress_retry(source_client, retry)
 
         tracker = getattr(self.agent, "_track_runtime_task", None)
         if not callable(getattr(type(self.agent), "_track_runtime_task", None)):
@@ -16961,32 +16965,48 @@ class ProxyFeature(Feature):
         _, acknowledgement = self._split_inbound_event_acknowledgement(data)
         return acknowledgement
 
-    def _arm_deferred_email_waiter(self, slot: _DeferredEmailIngress) -> None:
+    def _buffer_email_ingress(
+        self, buffer: _EmailIngressBuffer, event: Any, retry: _HostIngressRequest,
+    ) -> None:
         from kestrel_sovereign.features.channels.feature import EMAIL_SETTLEMENT_TIMEOUT_SECONDS
 
-        if slot.deadline is not None:
-            slot.deadline.cancel()
+        if buffer.notice is None:
+            deadline = asyncio.get_running_loop().time() + EMAIL_SETTLEMENT_TIMEOUT_SECONDS
+            buffer.notice = (event, _BufferedEmailRetry(retry, copy_context()), deadline)
+        elif buffer.notice[1].request != retry:
+            if buffer.overflow is None:
+                buffer.overflow = _BufferedEmailRetry(retry, copy_context())
+            elif buffer.overflow.request != retry:
+                logger.warning("Email feature %s exceeded its pre-publication ingress buffer", self.name)
 
-        def expire() -> None:
-            if slot.incarnation is self._starting_event_ingress_incarnation:
-                # The lifecycle owns a bounded start. Let the deferred route
-                # validate the bridge and handlers once startup opens the gate.
-                return
-            slot.deadline = None
-            if self._is_current_event_ingress_source(slot.client, slot.incarnation):
-                _, acknowledgement = self._split_inbound_event_acknowledgement(slot.data)
-                retry = self._email_event_ingress_retry(slot.data, acknowledgement)
-                if retry is not None:
-                    self._schedule_event_ingress_retry(slot.client, retry)
-
-        slot.deadline = asyncio.get_running_loop().call_later(EMAIL_SETTLEMENT_TIMEOUT_SECONDS, expire)
+    async def _release_buffered_email_ingress(self) -> None:
+        buffer = self._email_ingress_buffer
+        if (
+            buffer is None
+            or self._traffic_gate.closed
+            or not self._is_current_event_ingress_source(buffer.client, buffer.incarnation)
+            or self._authoritative_inbound_channel_type() != "email"
+            or not self._supports_email_cursor_pair(buffer.client)
+        ):
+            return
+        buffer.ready = True
+        notice, buffer.notice = buffer.notice, None
+        overflow, buffer.overflow = buffer.overflow, None
+        if notice is not None:
+            event, retry, deadline = notice
+            if asyncio.get_running_loop().time() < deadline:
+                await self._handle_event(event, source_client=buffer.client)
+            else:
+                retry.context.run(self._schedule_event_ingress_retry, buffer.client, retry.request)
+        if overflow is not None:
+            overflow.context.run(self._schedule_event_ingress_retry, buffer.client, overflow.request)
 
     def _pause_unbound_legacy_email(self, source_client: Any) -> None:
         logger.warning("Pausing isolated email ingress for %s after legacy refusal", self.name)
         self._fence_event_ingress_ack_source(source_client)
 
     def _defer_current_acknowledged_event(
-        self, route: Callable[[bool], Coroutine[Any, Any, None]], incarnation: object, *, email: bool = False
+        self, route: Callable[[bool], Coroutine[Any, Any, None]], incarnation: object,
     ) -> None:
         """Wait for the gate using the same admission path as live ingress."""
 
@@ -16995,7 +17015,7 @@ class ProxyFeature(Feature):
         reserved = sum(
             owner is incarnation for owner in self._deferred_acknowledged_event_tasks.values()
         )
-        if not email and reserved >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
+        if reserved >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
             logger.warning(
                 "Dropping excess deferred acknowledged ingress from isolated feature %s",
                 self.name,
@@ -17008,13 +17028,7 @@ class ProxyFeature(Feature):
         )
         self._deferred_acknowledged_event_tasks[task] = incarnation
 
-        email_slot = self._deferred_email_ingress if email else None
-
         def consume_deferred_event(completed: asyncio.Task[None]) -> None:
-            if email_slot is not None and email_slot is self._deferred_email_ingress:
-                if email_slot.deadline is not None:
-                    email_slot.deadline.cancel()
-                self._deferred_email_ingress = None
             self._retain_event_ingress_task_control(completed)
             self._deferred_acknowledged_event_tasks.pop(completed, None)
 
@@ -17043,14 +17057,6 @@ class ProxyFeature(Feature):
             if incarnation is None or not self._is_current_event_ingress_source(
                 source_client, incarnation,
             ):
-                return
-            if incarnation is self._starting_event_ingress_incarnation:
-                # Reserve one completion for the callback beyond the admission
-                # slot. Startup still owns the SDK reader and bridge handshake.
-                if self._startup_email_retry is None:
-                    self._startup_email_retry = (source_client, incarnation, request)
-                elif self._startup_email_retry[2] != request:
-                    logger.warning("Email feature %s exceeded its startup retry slot", self.name)
                 return
             if (
                 self._authoritative_inbound_channel_type() != "email"
