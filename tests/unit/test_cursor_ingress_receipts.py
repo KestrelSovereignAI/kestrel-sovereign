@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from kestrel_sdk.signals import CausationFrame
 
-from kestrel_sovereign.features.channels.feature import ChannelFeature
+from kestrel_sovereign.features.channels.feature import ChannelFeature, InboundAdmissionDisposition
 from kestrel_sovereign.features.channels.models import ChannelMessage
 from kestrel_sovereign.features.isolated_runtime import ProxyFeature
 from kestrel_sovereign.privacy import get_privacy_preset
@@ -296,7 +296,10 @@ async def test_email_receipt_transition_matrix(
         assert pending_at_replay is (not settled and not legacy)
         assert result.durably_admitted is not legacy
         if legacy:
-            assert result.unbound_legacy
+            if replay_mode == "normal":
+                assert result.unbound_legacy
+            else:
+                assert result.disposition is InboundAdmissionDisposition.RETRYABLE
 
 
 PRIVACY_PATHS = (

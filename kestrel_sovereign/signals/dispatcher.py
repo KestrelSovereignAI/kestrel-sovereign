@@ -4966,15 +4966,9 @@ class SignalDispatcher:
                     from kestrel_sovereign.features.storage_access import email_cursor_privacy_enabled
 
                     if not email_cursor_privacy_enabled(self._agent):
-                        legacy = await self._durable_store.find_unbound_legacy_email(
-                            agent_id=self._agent.did, raw_key=legacy_email_event_id,
+                        return self._failure_result(
+                            signal, start, error="Email cursor admission requires NORMAL privacy",
                         )
-                        if legacy is not None:
-                            return self._resolve_legacy_email(
-                                signal, start, durable_admission, legacy[0],
-                            )
-                        return self._failure_result(signal, start,
-                            error="Email cursor admission requires NORMAL privacy")
                 # Normalize the opaque caller once before either the protected
                 # normal-row representation or an elided row's keyed MAC sees
                 # it. This makes caller identity stable across retries and

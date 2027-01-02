@@ -201,6 +201,55 @@ async def _settle_email_ingress(proxy):
     await asyncio.wait_for(asyncio.gather(*proxy._event_ack_tasks, return_exceptions=True), timeout=5)
 
 
+async def test_email_replay_retries_when_privacy_changes_at_persistence_gate(
+    cursor_email_channel, monkeypatch, tmp_path,
+):
+    from kestrel_sovereign.features.channels.models import ChannelMessage
+    from kestrel_sovereign.signals.durable import DurableSignalStore
+    from kestrel_sovereign.signals.sources.channels import build_signal_for_channel_message
+
+    key = "email:legacy-before-privacy-transition"
+    with monkeypatch.context() as bootstrap:
+        bootstrap.setattr(DurableSignalStore, "_initialize_legacy_email_upgrade", AsyncMock())
+        backend, agent, dispatcher = await _channel_dispatcher(tmp_path / "synthetic-email.db", _TEST_AGENT_DID)
+    try:
+        message = ChannelMessage.from_dict(CursorEmailClient.message(key))
+        await dispatcher._durable_store.persist_signal(
+            build_signal_for_channel_message(message, agent.did),
+            agent_id=agent.did, source_event_id=key, retention_days=1,
+        )
+    finally:
+        await dispatcher.shutdown_durable_delivery()
+        await _close(backend, agent)
+
+    async with cursor_email_channel(receive_only=True) as (proxy, backend, dispatcher):
+        client = proxy._client
+        proxy.agent.process_input = AsyncMock()
+        looked_up = asyncio.Event()
+        lookup = dispatcher.get_email_delivery_for_source_events
+
+        async def read_receipt(*args, **kwargs):
+            result = await lookup(*args, **kwargs)
+            looked_up.set()
+            return result
+
+        monkeypatch.setattr(dispatcher, "get_email_delivery_for_source_events", read_receipt)
+        async with proxy.agent._get_durable_persistence_gate().exclusive():
+            await client.emit(key)
+            await asyncio.wait_for(looked_up.wait(), 3)
+            proxy.agent.privacy_config = get_privacy_preset("isolated")
+        await asyncio.wait_for(
+            asyncio.gather(*proxy._event_ingress_tasks, return_exceptions=True), timeout=5,
+        )
+        await _settle_email_ingress(proxy)
+        assert client.retry_attempts == [key]
+        assert client.pending == {key}
+        assert not client.ack_attempts
+        assert not proxy._terminal_lifecycle_latched
+        proxy.agent.process_input.assert_not_awaited()
+        assert await backend.fetch_val("SELECT count(*) FROM durable_signal_events") == 1
+
+
 @pytest.mark.parametrize("bin_override", [False, True], ids=["undeclared", "unverified-bin"])
 async def test_email_without_verified_ack_declaration_starts_and_routes_legacy(
     cursor_email_channel, caplog, bin_override
